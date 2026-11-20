@@ -126,6 +126,10 @@ v2: （还没实现）
 //
 // 已登记：
 //   - 付款：m/86'/0'/0'/0/index（既有 BIP32 规则）。
+//   - Ethereum：m/44'/60'/0'/0/index，index为既有子账户号；与BTC密钥隔离。
+//   - XAP个人长期根：m/1019'/0'/index'/0'/0'（本钱包私有purpose）；
+//     XAP/wallet/personal-keys/v1 域按协议Universe和spend/NF/view/sender角色分离。
+//     不依赖账户管理/DKVS，不随同一Universe中的消费链变化；不复用1017/1018。
 //   - 通道 revocation 等：上方 KeyFamily 和既有 m/1017' 路径。
 //   - account root wrapper：m/1018'/0'/0'/0'/0'，HKDF domain
 //     sat20/account/root-key-wrapper/aead；network + accountID 为上下文。

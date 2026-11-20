@@ -143,6 +143,9 @@ type Manager struct {
 
 	utxoLockerL1 *UtxoLocker
 	utxoLockerL2 *UtxoLocker
+	xapSessionMu sync.Mutex
+	xapSessions  map[string]*xapSession
+	xapRuntime   xapRuntimeState
 	rgbManager   *rgb11Manager
 	watchTower   *WatchTower
 	dkvsInitMu   sync.Mutex

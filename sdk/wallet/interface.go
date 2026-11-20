@@ -165,6 +165,7 @@ func (p *Manager) Start() {
 	}
 	p.startStatusBootstrap()
 	p.startActionMonitor()
+	p.startXAPSync()
 	p.startChannelHeartbeat()
 	if err := p.refreshDKVSRegistrations(); err != nil {
 		Log.Warningf("register DKVS paths at startup failed: %v", err)
@@ -179,6 +180,7 @@ func (p *Manager) IsReady() bool {
 // Stop shuts down the runtime, including channel safety workers and the miner.
 // UI inactivity locking must leave this runtime running.
 func (p *Manager) Stop() {
+	p.stopXAPSync()
 	// A stopped runtime must reject account-storage session work and must not
 	// retain a user-approved grant. UI inactivity locking does not call Stop.
 	p.stopAccountStorageRuntime()
@@ -217,6 +219,7 @@ func (p *Manager) Close() {
 
 // 使用内部钱包
 func (p *Manager) CreateWallet(password string) (opValue0 int64, opValue1 string, opErr error) {
+	defer p.wakeXAPSync()
 	opLogID := p.beginWalletLog("wallet", "create_wallet", "Create wallet")
 	defer func() { p.finishWalletLog(opLogID, opErr, nil) }()
 	first := false
@@ -334,6 +337,7 @@ func (p *Manager) newImportBatch(foreground bool) (db.WriteBatch, error) {
 }
 
 func (p *Manager) importWallet(ctx context.Context, mnemonic, password string) (opValue0 int64, opErr error) {
+	defer p.wakeXAPSync()
 	opLogID := p.beginWalletLog("wallet", "import_wallet", "Import wallet")
 	defer func() { p.finishWalletLog(opLogID, opErr, nil) }()
 	first := false
@@ -674,6 +678,7 @@ func (p *Manager) ChangePassword(oldPS, newPS string) (opErr error) {
 }
 
 func (p *Manager) UnlockWallet(password string) (opValue0 int64, opErr error) {
+	defer p.wakeXAPSync()
 	opLogID := p.beginWalletLog("security", "unlock_wallet", "Unlock wallet")
 	defer func() { p.finishWalletLog(opLogID, opErr, nil) }()
 	coldStartup := false
@@ -898,6 +903,7 @@ func (p *Manager) GetAllWallets() map[int64]int {
 
 // 不再需要密码
 func (p *Manager) SwitchWallet(id int64, password string) (opErr error) {
+	defer p.wakeXAPSync()
 	opLogID := p.beginWalletLog("wallet", "switch_wallet", "Switch wallet")
 	defer func() { p.finishWalletLog(opLogID, opErr, nil) }()
 
@@ -1053,6 +1059,7 @@ func (p *Manager) FindWalletByPubKeyWithDepth(pubKey []byte, depth uint32) commo
 }
 
 func (p *Manager) SwitchAccount(id uint32) (opErr error) {
+	defer p.wakeXAPSync()
 	opLogID := p.beginWalletLog("wallet", "switch_account", "Switch account")
 	defer func() { p.finishWalletLog(opLogID, opErr, nil) }()
 

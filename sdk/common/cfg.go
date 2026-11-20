@@ -22,6 +22,7 @@ type Config struct {
 	SlaveIndexerL2 *Indexer        `yaml:"slave_indexer_layer2"` // 可以不设置
 	RPC            RPCService      `yaml:"rpc"`
 	Wallet         WalletCfg       `yaml:"wallet"`
+	XAP            *XAPAssetConfig `yaml:"xap"`
 }
 
 type Indexer struct {
