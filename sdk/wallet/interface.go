@@ -682,14 +682,6 @@ func (p *Manager) changePasswordLocked(oldPS, newPS string) error {
 
 func (p *Manager) UnlockWallet(password string) (opValue0 int64, opErr error) {
 	defer p.wakeXAPSync()
-	opLogID := p.beginWalletLog("security", "unlock_wallet", "Unlock wallet")
-	defer func() { p.finishWalletLog(opLogID, opErr, nil) }()
-	return p.unlockWalletSession(password)
-}
-
-// unlockWalletSession is the shared authentication and runtime lifecycle.
-// Account recovery uses it without a second public unlock audit or XAP wake.
-func (p *Manager) unlockWalletSession(password string) (opValue0 int64, opErr error) {
 	coldStartup := false
 	// Registered before identity/scope defers, so startup runs after their
 	// release. A same-page reauthentication must not repeat root discovery.

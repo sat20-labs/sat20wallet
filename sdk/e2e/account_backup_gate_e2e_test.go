@@ -28,12 +28,11 @@ func newAccountStateHold(committed bool) *accountStateHold {
 func (h *accountStateHold) unblock() { h.once.Do(func() { close(h.release) }) }
 
 type accountBackupHTTP struct {
-	inner    wallet.HttpClient
-	offline  atomic.Bool
-	armed    atomic.Bool
-	requests atomic.Int64
-	mu       sync.Mutex
-	holds    []*accountStateHold
+	inner   wallet.HttpClient
+	offline atomic.Bool
+	armed   atomic.Bool
+	mu      sync.Mutex
+	holds   []*accountStateHold
 }
 
 var _ wallet.ContextHttpClient = (*accountBackupHTTP)(nil)
@@ -43,7 +42,6 @@ func (h *accountBackupHTTP) SendGetRequest(u *wallet.URL) ([]byte, error) {
 }
 
 func (h *accountBackupHTTP) SendGetRequestContext(ctx context.Context, u *wallet.URL) ([]byte, error) {
-	h.requests.Add(1)
 	if h.offline.Load() {
 		return nil, &net.DNSError{Err: "controlled offline account transport", IsTimeout: true}
 	}
@@ -60,7 +58,6 @@ func (h *accountBackupHTTP) SendPostRequest(u *wallet.URL, body []byte) ([]byte,
 // Preserve the real worker's wake/deadline cancellation on active long polls.
 // Offline faults and both before/after-server hold boundaries stay unchanged.
 func (h *accountBackupHTTP) SendPostRequestContext(ctx context.Context, u *wallet.URL, body []byte) ([]byte, error) {
-	h.requests.Add(1)
 	if h.offline.Load() {
 		return nil, &net.DNSError{Err: "controlled offline account transport", IsTimeout: true}
 	}
