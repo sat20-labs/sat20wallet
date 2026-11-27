@@ -162,6 +162,7 @@ type Manager struct {
 	accountGeneration           uint64
 	debugID                     uint64
 	messageSendMu               sync.Mutex
+	rgbMailboxMu                sync.Mutex
 	accountStorageMu            sync.Mutex
 	accountStorageAuthorization *accountStorageAuthorizationSession
 	accountStorageStopped       bool
@@ -732,6 +733,11 @@ func (p *Manager) getRuneIdFromName(name *swire.AssetName) (*runestone.RuneId, e
 }
 
 func (p *Manager) getTickerInfo(name *swire.AssetName) *indexer.TickerInfo {
+	if name.Protocol == rgb11wallet.Protocol {
+		if _, err := dkvsindexer.RGB11NameKey(name.Ticker); err == nil {
+			return p.getSendTickerInfo_SatsNet(name)
+		}
+	}
 
 	if name.String() == ASSET_PLAIN_SAT.String() ||
 		name.String() == db.ASSET_ALL_SAT.String() {
@@ -1277,8 +1283,7 @@ func (p *Manager) IsBootstrapMode() bool {
 }
 
 func (p *Manager) IsServerMode() bool {
-	// TODO 需要检查钱包公钥和资产 ?
-	return p.cfg.Mode == SERVER_NODE || p.cfg.Mode == BOOTSTRAP_NODE
+	return p != nil && p.cfg != nil && (p.cfg.Mode == SERVER_NODE || p.cfg.Mode == BOOTSTRAP_NODE)
 }
 
 func (p *Manager) IsBootstrapNode() bool {

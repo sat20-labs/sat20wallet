@@ -21,7 +21,33 @@ import (
 	"github.com/sat20-labs/satoshinet/btcec"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 	swire "github.com/sat20-labs/satoshinet/wire"
+	"github.com/stretchr/testify/require"
 )
+
+type directReplyProbe struct {
+	*rgb11MessageNodeClient
+	attempts    []swire.DirectMessage
+	acceptFirst bool
+	committed   bool
+}
+
+func (c *directReplyProbe) SendMessageServiceReq(req *swire.MessageServiceRequest) (*swire.MessageServiceResponse, error) {
+	if req.Action != swire.MessageServiceActionSendDirect {
+		return c.rgb11MessageNodeClient.SendMessageServiceReq(req)
+	}
+	c.attempts = append(c.attempts, *req.Direct)
+	if len(c.attempts) == 1 && !c.acceptFirst {
+		return nil, context.DeadlineExceeded
+	}
+	resp, err := c.rgb11MessageNodeClient.SendMessageServiceReq(req)
+	if err == nil {
+		if len(c.attempts) == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		resp.MailboxCommitted = c.committed
+	}
+	return resp, err
+}
 
 type rgb11AddressEvidence struct {
 	*rgb11FlowEvidence
@@ -32,7 +58,7 @@ type rgb11AddressEvidence struct {
 type rgb11AddressACKObservedMessageClient struct {
 	*rgb11MessageNodeClient
 	wallet            *InternalWallet
-	beforeAcceptedACK func() error
+	beforeAcceptedACK func(*swire.DirectMessage) error
 }
 
 func (c *rgb11AddressACKObservedMessageClient) SendMessageServiceReq(
@@ -45,7 +71,7 @@ func (c *rgb11AddressACKObservedMessageClient) SendMessageServiceReq(
 			if decodeErr == nil && payload.Kind == AccountMessageKindRGB11ACK {
 				ack, ackErr := rgb11wallet.DecodeAddressACK(payload.Body)
 				if ackErr == nil && ack.Status == RGB11AddressACKAccepted {
-					if err := c.beforeAcceptedACK(); err != nil {
+					if err := c.beforeAcceptedACK(req.Direct); err != nil {
 						return nil, err
 					}
 				}
@@ -109,7 +135,7 @@ func verifyRGB11ACKUsesDurableLocalRecovery(t *testing.T, manager *Manager,
 	if module.Generation == module.Confirmed {
 		// The async worker may have already confirmed this generation. Prove
 		// that it contains this same complete closure instead of requiring dirty.
-		entry, err := accountEntry(module.AccountID, module.Provider, module.Scope)
+		entry, err := accountEntry(manager.accountSecret, module.AccountID, module.Provider, module.Scope)
 		if err != nil || module.Baseline == nil {
 			return fmt.Errorf("ACK has no confirmed module baseline")
 		}
@@ -308,19 +334,15 @@ func TestRGB11AddressMailboxUsesMessageManagerSenderSequence(t *testing.T) {
 			}},
 			http: remote,
 		}
-		manager.serverNode = NewNode(messageClient, "message.test", SERVER_NODE,
-			messageClient.CoreNodePubKey(), messageClient.CoreNodePubKey())
+		node := NewNode(messageClient, "message.test", SERVER_NODE, messageClient.CoreNodePubKey(), messageClient.CoreNodePubKey())
+		if err := manager.SetAccountServiceNode(node); err != nil {
+			t.Fatal(err)
+		}
 		return manager
 	}
 	sender := newManager(senderWallet)
 	receiver := newManager(receiverWallet)
-	receiverID, err := dkvsAccountID(receiverWallet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := receiver.bindAccountToCurrentCoreNode(receiverWallet); err != nil {
-		t.Fatal(err)
-	}
+	receiverID := receiver.rootDKVSAccountID()
 	first, err := sender.sendWalletDirectMessage(senderWallet, strings.Repeat("1", 64),
 		AccountMessageKindRGB11Consignment, receiverID, []byte("first"))
 	if err != nil {
@@ -346,6 +368,56 @@ func TestRGB11AddressMailboxUsesMessageManagerSenderSequence(t *testing.T) {
 	}
 	if firstRecord.Seq != 1 || secondRecord.Seq != 1 || firstRecord.Key == secondRecord.Key {
 		t.Fatalf("immutable mailbox records first=%+v second=%+v", firstRecord, secondRecord)
+	}
+
+	for i, tc := range []struct {
+		name        string
+		payout      bool
+		acceptFirst bool
+	}{
+		{"transfer-before-accept", false, false},
+		{"transfer-lost-response", false, true},
+		{"payout-before-accept", true, false},
+		{"payout-lost-response", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := &directReplyProbe{rgb11MessageNodeClient: messageClient, acceptFirst: tc.acceptFirst}
+			node := NewNode(probe, "message.test", SERVER_NODE, messageClient.CoreNodePubKey(), messageClient.CoreNodePubKey())
+			id := fmt.Sprintf("%064x", 100+i)
+			deliver := func() (*swire.DirectMessage, error) {
+				return sender.ensureDKVSManager().sendWalletMessageOnNode(senderWallet, id,
+					AccountMessageKindRGB11Consignment, receiverID, []byte("consignment"), node, tc.payout)
+			}
+			original, err := deliver()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Len(t, probe.attempts, 1)
+			other, err := sender.sendWalletDirectMessage(senderWallet, fmt.Sprintf("%064x", 200+i),
+				AccountMessageKindGeneric, receiverID, []byte("another transfer"))
+			require.NoError(t, err)
+
+			retried, err := deliver()
+			if tc.payout {
+				require.ErrorIs(t, err, errRGBMailboxPending)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, *original, probe.attempts[1])
+			if tc.acceptFirst {
+				require.Len(t, probe.attempts, 2)
+				require.Equal(t, *original, *retried)
+			} else {
+				require.Len(t, probe.attempts, 3)
+				require.Equal(t, other.SenderMsgID+1, retried.SenderMsgID)
+				require.Equal(t, original.MessageID, retried.MessageID)
+				require.Equal(t, original.Ciphertext, retried.Ciphertext)
+			}
+			if tc.payout {
+				probe.committed = true
+				final, err := deliver()
+				require.NoError(t, err)
+				require.Equal(t, *retried, *final)
+			}
+		})
 	}
 }
 
@@ -539,8 +611,8 @@ func TestRGB11AddressTransferSchemeA(t *testing.T) {
 		t.Fatal("address pending transfer absent from snapshot")
 	}
 
-	if _, err := sender.BroadcastRGB11AddressTransfer(prepared.State.TransferID); !errors.Is(err, ErrRGB11AddressDeliveryRequired) {
-		t.Fatalf("address transfer broadcast before ACK: %v", err)
+	if !rgbDeliveryReady(pendingBeforeSnapshot) || pendingBeforeSnapshot.State.DeliveryAcknowledged {
+		t.Fatal("Core commit must authorize signing before wallet feedback")
 	}
 	deliveryRecord, err := client.GetRecord(secondDelivery.RecordKey)
 	if err != nil {
@@ -573,47 +645,57 @@ func TestRGB11AddressTransferSchemeA(t *testing.T) {
 		firstSync.Invalid != 256 {
 		t.Fatalf("first mailbox page=%+v", firstSync)
 	}
-	savedNode := recipient.serverNode
-	recipient.serverNode = nil
+	var attempts []swire.DirectMessage
+	ackClient := &rgb11AddressACKObservedMessageClient{
+		rgb11MessageNodeClient: messageClient, wallet: recipientWallet,
+		beforeAcceptedACK: func(msg *swire.DirectMessage) error {
+			attempts = append(attempts, *msg)
+			if len(attempts) == 1 {
+				return errors.New("ACK request lost before Core acceptance")
+			}
+			return verifyRGB11ACKUsesDurableLocalRecovery(t, recipient, prepared.State.TransferID, deliveryRecord)
+		},
+	}
+	recipient.serverNode = NewNode(ackClient, "message.test", SERVER_NODE,
+		messageClient.CoreNodePubKey(), messageClient.CoreNodePubKey())
 	failedSync, err := recipient.SyncConfiguredRGB11AddressMailbox(
 		context.Background(), dkvsindexer.RecordVerificationOptions{},
 	)
-	recipient.serverNode = savedNode
-	if err != nil {
-		t.Fatal(err)
-	}
-	if failedSync.Received != 0 || failedSync.Invalid == 0 {
-		t.Fatalf("failed ACK sync=%+v", failedSync)
+	if err != nil || failedSync == nil || failedSync.Received != 1 || len(attempts) != 1 {
+		t.Fatalf("failed ACK sync=%+v err=%v", failedSync, err)
 	}
 	receivesBeforeRetry := countRGB11Receives(t, recipient.db)
 	if receivesBeforeRetry != 1 {
 		t.Fatalf("receive records after failed ACK=%d", receivesBeforeRetry)
 	}
-	ackObserved := false
-	ackClient := &rgb11AddressACKObservedMessageClient{
-		rgb11MessageNodeClient: messageClient, wallet: recipientWallet,
-		beforeAcceptedACK: func() error {
-			if err := verifyRGB11ACKUsesDurableLocalRecovery(t, recipient,
-				prepared.State.TransferID, deliveryRecord); err != nil {
-				return err
-			}
-			ackObserved = true
-			return nil
-		},
+	// A different Direct is accepted while the first ACK is waiting for the user.
+	other, err := recipient.sendWalletDirectMessage(recipientWallet, strings.Repeat("e", 64),
+		AccountMessageKindGeneric, senderID, []byte("next message"))
+	if err != nil || other.SenderMsgID != attempts[0].SenderMsgID {
+		t.Fatalf("intervening Direct did not use the unaccepted sequence: %v", err)
 	}
-	recipient.serverNode = NewNode(ackClient, "message.test", SERVER_NODE,
-		messageClient.CoreNodePubKey(), messageClient.CoreNodePubKey())
+	// Two pages cover the entire rotating mailbox, including the failed receipt.
+	for range 2 {
+		if _, err := recipient.syncRootRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(attempts) != 1 {
+		t.Fatal("background scan retried a failed Direct ACK")
+	}
 	syncResult, err := recipient.SyncConfiguredRGB11AddressMailbox(
 		context.Background(), dkvsindexer.RecordVerificationOptions{},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if syncResult.Received != 1 || syncResult.ACKs != 0 {
+	if syncResult.Received != 0 || syncResult.AlreadyDone == 0 || syncResult.ACKs != 0 {
 		t.Fatalf("mailbox sync=%+v", syncResult)
 	}
-	if !ackObserved {
-		t.Fatal("positive RGB11 Address ACK was not checked against its pre-ACK recovery closure")
+	if len(attempts) != 3 || !reflect.DeepEqual(attempts[0], attempts[1]) ||
+		attempts[2].SenderMsgID != other.SenderMsgID+1 || attempts[2].MessageID != attempts[0].MessageID ||
+		!bytes.Equal(attempts[2].Ciphertext, attempts[0].Ciphertext) {
+		t.Fatal("manual retry must replay the signed ACK, then re-sign the same receipt at the next sequence")
 	}
 	if receivesAfterRetry := countRGB11Receives(t, recipient.db); receivesAfterRetry != receivesBeforeRetry {
 		t.Fatalf("retry created receive records: before=%d after=%d", receivesBeforeRetry, receivesAfterRetry)
@@ -777,7 +859,7 @@ func TestRGB11AddressTransferSchemeA(t *testing.T) {
 
 	replayRemote := newRGB11MemoryDKVSHTTP()
 	for key, record := range remote.records {
-		if strings.HasPrefix(key, "/account/") {
+		if strings.HasPrefix(key, "/account/") || strings.HasPrefix(key, rgb11wallet.RGB11RegistryPath+"/") {
 			replayRemote.records[key] = cloneRGB11DKVSRecord(record)
 			continue
 		}
@@ -805,14 +887,21 @@ func TestRGB11AddressTransferSchemeA(t *testing.T) {
 	if err := restoredRecipient.SubscribeDKVSPrefix(mailboxTarget); err != nil {
 		t.Fatal(err)
 	}
+	// An online root can receive the retained proof during fixture activation.
+	// A later mailbox pass must then recognize that exact application ID.
+	receivedAtStartup := restoredRecipient.rgbManager.rgb11AddressMessageProcessed("consignment", prepared.State.AddressMessageID)
 	recoveryResult, err := restoredRecipient.SyncConfiguredRGB11AddressMailbox(
 		context.Background(), dkvsindexer.RecordVerificationOptions{},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recoveryResult.Received != 1 {
-		t.Fatalf("mnemonic replay result=%+v", recoveryResult)
+	wantReceived, wantDone := 1, 0
+	if receivedAtStartup {
+		wantReceived, wantDone = 0, 1
+	}
+	if recoveryResult.Received != wantReceived || recoveryResult.AlreadyDone != wantDone || recoveryResult.Invalid != 0 {
+		t.Fatalf("mnemonic replay result=%+v, processed at startup=%t", recoveryResult, receivedAtStartup)
 	}
 	if _, err := restoredRecipient.RefreshRGB11State(context.Background()); err != nil {
 		t.Fatal(err)
@@ -977,8 +1066,8 @@ func TestRGB11AddressTransferSchemeA(t *testing.T) {
 		t.Fatal(err)
 	}
 	if ackDirect.SenderAccount != recipientID || ackDirect.RecipientAccount != senderID ||
-		ackDirect.SenderMsgID != 0 {
-		t.Fatalf("unexpected MessageManager ACK envelope: %+v", ackDirect)
+		!reflect.DeepEqual(*ackDirect, attempts[2]) {
+		t.Fatal("mailbox did not persist the re-signed ACK from the recipient")
 	}
 	outerACK, err := rgb11wallet.EncodeAddressACK(RGB11AddressACK{Status: RGB11AddressACKAccepted})
 	if err != nil {
@@ -998,7 +1087,7 @@ func TestRGB11AddressTransferSchemeA(t *testing.T) {
 	}
 }
 
-func TestRGB11AddressNACKCancelsBeforeBroadcast(t *testing.T) {
+func TestDirectNACKKeepsReservation(t *testing.T) {
 	fixture := newExpiredCancelFixture(t, 1)
 	pending, err := fixture.manager.rgbManager.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])
 	if err != nil {
@@ -1041,12 +1130,41 @@ func TestRGB11AddressNACKCancelsBeforeBroadcast(t *testing.T) {
 		t.Fatalf("reject ACK result=%+v err=%v", ack, err)
 	}
 	stored, err := fixture.manager.rgbManager.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])
-	if err != nil || stored.State.Status != "rejected" || stored.State.RejectReason != "recipient-rejected" {
-		t.Fatalf("address NACK state=%+v err=%v", stored, err)
+	if err != nil || stored.State.Status != "delivered" || stored.State.RejectReason != "" {
+		t.Fatalf("wallet feedback changed Direct intent: %+v, %v", stored, err)
 	}
-	if lock := fixture.manager.utxoLockerL1.GetLockedUtxoList()[fixture.input]; lock != nil {
-		t.Fatalf("address NACK left input locked: %+v", lock)
+	if lock := fixture.manager.utxoLockerL1.GetLockedUtxoList()[fixture.input]; lock == nil {
+		t.Fatal("wallet feedback released the reserved input")
 	}
+	checkHistory := func(want int) {
+		t.Helper()
+		views, err := fixture.manager.GetOperationViews()
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := 0
+		for _, view := range views {
+			if view.RGBTransferID != pending.State.TransferID {
+				continue
+			}
+			if view.Kind != "rgb_send" || view.Status != "failed" || view.ErrorCode != "recipient-rejected" {
+				t.Fatalf("incorrect rejection history: %+v", view)
+			}
+			found++
+		}
+		if found != want {
+			t.Fatalf("found %d rejection records, want %d", found, want)
+		}
+	}
+	checkHistory(0)
+	if err := fixture.manager.DeleteOperationHistory(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.manager.rgbManager.acceptRGB11AddressACKDecoded(senderID, receiverID, messageID,
+		RGB11AddressACK{Status: RGB11AddressACKRejected}); err != nil {
+		t.Fatal(err)
+	}
+	checkHistory(0)
 }
 
 func TestRGBDirectPreview(t *testing.T) {
@@ -1202,6 +1320,11 @@ func TestRGBDirectPreviewConflict(t *testing.T) {
 
 func TestRGBDirectConfirmOriginal(t *testing.T) {
 	sender, recipient, imported, evidence, rpc := newRGB11GenericSendFixtureWithCarrier(t, 1_000)
+	sender.rgbManager.evidence = newRGB11AcceptedEvidence(evidence, rpc)
+	oldChain := indexer.CHAIN
+	indexer.CHAIN = "testnet"
+	t.Cleanup(func() { indexer.CHAIN = oldChain })
+	chainAsset := seedRGB11Name(t, sender, imported.AssetName, "SEND")
 	operationIDs := func() map[string]bool {
 		t.Helper()
 		logs, err := sender.GetOperationLogs()
@@ -1218,7 +1341,7 @@ func TestRGBDirectConfirmOriginal(t *testing.T) {
 	preview, err := sender.PrepareRGBTransfer(context.Background(), RGBSendRequest{
 		Recipients: []RGBRecipient{{
 			Destination: recipient.wallet.GetAddress(),
-			Asset:       imported.AssetName.String(),
+			Asset:       chainAsset.String(),
 			Amount:      "20000",
 		}},
 		FeeRate: 2,
@@ -1240,54 +1363,36 @@ func TestRGBDirectConfirmOriginal(t *testing.T) {
 		t.Fatal("preview created an operation log")
 	}
 
-	// If Confirm tries to resolve the recipient, select assets, fetch UTXOs,
-	// or rebuild fees, the existing candidate cannot be reproduced from these
-	// unavailable source views. Confirmation must consume the exact preview.
-	savedOutputs, savedPlain := rpc.outputs, rpc.plain
-	evidence.rgb11FlowEvidence.mu.Lock()
-	savedUTXOs := evidence.rgb11FlowEvidence.utxos
-	evidence.rgb11FlowEvidence.utxos = make(map[string]*rgb11wallet.BitcoinUTXO)
-	evidence.rgb11FlowEvidence.mu.Unlock()
-	rpc.outputs, rpc.plain = make(map[string]*TxOutput), nil
-	dependenciesRestored := false
-	restoreDependencies := func() {
-		rpc.outputs, rpc.plain = savedOutputs, savedPlain
-		evidence.rgb11FlowEvidence.mu.Lock()
-		evidence.rgb11FlowEvidence.utxos = savedUTXOs
-		evidence.rgb11FlowEvidence.mu.Unlock()
-		dependenciesRestored = true
-	}
-	defer func() {
-		if !dependenciesRestored {
-			restoreDependencies()
-		}
-	}()
+	// No unused fee UTXOs are available for reselection. Signing still has
+	// access to the chain evidence for the preview's already chosen inputs.
+	savedPlain := rpc.plain
+	rpc.plain = nil
+	defer func() { rpc.plain = savedPlain }()
 	evidence.rgb11FlowEvidence.mu.Lock()
 	broadcastsBefore := evidence.rgb11FlowEvidence.broadcastCount
 	evidence.rgb11FlowEvidence.mu.Unlock()
 
 	confirmed, err := sender.ConfirmRGBTransfer(context.Background(), preview.ID, nil)
-	restoreDependencies()
-	if err != nil || confirmed == nil || confirmed.TxID != originalTxID || confirmed.Status != "awaiting_persistence" {
-		t.Fatalf("confirm did not reuse unbroadcast preview: result=%+v err=%v", confirmed, err)
+	if err != nil || confirmed == nil || confirmed.TxID != originalTxID || confirmed.Status != "pending_chain" {
+		t.Fatalf("confirm did not broadcast the original preview: result=%+v err=%v", confirmed, err)
 	}
 	stored, err := sender.rgbManager.projectionStore.LoadPendingTransfer(preview.ID)
 	if err != nil || stored.State.WitnessTxID != originalTxID ||
-		!reflect.DeepEqual(stored.State.InputOutPoints, originalInputs) || stored.State.Status != "delivered" {
+		!reflect.DeepEqual(stored.State.InputOutPoints, originalInputs) || !rgb11BroadcastCompleteStatus(stored.State.Status) || stored.State.DeliveryAcknowledged {
 		t.Fatalf("confirmation changed preview transaction/input set: state=%+v err=%v", stored, err)
 	}
 	evidence.rgb11FlowEvidence.mu.Lock()
 	broadcastsAfterConfirm := evidence.rgb11FlowEvidence.broadcastCount
 	evidence.rgb11FlowEvidence.mu.Unlock()
-	if broadcastsAfterConfirm != broadcastsBefore {
-		t.Fatalf("unacknowledged direct transaction broadcast: before=%d after=%d", broadcastsBefore, broadcastsAfterConfirm)
+	if broadcastsAfterConfirm != broadcastsBefore+1 {
+		t.Fatalf("Direct broadcast count after Core commit: before=%d after=%d", broadcastsBefore, broadcastsAfterConfirm)
 	}
-	if !reflect.DeepEqual(beforeLogs, operationIDs()) {
-		t.Fatal("confirmation created an operation log before broadcast")
+	if reflect.DeepEqual(beforeLogs, operationIDs()) {
+		t.Fatal("broadcast was not recorded in operation history")
 	}
 
 	// Simulate the wallet closing after its first confirmation. The existing
-	// mailbox worker receives the recipient's durable ACK and resumes broadcast.
+	// mailbox worker receives later wallet feedback without rebroadcasting.
 	received, err := recipient.SyncConfiguredRGB11AddressMailbox(
 		context.Background(), dkvsindexer.RecordVerificationOptions{},
 	)

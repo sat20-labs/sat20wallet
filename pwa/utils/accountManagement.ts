@@ -29,14 +29,18 @@ class AccountManagementSDK {
     return this.request<RecoverySummary>('preflightRecovery', { password, wallet_ids: walletIDs })
   }
   getStorageOptions(recordCount = 0) { return this.request<StorageOption[]>('getStorageOptions', { record_count: recordCount }) }
+  getStorageAvailability() { return this.request<StorageOption[]>('getStorageOptions', { availability_only: true }) }
   confirmStorage(confirmed: StorageOption) { return this.request<StorageView>('confirmStorage', confirmed) }
+  activateRootAccount(password: string, walletIDs: number[]) {
+    return this.request<AccountView>('activateRootAccount', { password, wallet_ids: walletIDs })
+  }
   cancelStorageSetup() { return this.request<void>('cancelStorageSetup') }
   fundAutopay(confirmed: PaymentQuote) { return this.request<PaymentView>('fundAutopay', confirmed) }
   createRecovery(input: RecoverySetup) { return this.request<RecoverySetupView>('createRecovery', input) }
   activateRecovery(sessionID: string, input: ActivationInput) {
     return this.request<AccountView>('activateRecovery', { session_id: sessionID, input })
   }
-  loadRecovery(locator: string, rehearsal = false) { return this.request<RecoveryView>('loadRecovery', { locator, rehearsal }) }
+  loadRecovery(recoveryFile: string, rehearsal = false) { return this.request<RecoveryView>('loadRecovery', { recovery_file: recoveryFile, rehearsal }) }
   previewRecovery(sessionID: string, factors: RecoveryFactors) {
     return this.request<RecoveryView>('previewRecovery', { session_id: sessionID, factors })
   }
@@ -51,19 +55,13 @@ export default new AccountManagementSDK()
 export function exportFileText(file: ExportFile): string {
   return new TextDecoder().decode(Uint8Array.from(atob(file.data), ch => ch.charCodeAt(0)))
 }
-export function saveExportFile(file: ExportFile): void {
-  const data = Uint8Array.from(atob(file.data), ch => ch.charCodeAt(0))
-  const url = URL.createObjectURL(new Blob([data], { type: file.mime }))
-  const link = document.createElement('a')
-  link.href = url; link.download = file.name; link.click()
-  URL.revokeObjectURL(url)
-}
 
 // Translate known SDK display messages at the UI boundary; retain unknown diagnostics.
 const accountDisplayMessageKeys: Record<string, string> = {
   "guardian recovery is disabled": "accountManagement.ui.guardianDisabled",
   "account management requires a mnemonic root wallet": "accountManagement.ui.mnemonicRootRequired",
   "invalid recovery package": "accountManagement.ui.invalidRecoveryPackage",
+  "user share does not match recovery package": "accountManagement.ui.recoveryFileMismatch",
   "insufficient recovery shares": "accountManagement.ui.insufficientShares",
   "account recovery failed": "accountManagement.ui.recoveryFailed",
   "账户管理 SDK 尚未加载": "accountManagement.ui.sdkNotLoaded",

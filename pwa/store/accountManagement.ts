@@ -1,7 +1,7 @@
 import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import accountSDK from '@/utils/accountManagement'
-import type { AccountView, ModuleView } from '@/utils/walletViews'
+import type { AccountView, ModuleView, StorageOption } from '@/utils/walletViews'
 import { useWalletStore } from './wallet'
 
 export const useAccountManagementStore = defineStore('accountManagement', () => {
@@ -12,6 +12,8 @@ export const useAccountManagementStore = defineStore('accountManagement', () => 
   const retrying = ref(false)
   const retryQueued = ref(false)
   const retryFailed = ref(false)
+  const storageOffers = ref<StorageOption[] | null>(null)
+  const storageReadFailed = ref(false)
   const sessionReady = computed(() => walletStore.hasWallet && !walletStore.locked &&
     !walletStore.isSwitchingWallet && !walletStore.isSwitchingAccount && !walletStore.isSwitchingNetwork)
   const identityKey = computed(() => JSON.stringify([
@@ -31,17 +33,21 @@ export const useAccountManagementStore = defineStore('accountManagement', () => 
   let requestGeneration = 0
   let retryGeneration = 0
   let statusEventGeneration = 0
+  let offerGeneration = 0
   let stopIdentityWatch: (() => void) | undefined
 
   const clear = () => {
     requestGeneration++
     retryGeneration++
+    offerGeneration++
     status.value = null
     loading.value = false
     statusReadFailed.value = false
     retrying.value = false
     retryQueued.value = false
     retryFailed.value = false
+    storageOffers.value = null
+    storageReadFailed.value = false
   }
 
   const isCurrent = (generation: number, key: string) =>
@@ -130,6 +136,33 @@ export const useAccountManagementStore = defineStore('accountManagement', () => 
   const canRetryBackup = computed(() => Boolean(status.value &&
     (status.value.backup_risk !== 'notConfigured' || status.value.state === 'activating' ||
       status.value.discovery_status === 'active-waiting-backup')))
+
+  const storagePhase = computed(() => {
+    const view = status.value
+    if (view?.state === 'local' && view.discovery_status === 'inactive') return 'activate'
+    if (view?.state === 'ready' && view.discovery_status === 'active' && view.storage?.option.id === 'temporary') return 'upgrade'
+    return ''
+  })
+  const canActivate = computed(() => storagePhase.value === 'activate' &&
+    storageOffers.value?.some(option => option.id === 'temporary' && option.available) === true)
+  const canUpgrade = computed(() => storagePhase.value === 'upgrade' &&
+    storageOffers.value?.some(option => option.id === 'paid' && option.available) === true)
+  const refreshStorageOffers = async () => {
+    const generation = ++offerGeneration
+    const identity = identityKey.value
+    const phase = storagePhase.value
+    storageOffers.value = null
+    storageReadFailed.value = false
+    if (!sessionReady.value || !phase) return
+    const current = () => generation === offerGeneration && identity === identityKey.value &&
+      phase === storagePhase.value && sessionReady.value
+    try {
+      const options = await accountSDK.getStorageAvailability()
+      if (current()) storageOffers.value = options
+    } catch {
+      if (current()) storageReadFailed.value = true
+    }
+  }
   const quotaModuleIssues = computed(() => moduleIssues.value.filter(item => item.error_code === 'DKVS_QUOTA_EXCEEDED'))
   const hasQuotaIssue = computed(() => status.value?.error_code === 'DKVS_QUOTA_EXCEEDED' || quotaModuleIssues.value.length > 0)
   const quotaNeedsActivation = computed(() => hasQuotaIssue.value && status.value?.state === 'local')
@@ -140,14 +173,32 @@ export const useAccountManagementStore = defineStore('accountManagement', () => 
   const quotaActionKey = computed(() => quotaNeedsActivation.value ? 'accountManagement.quota.activateAction' : 'accountManagement.quota.reviewAction')
   const quotaMessageKeyForCode = (code: unknown) => code === 'DKVS_QUOTA_EXCEEDED' ? quotaGuidanceKey.value : ''
 
-  const shouldShowBanner = computed(() => sessionReady.value && (
-    loading.value && status.value === null || statusReadFailed.value || retryFailed.value ||
-    status.value?.state === 'local' || status.value?.state === 'locked' || status.value?.state === 'syncing' ||
-    status.value?.state === 'error' ||
-    status.value?.backup_state === 'pending' || status.value?.backup_state === 'uploading' ||
-    status.value?.backup_state === 'cleanup' || moduleIssues.value.length > 0 ||
-    hasQuotaIssue.value
-  ))
+  const discoveryIssue = computed(() => !hasDatabaseIssue.value && !hasQuotaIssue.value && !statusReadFailed.value &&
+    status.value?.discovery_status === 'unknown' && status.value.backup_risk === 'notConfigured' &&
+    Boolean(status.value.error_code) && status.value.state !== 'locked')
+  const readinessError = computed(() => hasDatabaseIssue.value || statusReadFailed.value || retryFailed.value ||
+    status.value?.state === 'error' || hasQuotaIssue.value || discoveryIssue.value)
+  const readinessKey = computed(() => {
+    if (hasDatabaseIssue.value) return 'accountManagement.readiness.databaseFailed'
+    if (quotaNoticeKey.value) return quotaNoticeKey.value
+    if (statusReadFailed.value) return 'accountManagement.readiness.readFailed'
+    if (discoveryIssue.value) return 'accountManagement.readiness.discoveryUnverified'
+    if (retryFailed.value) return 'accountManagement.readiness.retryFailed'
+    if (loading.value && !status.value) return 'accountManagement.readiness.syncing'
+    switch (status.value?.state) {
+      case 'local': return 'accountManagement.readiness.local'
+      case 'locked': return 'accountManagement.readiness.locked'
+      case 'syncing': return 'accountManagement.readiness.syncing'
+      case 'error': return 'accountManagement.readiness.error'
+      case 'ready':
+        if (moduleIssues.value.length) return 'accountManagement.readiness.moduleIssue'
+        if (status.value.backup_state === 'pending') return 'accountManagement.readiness.backupPending'
+        if (status.value.backup_state === 'uploading') return 'accountManagement.readiness.backupUploading'
+        if (status.value.backup_state === 'cleanup') return 'accountManagement.readiness.cleanup'
+    }
+    return ''
+  })
+  const shouldShowBanner = computed(() => sessionReady.value && Boolean(readinessKey.value))
 
   return {
     status,
@@ -157,10 +208,19 @@ export const useAccountManagementStore = defineStore('accountManagement', () => 
     retryQueued,
     retryFailed,
     sessionReady,
+    identityKey,
     shouldShowBanner,
+    discoveryIssue,
+    readinessError,
+    readinessKey,
     moduleIssues,
     hasDatabaseIssue,
     canRetryBackup,
+    storagePhase,
+    storageOffers,
+    storageReadFailed,
+    canActivate,
+    canUpgrade,
     quotaModuleIssues,
     hasQuotaIssue,
     quotaNeedsActivation,
@@ -172,6 +232,7 @@ export const useAccountManagementStore = defineStore('accountManagement', () => 
     start,
     stop,
     refresh,
+    refreshStorageOffers,
     retryNow,
   }
 })

@@ -28,7 +28,6 @@ import (
 	"github.com/sat20-labs/rgb11/invoicing"
 	coreissuance "github.com/sat20-labs/rgb11/issuance"
 	"github.com/sat20-labs/rgb11/operations"
-	corepsbt "github.com/sat20-labs/rgb11/psbt"
 	"github.com/sat20-labs/rgb11/rejectlist"
 	"github.com/sat20-labs/rgb11/schemas"
 	"github.com/sat20-labs/rgb11/seals"
@@ -248,8 +247,7 @@ func (p *rgb11Manager) rgb11ExpectedChangeOutpoints() (map[string]string, error)
 		if err := validateRGB11PendingTransaction(pending); err != nil {
 			return nil, err
 		}
-		for _, seal := range pending.ChangeSeals {
-			outpoint := fmt.Sprintf("%s:%d", state.WitnessTxID, seal.Vout)
+		for _, outpoint := range rgb11PendingChangeOutpoints(pending) {
 			if txid := expected[outpoint]; txid != "" && txid != state.WitnessTxID {
 				return nil, fmt.Errorf("%w: RGB11 change output %s is reserved by multiple transactions",
 					ErrRGB11Inconsistent, outpoint)
@@ -319,9 +317,15 @@ func rgb11PendingChangeOutpoints(pending *rgb11wallet.PendingTransfer) []string 
 	if pending == nil {
 		return nil
 	}
-	result := make([]string, 0, len(pending.ChangeSeals))
-	for _, seal := range pending.ChangeSeals {
-		result = append(result, fmt.Sprintf("%s:%d", pending.State.WitnessTxID, seal.Vout))
+	var result []string
+	seen := make(map[uint32]bool)
+	for _, change := range pending.LocalChanges() {
+		for _, seal := range change.Seals {
+			if !seen[seal.Vout] {
+				result = append(result, fmt.Sprintf("%s:%d", pending.State.WitnessTxID, seal.Vout))
+				seen[seal.Vout] = true
+			}
+		}
 	}
 	return result
 }
@@ -1658,21 +1662,15 @@ func (p *rgb11Manager) selectRGB11IssueOutpoints(count int, minConfirmations int
 	p.utxoLockerL1.Reload(address)
 	selected := make([]string, 0, count)
 	for _, candidate := range candidates {
-		if candidate == nil || candidate.OutPoint == "" || p.utxoLockerL1.IsLocked(candidate.OutPoint) ||
-			reservedChanges[candidate.OutPoint] != "" {
+		if candidate == nil || candidate.OutPoint == "" {
 			continue
 		}
-		protected, err := p.RGB11ContractInputProtected(candidate.OutPoint)
+		free, err := p.rgb11IssuePointFree(candidate.OutPoint, reservedChanges)
 		if err != nil {
 			return nil, err
 		}
-		if protected || p.isSTPInputProtected(candidate.OutPoint) {
+		if !free {
 			continue
-		}
-		if _, err := p.rgbManager.projectionStore.LoadOutput(candidate.OutPoint); err == nil {
-			continue
-		} else if !errors.Is(err, indexer.ErrKeyNotFound) {
-			return nil, err
 		}
 		evidence, err := p.rgbManager.evidence.GetUTXO(candidate.OutPoint)
 		if err != nil || evidence == nil {
@@ -1690,6 +1688,22 @@ func (p *rgb11Manager) selectRGB11IssueOutpoints(count int, minConfirmations int
 		}
 	}
 	return nil, fmt.Errorf("%w: need %d, found %d", ErrRGB11IssueUTXOUnavailable, count, len(selected))
+}
+
+// rgb11IssuePointFree checks local reservations without calling the indexer.
+func (p *rgb11Manager) rgb11IssuePointFree(point string, changes map[string]string) (bool, error) {
+	if p.utxoLockerL1.IsLocked(point) || changes[point] != "" {
+		return false, nil
+	}
+	protected, err := p.RGB11ContractInputProtected(point)
+	if err != nil || protected || p.isSTPInputProtected(point) {
+		return false, err
+	}
+	_, err = p.rgbManager.projectionStore.LoadOutput(point)
+	if errors.Is(err, indexer.ErrKeyNotFound) {
+		return true, nil
+	}
+	return false, err
 }
 
 func rgb11IssueAllocations(outpoints []string, amounts []uint64) ([]coreissuance.Allocation, error) {
@@ -1789,10 +1803,8 @@ func rgb11StrictUnwrapPointer(value *strict_types.Value) *strict_types.Value {
 	return value
 }
 
-// rgb11ContractFromValidatedHistory deterministically derives a contract
-// consignment from an already validated contract or transfer object. Transfers
-// contain the complete static contract data and validated history; only the
-// transfer marker and recipient terminal disclosures are removed.
+// rgb11ContractFromValidatedHistory exports the validated genesis as a static
+// contract. Witness bundles remain private wallet history.
 func rgb11ContractFromValidatedHistory(raw []byte, contractID string) ([]byte, *coreconsignment.Container, error) {
 	container, err := coreconsignment.Decode(raw)
 	if err != nil {
@@ -1801,29 +1813,21 @@ func rgb11ContractFromValidatedHistory(raw []byte, contractID string) ([]byte, *
 	if container.ContractID != contractID || container.Armor == nil {
 		return nil, nil, rgb11wallet.ErrValidationReceipt
 	}
-	if container.Armor.Type == "contract" {
-		file, err := coreconsignment.EncodeFile(container)
-		return file, container, err
-	}
-	if container.Armor.Type != "transfer" {
+	if container.Armor.Type != "contract" && container.Armor.Type != "transfer" {
 		return nil, nil, rgb11wallet.ErrValidationReceipt
 	}
 
 	value := container.Value.Clone()
 	transfer := rgb11StrictValuePointer(&value, "transfer")
-	terminals := rgb11StrictValuePointer(&value, "terminals")
-	bundles := rgb11StrictValuePointer(&value, "bundles")
-	if transfer == nil || terminals == nil || bundles == nil {
+	bundles := rgb11StrictUnwrapPointer(rgb11StrictValuePointer(&value, "bundles"))
+	if transfer == nil || bundles == nil || bundles.Kind != strict_types.ValueList {
 		return nil, nil, rgb11wallet.ErrValidationReceipt
+	}
+	if container.Armor.Type == "contract" && len(bundles.Items) == 0 {
+		file, err := coreconsignment.EncodeFile(container)
+		return file, container, err
 	}
 	*transfer = strict_types.Value{Kind: strict_types.ValueEnum, Name: "false", Text: "false", Tag: 0}
-	terminals = rgb11StrictUnwrapPointer(terminals)
-	bundles = rgb11StrictUnwrapPointer(bundles)
-	if terminals == nil || terminals.Kind != strict_types.ValueMap ||
-		bundles == nil || bundles.Kind != strict_types.ValueList {
-		return nil, nil, rgb11wallet.ErrValidationReceipt
-	}
-	terminals.Entries = nil
 	bundles.Items = nil
 
 	armor, err := coreconsignment.EncodeArmor(value)
@@ -2120,6 +2124,42 @@ func rgb11FreshAllocationsAreRetained(retained, fresh []rgb11wallet.ValidatedAll
 	return true
 }
 
+// RGBContract.AssetSpec commits optional details in genesis global 2000.
+// This projection runs only after the schema and its globals were validated.
+func rgb11AssetDescription(genesis strict_types.Value) string {
+	const assetSpecGlobal = 2000
+	globals, _ := genesis.Field("globals")
+	for _, entry := range globals.Unwrap().Entries {
+		id, ok := entry.Key.Unwrap().Uint64()
+		if !ok || id != assetSpecGlobal {
+			continue
+		}
+		states := entry.Value.Unwrap().Items
+		if len(states) != 1 {
+			break
+		}
+		raw, ok := states[0].Bytes()
+		if !ok {
+			break
+		}
+		registry, err := strict_types.RC2Registry()
+		if err != nil {
+			break
+		}
+		spec, err := registry.Decode("RGBContract", "AssetSpec", raw)
+		if err != nil {
+			break
+		}
+		details, ok := spec.Field("details")
+		if ok && details.Name == "some" && details.Inner != nil {
+			text, _ := details.Inner.TextValue()
+			return text
+		}
+		break
+	}
+	return ""
+}
+
 func rgb11TickerInfoFromValidatedContract(container *coreconsignment.Container,
 	receipt *rgb11wallet.ValidationReceipt) (*indexer.TickerInfo, error) {
 
@@ -2161,6 +2201,7 @@ func rgb11TickerInfoFromValidatedContract(container *coreconsignment.Container,
 	}
 	return &indexer.TickerInfo{
 		AssetName: assetName, DisplayName: metadata.DisplayName, Divisibility: int(metadata.Precision),
+		Description: rgb11AssetDescription(genesisValue),
 		DeployTx:    allocationOutpointTxID(firstAllocationOutpoint(receipt.Allocations)),
 		TotalMinted: fmt.Sprintf("%d", metadata.IssuedSupply), MaxSupply: fmt.Sprintf("%d", metadata.MaxSupply), Content: extContent,
 	}, nil
@@ -2256,7 +2297,7 @@ func (p *rgb11Manager) rgb11TickerPresentation(info *indexer.TickerInfo) (*RGB11
 	return &RGB11TickerInfo{
 		TickerInfo: info, Ticker: label, AssetKey: info.AssetName.String(),
 		ContractID: contractID, GenesisAddress: ext.GenesisAddress, NamingStatus: status,
-		CanonicalName: "", Verified: false,
+		CanonicalName: rgb11DisplayName(info.AssetName, ext.Ticker), Verified: false,
 	}, nil
 }
 
@@ -3044,12 +3085,28 @@ type rgb11SendRecipient struct {
 }
 
 type rgb11SpendAllocation struct {
-	proof  *rgb11wallet.AllocationProof
-	asset  *indexer.AssetInfo
-	target bool
+	proof      *rgb11wallet.AllocationProof
+	asset      *indexer.AssetInfo
+	contractID consensus.ContractID
+	target     bool
 }
 
-// PrepareRGB11Transfer builds one client-side state transition for one asset.
+func groupRGB11Spends(selected []rgb11SpendAllocation, target consensus.ContractID) (
+	map[consensus.ContractID][]rgb11SpendAllocation, []consensus.ContractID) {
+	groups := make(map[consensus.ContractID][]rgb11SpendAllocation)
+	var others []consensus.ContractID
+	for _, allocation := range selected {
+		id := allocation.contractID
+		if id != target && len(groups[id]) == 0 {
+			others = append(others, id)
+		}
+		groups[id] = append(groups[id], allocation)
+	}
+	sort.Slice(others, func(i, j int) bool { return bytes.Compare(others[i][:], others[j][:]) < 0 })
+	return groups, append([]consensus.ContractID{target}, others...)
+}
+
+// PrepareRGB11Transfer sends one asset and preserves other RGB state on its inputs.
 // A request may contain multiple witness invoices; all recipients share one
 // Bitcoin transaction and one official RGB consignment, while transport and
 // ACK state remains recipient-specific. It intentionally does not relay or
@@ -3210,7 +3267,8 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 	if len(recipients) > 1 && targetClass != "fungible" {
 		return nil, fmt.Errorf("RGB11 batch send supports fungible state only")
 	}
-	base, parentStateHash, err := p.mergeRGB11SpendHistories(selected)
+	spendGroups, contracts := groupRGB11Spends(selected, contractID)
+	base, parentStateHash, err := p.mergeRGB11SpendHistories(spendGroups[contractID])
 	if err != nil {
 		return nil, err
 	}
@@ -3218,46 +3276,9 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 		return nil, fmt.Errorf("RGB11 inflation requires an IFA contract")
 	}
 
-	reveals := make([]seals.GraphBlindSeal, 0, len(selected))
-	inputs := make([]operations.TransitionInput, 0, len(selected))
-	inflationInputs := make([]operations.TransitionInput, 0, len(selected))
-	preservationInputs := make([]operations.TransitionInput, 0, len(selected))
-	for _, allocation := range selected {
-		operationID, err := hex.DecodeString(allocation.proof.OperationID)
-		if err != nil || len(operationID) != 32 || allocation.proof.AssignmentType > 0xffff || allocation.proof.AssignmentIndex > 0xffff {
-			return nil, rgb11wallet.ErrInvalidProof
-		}
-		var operation [32]byte
-		copy(operation[:], operationID)
-		input := operations.TransitionInput{
-			OperationID: operation, AssignmentType: uint16(allocation.proof.AssignmentType),
-			Index: uint16(allocation.proof.AssignmentIndex),
-		}
-		inputs = append(inputs, input)
-		if inflation {
-			if allocation.target {
-				inflationInputs = append(inflationInputs, input)
-			} else {
-				preservationInputs = append(preservationInputs, input)
-			}
-		}
-		graph, err := seals.DecodeGraphBlindSeal(allocation.proof.SealDisclosure)
-		if err != nil {
-			return nil, rgb11wallet.ErrInvalidProof
-		}
-		reveals = append(reveals, graph)
-	}
-	if len(reveals) > 0 {
-		if _, err := base.RevealGraphSeals(reveals); err != nil {
-			return nil, err
-		}
-	}
-
-	changeSeals := make([]seals.GraphBlindSeal, 0)
-	changeSecrets := make([][32]byte, 0)
+	var targetChange []rgb11ChangeSecret
 	recipientSecrets := make([][32]byte, 0, 1)
 	outputs := make([]operations.TransitionOutput, 0, len(recipients)+1)
-	preservationOutputs := make([]operations.TransitionOutput, 0)
 	var structuredData []byte
 	if targetClass == "structured" {
 		for _, allocation := range selected {
@@ -3301,106 +3322,40 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 			return nil, err
 		}
 		outputs = append(outputs, change)
-		changeSeals = append(changeSeals, secret.seal)
-		changeSecrets = append(changeSecrets, secret.secret)
-	}
-	for _, allocation := range selected {
-		if allocation.target {
-			continue
-		}
-		stateAmount, err := decimalUint64(&allocation.asset.Amount)
-		if err != nil {
-			return nil, err
-		}
-		// One carrier and AssetName have one projection key. Preserve several
-		// compatible fungible inputs as one output rather than creating distinct
-		// seals that would overwrite that key during refresh.
-		merged := false
-		for index := range preservationOutputs {
-			previous := &preservationOutputs[index]
-			if previous.AssignmentType != uint16(allocation.proof.AssignmentType) {
-				continue
-			}
-			if previous.Class != "fungible" || allocation.proof.StateClass != "fungible" ||
-				!bytes.Equal(previous.Data, allocation.proof.StateData) {
-				return nil, fmt.Errorf("%w: same-asset local change requires distinct carrier outputs", rgb11wallet.ErrInvalidProof)
-			}
-			if ^uint64(0)-previous.Amount < stateAmount {
-				return nil, rgb11wallet.ErrInvalidProof
-			}
-			previous.Amount += stateAmount
-			merged = true
-			break
-		}
-		if merged {
-			continue
-		}
-		change, secret, err := newRGB11ChangeOutput(
-			changeVout, uint16(allocation.proof.AssignmentType), allocation.proof.StateClass,
-			stateAmount, allocation.proof.StateData,
-		)
-		if err != nil {
-			return nil, err
-		}
-		preservationOutputs = append(preservationOutputs, change)
-		changeSeals = append(changeSeals, secret.seal)
-		changeSecrets = append(changeSecrets, secret.secret)
+		targetChange = append(targetChange, secret)
 	}
 
-	transitionInputs := inputs
-	transitionType := uint16(10_000)
-	var metadata map[uint16][]byte
-	var globals map[uint16][][]byte
+	targetSpec := &operations.TransitionSpec{TransitionType: 10_000, Outputs: outputs}
 	if inflation {
-		transitionInputs = inflationInputs
-		transitionType = 8000
+		targetSpec.TransitionType = 8000
 		remaining := make([]byte, 8)
 		issued := make([]byte, 8)
 		binary.LittleEndian.PutUint64(remaining, targetTotal-totalAmount)
 		binary.LittleEndian.PutUint64(issued, totalAmount)
-		metadata = map[uint16][]byte{1000: remaining}
-		globals = map[uint16][][]byte{2010: [][]byte{issued}}
+		targetSpec.Metadata = map[uint16][]byte{1000: remaining}
+		targetSpec.Globals = map[uint16][][]byte{2010: {issued}}
 	}
-	if !inflation {
-		outputs = append(outputs, preservationOutputs...)
-	}
-	transition, transitionCommitment, err := operations.BuildTransition(operations.TransitionSpec{
-		ContractID: [32]byte(contractID), Nonce: uint64(time.Now().UnixNano()),
-		TransitionType: transitionType, Inputs: transitionInputs, Outputs: outputs,
-		Metadata: metadata, Globals: globals,
-	})
+	primary, err := buildRGB11SendBundle(contractID, base, spendGroups[contractID], targetSpec, changeVout, targetChange)
 	if err != nil {
 		return nil, err
 	}
-	var preservationTransition strict_types.Value
-	var preservationCommitment operations.TransitionCommitment
-	if inflation && len(preservationInputs) > 0 {
-		preservationTransition, preservationCommitment, err = operations.BuildTransition(operations.TransitionSpec{
-			ContractID: [32]byte(contractID), Nonce: uint64(time.Now().UnixNano()) + 1,
-			TransitionType: 10_000, Inputs: preservationInputs, Outputs: preservationOutputs,
-		})
+	bundles := []rgb11SendBundle{primary}
+	for _, id := range contracts[1:] {
+		history, _, err := p.mergeRGB11SpendHistories(spendGroups[id])
 		if err != nil {
 			return nil, err
 		}
+		preserved, err := buildRGB11SendBundle(id, history, spendGroups[id], nil, changeVout, nil)
+		if err != nil {
+			return nil, err
+		}
+		bundles = append(bundles, preserved)
 	}
-	var bundleValue strict_types.Value
-	var bundleCommitment operations.BundleCommitment
-	if inflation && len(preservationInputs) > 0 {
-		bundleValue, bundleCommitment, err = buildRGB11TwoTransitionBundle(
-			inflationInputs, transition, transitionCommitment,
-			preservationInputs, preservationTransition, preservationCommitment,
-		)
-	} else {
-		bundleValue, bundleCommitment, err = operations.BuildBundle(inputs, transition)
+	messages := make(map[[32]byte][32]byte, len(bundles))
+	for _, bundle := range bundles {
+		messages[bundle.contractID] = bundle.commitment.BundleID
 	}
-	if err != nil {
-		return nil, err
-	}
-	mpcProof, err := anchors.NewMPCProof([32]byte(contractID), 3)
-	if err != nil {
-		return nil, err
-	}
-	mpcCommitment, err := anchors.ConvolveMPC(mpcProof, [32]byte(contractID), bundleCommitment.BundleID)
+	tree, err := anchors.NewMPCTree(messages, anchors.MPCMinDepth, psbt.MaxPsbtValueLength)
 	if err != nil {
 		return nil, err
 	}
@@ -3419,7 +3374,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 		changeScript = p.channelSend.pkScript
 	}
 	tx, prevFetcher, inputOutpoints, _, _, err := p.buildRGB11WitnessTx(
-		selected, recipientScripts, changeScript, anchors.OpretScript(mpcCommitment), request.FeeRate,
+		selected, recipientScripts, changeScript, anchors.OpretScript(tree.Commitment()), request.FeeRate,
 	)
 	if err != nil {
 		return nil, err
@@ -3440,11 +3395,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 			_ = p.utxoLockerL1.ReleaseReservation(reserved, reservationID)
 		}
 	}()
-	packet, signedTx, signedPSBT, err := p.buildRGB11PSBT(
-		tx, prevFetcher, [32]byte(contractID), transitionCommitment.OperationID,
-		transition.Encoded, bundleCommitment.BundleID, mpcProof, mpcCommitment, inputs,
-		rgb11PSBTTransition{ID: preservationCommitment.OperationID, Encoded: preservationTransition.Encoded},
-	)
+	packet, signedTx, signedPSBT, err := buildRGB11PSBT(tx, prevFetcher, bundles, tree)
 	if err != nil {
 		return nil, err
 	}
@@ -3453,7 +3404,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 	if packet == nil || packet.UnsignedTx == nil || packet.UnsignedTx.TxID() != signedTx.TxID() {
 		return nil, ErrRGB11Inconsistent
 	}
-	witnessBundle, err := operations.BuildOpretWitnessBundleWithTx(packet.UnsignedTx, bundleValue, mpcProof)
+	witnessBundle, err := primary.witness(packet.UnsignedTx, tree)
 	if err != nil {
 		return nil, err
 	}
@@ -3461,17 +3412,33 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	localContainer, err := coreconsignment.BuildTransfer(base, witnessBundle, changeSecrets)
-	if err != nil {
-		return nil, err
-	}
 	recipientArmor, err := coreconsignment.EncodeArmor(recipientContainer.Value)
 	if err != nil {
 		return nil, err
 	}
-	localArmor, err := coreconsignment.EncodeArmor(localContainer.Value)
+	local, err := primary.localChange(witnessBundle)
 	if err != nil {
 		return nil, err
+	}
+	if len(bundles) > 1 && len(local.Seals) != 0 {
+		if err := p.checkRGB11PreparedChange(ctx, tx.TxID(), local); err != nil {
+			return nil, fmt.Errorf("%w: validate RGB11 change for %s: %w", ErrRGB11AssetPreservation, contractID, err)
+		}
+	}
+	var preservedChanges []rgb11wallet.LocalChange
+	for _, bundle := range bundles[1:] {
+		witness, err := bundle.witness(packet.UnsignedTx, tree)
+		if err != nil {
+			return nil, err
+		}
+		change, err := bundle.localChange(witness)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.checkRGB11PreparedChange(ctx, tx.TxID(), change); err != nil {
+			return nil, fmt.Errorf("%w: validate returned RGB11 contract %s: %w", ErrRGB11AssetPreservation, bundle.contractID, err)
+		}
+		preservedChanges = append(preservedChanges, change)
 	}
 	recipientDecoded, err := coreconsignment.DecodeArmor(recipientArmor)
 	if err != nil {
@@ -3530,9 +3497,9 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 			}
 		}
 		pending := &rgb11wallet.PendingTransfer{
-			State: state, RecipientConsignment: []byte(recipientArmor), LocalConsignment: []byte(localArmor),
+			State: state, RecipientConsignment: []byte(recipientArmor), LocalConsignment: local.Consignment,
 			SignedTx: append([]byte(nil), signedRaw.Bytes()...), SignedPSBT: append([]byte(nil), signedPSBT...),
-			ChangeSeals:   append([]seals.GraphBlindSeal(nil), changeSeals...),
+			ChangeSeals: local.Seals, PreservedChanges: preservedChanges,
 			ReservationID: reservationID, CreatedAt: time.Now().Unix(),
 		}
 		if p.channelSend != nil {
@@ -3542,10 +3509,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 		pendingList = append(pendingList, pending)
 		states = append(states, &pending.State)
 	}
-	changeOutpoints := make([]string, 0, len(changeSeals))
-	for _, seal := range changeSeals {
-		changeOutpoints = append(changeOutpoints, fmt.Sprintf("%s:%d", signedTx.TxID(), seal.Vout))
-	}
+	changeOutpoints := rgb11PendingChangeOutpoints(pendingList[0])
 	if p.preview == nil && len(changeOutpoints) != 0 {
 		if err := p.utxoLockerL1.TryReserve(changeOutpoints, sdkcommon.UtxoLockRGBPending, reservationID); err != nil {
 			return nil, err
@@ -3590,7 +3554,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 		return nil, err
 	}
 	reservationCommitted = true
-	// Persist only after signed transaction, both consignments, pending state,
+	// Persist only after the transaction, all consignments, pending state,
 	// and the reservation have formed a complete resumable transfer closure in
 	// one projection/lock publication.
 	p.accountManagementOwner().NotifyAccountChanged()
@@ -3688,6 +3652,10 @@ func (p *rgb11Manager) selectRGB11AllocationsForAssignment(contractID string, am
 	minConfirmations uint8, assignmentType uint32) (
 	[]rgb11SpendAllocation, string, indexer.AssetName, string, uint32, uint64, error,
 ) {
+	targetContract, err := consensus.ParseContractID(contractID)
+	if err != nil {
+		return nil, "", indexer.AssetName{}, "", 0, 0, err
+	}
 	excluded := make(map[string]struct{})
 	for {
 		selected, baseHash, targetAsset, targetClass, targetType, total, err :=
@@ -3695,57 +3663,65 @@ func (p *rgb11Manager) selectRGB11AllocationsForAssignment(contractID string, am
 		if err != nil {
 			return nil, "", indexer.AssetName{}, "", 0, total, err
 		}
-		base, _, err := p.mergeRGB11SpendHistories(selected)
-		if err != nil {
-			return nil, "", indexer.AssetName{}, "", 0, 0, err
-		}
-		checked := make([]operations.Opout, 0, len(selected))
-		byOpout := make(map[operations.Opout]*rgb11wallet.AllocationProof)
-		for _, allocation := range selected {
-			if !allocation.target {
-				continue
-			}
-			opout, err := rgb11ProofOpout(allocation.proof)
+		groups, contracts := groupRGB11Spends(selected, targetContract)
+		var rejected string
+		for _, id := range contracts {
+			rejected, err = p.rejectedRGB11Carrier(groups[id])
 			if err != nil {
 				return nil, "", indexer.AssetName{}, "", 0, 0, err
 			}
-			checked = append(checked, opout)
-			byOpout[opout] = allocation.proof
-		}
-		err = p.checkRGB11RejectPolicy(base, checked)
-		var violation *RGB11RejectListViolation
-		if errors.As(err, &violation) {
-			proof := byOpout[violation.Checked]
-			if proof == nil {
-				return nil, "", indexer.AssetName{}, "", 0, 0, err
-			}
-			proof.PolicyStatus = "rejected"
-			proof.PolicyReason = violation.Rejected.String()
-			if p.preview == nil {
-				_ = p.rgbManager.projectionStore.SaveProofState(proof)
-			}
-			excluded[proof.OutPoint] = struct{}{}
-			continue
-		}
-		if err != nil {
-			for _, proof := range byOpout {
-				proof.PolicyStatus = "unknown"
-				proof.PolicyReason = err.Error()
-				if p.preview == nil {
-					_ = p.rgbManager.projectionStore.SaveProofState(proof)
-				}
-			}
-			return nil, "", indexer.AssetName{}, "", 0, 0, err
-		}
-		for _, proof := range byOpout {
-			proof.PolicyStatus = "allowed"
-			proof.PolicyReason = ""
-			if p.preview == nil {
-				_ = p.rgbManager.projectionStore.SaveProofState(proof)
+			if rejected != "" {
+				break
 			}
 		}
-		return selected, baseHash, targetAsset, targetClass, targetType, total, nil
+		if rejected == "" {
+			return selected, baseHash, targetAsset, targetClass, targetType, total, nil
+		}
+		excluded[rejected] = struct{}{}
 	}
+}
+
+// Every allocation on a selected Bitcoin input is consumed, including those
+// returned as change. Check each against its own contract's policy and DAG.
+func (p *rgb11Manager) rejectedRGB11Carrier(group []rgb11SpendAllocation) (string, error) {
+	base, _, err := p.mergeRGB11SpendHistories(group)
+	if err != nil {
+		return "", err
+	}
+	checked := make([]operations.Opout, 0, len(group))
+	byOpout := make(map[operations.Opout]*rgb11wallet.AllocationProof, len(group))
+	for _, allocation := range group {
+		opout, err := rgb11ProofOpout(allocation.proof)
+		if err != nil {
+			return "", err
+		}
+		checked = append(checked, opout)
+		byOpout[opout] = allocation.proof
+	}
+	err = p.checkRGB11RejectPolicy(base, checked)
+	var violation *RGB11RejectListViolation
+	if errors.As(err, &violation) {
+		proof := byOpout[violation.Checked]
+		if proof == nil {
+			return "", err
+		}
+		proof.PolicyStatus, proof.PolicyReason = "rejected", violation.Rejected.String()
+		if p.preview == nil {
+			_ = p.rgbManager.projectionStore.SaveProofState(proof)
+		}
+		return proof.OutPoint, nil
+	}
+	status, reason := "allowed", ""
+	if err != nil {
+		status, reason = "unknown", err.Error()
+	}
+	for _, proof := range byOpout {
+		proof.PolicyStatus, proof.PolicyReason = status, reason
+		if p.preview == nil {
+			_ = p.rgbManager.projectionStore.SaveProofState(proof)
+		}
+	}
+	return "", err
 }
 
 func (p *rgb11Manager) selectRGB11AllocationsOnce(contractID string, amount uint64, minConfirmations uint8,
@@ -3815,7 +3791,11 @@ func (p *rgb11Manager) selectRGB11AllocationsOnceForAssignment(contractID string
 					ErrRGB11AssetPreservation, target.OutPoint, proof.Status, proof.AssetName.String())
 			}
 			official, err := p.rgb11ContractIDForAssetName(proof.AssetName)
-			if err != nil || official != contractID {
+			if err != nil || (official != contractID && (p.channelSend != nil || assignmentType != 4000)) {
+				return nil, "", indexer.AssetName{}, "", 0, 0, ErrRGB11HistoryMerge
+			}
+			id, err := consensus.ParseContractID(official)
+			if err != nil {
 				return nil, "", indexer.AssetName{}, "", 0, 0, ErrRGB11HistoryMerge
 			}
 			if baseHash == "" {
@@ -3830,8 +3810,8 @@ func (p *rgb11Manager) selectRGB11AllocationsOnceForAssignment(contractID string
 				return nil, "", indexer.AssetName{}, "", 0, 0, rgb11wallet.ErrInvalidProof
 			}
 			asset := &indexer.AssetInfo{Name: proof.AssetName, Amount: *amount.Clone(), BindingSat: 0}
-			isTarget := proof.AssetName == target.AssetName && proof.AssignmentType == target.AssignmentType
-			selected = append(selected, rgb11SpendAllocation{proof: proof, asset: asset, target: isTarget})
+			isTarget := official == contractID && proof.AssetName == target.AssetName && proof.AssignmentType == target.AssignmentType
+			selected = append(selected, rgb11SpendAllocation{proof: proof, asset: asset, contractID: id, target: isTarget})
 			if isTarget {
 				value, err := decimalUint64(&asset.Amount)
 				if err != nil || ^uint64(0)-total < value {
@@ -3969,6 +3949,14 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 	if err != nil {
 		return nil, nil, nil, nil, 0, err
 	}
+	selectedAssets := make(map[string]map[indexer.AssetName]bool)
+	for _, allocation := range selected {
+		outpoint := allocation.proof.OutPoint
+		if selectedAssets[outpoint] == nil {
+			selectedAssets[outpoint] = make(map[indexer.AssetName]bool)
+		}
+		selectedAssets[outpoint][allocation.proof.AssetName] = true
+	}
 	for _, allocation := range selected {
 		view, err := p.getL1TxOutput(allocation.proof.OutPoint)
 		if err != nil {
@@ -3979,7 +3967,7 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 		}
 		for index := range view.Assets {
 			assetName := &view.Assets[index].Name
-			if assetName.Protocol == rgb11wallet.Protocol || indexer.IsPlainAsset(assetName) {
+			if selectedAssets[allocation.proof.OutPoint][*assetName] || indexer.IsPlainAsset(assetName) {
 				continue
 			}
 			return nil, nil, nil, nil, 0, fmt.Errorf("%w: %s carries %s", ErrRGB11AssetPreservation,
@@ -4112,105 +4100,6 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 			return nil, nil, nil, nil, 0, fmt.Errorf("insufficient plain sats for RGB11 fee")
 		}
 	}
-}
-
-type rgb11PSBTTransition struct {
-	ID      [32]byte
-	Encoded []byte
-}
-
-func (p *rgb11Manager) buildRGB11PSBT(tx *wire.MsgTx, prevFetcher txscript.PrevOutputFetcher,
-	contractID, transitionID [32]byte, transition []byte, bundleID [32]byte,
-	mpcProof anchors.MPCProof, mpcCommitment [32]byte,
-	inputs []operations.TransitionInput, additional ...rgb11PSBTTransition) (*psbt.Packet, *wire.MsgTx, []byte, error) {
-	packet, err := CreatePsbt(tx, prevFetcher, nil)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	transitionKey, err := corepsbt.RGBTransition(transitionID).RawKey()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	closeKey, err := corepsbt.RGBCloseMethod().RawKey()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	packet.Unknowns = append(packet.Unknowns,
-		&psbt.Unknown{Key: transitionKey, Value: append([]byte(nil), transition...)},
-		&psbt.Unknown{Key: closeKey, Value: []byte{2}},
-	)
-	for _, item := range additional {
-		if len(item.Encoded) == 0 {
-			continue
-		}
-		key, err := corepsbt.RGBTransition(item.ID).RawKey()
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		packet.Unknowns = append(packet.Unknowns, &psbt.Unknown{
-			Key: key, Value: append([]byte(nil), item.Encoded...),
-		})
-	}
-	consumedKey, err := corepsbt.RGBConsumedBy(contractID).RawKey()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	consumed := make([]byte, 2+36*len(inputs))
-	binary.LittleEndian.PutUint16(consumed[:2], uint16(len(inputs)))
-	for index, input := range inputs {
-		offset := 2 + index*36
-		copy(consumed[offset:offset+32], input.OperationID[:])
-		binary.LittleEndian.PutUint16(consumed[offset+32:offset+34], input.AssignmentType)
-		binary.LittleEndian.PutUint16(consumed[offset+34:offset+36], input.Index)
-	}
-	packet.Unknowns = append(packet.Unknowns, &psbt.Unknown{Key: consumedKey, Value: consumed})
-	if len(packet.Outputs) == 0 {
-		return nil, nil, nil, fmt.Errorf("RGB11 PSBT has no commitment output")
-	}
-	messageKey, err := corepsbt.MPCMessage(contractID).RawKey()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	depthKey, err := corepsbt.MPCMinTreeDepth().RawKey()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	commitmentKey, err := corepsbt.MPCCommitment().RawKey()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	proofKey, err := corepsbt.MPCProof().RawKey()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	opretHostKey, err := corepsbt.OpretHost().RawKey()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	opretCommitmentKey, err := corepsbt.OpretCommitment().RawKey()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	proofValue := make([]byte, 7+32*len(mpcProof.Path))
-	binary.LittleEndian.PutUint32(proofValue[:4], mpcProof.Position)
-	binary.LittleEndian.PutUint16(proofValue[4:6], mpcProof.Cofactor)
-	proofValue[6] = byte(len(mpcProof.Path))
-	for index, node := range mpcProof.Path {
-		copy(proofValue[7+index*32:], node[:])
-	}
-	packet.Outputs[0].Unknowns = append(packet.Outputs[0].Unknowns,
-		&psbt.Unknown{Key: messageKey, Value: append([]byte(nil), bundleID[:]...)},
-		&psbt.Unknown{Key: depthKey, Value: []byte{byte(len(mpcProof.Path))}},
-		&psbt.Unknown{Key: commitmentKey, Value: append([]byte(nil), mpcCommitment[:]...)},
-		&psbt.Unknown{Key: proofKey, Value: proofValue},
-		&psbt.Unknown{Key: opretHostKey, Value: []byte{1}},
-		&psbt.Unknown{Key: opretCommitmentKey, Value: append([]byte(nil), mpcCommitment[:]...)},
-	)
-	var encoded bytes.Buffer
-	if err := packet.Serialize(&encoded); err != nil {
-		return nil, nil, nil, err
-	}
-	return packet, tx.Copy(), encoded.Bytes(), nil
 }
 
 func queryValue(invoice *invoicing.Invoice, key string) string {

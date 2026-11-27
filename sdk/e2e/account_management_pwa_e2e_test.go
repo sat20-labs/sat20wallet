@@ -20,6 +20,8 @@ import (
 	"github.com/sat20-labs/sat20wallet/sdk/account"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
 	dkvscore "github.com/sat20-labs/sat20wallet/sdk/wallet/dkvs"
+	"github.com/sat20-labs/satoshinet/chaincfg"
+	"github.com/sat20-labs/satoshinet/contract"
 	dkvs "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 	"github.com/stretchr/testify/require"
 )
@@ -29,6 +31,131 @@ import (
 func TestSDKAccountPWAEntryPoints(t *testing.T) {
 	network := newDKVSNoPluginUnfundedNetwork(t)
 	waitForDKVSPeerReady(t, network)
+	t.Run("RootOnlyActivationAndRestore", func(t *testing.T) {
+		ctx := context.Background()
+		config, _ := accountReviewConfig(t, network)
+		mnemonic := accountSyncMnemonic(t, 215)
+		source := newNativeUIInactive(t, config, mnemonic)
+		id := source.mgr.GetWalletCatalog()[0].ID
+		require.NoError(t, source.mgr.UpdateWalletName(id, "Root-only backup"))
+		require.NoError(t, source.mgr.EnsureAccount(id, 1, "Restored account", ""))
+		before := source.mgr.GetWalletCatalog()
+		_, err := source.mgr.ActivateRootAccount(ctx, source.password, []int64{id})
+		require.ErrorIs(t, err, wallet.ErrAccountStorageAuthorizationMissing)
+		nativeUIConfirm(t, source.mgr, nativeUIStorage(t, source.mgr, wallet.AccountStorageTemporary, 0))
+		_, err = source.mgr.ActivateRootAccount(ctx, "wrong-password", []int64{id})
+		require.Error(t, err)
+		view, err := source.mgr.ActivateRootAccount(ctx, source.password, []int64{id})
+		require.NoError(t, err)
+		require.Empty(t, view.Locator)
+		require.Empty(t, view.RecoveryMode)
+		require.Zero(t, view.LastRehearsalAt)
+		nativeUIReady(t, source.mgr)
+		require.Eventually(t, func() bool {
+			view, err := source.mgr.GetAccountView(ctx)
+			return err == nil && view.BackupState == "backed_up" && view.BackupRisk == ""
+		}, 30*time.Second, 100*time.Millisecond)
+		source.close()
+
+		target := newNativeUIDevice(t, config, "")
+		requireAccountPWARootRecovery(t, target.mgr, mnemonic, target.password)
+		nativeUICatalog(t, target.mgr, before)
+		nativeUIReady(t, target.mgr)
+		view, err = target.mgr.GetAccountView(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "backed_up", view.BackupState)
+		require.Empty(t, view.Locator)
+	})
+	t.Run("ColdWalletWithoutProfile", func(t *testing.T) {
+		config, _ := accountReviewConfig(t, network)
+		device := newNativeUIInactive(t, config, accountSyncMnemonic(t, 213))
+		catalog := device.mgr.GetWalletCatalog()
+		device.mgr.Close()
+		device.mgr = nil
+		// Model an existing wallet catalog created before account setup.
+		require.NoError(t, device.db.Delete([]byte(wallet.GetDBKeyPrefix()+"account-management-profile-v1")))
+		device.close()
+		device.open(t)
+		device.mgr.Start()
+		_, err := device.mgr.UnlockWallet(device.password)
+		require.NoError(t, err)
+		status := device.mgr.GetAccountManagementStatus()
+		require.True(t, status.Active)
+		require.Equal(t, catalog[0].ID, status.RootWalletID)
+		require.NotEmpty(t, status.AccountID)
+		require.False(t, status.RecoveryConfigured)
+		require.Eventually(t, func() bool {
+			return device.mgr.GetAccountManagementStatus().DiscoveryStatus == "inactive"
+		}, 6*time.Second, 30*time.Millisecond)
+		nativeUILocalBackup(t, device)
+		nativeUICatalog(t, device.mgr, catalog)
+	})
+	t.Run("PaidUpgradeRequiresActiveAccountAndContract", func(t *testing.T) {
+		config, _ := accountReviewConfig(t, network)
+		target, err := url.Parse("http://" + config.IndexerL2.Host)
+		require.NoError(t, err)
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		defaults := dkvs.NetworkDefaultsForParams(&chaincfg.TestNetParams)
+		route := "/v3/contracts/" + defaults.AutopayContract + "/state"
+		var queries, phase atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, route) {
+				queries.Add(1)
+				if state := phase.Load(); state != 0 {
+					status := "funding"
+					if state == 2 {
+						status = "active"
+					}
+					data := dkvs.AutopayContractState{TemplateName: contract.TemplateAutopay,
+						Status: status, CurrentBlock: 1, ServiceName: defaults.AutopayServiceName,
+						Recipient: defaults.AutopayRecipient, FeeAssetName: defaults.AutopayFeeAssetName}
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
+					return
+				}
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		t.Cleanup(server.Close)
+		config.IndexerL2.Host = strings.TrimPrefix(server.URL, "http://")
+		device := newNativeUIInactive(t, config, accountSyncMnemonic(t, 214))
+		ctx := context.Background()
+		phase.Store(2)
+		nativeUIStorage(t, device.mgr, wallet.AccountStorageTemporary, 0)
+		options, err := device.mgr.GetStorageOptions(ctx, 0)
+		require.NoError(t, err)
+		require.Len(t, options, 1)
+		availability, err := device.mgr.GetStorageAvailability(ctx)
+		require.NoError(t, err)
+		require.Len(t, availability, 1)
+		require.Zero(t, queries.Load())
+		phase.Store(0)
+		nativeUILocalBackup(t, device)
+		for _, state := range []int32{0, 1} {
+			phase.Store(state)
+			options, err = device.mgr.GetStorageOptions(ctx, 0)
+			require.NoError(t, err)
+			require.Len(t, options, 1)
+			require.Equal(t, wallet.AccountStorageTemporary, options[0].ID)
+			availability, err = device.mgr.GetStorageAvailability(ctx)
+			require.NoError(t, err)
+			require.Len(t, availability, 1)
+		}
+		require.Positive(t, queries.Load())
+		phase.Store(2)
+		availability, err = device.mgr.GetStorageAvailability(ctx)
+		require.NoError(t, err)
+		require.Len(t, availability, 2)
+		require.Equal(t, wallet.AccountStoragePaid, availability[1].ID)
+		require.True(t, availability[1].Available)
+		require.Nil(t, availability[1].Payment)
+		paid := nativeUIStorage(t, device.mgr, wallet.AccountStoragePaid, 0)
+		require.NotNil(t, paid.Payment)
+		phase.Store(1)
+		_, err = device.mgr.ConfirmStorage(ctx, paid)
+		require.Error(t, err)
+		_, err = device.mgr.PendingAccountStorageAuthorization()
+		require.ErrorIs(t, err, wallet.ErrAccountStorageAuthorizationMissing)
+	})
 	t.Run("UnavailableDiscoveryCannotAuthorizeNewAccountSecret", func(t *testing.T) {
 		config, _ := accountReviewConfig(t, network)
 		target, err := url.Parse("http://" + config.IndexerL2.Host)
@@ -39,10 +166,25 @@ func TestSDKAccountPWAEntryPoints(t *testing.T) {
 		unavailable.Store(true)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(r.URL.Path, "/active/sync") {
-				requests.Add(1)
-				if unavailable.Load() {
-					http.Error(w, "controlled first discovery unavailable", http.StatusServiceUnavailable)
+				body, err := io.ReadAll(r.Body)
+				_ = r.Body.Close()
+				var request dkvs.ActiveSyncRequest
+				if err != nil || json.Unmarshal(body, &request) != nil {
+					http.Error(w, "invalid active sync", http.StatusBadRequest)
 					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				// The service mapping has its own subscription. Count only
+				// the scoped root query that can authorize this import.
+				for _, key := range request.Scope.Keys {
+					if strings.HasSuffix(key, "/account/root") {
+						requests.Add(1)
+						if unavailable.Load() {
+							http.Error(w, "controlled first discovery unavailable", http.StatusServiceUnavailable)
+							return
+						}
+						break
+					}
 				}
 			}
 			proxy.ServeHTTP(w, r)

@@ -77,6 +77,10 @@ func TestSDKPWARealRegtestBitcoinFundsSendBrowser(t *testing.T) {
 	runSDKPWARealRegtestBrowser(t, "l1-funds")
 }
 
+func TestSDKPWARealRegtestSPBrowser(t *testing.T) {
+	runSDKPWARealRegtestBrowser(t, "l1-silentpay")
+}
+
 func TestSDKPWARealRegtestSatoshiNetPlainSendBrowser(t *testing.T) {
 	runSDKPWARealRegtestBrowser(t, "l2-plain-send")
 }
@@ -155,10 +159,16 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 	sdkUI := sdkWASM && os.Getenv("SAT20_SDK_UI_E2E") == "1"
 	rgbCrossLayer := feature == "rgb-cross-layer"
 	v2AssetSplice := feature == "l2-channel-v2-asset-splice" || feature == "l2-channel-v2-asset-splice-diagnostic"
+	closeAfterSplice := feature == "l2-channel-v2-asset-splice" && os.Getenv("SAT20_PWA_CLOSE_AFTER_SPLICE") == "1"
 	var rgbCrossLayerFunding map[string]string
 	var rgbCoreStakeEvidence map[string]string
 
-	network := prepareSDKPWARegtestNodes(t)
+	var network *realSatoshiNet
+	if rgbCrossLayer && os.Getenv("SAT20_REAL_RGB_REORG") == "1" {
+		network = rgbForkNodes(t)
+	} else {
+		network = prepareSDKPWARegtestNodes(t)
+	}
 	_, currentHeight, err := network.Bootstrap.Client.GetBestBlock()
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, currentHeight, int32(3), "reuse only the existing H1/H2/H3 regtest chain")
@@ -172,6 +182,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 				baselineHash, baselineHeight, readErr := network.Bootstrap.Client.GetBestBlock()
 				require.NoError(t, readErr)
 				baselineBlock := blockAtHeight(t, network.Bootstrap, baselineHeight)
+				requireE2EAccountWrite(t, a)
 				submitted := time.Now()
 				tx, sendErr := a.SendAssets_SatsNet(a.GetWallet().GetAddress(), wallet.PLAIN_ASSET.String(), "10000", nil)
 				require.NoError(t, sendErr)
@@ -221,6 +232,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 	}
 	if rgbCrossLayer {
 		if os.Getenv("SAT20_E2E_LOCAL_REAL") == "1" && os.Getenv("SAT20_REAL_SATOSHINET_ATTACH") == "" && currentHeight < sdkPWARegtestPOSV2ActivationHeight-1 {
+			attachRGB11RegtestWallet(t, ordinary1, network)
 			_, err := activateSDKPWARegtestPOSV2(t, t.Context(), network, ordinary1, sdkPWARegtestPOSV2ActivationHeight)
 			require.NoError(t, err)
 		}
@@ -234,7 +246,8 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		currentHeight = height
 		t.Logf("RGB post-activation tip: bootstrap/core height=%d hash=%s", height, tip)
 	}
-	if feature == "account-usage" && os.Getenv("SAT20_REAL_PWA_USAGE_CASE") != sdkPWARegtestGuardianRecoveryCase {
+	usageCase := os.Getenv("SAT20_REAL_PWA_USAGE_CASE")
+	if feature == "account-usage" && (usageCase == "" || usageCase == sdkPWARegtestPaidAccountUsageCase) {
 		prepareSDKPWARegtestAccountUsageFunding(t, ordinary1, network, mine)
 	}
 	baselineHash, baselineHeight, err := network.Bootstrap.Client.GetBestBlock()
@@ -505,18 +518,30 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 			ordinary1, ordinary2, mine, config)
 	}
 	confirmationAddress := ordinary1.GetWallet().GetAddressByIndex(1)
+	var spSecondSender map[string]string
+	if feature == "l1-silentpay" {
+		require.Empty(t, os.Getenv("SAT20_REAL_SATOSHINET_ATTACH"), "fund the second sender only on the runner-owned chain")
+		spSecondSender = sdkPWARegtestSyntheticIdentity(t, "silentpay-second-payer")
+		txid, _, err := ordinary1.BatchSendPlainSats(spSecondSender["address"], 100_000, 1, 2, nil)
+		require.NoError(t, err, "fund the second sender from an existing regtest wallet")
+		confirmSDKPWARegtestL1SDKTransaction(t, ordinary1, txid, mine)
+	}
 	if posResume {
 		confirmationAddress = ordinary2.GetWallet().GetAddressByIndex(1)
 	}
 	var rgbSender, rgbReceiver map[string]string
 	var directSender, directReceiver map[string]string
-	if feature == "rgb" {
-		// Keep old account-0 intents intact. Independent RGB journeys use
-		// fixed authorized scopes; an unresolved scope fails instead of rotating.
+	rgbManual := feature == "rgb" || feature == "rgb-ifa-inflation"
+	rgbDirect := feature == "rgb" || feature == "rgb-address"
+	if rgbManual || rgbDirect {
 		for i, manager := range []*wallet.Manager{ordinary1, ordinary2} {
 			_, err := manager.RecoverAccountManagementFromRootMnemonic(ctx, seeds[[]string{"ordinary-1", "ordinary-2"}[i]], "regtest-acceptance-only")
 			require.NoError(t, err, "synchronize existing RGB account scopes before selecting acceptance actors")
 		}
+	}
+	if rgbManual {
+		// Keep old account-0 intents intact. Independent RGB journeys use
+		// fixed authorized scopes; an unresolved scope fails instead of rotating.
 		original := make([]*rgb11wallet.RGB11State, 2)
 		for i, manager := range []*wallet.Manager{ordinary1, ordinary2} {
 			original[i], err = manager.GetRGB11State()
@@ -554,7 +579,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 			require.Equal(t, original[i].Reservations, preserved.Reservations, "account-0 reservations must remain intact")
 		}
 	}
-	if feature == "rgb" {
+	if rgbDirect {
 		// Direct is root-only. Do not reuse account 0 with unfinished history.
 		runID := fmt.Sprintf("pwa-direct-%d", time.Now().UnixNano())
 		directSender = sdkPWARegtestSyntheticIdentity(t, runID+"-sender")
@@ -723,11 +748,13 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		require.NoError(t, err)
 		require.NotEmpty(t, privateChannelID)
 	}
-	if feature == "l2-channel-private-btc" && os.Getenv("SAT20_E2E_LOCAL_REAL") == "1" {
+	if (feature == "l2-channel-private-btc" || closeAfterSplice) && os.Getenv("SAT20_E2E_LOCAL_REAL") == "1" {
 		prepareSDKPWARegtestL2PlainFunding(t, ordinary1, ordinary2, network, requireE2EFirstBackup)
 		waitRGB11RegtestPeerChannelReady(t, ordinary2, network, privateChannelID)
 	}
 	if feature == "l1-brc-balance" && os.Getenv("SAT20_E2E_LOCAL_REAL") == "1" {
+		attachRGB11RegtestWallet(t, ordinary1, network)
+		requireE2EAccountWrite(t, ordinary1)
 		prepareSDKPWARegtestBRC20BalanceAsset(t, ordinary1, mine)
 	}
 	// Capture the browser baseline after this case has prepared its real funds.
@@ -802,6 +829,18 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 			"wasmPath": wasmPath, "wasmRuntimePath": wasmRuntimePath,
 		},
 	}
+	if feature == "l1-silentpay" {
+		prepared := fixture["walletFixture"].(map[string]any)
+		receiver, ok := ordinary2.GetWallet().(*wallet.InternalWallet)
+		require.True(t, ok, "Silent Pay receiver must be the existing ordinary-2 wallet")
+		address, err := receiver.GetSilentPayAddress(ordinary2.GetCurrentAccountId())
+		require.NoError(t, err)
+		prepared["silentPay"] = map[string]any{
+			"sender": actorA, "secondSender": spSecondSender, "receiver": actorB, "address": address, "amount": 2000,
+		}
+		prepared["control_url"] = startSDKPWARegtestBitcoinController(t, confirmationAddress, mine)
+		prepared["realBitcoinControl"] = true
+	}
 	if sdkWASM {
 		prepared := fixture["walletFixture"].(map[string]any)
 		prepared["sdkWasmOwner"], prepared["recipient"], prepared["sdkPSBT"] = sdkWASMOwner, sdkWASMBuyer, sdkWASMPSBT
@@ -856,7 +895,11 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		fixture["walletFixture"].(map[string]any)["recipient"] = actorB
 		if feature == "rgb" {
 			fixture["walletFixture"].(map[string]any)["rgbProxy"] = startPwaRGBProxy(t)
+		}
+		if rgbManual {
 			fixture["walletFixture"].(map[string]any)["rgbWallets"] = map[string]any{"sender": rgbSender, "recipient": rgbReceiver}
+		}
+		if rgbDirect {
 			fixture["walletFixture"].(map[string]any)["directWallets"] = map[string]any{"sender": directSender, "recipient": directReceiver}
 		}
 		fixture["walletFixture"].(map[string]any)["control_url"] = controller
@@ -977,7 +1020,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		fixture["walletFixture"].(map[string]any)["control_url"] = startSDKPWARegtestBitcoinController(t, confirmationAddress, mine)
 		fixture["walletFixture"].(map[string]any)["realBitcoinControl"] = true
 		fixture["walletFixture"].(map[string]any)["protocolWallets"] = map[string]any{
-			"runes": map[string]any{"sender": actorA, "recipient": actorB, "asset": runeAsset, "precision": 2, "label": "Runes", "balance": runeBalances[0], "recipient_balance": runeBalances[1], "amount": "12.34"},
+			"runes": map[string]any{"sender": actorA, "recipient": actorB, "asset": runeAsset, "precision": 2, "label": "Runes", "balance": runeBalances[0], "recipient_balance": runeBalances[1], "amount": "12.34", "require_syncing": feature == "l1-runes"},
 		}
 		if strings.HasSuffix(feature, "-return") {
 			fixture["walletFixture"].(map[string]any)["protocolWallets"].(map[string]any)["runes"] = map[string]any{
@@ -1064,6 +1107,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		}
 		if selected := os.Getenv("SAT20_REAL_PWA_USAGE_CASE"); selected != "" {
 			available := append(append([]string(nil), cases...), sdkPWARegtestGuardianRecoveryCase)
+			available = append(available, "usage: SDK creation page delivers mnemonic without redundant PWA persistence")
 			require.Contains(t, available, selected, "incremental usage selection must name an exact existing UI case")
 			cases = []string{selected}
 			t.Logf("incremental account-management UI case: %s; other usage cases not executed", selected)
@@ -1132,8 +1176,13 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		if feature == "rgb-cancel-diagnostic" {
 			cases = cases[7:8]
 		}
+		const ifa = "RGB PWA: IFA issue and inflation through actual forms"
+		const direct = "RGB PWA: UDA direct transfer pending status and confirmed receipt"
+		if feature == "rgb" {
+			cases = []string{"RGB PWA: NIA manual batch review receipt cancellation and pending resume", ifa, direct}
+		}
 		if feature == "rgb-ifa-inflation" {
-			cases = []string{"RGB PWA: consume IFA inflation rights and confirm the added supply"}
+			cases = []string{ifa}
 		}
 		if feature == "rgb-cross-layer" {
 			cases = []string{
@@ -1142,7 +1191,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 			}
 		}
 		if feature == "rgb-address" {
-			cases = []string{"RGB PWA: direct-address transfer waits for ACK and confirms conserved balances"}
+			cases = []string{direct}
 		}
 		runSDKPWARegtestBrowserGroup(t, pwa, configPath, fixturePath, evidenceDir, "wallet-rgb", cases)
 		return
@@ -1191,6 +1240,15 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		runSDKPWARegtestBrowserGroup(t, pwa, configPath, fixturePath, evidenceDir, "bitcoin-funds", cases)
 		return
 	}
+	if feature == "l1-silentpay" {
+		cases := []string{
+			"SP PWA: home receive exposes the private receiving method",
+			"SP PWA: reviewed BTC send confirms once and receiver refresh discovers exact funds",
+			"SP PWA: two wallets pay the same shared address and both outputs are found",
+		}
+		runSDKPWARegtestBrowserGroup(t, pwa, configPath, fixturePath, evidenceDir, "silentpay", cases)
+		return
+	}
 	if feature == "l2-plain-send" {
 		cases := []string{"Funds PWA: SatoshiNet Send confirms the requested BTC at the recipient"}
 		runSDKPWARegtestBrowserGroup(t, pwa, configPath, fixturePath, evidenceDir, "satoshinet-funds", cases)
@@ -1222,6 +1280,9 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 	}
 	if feature == "l2-channel-v2-asset-splice" {
 		cases := []string{"POS PWA: v2 asset splicing-in preserves quantities and signed outpoints"}
+		if closeAfterSplice {
+			cases = append(cases, "Escape PWA: cooperative close returns confirmed BTC and ORDX to Bitcoin")
+		}
 		runSDKPWARegtestBrowserGroup(t, pwa, configPath, fixturePath, evidenceDir, "channel-v2-asset-splice", cases)
 		return
 	}
@@ -1283,6 +1344,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 			"DApp PWA: disconnect revokes the grant and notifies the client",
 			"DApp PWA: authorized Bitcoin PSBT signing preserves exact outputs without broadcasting",
 			"DApp PWA: separately authorized broadcast confirms the same signed transaction exactly once",
+			"DApp PWA: switching subaccounts and locking invalidate pending signatures",
 		}
 		if feature == "dapp-resume" {
 			cases = cases[7:]
@@ -1335,7 +1397,9 @@ func runSDKPWARegtestBrowserGroup(t *testing.T, pwa, configPath, fixturePath, ev
 	command.Dir = pwa
 	command.Stdout = logFile
 	command.Stderr = logFile
+	browserDone := e2ePhase(t, "pwa_browser")
 	err = command.Run()
+	browserDone()
 	require.NoError(t, logFile.Close())
 	require.NoError(t, err, "regtest %s PWA runner failed; private JSON log: %s", group, logPath)
 	t.Logf("regtest %s PWA runner exit=0; private JSON log: %s", group, logPath)

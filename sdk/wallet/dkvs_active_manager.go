@@ -12,16 +12,37 @@ func (p *Manager) discoverNewRoot(password string) {
 	p.actionMonitorLock.Lock()
 	running := p.actionMonitorRunning
 	p.actionMonitorLock.Unlock()
-	if !running {
-		return
-	}
-	ctx, cancel := context.WithTimeout(p.ensureDKVSManager().requestContext(), accountManagedDataReadyTimeout)
+	m := p.ensureDKVSManager()
+	m.mu.Lock()
+	session, epoch := m.requestContextLocked(), m.onlineEpoch
+	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(session, accountManagedDataReadyTimeout)
 	defer cancel()
-	_, err := p.RecoverAccountManagementFromCurrentWallet(ctx, password)
-	if errors.Is(err, ErrRootAccountNotFound) {
-		err = nil
+	var err error
+	if running && !p.IsServerMode() {
+		_, err = p.RecoverAccountManagementFromCurrentWallet(ctx, password)
+		if errors.Is(err, ErrRootAccountNotFound) {
+			err = nil
+		}
 	}
-	p.dkvs.setLastSyncError(err)
+	if err == nil {
+		err = p.ensureAccountCoreBindingForSync(ctx)
+	}
+	m.setLastSyncError(err)
+	if err != nil && p.cfg != nil && p.cfg.Mode == SERVER_NODE {
+		Log.Warningf("register Core wallet after creation or import: %v", err)
+	}
+	if running && !p.accountRecoveryConfigured() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.stop == nil && m.requestCtx == session && session.Err() == nil && !m.stopping {
+			if err == nil {
+				m.startWorkerLocked(false, false)
+			} else if isDKVSNetworkFailure(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				m.recheckAfterOnlineLocked(epoch)
+			}
+		}
+	}
 }
 
 // accountDKVSClient returns the endpoint client privately coordinated by this
@@ -59,7 +80,19 @@ func (p *Manager) accountRecoveryConfigured() bool {
 	}
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
-	return p.accountProfile != nil && p.accountProfile.RecoveryConfigured
+	return !p.IsServerMode() && p.accountProfile != nil && p.accountProfile.RecoveryConfigured
+}
+
+// An unlocked mnemonic wallet can discover its root before creating a profile.
+func (p *Manager) accountDiscoveryUnlockedLocked() bool {
+	if p.IsServerMode() || p.wallet == nil || p.accountPassword == "" {
+		return false
+	}
+	if p.accountProfile != nil {
+		return len(p.accountSecret) == 32
+	}
+	root := p.firstWalletLocked()
+	return root != nil && root.Type == WALLET_TYPE_MNEMONIC && root.Wallet != nil
 }
 
 // Discovery is an explicit entry/retry operation, not an inactive account's
@@ -72,8 +105,7 @@ func (p *Manager) startAccountDiscovery() error {
 		return ErrDKVSPathNotSynced
 	}
 	p.mutex.RLock()
-	unlocked := p.wallet != nil && p.accountProfile != nil &&
-		len(p.accountSecret) == 32 && p.accountPassword != ""
+	unlocked := p.accountDiscoveryUnlockedLocked()
 	p.mutex.RUnlock()
 	if !unlocked {
 		return ErrDKVSPathNotSynced
@@ -99,15 +131,18 @@ func (p *Manager) startAccountRuntime(discover bool) {
 		return
 	}
 	p.mutex.RLock()
-	unlocked := p.wallet != nil && p.accountProfile != nil &&
-		len(p.accountSecret) == 32 && p.accountPassword != ""
+	unlocked := p.accountDiscoveryUnlockedLocked()
 	p.mutex.RUnlock()
-	if !unlocked {
+	if !unlocked && !(discover && p.IsServerMode()) {
 		return
 	}
 	if p.accountRecoveryConfigured() {
 		if err := p.StartDKVSSync(); err != nil {
 			Log.Warningf("start activated account synchronization failed: %v", err)
+		}
+	} else if discover && p.IsServerMode() {
+		if _, err := p.accountManagementRootWallet(); err == nil {
+			p.ensureDKVSManager().startWorker(true)
 		}
 	} else if discover {
 		if err := p.startAccountDiscovery(); err != nil {

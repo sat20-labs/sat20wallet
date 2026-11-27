@@ -544,7 +544,7 @@ func (p *SwapContractRuntime) InitFromDB(stp ContractManager, resv ContractDeplo
 
 	p.rebuildTraderHistory()
 
-	history := LoadContractInvokeHistory(p.db, p.URL(), true, false)
+	history := loadInvokeHistory(p.db, p.URL(), true, false, p.CurrBlockL1)
 	for _, v := range history {
 		item, ok := v.(*SwapHistoryItem)
 		if !ok {
@@ -2147,9 +2147,8 @@ func (p *SwapContractRuntime) VerifyAndAcceptInvokeItem(invokeTx *InvokeTx, heig
 	Log.Infof("utxo %x %s\n", utxoId, utxo)
 	org, ok := p.history[utxo]
 	if ok {
-		if org.UtxoId != utxoId { // reorg
-			org.UtxoId = utxoId
-			SaveContractInvokeHistoryItem(p.stp.GetDB(), p.URL(), org)
+		if err := p.setL1Position(org, utxoId); err != nil {
+			return nil, err
 		}
 		invokeTx.Handled = true
 		return nil, fmt.Errorf("contract utxo %s exists", utxo)
@@ -2488,9 +2487,8 @@ func (p *SwapContractRuntime) updateContract_deposit(
 		expectedAmt = inAmt.Clone()
 		remainingAmt = inAmt.Clone()
 		if assetName.Protocol == "rgb11" && fromL1 {
-			// RGB11 anchors map the full carrier. Bitcoin value is not a fee
-			// denominated in RGB tokens and belongs to the signed beneficiary.
-			remainingValue = inValue
+			// The BTC carrier is retained as input evidence. Only the RGB
+			// amount crosses to SatoshiNet, and the carrier is not a fee.
 			serviceFee = 0
 		}
 	}
@@ -3389,6 +3387,10 @@ func (p *SwapContractRuntime) addRefundItem(item *SwapHistoryItem, updatePool bo
 
 // 不需要写入数据库的缓存数据，不能修改任何需要保存数据库的变量
 func (p *SwapContractRuntime) addItem(item *SwapHistoryItem) {
+	p.insertBuck(item)
+	if item.FromL1 && (item.UtxoId == REORG_UTXOID || item.Finished()) {
+		return
+	}
 	if item.Reason == INVOKE_REASON_NORMAL {
 		switch item.OrderType {
 		case ORDERTYPE_BUY:
@@ -3440,8 +3442,17 @@ func (p *SwapContractRuntime) addItem(item *SwapHistoryItem) {
 	} else {
 		addItemToMap(item, p.refundMap)
 	}
+}
 
-	p.insertBuck(item)
+func (p *SwapContractRuntime) removeL1Item(item *InvokeItem) {
+	removeItemFromMap(item, p.depositMap)
+	removeItemFromMap(item, p.addLiquidityMap)
+	removeItemFromMap(item, p.removeLiquidityMap)
+	removeItemFromMap(item, p.refundMap)
+	if item.OrderType == ORDERTYPE_BUY {
+		p.buyPool = removeRollbackPoolItem(p.buyPool, item.Id)
+		removeItemFromMap(item, p.swapMap)
+	}
 }
 
 type DealInfo struct {
@@ -4340,15 +4351,19 @@ func (p *SwapContractRuntime) genDepositInfo(height int) *DealInfo {
 			maxHeight = max(maxHeight, h)
 			itemIDs = appendDealItemID(itemIDs, item.Id)
 
+			value := item.RemainingValue
+			if p.rgb11PublicContract() {
+				value = 0
+			}
 			sendInfoMap[item.InUtxo] = &SendAssetInfo{
 				Address:   item.Address,
-				Value:     item.RemainingValue,
+				Value:     value,
 				AssetName: assetName,
 				AssetAmt:  item.RemainingAmt.Clone(),
 			}
 
 			totalAmt = totalAmt.Add(item.RemainingAmt)
-			totalValue += item.RemainingValue
+			totalValue += value
 		}
 	}
 
@@ -4405,7 +4420,7 @@ func (p *SwapContractRuntime) updateWithDealInfo_deposit(dealInfo *DealInfo) {
 	p.TotalOutputSats += dealInfo.TotalValue + dealInfo.Fee
 
 	url := p.URL()
-	for inUtxo := range dealInfo.SendInfo {
+	for inUtxo, send := range dealInfo.SendInfo {
 		item, ok := p.history[inUtxo]
 		if ok {
 			txId := dealInfo.SendTxIdMap[inUtxo]
@@ -4423,7 +4438,7 @@ func (p *SwapContractRuntime) updateWithDealInfo_deposit(dealInfo *DealInfo) {
 			// 更新对应数据
 			item.OutTxId = txId
 			item.OutAmt = item.RemainingAmt
-			item.OutValue = item.RemainingValue
+			item.OutValue = send.Value
 			item.RemainingAmt = nil
 			item.RemainingValue = 0
 			item.Done = ITEM_STATUS_DEALT
@@ -5833,7 +5848,7 @@ func (p *SwapContractRuntime) SetPeerActionResult(action string, param any) {
 
 func (p *SwapContractRuntime) genDepositInfoFromResultTx(tx *swire.MsgTx, details *InvokeResultMore) (*DealInfo, error) {
 	bindOutputs := GetChainParam_SatsNet().POSV2Active(int32(p.CurrBlock))
-	data, _, err := CheckAnchorPkScript(tx.TxIn[0].SignatureScript, tx.TxOut, bindOutputs)
+	data, _, err := CheckAnchorTxSig(tx, bindOutputs)
 	if err != nil {
 		return nil, err
 	}
@@ -5867,16 +5882,20 @@ func (p *SwapContractRuntime) genDepositInfoFromResultTx(tx *swire.MsgTx, detail
 			continue
 		}
 		maxHeight = max(maxHeight, h)
+		value := item.RemainingValue
+		if p.rgb11PublicContract() {
+			value = data.Value
+		}
 		sendInfoMap[item.InUtxo] = &SendAssetInfo{
 			Address:   item.Address,
-			Value:     item.RemainingValue,
+			Value:     value,
 			AssetName: p.GetAssetName(),
 			AssetAmt:  item.RemainingAmt.Clone(),
 		}
 		sendTxIdMap[item.InUtxo] = tx.TxID()
 		itemIDs = appendDealItemID(itemIDs, item.Id)
 		totalAmt = totalAmt.Add(item.RemainingAmt)
-		totalValue += item.RemainingValue
+		totalValue += value
 		found = true
 		break
 	}
@@ -5924,7 +5943,7 @@ func (p *SwapContractRuntime) genDepositInfoFromAnchorTxs(req *wwire.RemoteSignM
 		if err != nil {
 			return nil, err
 		}
-		anchorData, _, err := CheckAnchorPkScript(tx.TxIn[0].SignatureScript, tx.TxOut, bindOutputs)
+		anchorData, _, err := CheckAnchorTxSig(tx, bindOutputs)
 		if err != nil {
 			Log.Errorf("CheckAnchorPkScript %s failed", tx.TxID())
 			return nil, err
@@ -6002,9 +6021,6 @@ func (p *SwapContractRuntime) genDepositInfoFromAnchorTxs(req *wwire.RemoteSignM
 						return nil, fmt.Errorf("%s should be only one asset", tx.TxID())
 					}
 					value := indexer.GetBindingSatNum(item.RemainingAmt, STPAssetBindingSat(p.GetAssetNameV2()))
-					if p.rgb11PublicContract() {
-						value = item.RemainingValue
-					}
 					if value != anchorData.Value {
 						return nil, fmt.Errorf("%s invalid value %d, expected %d", tx.TxID(), anchorData.Value, value)
 					}
@@ -6017,16 +6033,20 @@ func (p *SwapContractRuntime) genDepositInfoFromAnchorTxs(req *wwire.RemoteSignM
 					}
 				}
 
+				value := item.RemainingValue
+				if p.rgb11PublicContract() {
+					value = anchorData.Value
+				}
 				sendInfoMap[item.InUtxo] = &SendAssetInfo{
 					Address:   item.Address,
-					Value:     item.RemainingValue,
+					Value:     value,
 					AssetName: assetName,
 					AssetAmt:  item.RemainingAmt.Clone(),
 				}
 				sendTxIdMap[item.InUtxo] = tx.TxID()
 				itemIDs = appendDealItemID(itemIDs, item.Id)
 				totalAmt = totalAmt.Add(item.RemainingAmt)
-				totalValue += item.RemainingValue
+				totalValue += value
 				bFound = true
 			}
 		}

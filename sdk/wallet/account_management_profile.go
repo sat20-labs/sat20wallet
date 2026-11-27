@@ -79,6 +79,10 @@ func accountManagementProfileKey() []byte {
 }
 
 func (p *Manager) loadAccountManagementProfileLocked() error {
+	if p.IsServerMode() {
+		p.accountProfile = nil
+		return nil
+	}
 	encoded, err := p.db.Read(accountManagementProfileKey())
 	if errors.Is(err, indexercommon.ErrKeyNotFound) {
 		p.accountProfile = nil
@@ -205,7 +209,10 @@ func zeroBytes(value []byte) {
 }
 
 func (p *Manager) isAccountManagementRootLocked(info *WalletInfo) bool {
-	return p.accountProfile != nil && info != nil && info.Wallet != nil &&
+	if p.accountProfile == nil {
+		return info != nil && info.Type == WALLET_TYPE_MNEMONIC && info == p.firstWalletLocked()
+	}
+	return info != nil && info.Wallet != nil &&
 		walletFingerprint(info.Wallet) == p.accountProfile.RootFingerprint
 }
 

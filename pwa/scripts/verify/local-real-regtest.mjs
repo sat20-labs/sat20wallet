@@ -111,8 +111,8 @@ function ensureWorkspace(workspaceRoot) {
   return { root, indexerRoot, configTemplate, walletFixture: fixture, initialMiningAddress: ordinaryWallet.mining_address }
 }
 
-function isBitcoinCore31(versionOutput) {
-  return /Bitcoin Core(?: daemon| RPC client)? version v?31\.0(?:\.0)?(?:\s|$)/m.test(versionOutput)
+function isBitcoinCoreRelease(versionOutput) {
+  return /Bitcoin Core(?: daemon| RPC client)? version v?31\.3(?:\.0)?(?:\s|$)/m.test(versionOutput)
 }
 
 function requireElectrsHTTPCLI(helpText) {
@@ -141,8 +141,8 @@ export function checkLocalRealDependencies({ env = process.env, workspaceRoot })
   } finally {
     rmSync(versionDataDir, { recursive: true, force: true })
   }
-  assert.ok(isBitcoinCore31(bitcoindVersion), 'bitcoind must be Bitcoin Core 31.0')
-  assert.ok(isBitcoinCore31(bitcoinCliVersion), 'bitcoin-cli must be Bitcoin Core 31.0')
+  assert.ok(isBitcoinCoreRelease(bitcoindVersion), 'bitcoind must be Bitcoin Core 31.3')
+  assert.ok(isBitcoinCoreRelease(bitcoinCliVersion), 'bitcoin-cli must be Bitcoin Core 31.3')
   const electrsHelp = runAsText(electrs, ['--help'], env)
   requireElectrsHTTPCLI(electrsHelp)
 
@@ -155,7 +155,7 @@ export function checkLocalRealDependencies({ env = process.env, workspaceRoot })
     bitcoinCli,
     electrs,
     go,
-    bitcoinCoreVersion: '31.0',
+    bitcoinCoreVersion: '31.3',
     electrsHTTP: true,
   }
 }
@@ -205,11 +205,11 @@ async function unusedLoopbackPort() {
   return port
 }
 
-async function requirePortFree(port, label) {
+async function requirePortFree(port, label, host = '127.0.0.1') {
   const server = createServer()
   await new Promise((resolvePromise, reject) => {
     server.once('error', error => reject(new Error(`${label} port ${port} is unavailable (${error.code})`)))
-    server.listen(port, '127.0.0.1', () => server.close(error => error ? reject(error) : resolvePromise()))
+    server.listen(port, host, () => server.close(error => error ? reject(error) : resolvePromise()))
   })
 }
 
@@ -287,13 +287,13 @@ function quoteYaml(value) {
   return JSON.stringify(String(value))
 }
 
-function renderIndexerConfig({ dataDir, logDir, host, rpcPort, user, password, apiPort, indexerPubKey }) {
+function renderIndexerConfig({ dataDir, logDir, host, bitcoinHost = host, rpcPort, user, password, apiPort, indexerPubKey }) {
   return `chain: regtest\n` +
     (indexerPubKey ? `pubkey: ${quoteYaml(indexerPubKey)}\n` : '') +
     `db:\n  path: ${quoteYaml(join(dataDir, 'db'))}\n` +
     `  badger_block_cache_total_mb: 64\n  badger_index_cache_total_mb: 16\n` +
     `  badger_num_compactors: 2\n  badger_flatten_workers: 1\n` +
-    `share_rpc:\n  bitcoin:\n    host: ${quoteYaml(host)}\n    port: ${rpcPort}\n` +
+    `share_rpc:\n  bitcoin:\n    host: ${quoteYaml(bitcoinHost)}\n    port: ${rpcPort}\n` +
     `    user: ${quoteYaml(user)}\n    password: ${quoteYaml(password)}\n` +
     `log:\n  level: info\n  path: ${quoteYaml(logDir)}\n` +
     `basic_index:\n  max_index_height: 0\n  period_flush_to_db: 12\n` +
@@ -340,7 +340,7 @@ async function waitCore(dependencies, dataDir, rpcPort, logPath) {
   }, logPath)
   assert.equal(blockchainInfo.blocks, 0, 'fresh local Bitcoin Core regtest must start at height zero')
   const version = parseRPCJSON(bitcoinCLI(dependencies, dataDir, rpcPort, ['getnetworkinfo']), 'getnetworkinfo').version
-  assert.equal(version, 310000, 'local Bitcoin Core must be version 31.0')
+  assert.equal(version, 310300, 'local Bitcoin Core must be version 31.3')
   const peers = parseRPCJSON(bitcoinCLI(dependencies, dataDir, rpcPort, ['getpeerinfo']), 'getpeerinfo')
   assert.ok(Array.isArray(peers) && peers.every(peer => isLoopbackPeerAddr(peer.addr)),
     'local Bitcoin Core may only have loopback peers')
@@ -396,6 +396,15 @@ async function waitIndexer(url, logPath) {
     if (response.status !== 200) return false
     const body = await response.json()
     return body.status === 'ok'
+  }, logPath)
+}
+
+async function waitIndexerPeer(rpc, logPath, bitcoinHost = '127.0.0.1') {
+  return waitFor('L1 indexer P2P peer on owned Bitcoin Core', INDEXER_READY_TIMEOUT_MS, () => {
+    const peers = parseRPCJSON(rpc(['getpeerinfo']), 'getpeerinfo')
+    assert.ok(peers.every(peer => isLoopbackPeerAddr(peer.addr)), 'Bitcoin Core may only have loopback peers')
+    return peers.find(peer => peer.inbound && peer.addrbind === `${bitcoinHost}:${CORE_P2P_PORT}` &&
+      /(?:^|\/)MempoolSync:[^/]+\//.test(peer.subver ?? ''))
   }, logPath)
 }
 
@@ -480,7 +489,11 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
   copyFileSync(dependencies.walletFixture, copiedWalletFixture, fsConstants.COPYFILE_EXCL)
   chmodSync(copiedWalletFixture, 0o600)
 
-  await requirePortFree(CORE_P2P_PORT, 'Bitcoin Core regtest P2P')
+  // The indexer requires the regtest P2P port. IPv6 keeps a concurrent
+  // isolated IPv4 test run separate while the browser endpoints stay IPv4.
+  const useIPv6 = env.SAT20_REGTEST_P2P_IPV6 === '1'
+  const bitcoinHost = useIPv6 ? '[::1]' : '127.0.0.1'
+  await requirePortFree(CORE_P2P_PORT, 'Bitcoin Core regtest P2P', useIPv6 ? '::1' : bitcoinHost)
   const rpcPort = await unusedLoopbackPort()
   const apiPort = await unusedLoopbackPort()
   const electrsHTTPPort = await unusedLoopbackPort()
@@ -498,8 +511,9 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
     '[regtest]',
     'rest=1', 'txindex=1', 'prune=0',
     'dnsseed=0', 'discover=0', 'upnp=0', 'natpmp=0', 'listen=1',
-    `bind=127.0.0.1:${CORE_P2P_PORT}`, `port=${CORE_P2P_PORT}`,
+    `bind=${bitcoinHost}:${CORE_P2P_PORT}`, `port=${CORE_P2P_PORT}`,
     'rpcbind=127.0.0.1', 'rpcallowip=127.0.0.1', `rpcport=${rpcPort}`,
+    ...(useIPv6 ? ['rpcbind=::1', 'rpcallowip=::1/128'] : []),
     'fallbackfee=0.0001', 'daemon=0', 'printtoconsole=1',
   ].join('\n') + '\n'
   writePrivate(coreConfigPath, coreConfig)
@@ -626,6 +640,7 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
       dataDir: indexerDataDir,
       logDir: indexerLogDir,
       host: '127.0.0.1',
+      bitcoinHost,
       rpcPort,
       user: cookie.username,
       password: cookie.password,
@@ -643,6 +658,9 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
     })
     const indexerURL = `http://127.0.0.1:${apiPort}/btc/regtest`
     await waitIndexer(indexerURL, indexer.entry.logPath)
+    const indexerPeer = await waitIndexerPeer(args => bitcoinCLI(dependencies, coreDir, rpcPort, args), indexer.entry.logPath, bitcoinHost)
+    manifest.indexerPeer = { addr: indexerPeer.addr, addrbind: indexerPeer.addrbind, subver: indexerPeer.subver }
+    persist()
     assert.equal(indexer.child.exitCode, null, 'owned L1 indexer exited before readiness')
 
     const coreTipHash = bitcoinCLI(dependencies, coreDir, rpcPort, ['getbestblockhash'])
@@ -709,6 +727,7 @@ export async function startRetainedRGBRegtest({ directory, workspaceRoot, env = 
   assert.equal(env.SAT20_REAL_SATOSHINET_ATTACH ?? '', '')
   const dependencies = checkLocalRealDependencies({ env, workspaceRoot })
   const { ports, paths } = manifest
+  assert.equal(ports.bitcoinP2P, CORE_P2P_PORT, 'retained Core must use the indexer regtest P2P port')
   for (const port of [...Object.values(ports), 5189, 30250, 30251, 30252, 30253, 30254, 30260, 30261, 30262, 30263, 30264]) {
     await requirePortFree(port, 'retained RGB continuation')
   }
@@ -759,6 +778,7 @@ export async function startRetainedRGBRegtest({ directory, workspaceRoot, env = 
     chmodSync(paths.indexerConfig, 0o600)
     const indexer = start(manifest.indexerBinary, ['-env', paths.indexerConfig], dependencies.indexerRoot, 'indexer.log')
     await waitIndexer(manifest.endpoints.indexer, indexer.entry.logPath)
+    const indexerPeer = await waitIndexerPeer(rpc, indexer.entry.logPath)
     const electrs = start(dependencies.electrs, ['--network', 'regtest', '--jsonrpc-import',
       '--daemon-dir', paths.bitcoinData, '--daemon-rpc-addr', `127.0.0.1:${ports.bitcoinRPC}`,
       '--db-dir', paths.electrsData, '--http-addr', `127.0.0.1:${ports.electrsHTTP}`,
@@ -766,7 +786,10 @@ export async function startRetainedRGBRegtest({ directory, workspaceRoot, env = 
       '--monitoring-addr', `127.0.0.1:${ports.electrsMonitoring}`], root, 'electrs.log')
     await waitElectrs(manifest.endpoints.esplora, rpc(['getbestblockhash']), electrs.entry.logPath)
     for (const entry of processes) assert.equal(entry.child.exitCode, null)
-    writeManifest(join(logs, 'processes.json'), { processes: processes.map(item => item.entry) })
+    writeManifest(join(logs, 'processes.json'), {
+      processes: processes.map(item => item.entry),
+      indexerPeer: { addr: indexerPeer.addr, addrbind: indexerPeer.addrbind, subver: indexerPeer.subver },
+    })
     return { env: ownedEnv, close }
   } catch (error) {
     try { await close() } catch (stopError) { error.message += `; ${stopError.message}` }

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -139,6 +140,8 @@ func (p *Manager) bumpAccountGenerationLocked() {
 	}
 }
 
+var errAccountManagementDisabled = errors.New("personal account backup is disabled for STP service wallets")
+
 type AccountManagementStatus struct {
 	AccountState       string                `json:"account_state"`
 	WriteAllowed       bool                  `json:"write_allowed"`
@@ -229,6 +232,15 @@ func (p *Manager) GetAccountManagementStatus() AccountManagementStatus {
 	localOnly := p.accountLocalOnlyLocked(service)
 	if p.accountProfile == nil {
 		result := AccountManagementStatus{LocalOnly: localOnly, DiscoveryStatus: service}
+		if root, err := p.accountManagementCandidateRootLocked(); err == nil {
+			result.AccountID, _ = dkvsAccountID(cloneWalletAtAccountZero(root.Wallet))
+			result.RootWalletID = root.Id
+			result.RootFingerprint = walletFingerprint(root.Wallet)
+			result.Active = result.AccountID != ""
+		}
+		if p.dkvs != nil {
+			result.LastDKVSSyncErrorCode, result.LastDKVSSyncError, result.LastDKVSSyncErrorAt = p.dkvs.lastSyncErrorStatus()
+		}
 		p.fillAccountStatus(&result)
 		return result
 	}
@@ -368,15 +380,19 @@ func (p *Manager) managedWalletFromInfoLocked(info *WalletInfo, password string,
 		return account.ManagedWallet{}, err
 	}
 	subAccounts := make([]account.SubAccount, 0, info.Accounts)
+	var spEnabled []uint32
 	for index := uint32(0); index < uint32(info.Accounts); index++ {
 		subAccounts = append(subAccounts, account.SubAccount{
 			Index: index, Name: info.AccountNames[index], DID: info.AccountDIDs[index],
 		})
+		if info.SPEnabled[index] {
+			spEnabled = append(spEnabled, index)
+		}
 	}
 	return account.ManagedWallet{
 		Fingerprint: walletFingerprint(info.Wallet),
 		Name:        info.Name, Type: typ, Secret: material, AccountCount: uint32(info.Accounts),
-		SubAccounts: subAccounts,
+		SubAccounts: subAccounts, SPEnabled: spEnabled,
 	}, nil
 }
 
@@ -460,6 +476,9 @@ func (p *Manager) prepareInitialAccountManagementLocked(password string, rootInf
 // unlocked mnemonic wallet. First-wallet create/import already use the same
 // atomic activation path; this entry point remains for pre-existing catalogs.
 func (p *Manager) InitializeAccountManagement(password string) error {
+	if p.IsServerMode() {
+		return errAccountManagementDisabled
+	}
 	if p == nil {
 		return fmt.Errorf("wallet manager is unavailable")
 	}
@@ -555,7 +574,7 @@ func (p *Manager) activateAccountManagement(secret []byte, password string,
 			return err
 		}
 	}
-	_, err := p.resumePendingActivation(secret, password)
+	_, err := p.resumePendingActivation(nil, secret, password)
 	return err
 }
 
@@ -648,21 +667,21 @@ func randomAccountMutationID() (string, error) {
 // Explicit retry and backup waits use the existing worker without the normal
 // business-change quiet interval. The worker owns its own request context.
 func (p *Manager) requestAccountSync() {
-	if p == nil || p.accountDBFailure() != nil {
+	if p == nil || p.IsServerMode() || p.accountDBFailure() != nil {
 		return
 	}
-	p.ensureDKVSManager().schedule(accountManagedStateJobID, func(_ *dkvsStore) error {
-		return p.refreshAccountService(false)
+	p.ensureDKVSManager().schedule(accountManagedStateJobID, func(store *dkvsStore) error {
+		return p.refreshAccountService(store.manager.requestContext(), false)
 	})
 }
 
 func (p *Manager) scheduleAccountManagedStateSync() {
-	if p == nil || p.accountDBFailure() != nil {
+	if p == nil || p.IsServerMode() || p.accountDBFailure() != nil {
 		return
 	}
 	manager := p.ensureDKVSManager()
-	manager.scheduleCoalesced(accountManagedStateJobID, accountManagedBackupQuiet, accountManagedBackupMaximum, func(_ *dkvsStore) error {
-		return p.refreshAccountService(false)
+	manager.scheduleCoalesced(accountManagedStateJobID, accountManagedBackupQuiet, accountManagedBackupMaximum, func(store *dkvsStore) error {
+		return p.refreshAccountService(store.manager.requestContext(), false)
 	})
 }
 
@@ -864,6 +883,7 @@ func (p *Manager) accountSyncSnapshotCurrentLocked(snapshot *accountManagementSy
 func cloneManagedWallet(value account.ManagedWallet) account.ManagedWallet {
 	value.SubAccounts = append([]account.SubAccount(nil), value.SubAccounts...)
 	value.Secret = append([]byte(nil), value.Secret...)
+	value.SPEnabled = slices.Clone(value.SPEnabled)
 	return value
 }
 
@@ -885,7 +905,7 @@ func managedWalletContentMatches(left account.ManagedWallet, right *account.Mana
 	}
 	if strings.TrimSpace(left.Name) != strings.TrimSpace(right.Name) ||
 		left.Type != right.Type || !bytes.Equal(left.Secret, right.Secret) || left.AccountCount != right.AccountCount ||
-		len(left.SubAccounts) != len(right.SubAccounts) {
+		len(left.SubAccounts) != len(right.SubAccounts) || !slices.Equal(left.SPEnabled, right.SPEnabled) {
 		return false
 	}
 	for index := range left.SubAccounts {
@@ -1076,6 +1096,9 @@ func (p *Manager) requireAccountManagedWriteLocked() error {
 	}
 	if err := p.checkAccountRestore("wallets", AccountManagedDataGlobalScope); err != nil {
 		return err
+	}
+	if p.IsServerMode() {
+		return nil
 	}
 	if p.accountProfile != nil && p.accountProfile.Activation != nil &&
 		(!p.accountProfile.RecoveryConfigured || p.accountProfile.Activation.Initial) {

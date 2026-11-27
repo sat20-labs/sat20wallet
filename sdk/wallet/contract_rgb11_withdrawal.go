@@ -39,6 +39,24 @@ func (p *ContractRuntimeBase) verifyRGB11ContractWithdrawal(req *wwire.RemoteSig
 	if bitcoin == nil {
 		return fmt.Errorf("missing RGB11 withdrawal Bitcoin transaction")
 	}
+	// The contract trusts its registered Core identity, not a signing key
+	// or an unverified hash supplied with the request.
+	core := p.GetCoreNodePubKey()
+	if core == nil || req.ContractURL != p.URL() {
+		return fmt.Errorf("RGB11 withdrawal mail has no authenticated contract origin")
+	}
+	recipients, err := checkRGB11WithdrawalMail(req.ContractURL, bitcoin, req.RGB11Proof, core)
+	if err != nil {
+		return err
+	}
+	if len(recipients) != len(deal.SendInfo) {
+		return fmt.Errorf("incomplete RGB withdrawal recipient mail")
+	}
+	for _, recipient := range recipients {
+		if deal.SendInfo[recipient] == nil {
+			return fmt.Errorf("RGB withdrawal mail does not match the selected recipient")
+		}
+	}
 	commitments := 0
 	for _, output := range descend.TxOut {
 		kind, data, err := sindexer.ReadDataFromNullDataScript(output.PkScript)
@@ -54,13 +72,17 @@ func (p *ContractRuntimeBase) verifyRGB11ContractWithdrawal(req *wwire.RemoteSig
 	if commitments != 1 {
 		return fmt.Errorf("RGB11 withdrawal requires exactly one descend output")
 	}
+	asset, err := p.stp.GetWalletMgr().RGB11LocalAsset(p.runtime.GetAssetName())
+	if err != nil {
+		return err
+	}
 	var poolValue, poolChange int64
 	for _, output := range deal.PreOutputs {
 		if !bytes.Equal(output.OutValue.PkScript, p.pkScript) {
 			continue
 		}
 		poolValue += output.Value()
-		if amount := output.GetAsset(p.runtime.GetAssetName()); amount != nil && amount.Sign() > 0 {
+		if amount := output.GetAsset(asset); amount != nil && amount.Sign() > 0 {
 			source, err := p.stp.GetWalletMgr().loadRGB11ChannelSource(p.ChannelAddr, output.OutPointStr)
 			if err != nil {
 				return err
@@ -70,7 +92,7 @@ func (p *ContractRuntimeBase) verifyRGB11ContractWithdrawal(req *wwire.RemoteSig
 			if err != nil {
 				return err
 			}
-			if validated.Asset.Amount.Cmp(amount) != 0 {
+			if validated.Asset.Name != *asset || validated.Asset.Amount.Cmp(amount) != 0 {
 				return fmt.Errorf("RGB11 source amount differs from managed inventory")
 			}
 		}

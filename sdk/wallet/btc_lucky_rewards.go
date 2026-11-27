@@ -559,10 +559,6 @@ func (p *Manager) ValidateBTCLuckyClaim(tx *swire.MsgTx, witness, user, service 
 }
 
 func (p *Manager) ClaimBTCLuckyReward(utxo string) (opValue0 string, opErr error) {
-	if gateErr := p.CheckAccountWrite("wallets", AccountManagedDataGlobalScope); gateErr != nil {
-		return "", gateErr
-	}
-
 	opLogID := p.beginWalletLog("mining", "claim_lucky_reward", "提取挖矿奖励")
 	defer func() { p.finishWalletLog(opLogID, opErr, opValue0) }()
 
@@ -839,7 +835,20 @@ func (p *Manager) channelAssetSummaryWithoutLucky(address string, l2 bool) ([]*i
 		rpc = p.GetIndexerRPCClient_SatsNet()
 		err = p.excludeBTCLuckyL2Outputs(address, excluded)
 	} else {
-		err = p.excludeBTCLuckyL1Outputs(address, excluded)
+		var candidates []string
+		candidates, err = p.l1IndexerClient.getCoinbaseCandidates(address)
+		if err != nil {
+			return nil, err
+		}
+		for _, point := range candidates {
+			lucky, err := p.isBTCLuckyL1Output(point, nil)
+			if err != nil {
+				return nil, err
+			}
+			if lucky {
+				excluded[point] = true
+			}
+		}
 	}
 	if err != nil {
 		return nil, err

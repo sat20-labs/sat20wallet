@@ -72,31 +72,30 @@ func (p *Manager) loadAccountCopies(store *dkvsStore, root common.Wallet,
 	if err != nil {
 		return nil, err
 	}
-	packageKey, err := dkvsindexer.AccountPersonalKey(accountID, accountPackagePath(locator.PackageID))
-	if err != nil {
-		return nil, err
+	result := &RecoveredAccountManagementState{
+		Index:  index,
+		Copies: []AccountKVCopy{accountControlCopy(wrapperKey, wrapper), accountControlCopy(indexKey, indexValue)},
 	}
-	pkgValue, err := readRootLinkedPackage(store, packageKey)
-	if err != nil {
-		return nil, err
-	}
-	pkg, err := account.DecodeRecoveryPackageStorage(pkgValue.Value)
-	if err != nil || pkg.Envelope.Locator != locator {
-		return nil, ErrRootAccountWrapperInvalid
-	}
-	result := &RecoveredAccountManagementState{Index: index}
-	for _, control := range []struct {
-		key   string
-		value *dkvsValue
-	}{{wrapperKey, wrapper}, {indexKey, indexValue}, {packageKey, pkgValue}} {
-		result.Copies = append(result.Copies, AccountKVCopy{Entry: account.ManagedEntry{Provider: "account", Scope: control.key, Key: control.key, Codec: "v1"},
-			Value: bytes.Clone(control.value.Value), Record: cloneDKVSRecord(control.value.record)})
+	if locator.PackageID != "" {
+		packageKey, err := dkvsindexer.AccountPersonalKey(accountID, accountPackagePath(locator.PackageID))
+		if err != nil {
+			return nil, err
+		}
+		pkgValue, err := readRootLinkedPackage(store, packageKey)
+		if err != nil {
+			return nil, err
+		}
+		pkg, err := account.DecodeRecoveryPackageStorage(pkgValue.Value)
+		if err != nil || pkg.Envelope.Locator != locator {
+			return nil, ErrRootAccountWrapperInvalid
+		}
+		result.Copies = append(result.Copies, accountControlCopy(packageKey, pkgValue))
 	}
 	for _, entry := range index.Entries {
 		if entry.Deleted {
 			continue
 		}
-		if err := store.rememberAccountModule(accountID, entry); err != nil {
+		if err := store.rememberAccountModule(secret, accountID, entry); err != nil {
 			return nil, err
 		}
 		if err := store.WaitReady(entry.Key); err != nil {
@@ -129,6 +128,11 @@ func (p *Manager) loadAccountCopies(store *dkvsStore, root common.Wallet,
 	return result, nil
 }
 
+func accountControlCopy(key string, value *dkvsValue) AccountKVCopy {
+	return AccountKVCopy{Entry: account.ManagedEntry{Provider: "account", Scope: key, Key: key, Codec: "v1"},
+		Value: bytes.Clone(value.Value), Record: cloneDKVSRecord(value.record)}
+}
+
 func validateAccountCopies(value RecoveredAccountManagementState, secret []byte,
 	locator account.Locator) (RecoveredAccountManagementState, error) {
 	if len(secret) != 32 || value.Seq == 0 || len(value.Envelope) == 0 {
@@ -141,7 +145,7 @@ func validateAccountCopies(value RecoveredAccountManagementState, secret []byte,
 	if err := validateAccountWalletState(state); err != nil {
 		return value, err
 	}
-	index, err := account.NormalizeManagedIndex(locator.AccountID, value.Index)
+	index, err := account.NormalizeManagedIndex(secret, locator.AccountID, value.Index)
 	if err != nil {
 		return value, err
 	}
@@ -163,16 +167,21 @@ func validateAccountCopies(value RecoveredAccountManagementState, secret []byte,
 	if err != nil {
 		return value, err
 	}
-	packageKey, err := dkvsindexer.AccountPersonalKey(locator.AccountID, accountPackagePath(locator.PackageID))
-	if err != nil {
-		return value, err
-	}
 	stateKey, err := dkvsindexer.AccountPersonalKey(locator.AccountID, accountManagedStatePath)
 	if err != nil {
 		return value, err
 	}
 	allowed := map[string]account.ManagedEntry{}
-	for _, key := range []string{indexKey, wrapperKey, packageKey} {
+	controlKeys := []string{indexKey, wrapperKey}
+	var packageKey string
+	if locator.PackageID != "" {
+		packageKey, err = dkvsindexer.AccountPersonalKey(locator.AccountID, accountPackagePath(locator.PackageID))
+		if err != nil {
+			return value, err
+		}
+		controlKeys = append(controlKeys, packageKey)
+	}
+	for _, key := range controlKeys {
 		allowed[key] = account.ManagedEntry{Provider: "account", Scope: key, Key: key, Codec: "v1"}
 	}
 	for _, entry := range index.Entries {
@@ -216,7 +225,7 @@ func validateAccountCopies(value RecoveredAccountManagementState, secret []byte,
 			return value, account.ErrInvalidBackup
 		}
 	}
-	if !seen[indexKey] || !seen[wrapperKey] || !seen[packageKey] || !seen[stateKey] {
+	if !seen[indexKey] || !seen[wrapperKey] || !seen[stateKey] || (packageKey != "" && !seen[packageKey]) {
 		return value, account.ErrInvalidBackup
 	}
 	for _, entry := range index.Entries {
@@ -266,6 +275,9 @@ func (p *Manager) authenticateAccountRestore(accountID, fingerprint string,
 func (p *Manager) restoreAccountCopies(value RecoveredAccountManagementState, secret []byte,
 	password string, locator account.Locator, options AccountManagementRestoreOptions,
 	allowedRoot string, beforeCommit func() error) ([]RestoredWalletResult, error) {
+	if p.IsServerMode() {
+		return nil, errAccountManagementDisabled
+	}
 	validated, err := validateAccountCopies(value, secret, locator)
 	if err != nil {
 		return nil, err
@@ -281,6 +293,21 @@ func (p *Manager) restoreAccountCopies(value RecoveredAccountManagementState, se
 		}
 		return p.restoredCatalogResults(), nil
 	}
+	// Preserve opt-ins from an existing root without an account profile. The
+	// same wallet generation must still be current when the restore commits.
+	var repairedWallets []byte
+	p.mutex.RLock()
+	generation := p.accountGeneration
+	keepRoot := allowedRoot != "" && allowedRoot == value.State.RootFingerprint && p.accountProfile == nil
+	repaired := keepRoot && mergeWalletSilentPay(findManagedWallet(&value.State, allowedRoot),
+		p.walletInfoByFingerprintLocked(allowedRoot))
+	p.mutex.RUnlock()
+	if repaired {
+		repairedWallets, err = account.SealManagedState(secret, locator.AccountID, value.State, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
 	backup, err := account.BackupFromManagedState(value.State)
 	if err != nil {
 		return nil, err
@@ -289,6 +316,9 @@ func (p *Manager) restoreAccountCopies(value RecoveredAccountManagementState, se
 	prepared, err := p.prepareAccountRestoreWithRootLocked(backup, password, allowedRoot)
 	if err != nil {
 		return nil, err
+	}
+	if allowedRoot != "" && prepared.generation != generation {
+		return nil, errAccountSnapshotChanged
 	}
 	rootInfo := walletInfoByFingerprintInMap(prepared.wallets, value.State.RootFingerprint)
 	if rootInfo == nil || rootInfo.Wallet == nil {
@@ -336,6 +366,10 @@ func (p *Manager) restoreAccountCopies(value RecoveredAccountManagementState, se
 			Baseline: cloneDKVSRecord(copy.Record), Generation: 1, Captured: 1, Confirmed: 1}
 		if copy.Entry.Provider != "account" && copy.Entry.Provider != "wallets" {
 			local.Restoring = true
+		}
+		if repaired && copy.Entry.Provider == "wallets" && copy.Entry.Scope == AccountManagedDataGlobalScope {
+			local.Value = repairedWallets
+			local.Generation, local.Captured = 2, 2
 		}
 		if len(copy.Value) == 0 {
 			local.Captured, local.Confirmed, local.LastError = 0, 0, "account module is missing remotely"

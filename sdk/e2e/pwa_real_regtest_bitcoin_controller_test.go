@@ -234,7 +234,14 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 				http.Error(w, "expected one pending public RGB deposit on the isolated regtest", http.StatusBadRequest)
 				return
 			}
-			mine(address, emptyBlocks)
+			if paced && nodes[0].rgbDepositFork != nil {
+				if err := nodes[0].rgbDepositFork(r.Context(), address, request.RGBContract, request.Funding); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+			} else {
+				mine(address, emptyBlocks)
+			}
 			if paced {
 				deadline = time.Now().Add(180 * time.Second)
 				ctx, cancel := context.WithDeadline(r.Context(), deadline)
@@ -366,7 +373,7 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 	return server.URL
 }
 
-var localRGBPool = regexp.MustCompile(`^bcrt1[0-9a-z]+_rgb11:f:[0-9a-f]{64}_transcend\.tc$`)
+var localRGBPool = regexp.MustCompile(`^bcrt1[0-9a-z]+_rgb11:f:[a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4}_transcend\.tc$`)
 
 func waitRGBPeerDeposit(ctx context.Context, network *realSatoshiNet, contract, outpoint string) error {
 	for _, node := range []*testHarness{network.Bootstrap, network.Core} {
@@ -462,6 +469,7 @@ func activateNativeIfacePOS(t *testing.T, ctx context.Context, network *realSato
 		require.Equal(t, expectedHeight-1, baselineHeight,
 			"only one real SDK transaction may advance each scheduled activation height")
 		baselineBlock := blockAtHeight(t, network.Bootstrap, baselineHeight)
+		requireE2EAccountWrite(t, ordinaryA)
 		submittedAt := time.Now()
 		tx, err := ordinaryA.SendAssets_SatsNet(ordinaryA.GetWallet().GetAddress(), wallet.PLAIN_ASSET.String(), "10000", nil)
 		require.NoError(t, err, "ordinary-1 real SDK self-send for POS activation height %d", expectedHeight)
@@ -590,7 +598,8 @@ func readSDKPWARegtestSatoshiNetSnapshot(network *realSatoshiNet, after int32) (
 			if err != nil {
 				return nil, err
 			}
-			anchor := posPWAAnchorEvidence{TxID: tx.TxID(), Height: h, FundingOutpoint: info.Utxo, Version: tx.Version, LockTime: tx.LockTime, Sequence: tx.TxIn[0].Sequence, Outputs: []posPWAAnchorOutput{}}
+			anchor := posPWAAnchorEvidence{TxID: tx.TxID(), Height: h, FundingOutpoint: info.Utxo, Value: info.Value,
+				Version: tx.Version, LockTime: tx.LockTime, Sequence: tx.TxIn[0].Sequence, Outputs: []posPWAAnchorOutput{}}
 			_, present, err := sindexercommon.NativeAssetProof(tx)
 			if err != nil {
 				return nil, fmt.Errorf("Anchor %s native proof: %w", anchor.TxID, err)

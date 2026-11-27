@@ -88,12 +88,16 @@ func accountGetStorageOptions(_ js.Value, args []js.Value) any {
 		return createJsRet(nil, -1, "Manager not initialized")
 	}
 	var request struct {
-		RecordCount uint64 `json:"record_count"`
+		RecordCount      uint64 `json:"record_count"`
+		AvailabilityOnly bool   `json:"availability_only"`
 	}
 	if err := accountParseJSON(args, &request); err != nil {
 		return createJsRet(nil, -1, err.Error())
 	}
 	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		if request.AvailabilityOnly {
+			return accountViewResult(_mgr.GetStorageAvailability(context.Background()))
+		}
 		return accountViewResult(_mgr.GetStorageOptions(context.Background(), request.RecordCount))
 	}))
 }
@@ -130,6 +134,22 @@ func accountFundAutopay(_ js.Value, args []js.Value) any {
 	}
 	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
 		return accountViewResult(_mgr.FundAutopay(context.Background(), request))
+	}))
+}
+
+func accountActivateRoot(_ js.Value, args []js.Value) any {
+	if _mgr == nil {
+		return createJsRet(nil, -1, "Manager not initialized")
+	}
+	var request struct {
+		Password  string  `json:"password"`
+		WalletIDs []int64 `json:"wallet_ids"`
+	}
+	if err := accountParseJSON(args, &request); err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		return accountViewResult(_mgr.ActivateRootAccount(context.Background(), request.Password, request.WalletIDs))
 	}))
 }
 
@@ -214,14 +234,14 @@ func accountLoadRecovery(_ js.Value, args []js.Value) any {
 		return createJsRet(nil, -1, "Manager not initialized")
 	}
 	var request struct {
-		Locator   string `json:"locator"`
-		Rehearsal bool   `json:"rehearsal"`
+		RecoveryFile string `json:"recovery_file"`
+		Rehearsal    bool   `json:"rehearsal"`
 	}
 	if err := accountParseJSON(args, &request); err != nil {
 		return createJsRet(nil, -1, err.Error())
 	}
 	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
-		return accountViewResult(_mgr.LoadRecovery(context.Background(), request.Locator, request.Rehearsal))
+		return accountViewResult(_mgr.LoadRecovery(context.Background(), request.RecoveryFile, request.Rehearsal))
 	}))
 }
 
@@ -315,6 +335,7 @@ func init() {
 	obj.Set("getStorageOptions", js.FuncOf(accountGetStorageOptions))
 
 	obj.Set("confirmStorage", js.FuncOf(accountConfirmStorage))
+	obj.Set("activateRootAccount", js.FuncOf(accountActivateRoot))
 
 	obj.Set("cancelStorageSetup", js.FuncOf(accountCancelStorageSetup))
 

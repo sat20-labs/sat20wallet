@@ -666,6 +666,9 @@ func TestRGB11IssueFirstReleaseSchemas(t *testing.T) {
 			remote := newRGB11MemoryDKVSHTTP()
 			client := newRGB11MessageNodeClient(remote)
 			manager := newRGB11ActivatedFlowAccount(t, "inflict resource march liquid pigeon salad ankle miracle badge twelve smart wire", remote, client, evidence, rpc)
+			if test.name == "NIA" {
+				test.request.Details = "Asset details from genesis."
+			}
 			issued, err := manager.IssueRGB11Asset(context.Background(), test.request)
 			if err != nil {
 				t.Fatal(err)
@@ -723,6 +726,12 @@ func TestRGB11IssueFirstReleaseSchemas(t *testing.T) {
 			if _, err := viewer.ImportRGB11ContractFile(context.Background(), contractFile); err != nil {
 				t.Fatal(err)
 			}
+			for _, reader := range []*Manager{manager, viewer} {
+				info := reader.GetTickerInfoV2(issued.AssetName.String())
+				if info == nil || info.Description != test.request.Details {
+					t.Fatalf("ticker description after issue/import: got %+v, want %q", info, test.request.Details)
+				}
+			}
 			viewerState, err := viewer.GetRGB11State()
 			if err != nil {
 				t.Fatal(err)
@@ -756,9 +765,11 @@ func TestRGB11IssueFirstReleaseSchemas(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			id := issued.AssetName.Ticker
+			canonical := "rgb11:" + issued.AssetName.Type + ":" + strings.ToLower(test.request.Ticker) + "@" + id[len(id)-4:]
 			if len(state.TickerInfos) != 1 || state.TickerInfos[0].AssetKey != issued.AssetName.String() ||
 				state.TickerInfos[0].ContractID != issued.ContractID || state.TickerInfos[0].Ticker != expectedLabel ||
-				state.TickerInfos[0].CanonicalName != "" || state.TickerInfos[0].Verified {
+				state.TickerInfos[0].CanonicalName != canonical || state.TickerInfos[0].Verified {
 				t.Fatalf("unexpected RGB11 naming presentation: %+v", state.TickerInfos)
 			}
 			if _, err := json.Marshal(state); err != nil {

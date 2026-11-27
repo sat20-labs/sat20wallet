@@ -10,6 +10,10 @@
       <div class="space-y-2 sm:space-y-3">
         <!-- Basic Info Section -->
         <div class="bg-muted/50 rounded-lg p-2 sm:p-3">
+          <div class="flex items-start justify-between gap-2 py-1">
+            <span class="text-xs text-muted-foreground">{{ $t('tools.txConfirm.network') }}</span>
+            <span class="break-words text-right text-xs font-medium">SatoshiNet / {{ wallet.network }}</span>
+          </div>
           <div class="flex items-center justify-between gap-2 py-1">
             <span class="text-xs text-muted-foreground flex-shrink-0">{{ $t('invokeContractSatsNet.action')
             }}</span>
@@ -39,7 +43,7 @@
             <div class="flex items-center justify-between gap-2 py-1">
               <span class="text-xs text-muted-foreground flex-shrink-0">{{ $t('invokeContractSatsNet.swapAsset')
               }}</span>
-              <span class="text-xs sm:text-sm font-medium text-right break-all">{{ swapDetails.assetName }}</span>
+              <span class="text-xs sm:text-sm font-medium text-right break-all">{{ assetApprovalLabel(swapDetails.assetName, rgb11.state.assets) }}</span>
             </div>
             <div class="flex items-center justify-between gap-2 py-1">
               <span class="text-xs text-muted-foreground flex-shrink-0">{{ $t('invokeContractSatsNet.swapInputAmount')
@@ -47,8 +51,7 @@
               <span class="text-xs sm:text-sm font-medium text-right break-words">{{ swapDetails.inputAmount }}</span>
             </div>
             <div class="flex items-center justify-between gap-2 py-1">
-              <span class="text-xs text-muted-foreground flex-shrink-0">{{ $t('invokeContractSatsNet.poolReferencePrice')
-              }}</span>
+              <span class="text-xs text-muted-foreground flex-shrink-0">{{ $t(swapDetails.priceLabel) }}</span>
               <span class="text-xs sm:text-sm font-medium text-right break-words">{{ swapDetails.referencePrice }}</span>
             </div>
             <div class="flex items-center justify-between gap-2 py-1">
@@ -63,8 +66,7 @@
             <div class="flex items-center justify-between gap-2 py-1">
               <span class="text-xs text-muted-foreground flex-shrink-0">{{ $t('invokeContractSatsNet.asset')
               }}</span>
-              <span class="text-xs sm:text-sm font-medium text-right break-all">{{ withdrawDetails.assetName
-              }}</span>
+              <span class="text-xs sm:text-sm font-medium text-right break-all">{{ assetApprovalLabel(withdrawDetails.assetName, rgb11.state.assets) }}</span>
             </div>
             <div class="flex items-center justify-between gap-2 py-1">
               <span class="text-xs text-muted-foreground flex-shrink-0">{{ $t('invokeContractSatsNet.quantity')
@@ -143,6 +145,9 @@ import { Alert, AlertTitle } from '@/components/ui/alert'
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion'
 import { useToast } from '@/components/ui/toast-new'
 import sat20 from '@/utils/sat20'
+import { useWalletStore } from '@/store/wallet'
+import { useRGB11Store } from '@/store/rgb11'
+import { assetApprovalLabel } from '@/utils/walletViews'
 interface Props {
   data: {
     url: string;
@@ -158,6 +163,8 @@ interface Props {
 const props = defineProps<Props>()
 const emit = defineEmits(['confirm', 'cancel'])
 const toast = useToast()
+const wallet = useWalletStore()
+const rgb11 = useRGB11Store()
 
 const isLoading = ref(false)
 const invokeError = ref('')
@@ -228,6 +235,8 @@ const swapDetails = computed(() => {
   const outputAsset = orderType === 1 ? 'sats' : assetName
   const isAssetToSats = orderType === 1
   const outputAmount = isAssetToSats ? metadata.sats : metadata.quantity
+  const template = props.data?.url?.trim().split('_').at(-1)
+  const isLimitOrder = template === 'swap.tc' || template === 'limitorder.tc'
   const formatAmount = (amount: unknown, asset: string) => {
     const text = String(amount ?? '').trim()
     return text && asset ? `${text} ${asset}` : '-'
@@ -237,7 +246,8 @@ const swapDetails = computed(() => {
     orderType,
     assetName: assetName || '-',
     inputAmount: formatAmount(inputAmount, inputAsset),
-    referencePrice: String(metadata.unitPrice ?? '').trim() || '-',
+    priceLabel: isLimitOrder ? 'invokeContractSatsNet.limitPrice' : 'invokeContractSatsNet.poolReferencePrice',
+    referencePrice: String((isLimitOrder ? invokeParam.value.unitPrice : metadata.unitPrice) ?? '').trim() || '-',
     expectedOutput: formatAmount(outputAmount, outputAsset),
   }
 })

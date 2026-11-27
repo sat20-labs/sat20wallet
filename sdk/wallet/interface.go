@@ -134,10 +134,6 @@ func NewManager(cfg *common.Config, db db.KVDB) *Manager {
 		return nil
 	}
 	mgr.rgbManager = rgbManager
-	if err := mgr.RegisterAccountManagedDataProvider(&silentPayAccountManagedDataProvider{owner: mgr}); err != nil {
-		Log.Errorf("register SilentPay account-managed data provider failed: %v", err)
-		return nil
-	}
 	if err := mgr.RegisterAccountManagedDataProvider(&rgb11AccountManagedDataProvider{owner: mgr}); err != nil {
 		Log.Errorf("register RGB11 account-managed data provider failed: %v", err)
 		return nil
@@ -253,7 +249,7 @@ func (p *Manager) CreateWallet(password string) (opValue0 int64, opValue1 string
 	}
 
 	first = p.firstRootEmptyLocked()
-	if first {
+	if first && !p.IsServerMode() {
 		if err := p.activateFirstMnemonicWalletLocked(nil, wallet, mnemonic, password); err != nil {
 			p.mutex.Unlock()
 			return -1, "", err
@@ -318,6 +314,9 @@ func (p *Manager) ImportWallet(mnemonic string, password string) (int64, error) 
 // ImportVerifiedRoot commits the foreground import only while the exact
 // negative lookup still belongs to this account session and endpoint.
 func (p *Manager) ImportVerifiedRoot(ctx context.Context, mnemonic, password string) (int64, error) {
+	if p.IsServerMode() {
+		return -1, errAccountManagementDisabled
+	}
 	if p == nil || ctx == nil {
 		return -1, ErrRootAccountDiscoveryPending
 	}
@@ -387,7 +386,7 @@ func (p *Manager) importWallet(ctx context.Context, mnemonic, password string) (
 	}
 
 	first = p.firstRootEmptyLocked()
-	if first {
+	if first && !p.IsServerMode() {
 		if err := p.activateFirstMnemonicWalletLocked(ctx, wallet, mnemonic, password); err != nil {
 			p.mutex.Unlock()
 			return -1, err
@@ -591,6 +590,10 @@ func (p *Manager) ChangePassword(oldPS, newPS string) (opErr error) {
 		return err
 	}
 
+	return p.changePasswordLocked(oldPS, newPS)
+}
+
+func (p *Manager) changePasswordLocked(oldPS, newPS string) error {
 	if p.accountProfile != nil && len(p.accountSecret) != 32 {
 		return fmt.Errorf("account management is locked")
 	}
@@ -1272,7 +1275,7 @@ func (p *Manager) SignPsbts(psbtsHex []string, bExtract bool) (opValue0 []string
 	if err != nil {
 		return nil, err
 	}
-	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, wallet)
+	release, gateErr := p.beginL1Send(wallet)
 	if gateErr != nil {
 		return nil, gateErr
 	}
@@ -1280,7 +1283,7 @@ func (p *Manager) SignPsbts(psbtsHex []string, bExtract bool) (opValue0 []string
 
 	result := make([]string, 0, len(psbtsHex))
 	for i, psbt := range psbtsHex {
-		signed, err := signPsbtWithWallet(wallet, psbt, bExtract)
+		signed, err := p.signPsbtWithWallet(wallet, psbt, bExtract)
 		if err != nil {
 			Log.Errorf("SignPsbt %d failed, %v", i, err)
 			return nil, err
@@ -1298,16 +1301,16 @@ func (p *Manager) SignPsbt(psbtHex string, bExtract bool) (opValue0 string, opEr
 	if err != nil {
 		return "", err
 	}
-	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, wallet)
+	release, gateErr := p.beginL1Send(wallet)
 	if gateErr != nil {
 		return "", gateErr
 	}
 	defer release()
 
-	return signPsbtWithWallet(wallet, psbtHex, bExtract)
+	return p.signPsbtWithWallet(wallet, psbtHex, bExtract)
 }
 
-func signPsbtWithWallet(wallet common.Wallet, psbtHex string, bExtract bool) (string, error) {
+func (p *Manager) signPsbtWithWallet(wallet common.Wallet, psbtHex string, bExtract bool) (string, error) {
 	hexBytes, err := hex.DecodeString(psbtHex)
 	if err != nil {
 		return "", err
@@ -1316,6 +1319,12 @@ func signPsbtWithWallet(wallet common.Wallet, psbtHex string, bExtract bool) (st
 	if err != nil {
 		Log.Errorf("NewFromRawBytes failed, %v", err)
 		return "", err
+	}
+	p.utxoLockerL1.Reload(wallet.GetAddress())
+	for _, input := range packet.UnsignedTx.TxIn {
+		if point := input.PreviousOutPoint.String(); p.isL1RGBInputProtected(point) {
+			return "", fmt.Errorf("PSBT input %s is protected", point)
+		}
 	}
 
 	// for _, input := range packet.Inputs {
@@ -1364,12 +1373,6 @@ func (p *Manager) SignPsbts_SatsNet(psbtsHex []string, bExtract bool) ([]string,
 	if err != nil {
 		return nil, err
 	}
-	release, gateErr := p.beginAccountWrite("wallets", wallet)
-	if gateErr != nil {
-		return nil, gateErr
-	}
-	defer release()
-
 	result := make([]string, 0, len(psbtsHex))
 	for i, psbt := range psbtsHex {
 		signed, err := signPsbtSatsNetWithWallet(wallet, psbt, bExtract)
@@ -1390,12 +1393,6 @@ func (p *Manager) SignPsbt_SatsNet(psbtHex string, bExtract bool) (opValue0 stri
 	if err != nil {
 		return "", err
 	}
-	release, gateErr := p.beginAccountWrite("wallets", wallet)
-	if gateErr != nil {
-		return "", gateErr
-	}
-	defer release()
-
 	return signPsbtSatsNetWithWallet(wallet, psbtHex, bExtract)
 }
 

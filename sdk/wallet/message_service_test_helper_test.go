@@ -3,6 +3,7 @@ package wallet
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -159,11 +160,19 @@ func (c *rgb11MessageNodeClient) SendMessageServiceReq(req *swire.MessageService
 				return nil, fmt.Errorf("sender message id reused")
 			}
 			c.state.mu.Unlock()
-			return &swire.MessageServiceResponse{}, nil
+			key, err := dkvsindexer.MailMsgKey(req.Direct.RecipientAccount, req.Direct.SenderAccount, req.Direct.MessageID)
+			if err != nil {
+				return nil, err
+			}
+			c.remote.mu.Lock()
+			defer c.remote.mu.Unlock()
+			record := c.remote.records[key]
+			return &swire.MessageServiceResponse{MailboxCommitted: record != nil && bytes.Equal(record.Value, encoded)}, nil
 		}
-		if req.Direct.SenderMsgID != c.state.next[req.Direct.SenderAccount] {
+		if want := c.state.next[req.Direct.SenderAccount]; req.Direct.SenderMsgID != want {
 			c.state.mu.Unlock()
-			return nil, fmt.Errorf("unexpected sender message id")
+			msg := fmt.Sprintf("invalid message sequence: got=%d want=%d", req.Direct.SenderMsgID, want)
+			return &swire.MessageServiceResponse{Code: -1, Msg: msg}, errors.New(msg)
 		}
 		c.state.accepted[identity] = append([]byte(nil), encoded...)
 		c.state.next[req.Direct.SenderAccount]++
@@ -205,7 +214,7 @@ func (c *rgb11MessageNodeClient) SendMessageServiceReq(req *swire.MessageService
 		}
 		c.remote.records[key] = cloneRGB11DKVSRecord(record)
 		c.remote.mu.Unlock()
-		return &swire.MessageServiceResponse{}, nil
+		return &swire.MessageServiceResponse{MailboxCommitted: true}, nil
 
 	case swire.MessageServiceActionDeleteMailbox:
 		if req.Record == nil {

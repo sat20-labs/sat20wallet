@@ -21,6 +21,7 @@ import (
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
+	"github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sirupsen/logrus"
 )
 
@@ -2653,7 +2654,8 @@ func addOutputsToPsbt_SatsNet(this js.Value, p []js.Value) any {
 
 func getVersion(this js.Value, p []js.Value) any {
 	data := map[string]any{
-		"version": wallet.SOFTWARE_VERSION,
+		"version":              wallet.SOFTWARE_VERSION,
+		"rgb_protocol_version": rgb11wallet.RGB11ProtocolVersion,
 	}
 	return createJsRet(data, 0, "ok")
 }
@@ -4869,6 +4871,12 @@ func withdraw(this js.Value, p []js.Value) any {
 			int64(feeRate64))
 		if err != nil {
 			wallet.Log.Errorf("Withdraw error: %v", err)
+			switch {
+			case errors.Is(err, wallet.ErrRGBWithdrawRoot):
+				return accountErrorData{code: "RGB_WITHDRAW_ROOT_REQUIRED"}, -1, err.Error()
+			case errors.Is(err, wallet.ErrRGBWithdrawNotRegistered):
+				return accountErrorData{code: "RGB_WITHDRAW_ROOT_UNREGISTERED"}, -1, err.Error()
+			}
 			return nil, -1, err.Error()
 		}
 
@@ -5306,6 +5314,8 @@ func main() {
 	obj := js.Global().Get("Object").New()
 	// input: cfg, loglevel; return: ok
 	obj.Set("init", js.FuncOf(initManager))
+	obj.Set("preparePwa038", js.FuncOf(preparePwa038))
+	obj.Set("upgradePwa038Password", js.FuncOf(upgradePwa038Password))
 	// input: none
 	obj.Set("release", js.FuncOf(releaseManager))
 	// input: none; return: true or false

@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { walletStorage, type AccountRecoveryState } from '@/lib/walletStorage'
+import { finishWallet038, upgradeWallet038Password } from '@/lib/wallet-upgrade-038'
 import { Network, Chain, WalletData, WalletAccount } from '@/types'
 import walletManager, { type MnemonicValidation } from '@/utils/sat20'
 import satsnetStp from '@/utils/stp'
@@ -150,20 +151,24 @@ export const useWalletStore = defineStore('wallet', () => {
     if (err || !result) {
       throw err || new Error('Failed to load wallet catalog')
     }
-    const catalog: WalletData[] = result.wallets.map(item => ({
-      id: String(item.id),
-      name: item.name,
-      fingerprint: item.fingerprint,
-      accounts: item.accounts.map(account => ({
-        index: account.index,
-        name: account.name,
-        did: account.did,
-        address: account.address,
-        pubKey: account.pub_key,
-        accountId: account.account_id,
-        spEnabled: Boolean(account.sp_enabled),
-      })),
-    }))
+    const catalog: WalletData[] = result.wallets.map(item => {
+      const generatedName = /^(Wallet [1-9]\d*) ([0-9a-f]{64})$/.exec(item.name)
+      const name = generatedName && generatedName[2] === item.fingerprint ? generatedName[1] : item.name
+      return {
+        id: String(item.id),
+        name,
+        fingerprint: item.fingerprint,
+        accounts: item.accounts.map(account => ({
+          index: account.index,
+          name: account.name,
+          did: account.did,
+          address: account.address,
+          pubKey: account.pub_key,
+          accountId: account.account_id,
+          spEnabled: Boolean(account.sp_enabled),
+        })),
+      }
+    })
     return { catalog, walletId: result.current_wallet_id, accountIndex: result.current_account_index, rootAccountId: result.root_account_id }
   }
   const readWalletCatalog = async (): Promise<WalletData[]> => (await readWalletCatalogState()).catalog
@@ -671,7 +676,17 @@ export const useWalletStore = defineStore('wallet', () => {
   const unlockWallet = async (password: string) => {
     const runtimeRunning = isWalletRuntimeUnlocked()
     const checkSession = walletRequestSessionGuard('unlockWallet')
-    const [err, result] = await walletManager.unlockWallet(password)
+    let [err, result] = await walletManager.unlockWallet(password)
+    if (err) {
+      try {
+        if (await upgradeWallet038Password(password, err)) {
+          checkSession()
+          ;[err, result] = await walletManager.unlockWallet(password)
+        }
+      } catch (error) {
+        return [error, undefined]
+      }
+    }
 
     if (!err && result) {
       try {
@@ -691,6 +706,8 @@ export const useWalletStore = defineStore('wallet', () => {
           completeWalletIdentityTransition(getWalletIdentityState().generation)
         }
         refreshCurrentChannelInBackground('unlockWallet')
+        await finishWallet038().catch(() => console.warn('Legacy wallet cleanup can be retried after unlock'))
+        checkSession()
         return [undefined, result]
       } catch (error) {
         // A lock may have happened while the unlocked flag was being stored.

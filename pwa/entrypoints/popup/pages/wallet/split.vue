@@ -1,9 +1,7 @@
 <template>
-  <div class="flex justify-center mb-2">
-    <Icon icon="material-symbols:content-cut" color="green" class="w-6 h-6 mr-1" />
-    <span class= "text-zinc-400 text-base">{{ $t('splitAsset.description') }}</span>
-  </div>
-  <div>
+  <component :is="props.embedded ? 'div' : LayoutSecond" v-bind="props.embedded ? {} : { title: $t('splitAsset.title') }">
+  <div class="mx-auto max-w-lg space-y-4">
+    <p class="text-sm leading-5 text-muted-foreground">{{ $t('splitAsset.description') }}</p>
     <form v-if="!review" @submit="onSubmit">
       <fieldset :disabled="loading || validating" class="space-y-1">
         <!-- Asset Name (Hidden) -->
@@ -25,7 +23,7 @@
         <!-- Amount -->
         <FormField v-slot="{ componentField }" name="amt">
           <FormItem>
-            <FormLabel>{{ $t('assetOperationDialog.amount') }} :</FormLabel>
+            <FormLabel>{{ $t('assetOperationDialog.amount') }}</FormLabel>
             <FormControl>
               <Input
                 type="number"
@@ -41,7 +39,7 @@
         <!-- Repeat Count -->
         <FormField v-slot="{ componentField }" name="n">
           <FormItem class="pt-2">
-            <FormLabel>{{ $t('splitAsset.repeat') }} :</FormLabel>
+            <FormLabel>{{ $t('splitAsset.repeat') }}</FormLabel>
             <FormControl>
               <div class="flex items-center gap-2">
                 <!-- Slider -->
@@ -50,6 +48,7 @@
                   min="1"
                   max="100"
                   step="1"
+                  :aria-label="$t('splitAsset.repeat')"
                   v-model="form.values.n"
                  @input="(e: Event) => form.setFieldValue('n', Number((e.target as HTMLInputElement).value))"
                   class="w-full h-2 bg-zinc-800 rounded-lg appearance-none cursor-pointer"
@@ -104,12 +103,12 @@
     <section v-else class="space-y-3" aria-live="polite">
       <h3 class="font-medium">{{ $t('splitAsset.confirmTitle') }}</h3>
       <p class="text-sm text-muted-foreground">{{ $t('splitAsset.sameDestination') }}</p>
-      <dl class="space-y-2 rounded border border-border p-3 text-sm">
+      <dl class="space-y-3 rounded-xl border border-border bg-card p-4 text-sm [&_dt]:text-xs [&_dt]:text-muted-foreground">
         <div><dt>{{ $t('tools.txConfirm.wallet') }}</dt><dd class="break-all">{{ review.wallet }}</dd></div>
         <div><dt>{{ $t('tools.txConfirm.account') }}</dt><dd>{{ review.accountIndex }}</dd></div>
         <div><dt>{{ $t('tools.txConfirm.sourceAddress') }}</dt><dd class="break-all">{{ review.sourceAddress }}</dd></div>
         <div><dt>{{ $t('tools.txConfirm.network') }}</dt><dd>Bitcoin / {{ review.network }}</dd></div>
-        <div><dt>{{ $t('splitAsset.assetKey') }}</dt><dd>{{ review.assetName === '::' ? 'BTC (sats)' : review.assetName }}</dd></div>
+        <div><dt>{{ $t('splitAsset.assetKey') }}</dt><dd>{{ review.assetName === '::' ? 'BTC (sats)' : assetApprovalLabel(review.assetName, rgb11.state.assets) }}</dd></div>
         <div><dt>{{ $t('splitAsset.amountPerOutput') }}</dt><dd>{{ review.amt }}{{ review.assetName === '::' ? ' sats' : '' }}</dd></div>
         <div><dt>{{ $t('splitAsset.repeat') }}</dt><dd>{{ review.n }}</dd></div>
         <div><dt>{{ $t('splitAsset.requestedTotal') }}</dt><dd>{{ review.total }}{{ review.assetName === '::' ? ' sats' : '' }}</dd></div>
@@ -124,6 +123,7 @@
       </div>
     </section>
   </div>
+  </component>
 </template>
 
 <script lang="ts" setup>
@@ -131,14 +131,15 @@ import { ref, onBeforeUnmount, reactive, computed, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import { storeToRefs } from 'pinia';
-import { useWalletStore, useGlobalStore } from '@/store';
+import { useWalletStore, useGlobalStore, useRGB11Store } from '@/store';
+import { assetApprovalLabel } from '@/utils/walletViews';
 import { useL1Assets } from '@/composables/hooks/useL1Assets';
 import { assertWalletIdentityReady, subscribeWalletIdentity } from '@/lib/identity-boundary';
 import { useToast } from '@/components/ui/toast-new';
 import walletManager from '@/utils/sat20';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Icon } from '@iconify/vue';
+import LayoutSecond from '@/components/layout/LayoutSecond.vue';
 import { Form, FormItem, FormLabel, FormControl, FormField } from '@/components/ui/form';
 import { useForm } from 'vee-validate';
 import { toTypedSchema } from '@vee-validate/zod';
@@ -161,6 +162,7 @@ const errorMessage = ref<string | null>(null);
 // Store and Hooks
 const walletStore = useWalletStore();
 const globalStore = useGlobalStore();
+const rgb11 = useRGB11Store();
 const { address } = storeToRefs(walletStore);
 const { refreshL1Assets } = useL1Assets();
 const { t } = useI18n();

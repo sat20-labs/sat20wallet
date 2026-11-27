@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 import { expect } from '@playwright/test'
-import { setupAccount, restoreAccount, waitAccountBackup, recoveryAnswers, recoveryShare } from './account-fixture-e2e.mjs'
+import { setupAccount, restoreAccount, waitAccountBackup, recoveryAnswers, recoveryFile } from './account-fixture-e2e.mjs'
 import { runChannelImportCase } from './channel-import-e2e.mjs'
 const accountMessages = JSON.parse(readFileSync(new URL('../../locales/en.json', import.meta.url), 'utf8')).accountManagement
 export function installWalletStartProbe() {
@@ -44,7 +44,12 @@ export async function waitForAccountWrite(page, accountCall) {
   }
 }
 
-export const runtimeAccountCases = ["usage: background catalog refresh cannot invalidate a subaccount switch", "usage: independent address DID entry persists changes and clearing through recovery", "usage: address DID persistence failure leaves catalog and recovery value unchanged", "usage: committed creation and import pages recover from a catalog read failure without replay", "usage: SDK creation page delivers mnemonic without redundant PWA persistence", "usage: import page and cold selection use SDK without redundant PWA persistence", "usage: IndexedDB open failure recovers on explicit retry", "usage: PWA snapshot read failure preserves durable and displayed account state", "usage: cold startup SDK status read failure preserves selection and retries from page", "usage: browser password transaction failure preserves every wallet and original password", "usage: same-context PWA pages serialize Manager lifetime", "usage: refresh serializes PWA Manager startup", "usage: active Manager rejects a pending account write after same-page lock", "usage: same-page subaccount switch discards a stale account response", "usage: committed wallet selection survives single Manager handoff", "usage: password changes apply on single Manager handoff", 'usage: maintenance rehearsal locks after inactivity and discards its session', 'usage: committed recovery response loss does not duplicate wallets', 'usage: background backup failure and recovery remain visible on the account page']
+export const runtimeAccountCases = ["usage: background catalog refresh cannot invalidate a subaccount switch", "usage: independent address DID entry persists changes and clearing through recovery", "usage: address DID persistence failure leaves catalog and recovery value unchanged", "usage: committed creation and import pages recover from a catalog read failure without replay", "usage: SDK creation page delivers mnemonic without redundant PWA persistence", "usage: cold discovery failure warns once and recovers on reconnect", "usage: import page and cold selection use SDK without redundant PWA persistence", "usage: IndexedDB open failure recovers on explicit retry", "usage: PWA snapshot read failure preserves durable and displayed account state", "usage: cold startup SDK status read failure preserves selection and retries from page", "usage: browser password transaction failure preserves every wallet and original password", "usage: same-context PWA pages serialize Manager lifetime", "usage: refresh serializes PWA Manager startup", "usage: active Manager rejects a pending account write after same-page lock", "usage: same-page subaccount switch discards a stale account response", "usage: committed wallet selection survives single Manager handoff", "usage: password changes apply on single Manager handoff", 'usage: maintenance rehearsal locks after inactivity and discards its session', 'usage: committed recovery response loss does not duplicate wallets', 'usage: background backup failure and recovery remain visible on the account page']
+
+export const fixedRegtestUsageCases = [
+  'usage: fixed regtest ordinary-1 adds selects renames subaccount and preserves root identity',
+  'usage: fixed regtest ordinary-1 renews paid storage through current AUTOPAY',
+]
 
 export async function runPwaUsageCases(t) {
   const { check, device, waitingDevice, ready, unlock, catalog, walletCall, accountCall, password, newPassword } = t
@@ -80,6 +85,128 @@ export async function runPwaUsageCases(t) {
     await expect(dialog).not.toBeVisible()
   }
 
+  if (t.focusedUsageCases?.some(name => fixedRegtestUsageCases.includes(name))) {
+    const actor = t.fixedAccountManagement?.owner
+    assert.equal(actor?.role, 'ordinary-1')
+    const usingFixedOwner = async action => {
+      const page = await device()
+      try {
+        const identity = await walletCall(page, 'validateMnemonic', actor.mnemonic, '')
+        assert.equal(identity.address, actor.address)
+        assert.ok(identity.fingerprint)
+        const importError = await page.evaluate(async ({ mnemonic, password }) => {
+          const [error] = await window.__SAT20_PWA_VERIFY__.useWalletStore().importWallet(mnemonic, password)
+          return error?.message
+        }, { mnemonic: actor.mnemonic, password: actor.password })
+        assert.equal(importError, undefined)
+        const readRoot = async () => {
+          const roots = await catalog(page)
+          assert.equal(roots.length, 1)
+          const [root] = roots
+          assert.equal(root.fingerprint, identity.fingerprint)
+          assert.equal(root.accounts.find(account => account.index === 0)?.address, actor.address)
+          return root
+        }
+        const reload = async () => {
+          await page.reload(); await ready(page); await unlock(page, actor.password)
+          await waitForAccountWrite(page, accountCall)
+        }
+        await readRoot()
+        await reload()
+        return await action(page, readRoot, reload)
+      } catch (error) {
+        await t.preserveBrowserFailureState?.()
+        throw error
+      } finally { await page.context().close() }
+    }
+    await scenario(fixedRegtestUsageCases[0], () => usingFixedOwner(async (page, readRoot, reload) => {
+      const before = await readRoot()
+      const index = Math.max(...before.accounts.map(account => account.index)) + 1
+      const name = `Fixed regtest selected ${index}`
+      await page.evaluate(async ({ index, name }) => {
+        const wallet = window.__SAT20_PWA_VERIFY__.useWalletStore()
+        await wallet.addAccount(`Fixed regtest subaccount ${index}`, index)
+        await wallet.updateAccountName(index, name)
+      }, { index, name })
+      const updated = await readRoot()
+      assert.equal(updated.id, before.id)
+      assert.deepEqual(updated.accounts.filter(account => account.index !== index), before.accounts)
+      const created = updated.accounts.find(account => account.index === index)
+      assert.equal(created?.name, name)
+      const selected = await walletCall(page, 'getWalletCatalog')
+      assert.equal(selected.current_account_index, index)
+      assert.equal(created.address, (await walletCall(page, 'getWalletAddress', index)).address)
+      assert.equal(created.pub_key, (await walletCall(page, 'getWalletPubkey', index)).pubKey)
+      await waitForAccountWrite(page, accountCall)
+      await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().switchToAccount(0))
+      assert.equal((await walletCall(page, 'getWalletCatalog')).current_account_index, 0)
+      await reload()
+      assert.deepEqual(await readRoot(), updated)
+      assert.equal((await walletCall(page, 'getWalletCatalog')).current_account_index, 0)
+      assert.equal(await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().address), actor.address)
+    }))
+    await scenario(fixedRegtestUsageCases[1], () => usingFixedOwner(async (page, readRoot) => {
+      const root = await readRoot()
+      assert.equal((await walletCall(page, 'getWalletCatalog')).current_account_index, 0)
+      const before = await accountCall(page, 'getAccountView')
+      assert.equal(before.state, 'ready')
+      assert.equal(before.storage?.option.id, 'paid')
+      assert.ok(before.locator)
+      const initial = before.autopay
+      assert.equal(initial?.status, 'ready')
+      assert.equal(initial.can_fund, true)
+      assert.ok(initial.expiry_height > 0)
+      const quote = initial.quote
+      assert.equal(quote.source_address, actor.address)
+      assert.equal(quote.source_account, 0)
+      assert.equal(quote.network, 'regtest')
+      assert.ok(quote.contract && quote.amount.asset && Number(quote.amount.amount) > 0)
+
+      const isBroadcast = request => request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/btc/tx')
+      let broadcasts = 0
+      page.on('request', request => {
+        if (isBroadcast(request)) broadcasts++
+      })
+      await page.evaluate(() => { location.hash = '#/wallet/setting/account-management' })
+      const panel = page.locator('section').filter({ has: page.getByRole('heading', { name: accountMessages.dkvsPaymentDetails, exact: true }) })
+      await panel.getByRole('button', { name: accountMessages.dkvsPay, exact: true }).click()
+      const dialog = page.getByRole('dialog', { name: accountMessages.dkvsPay, exact: true })
+      for (const term of [quote.source_address, quote.contract, quote.amount.asset, quote.amount.amount, String(quote.funding_blocks)]) {
+        await expect(dialog).toContainText(term)
+      }
+      const [response] = await Promise.all([
+        page.waitForResponse(result => isBroadcast(result.request()), { timeout: 90000 }),
+        dialog.getByRole('button', { name: 'Confirm', exact: true }).click(),
+      ])
+      assert.equal(response.status(), 200)
+      const receipt = await response.json()
+      assert.equal(receipt.code, 0)
+      assert.match(receipt.data, /^[0-9a-f]{64}$/i)
+      const [expiryPrefix, expirySuffix] = accountMessages.dkvsExpiryEstimate.split('{height}')
+      const expiryLine = panel.locator('p:visible').filter({ hasText: expiryPrefix })
+      let displayedHeight = 0
+      // Reading the SDK can reconcile the receipt itself. Wait for the page first.
+      await expect.poll(async () => {
+        const [label] = await expiryLine.allTextContents()
+        displayedHeight = label ? Number(label.slice(expiryPrefix.length, label.length - expirySuffix.length)) : 0
+        return displayedHeight
+      }, { timeout: 90000 }).toBeGreaterThan(initial.expiry_height)
+      await expect(panel.getByText(receipt.data, { exact: true })).toBeVisible()
+      const after = await accountCall(page, 'getAccountView')
+      assert.equal(after.autopay?.tx_id, receipt.data)
+      assert.equal(after.autopay.status, 'ready')
+      assert.ok(!after.autopay.error_code)
+      assert.equal(after.autopay.expiry_height, displayedHeight)
+      await expect(expiryLine).toHaveText(accountMessages.dkvsExpiryEstimate.replace('{height}', String(displayedHeight)))
+      assert.equal(after.account_id, before.account_id)
+      assert.equal(after.locator, before.locator)
+      assert.equal(after.storage?.option.id, 'paid')
+      assert.deepEqual(await readRoot(), root)
+      assert.equal(broadcasts, 1)
+      return { metrics: { previous_expiry_height: initial.expiry_height, expiry_height: displayedHeight, broadcasts } }
+    }))
+  }
+
   await scenario('usage: maintenance rehearsal locks after inactivity and discards its session', () => using(async page => {
     const material = await setup(page)
     await page.evaluate(async () => {
@@ -91,7 +218,7 @@ export async function runPwaUsageCases(t) {
       location.hash = '#/wallet/setting/account-management'
     })
     await page.getByRole('button', { name: accountMessages.ui.rehearsalTitle, exact: true }).click()
-    await page.getByPlaceholder(accountMessages.ui.pasteLocator).fill(material.locator)
+    await page.getByPlaceholder(accountMessages.ui.pasteRecoveryFile).fill(recoveryFile(material))
     const began = Date.now()
     await page.getByRole('button', { name: accountMessages.ui.loadBackup, exact: true }).click()
     await page.waitForFunction(() => Boolean(window.idleSession))
@@ -102,8 +229,8 @@ export async function runPwaUsageCases(t) {
     await page.locator('form input[type=password]').fill(password)
     await page.locator('form button[type=submit]').click()
     await page.waitForURL('**/#/restore-account?mode=rehearsal')
-    await assert.rejects(accountCall(page, 'previewRecovery', session, { answers: recoveryAnswers, user_share: recoveryShare(material) }), /session|expired/i)
-    await expect(page.getByPlaceholder(accountMessages.ui.pasteUserShare)).toHaveCount(0)
+    await assert.rejects(accountCall(page, 'previewRecovery', session, { answers: recoveryAnswers }), /session|expired/i)
+    await expect(page.getByPlaceholder(accountMessages.ui.pasteRecoveryFile)).toHaveValue('')
     await page.goBack()
     await page.waitForURL('**/#/wallet/setting/account-management')
     await expect(page.getByRole('heading', { name: accountMessages.ui.managementTitle, exact: true })).toBeVisible()
@@ -115,10 +242,9 @@ export async function runPwaUsageCases(t) {
     try {
       const material = await setup(owner)
       await page.evaluate(() => { location.hash = '#/restore-account' })
-      await page.getByPlaceholder(accountMessages.ui.pasteLocator).fill(material.locator)
+      await page.getByPlaceholder(accountMessages.ui.pasteRecoveryFile).fill(recoveryFile(material))
       await page.getByRole('button', { name: accountMessages.ui.loadBackup, exact: true }).click()
       for (const [index, answer] of recoveryAnswers.entries()) await page.locator('section input[type=password]').nth(index).fill(answer.text)
-      await page.getByPlaceholder(accountMessages.ui.pasteUserShare).fill(recoveryShare(material))
       await page.getByRole('button', { name: accountMessages.ui.previewRecovery, exact: true }).click()
       await page.locator('#restore-local-password').fill(password)
       await page.locator('#restore-confirm-password').fill(password)
@@ -154,8 +280,9 @@ export async function runPwaUsageCases(t) {
     await setup(page)
     await page.evaluate(() => { location.hash = '#/wallet/setting/account-management' })
     const status = page.locator('section').first()
-    const backedUp = accountMessages.ui.backupState.replace('{value}', accountMessages.backupState.backed_up)
-    await expect(status).toContainText(backedUp)
+    const backupStatus = status.locator('dt').filter({ hasText: accountMessages.ui.backupStatusLabel }).locator('+ dd')
+    const backedUp = accountMessages.backupState.backed_up
+    await expect(backupStatus).toHaveText(backedUp)
     const beforeURL = page.url()
     let failures = 0
     const unavailable = async route => {
@@ -181,14 +308,14 @@ export async function runPwaUsageCases(t) {
       }, { timeout: 90000 }).toBe(true)
       const code = failed.error_code || failed.modules.find(module => module.error_code).error_code
       await expect(status).toContainText(code, { timeout: 45000 })
-      await expect(status).not.toContainText(backedUp)
+      await expect(backupStatus).not.toHaveText(backedUp)
       // A lost transport response is not a confirmed ACK cleanup failure.
       // New-write eligibility may pause or recover; committed data stays readable.
       assert.deepEqual(await catalog(page), publishedCatalog)
     } finally { await page.context().unroute('**/*', unavailable) }
     await status.getByRole('button', { name: accountMessages.readiness.retryNow, exact: true }).click()
     await settled(page)
-    await expect(status).toContainText(backedUp, { timeout: 45000 })
+    await expect(backupStatus).toHaveText(backedUp, { timeout: 45000 })
     assert.deepEqual(await catalog(page), publishedCatalog)
     assert.equal(page.url(), beforeURL)
 
@@ -235,7 +362,7 @@ export async function runPwaUsageCases(t) {
       }
       location.hash = '#/wallet/setting/account-management'
     })
-    await expect(status).toContainText(backedUp)
+    await expect(backupStatus).toHaveText(backedUp)
     const committedCatalog = await catalog(page)
     const committedView = await accountCall(page, 'getAccountView')
     const committedModules = committedView.modules
@@ -512,22 +639,60 @@ export async function runPwaUsageCases(t) {
     }
   })
 
+  const installEntryProbe = async (page, backupPrefix) => {
+    await page.context().addInitScript(backupPrefix => {
+      const observed = {started:0, completedStart:0, events:0, eventStart:0, rejected:0, eventRejected:0}
+      window.__dkvsEntryProbe = observed
+      const original = window.fetch
+      window.fetch = async function (...args) {
+        const input = args[0]
+        const url = typeof input === 'string' || input instanceof URL ? String(input) : input.url
+        let sync = false
+        if (new URL(url, location.href).pathname.endsWith('/dkvs/active/sync')) {
+          const body = args[1].body
+          const payload = JSON.parse(typeof body === 'string' ? body : new TextDecoder().decode(body))
+          sync = payload.scope?.keys?.includes(backupPrefix + '/root')
+        }
+        const start = sync ? ++observed.started : 0
+        try {
+          const response = await Reflect.apply(original, this, args)
+          if (sync && response.ok) observed.completedStart = Math.max(observed.completedStart,start)
+          return response
+        } catch (error) {
+          if (sync) observed.rejected++
+          throw error
+        }
+      }
+      const event = () => { observed.events++; observed.eventStart = observed.completedStart; observed.eventRejected = observed.rejected }
+      window.addEventListener('sat20:account-status-updated',event)
+    }, backupPrefix)
+  }
+
+  const observeAccountDKVS = (page, accountID) => {
+    const backupPrefix = `/personal/${accountID}/account`
+    const mailboxPrefix = `/mail/${accountID}`
+    const traffic = { backupWatches: 0, mailboxWatches: 0, backupWrites: 0 }
+    page.context().on('request', request => {
+      const path = new URL(request.url()).pathname
+      if (request.method() !== 'POST') return
+      if (path.endsWith('/dkvs/active/watch')) {
+        const scopes = request.postDataJSON().scopes
+        if (scopes.some(({ scope }) => scope.prefix === backupPrefix)) traffic.backupWatches++
+        if (scopes.some(({ scope }) => scope.prefix === mailboxPrefix)) traffic.mailboxWatches++
+      }
+      if (path.endsWith('/dkvs/records/batch-cas') && request.postDataJSON().mutations
+        .some(({ record }) => record.Key.startsWith(backupPrefix + '/'))) traffic.backupWrites++
+    })
+    return { backupPrefix, traffic }
+  }
+
   await scenario('usage: SDK creation page delivers mnemonic without redundant PWA persistence', async () => {
     const page = await device()
-    let watchCount = 0
-    const faultPath = '**/dkvs/active/sync*'
-    let faultHits = 0
-    const failDiscovery = route => { faultHits++; return route.abort('failed') }
-    const observeWatch = request => {
-      if (new URL(request.url()).pathname.endsWith('/dkvs/active/watch')) watchCount++
-    }
-    page.context().on('request', observeWatch)
     const before = await catalog(page)
     assert.equal(before.length, 0, 'the initial create page requires an empty wallet device')
     await page.evaluate(() => {
       const put = IDBObjectStore.prototype.put
       window.usageRedundantWrites = 0
-      window.restoreUsagePut = () => { IDBObjectStore.prototype.put = put }
       IDBObjectStore.prototype.put = function(value, key) {
         if (this.name === 'wallet-state' && String(key).endsWith('wallet_state_snapshot_v1')) {
           window.usageRedundantWrites++
@@ -552,31 +717,10 @@ export async function runPwaUsageCases(t) {
       const added = committed.filter(wallet => !before.some(old => String(old.id) === String(wallet.id)))
       assert.equal(added.length, 1, 'creation must add exactly one wallet')
       assert.equal(derived.fingerprint, added[0].fingerprint, 'displayed mnemonic must belong to the newly committed wallet')
-      await page.context().addInitScript(() => {
-        const observed = {started:0, completedStart:0, events:0, eventStart:0, rejected:0, eventRejected:0}
-        window.__dkvsEntryProbe = observed
-        const original = window.fetch
-        window.fetch = async function (...args) {
-          const input = args[0]
-          const url = typeof input === 'string' || input instanceof URL ? String(input) : input.url
-          const sync = new URL(url, location.href).pathname.endsWith('/dkvs/active/sync')
-          const start = sync ? ++observed.started : 0
-          try {
-            const response = await Reflect.apply(original, this, args)
-            if (sync && response.ok) observed.completedStart = Math.max(observed.completedStart,start)
-            return response
-          } catch (error) {
-            if (sync) observed.rejected++
-            throw error
-          }
-        }
-        const event = () => { observed.events++; observed.eventStart = observed.completedStart; observed.eventRejected = observed.rejected }
-        window.addEventListener('sat20:account-status-updated',event)
-        window.__restoreEntryProbe = () => {
-          window.fetch = original
-          window.removeEventListener('sat20:account-status-updated',event)
-        }
-      })
+      const root = added[0].accounts.find(account => account.index === 0)
+      assert.ok(root?.account_id)
+      const { backupPrefix, traffic } = observeAccountDKVS(page, root.account_id)
+      await installEntryProbe(page, backupPrefix)
       await page.reload(); await ready(page); await unlock(page)
       try {
         await expect.poll(() => page.evaluate(() => {
@@ -585,21 +729,16 @@ export async function runPwaUsageCases(t) {
         }),{timeout:90000,message:'cold entry sync must complete before its SDK status event'}).toBe(true)
       } finally {
         const progress = await page.evaluate(() => ({...window.__dkvsEntryProbe}))
-        console.log(JSON.stringify({dkvsActivationWatchEvidence:{phase:'cold-entry',...progress,watchCount}}))
+        console.log(JSON.stringify({dkvsActivationWatchEvidence:{phase:'cold-entry',...progress,...traffic}}))
       }
       const displayed = await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().wallets.map(wallet => wallet.fingerprint).sort())
       assert.deepEqual(displayed, committed.map(wallet => wallet.fingerprint).sort())
       assert.deepEqual(await catalog(page), committed)
-      // Initial discovery sync is allowed; ordinary long-poll is not started
-      // until account recovery activation. Observe actual transport only.
       const inactive = await accountCall(page, 'getAccountView')
-      const beforeActivationWatchCount = watchCount
-      console.log(JSON.stringify({dkvsActivationWatchEvidence:{
-        phase:'before-activation',watchCount:beforeActivationWatchCount,
-        backupRisk:inactive.backup_risk,locatorPresent:Boolean(inactive.locator)}}))
-      assert.equal(inactive.backup_risk,'notConfigured')
-      assert.equal(Boolean(inactive.locator),false)
-      assert.equal(beforeActivationWatchCount,0,'unactivated wallet started ordinary DKVS watch')
+      assert.equal(inactive.backup_risk, 'notConfigured')
+      assert.equal(Boolean(inactive.locator), false)
+      await expect.poll(() => traffic.mailboxWatches, { timeout: 90000 }).toBeGreaterThan(0)
+      assert.equal(traffic.backupWatches, 0, 'inactive wallets must only watch unrelated paths such as the RGB mailbox')
       await page.evaluate(async () => {
         const store = window.__SAT20_PWA_VERIFY__.useWalletStore()
         await store.updateWalletName(store.walletId, 'Local before cold start')
@@ -609,10 +748,86 @@ export async function runPwaUsageCases(t) {
       const localView = await accountCall(page,'getAccountView')
       assert.equal(localView.backup_state,'none')
       assert.equal(localView.backup_risk,'notConfigured')
+      assert.equal(traffic.backupWrites, 0, 'local rename published a remote backup')
+      assert.equal(traffic.backupWatches, 0)
+      // Existing public SDK setup performs real temporary-storage activation;
+      // this positive control does not synthesize profile or transport state.
+      const options = await accountCall(page, 'getStorageOptions', 100)
+      const temporary = options.find(option => option.id === 'temporary')
+      assert.equal(temporary?.available, true)
+      await accountCall(page, 'confirmStorage', temporary)
+      await accountCall(page, 'activateRootAccount', password, [localCatalog[0].id])
+      await settled(page)
+      const activated = await accountCall(page,'getAccountView')
+      assert.equal(activated.backup_state,'backed_up')
+      assert.equal(activated.locator, '')
+      await expect.poll(() => traffic.backupWatches,{timeout:90000}).toBeGreaterThan(0)
+      console.log(JSON.stringify({dkvsActivationWatchEvidence:{
+        phase:'after-activation',...traffic,backupState:activated.backup_state,
+        locatorPresent:Boolean(activated.locator)}}))
+    } finally {
+      await page.context().close()
+    }
+  })
+
+  await scenario('usage: cold discovery failure warns once and recovers on reconnect', async () => {
+    const page = await fresh()
+    await page.evaluate(() => { location.hash = '#/wallet' })
+    const localCatalog = await catalog(page)
+    const root = localCatalog[0].accounts.find(account => account.index === 0)
+    assert.ok(root?.account_id)
+    const { backupPrefix, traffic } = observeAccountDKVS(page, root.account_id)
+    const faultPath = '**/dkvs/active/sync*'
+    let faultHits = 0
+    const failDiscovery = route => {
+      const request = route.request()
+      const keys = request.method() === 'POST' && request.postDataJSON()?.scope?.keys
+      if (!keys?.includes(backupPrefix + '/root')) return route.fallback()
+      faultHits++
+      return route.abort('failed')
+    }
+    try {
+      await installEntryProbe(page, backupPrefix)
       // A cold device retains its catalog. Editing requires a successful root check.
+      await page.evaluate(() => { location.hash = '#/wallet' })
+      await page.waitForURL('**/#/wallet')
       await page.context().route(faultPath, failDiscovery)
-      await page.reload(); await ready(page); await unlock(page)
+      await page.reload()
+      await ready(page)
+      await page.locator('input[type=password]').fill(password)
+      const message = accountMessages.readiness.discoveryUnverified
+      const notice = page.locator('[data-sonner-toast]').filter({hasText: message})
+      await page.evaluate(message => {
+        const timing = window.__noticeTiming = { shownAt: null, removedAt: null }
+        new MutationObserver(() => {
+          const shown = [...document.querySelectorAll('[data-sonner-toast]')]
+            .some(item => item.textContent.includes(message))
+          if (shown && timing.shownAt === null) timing.shownAt = performance.now()
+          if (!shown && timing.shownAt !== null && timing.removedAt === null) timing.removedAt = performance.now()
+        }).observe(document.body, {childList: true, characterData: true, subtree: true})
+      }, message)
+      const errorLabel = accountMessages.syncBadge.error
+      const badge = page.getByRole('link', {
+        name: accountMessages.syncLabel.replace('{status}', errorLabel), exact: true,
+      })
+      const warning = page.locator('aside[role=alert]').filter({hasText: message})
       try {
+        // Begin observing before unlock: the failed request can return while
+        // the wallet is still switching to the home page.
+        await Promise.all([
+          page.getByRole('button', { name: 'Unlock', exact: true }).click(),
+          expect(notice).toBeVisible({timeout: 15000}),
+          expect(badge).toHaveText(errorLabel, {timeout: 15000}),
+        ])
+        await page.waitForURL('**/#/wallet')
+        await expect(warning).toHaveCount(0)
+        await expect(notice).toBeHidden({timeout: 12000})
+        const duration = await page.evaluate(() => {
+          const { shownAt, removedAt } = window.__noticeTiming
+          return shownAt !== null && removedAt !== null ? removedAt - shownAt : 0
+        })
+        console.log(JSON.stringify({ coldDiscoveryToastMS: Math.round(duration) }))
+        assert.ok(duration >= 4000, 'the 4.5-second account warning must remain readable after unlock')
         await expect.poll(async () => {
           const probe = await page.evaluate(() => ({...window.__dkvsEntryProbe}))
           const view = await accountCall(page, 'getAccountView')
@@ -624,16 +839,20 @@ export async function runPwaUsageCases(t) {
         const probe = await page.evaluate(() => ({...window.__dkvsEntryProbe}))
         const view = await accountCall(page, 'getAccountView')
         console.log(JSON.stringify({coldDiscoveryWarning:{faultHits,...probe,state:view.state,
-          backupRisk:view.backup_risk,errorCode:view.error_code,hasLocator:Boolean(view.locator),watchCount}}))
+          backupRisk:view.backup_risk,errorCode:view.error_code,hasLocator:Boolean(view.locator),...traffic}}))
       }
       assert.deepEqual(await catalog(page), localCatalog, 'failed discovery must retain the local catalog')
-      assert.equal(watchCount,0)
-      assert.equal((await accountCall(page,'getAccountView')).discovery_status,'unknown')
-      const warning = page.locator('aside').filter({hasText:'Remote backup has not been verified'})
+      assert.equal(traffic.backupWatches,0)
+      const failedView = await accountCall(page,'getAccountView')
+      assert.equal(failedView.discovery_status,'unknown')
+      await badge.click()
+      await page.waitForURL('**/#/wallet/setting/account-management')
       await expect(warning).toBeVisible()
-      await expect(warning.getByRole('button',{name:'Restore account',exact:true})).toBeVisible()
+      await expect(warning.getByRole('button',{name:accountMessages.readiness.restoreAccount,exact:true})).toBeVisible()
       await expect(warning.getByRole('button',{name:accountMessages.readiness.retryNow,exact:true})).toHaveCount(0)
       await expect(warning.getByRole('button',{name:'Continue locally',exact:true})).toHaveCount(0)
+      await page.getByText(accountMessages.ui.syncDetails, {exact: true}).click()
+      await expect(page.getByText(failedView.error_code, {exact: true})).toBeVisible()
       await page.evaluate(() => { location.hash = '#/wallet/manager' })
       const walletText = JSON.parse(readFileSync(new URL('../../locales/en.json', import.meta.url),'utf8')).walletManager
       await expect(page.getByRole('heading',{name:walletText.title,exact:true})).toBeVisible()
@@ -644,7 +863,7 @@ export async function runPwaUsageCases(t) {
       await expect(page.getByText(/managed account discovery is pending/i).first()).toBeVisible()
       await expect(renameDialog).toBeVisible()
       assert.deepEqual(await catalog(page),localCatalog,'rejected rename must leave the durable catalog unchanged')
-      assert.equal(watchCount,0,'failed discovery must not start a backup watch')
+      assert.equal(traffic.backupWatches,0,'failed discovery must not start a backup watch')
       await page.keyboard.press('Escape')
       await page.evaluate(() => { location.hash = '#/wallet/setting/account-management' })
       await expect(page.locator('section').first()).toBeVisible()
@@ -667,13 +886,13 @@ export async function runPwaUsageCases(t) {
       } finally {
         const progress = await page.evaluate(() => ({...window.__dkvsEntryProbe}))
         console.log(JSON.stringify({dkvsActivationWatchEvidence:{phase:'reconnect',
-          baselineStarted:baseline.started,baselineEvents:baseline.events,...progress,watchCount}}))
+          baselineStarted:baseline.started,baselineEvents:baseline.events,...progress,...traffic}}))
       }
-      assert.equal(watchCount,0,'reconnect must not start an unactivated backup watch')
+      assert.equal(traffic.backupWatches,0,'reconnect must not start an unactivated backup watch')
       const verifiedLocal = await accountCall(page,'getAccountView')
       assert.equal(verifiedLocal.error_code || '', '')
       assert.equal(verifiedLocal.discovery_status,'inactive')
-      await expect(page.locator('aside').filter({hasText:'Remote backup has not been verified'})).toHaveCount(0)
+      await expect(warning).toHaveCount(0)
       await page.evaluate(() => { location.hash = '#/wallet/manager' })
       await page.locator('div.font-medium').filter({hasText:localCatalog[0].name}).getByRole('button').click()
       await renameDialog.locator('#walletName').fill('Renamed after reconnect')
@@ -691,21 +910,20 @@ export async function runPwaUsageCases(t) {
       await page.context().setOffline(false)
       await waitForAccountWrite(page,accountCall)
       assert.equal(await page.evaluate(() => window.__dkvsEntryProbe.started),offlineReads+1)
-      assert.equal(watchCount,0)
-      // Existing public SDK setup performs real temporary-storage activation;
-      // this positive control does not synthesize profile or transport state.
-      await setup(page)
-      const activated = await accountCall(page,'getAccountView')
-      assert.equal(activated.backup_state,'backed_up')
-      assert.ok(activated.locator)
-      await expect.poll(() => watchCount-beforeActivationWatchCount,{timeout:90000}).toBeGreaterThan(0)
-      console.log(JSON.stringify({dkvsActivationWatchEvidence:{
-        phase:'after-activation',watchCount,backupState:activated.backup_state,
-        locatorPresent:Boolean(activated.locator)}}))
+      assert.equal(traffic.backupWatches,0)
+    } catch (error) {
+      const ui = await page.evaluate(async () => {
+        const { useAccountManagementStore } = await import('/store/accountManagement.ts')
+        const store = useAccountManagementStore()
+        return {route: location.hash.split('?')[0], sessionReady: store.sessionReady,
+          readinessKey: store.readinessKey, state: store.status?.state,
+          discovery: store.status?.discovery_status, errorCode: store.status?.error_code,
+          probe: window.__dkvsEntryProbe, noticeTiming: window.__noticeTiming}
+      }).catch(() => null)
+      console.error(JSON.stringify({coldEntryFailure: {faultHits, ...traffic, ui}}))
+      throw error
     } finally {
       await page.context().unroute(faultPath, failDiscovery)
-      page.context().off('request', observeWatch)
-      await page.evaluate(() => { window.__restoreEntryProbe?.(); window.restoreUsagePut?.() }).catch(() => {})
       await page.context().close()
     }
   })

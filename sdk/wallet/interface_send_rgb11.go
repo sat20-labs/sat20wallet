@@ -103,7 +103,11 @@ func (p *Manager) sendRGB11AssetsWithChannel(localWallet common.Wallet, dest []*
 	if len(dest) == 0 || len(dest) > 32 {
 		return nil, 0, fmt.Errorf("RGB11 send requires 1 to 32 outputs")
 	}
-	info := p.getTickerInfo(name)
+	local, err := p.rgb11WalletAsset(name)
+	if err != nil {
+		return nil, 0, err
+	}
+	info := p.getTickerInfo(local)
 	if info == nil {
 		return nil, 0, fmt.Errorf("unknown RGB11 ticker %s", name.String())
 	}
@@ -119,7 +123,7 @@ func (p *Manager) sendRGB11AssetsWithChannel(localWallet common.Wallet, dest []*
 		if d.Value != 0 && d.Value != rgb11CarrierValue {
 			return nil, 0, fmt.Errorf("RGB11 recipient value must be %d sats", rgb11CarrierValue)
 		}
-		requests[i] = RGB11AddressSendRequest{ReceiverAddress: d.Address, AssetName: *name, AmountRaw: strconv.FormatUint(amount, 10), FeeRate: feeRate, MinConfirmations: 1}
+		requests[i] = RGB11AddressSendRequest{ReceiverAddress: d.Address, AssetName: *local, AmountRaw: strconv.FormatUint(amount, 10), FeeRate: feeRate, MinConfirmations: 1}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -141,7 +145,7 @@ func (p *Manager) sendRGB11AssetsWithChannel(localWallet common.Wallet, dest []*
 }
 
 // ResumeRGB11Send completes SAT20 direct delivery and waits for all recipient
-// ACKs before using the existing durable RGB broadcast boundary.
+// Core mailbox commits before using the existing durable RGB broadcast boundary.
 func (p *Manager) ResumeRGB11Send(ctx context.Context, transferID string) (string, int64, error) {
 	tx, fee, err := p.resumeRGB11Send(ctx, transferID)
 	if tx == nil {
@@ -233,9 +237,7 @@ func (p *Manager) resumeRGB11Send(ctx context.Context, transferID string) (*wire
 				result.done = true
 				return result, nil
 			}
-			needsWalletACK := false
 			for _, item := range batch {
-				needsWalletACK = needsWalletACK || !isRGBPublicPayout(item)
 				if item.State.Status == "prepared" || needsRGBRedelivery(item) {
 					if _, err := manager.deliverRGBAddress(item.State.TransferID); err != nil {
 						if errors.Is(err, errRGBMailboxPending) {
@@ -243,11 +245,6 @@ func (p *Manager) resumeRGB11Send(ctx context.Context, transferID string) (*wire
 						}
 						return result, err
 					}
-				}
-			}
-			if needsWalletACK {
-				if _, err := manager.SyncConfiguredRGB11AddressMailbox(ctx, dkvsindexer.RecordVerificationOptions{}); err != nil {
-					return result, err
 				}
 			}
 			_, err = manager.BroadcastRGB11AddressTransfer(transferID)

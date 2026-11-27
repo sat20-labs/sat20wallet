@@ -53,7 +53,7 @@ func coreInvoiceTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain
 	coreRequire(t, "identify receiver scope before invoice backup fault", err)
 	beforeInvoice, _, err := receiver.rgbManager.exportRGB11WalletSnapshot(walletID)
 	coreRequire(t, "snapshot receiver before invoice backup fault", err)
-	finishInvoiceBackup := coreRGBBackupOutage(t, receiver, cfg, issued.ContractID)
+	finishInvoiceBackup := coreRGBBackupOutage(t, receiver, cfg, issued.ContractID, true)
 	localInvoice, err := receiver.CreateRGB11Invoice(RGB11InvoiceRequest{
 		Mode: "witness", TransportMode: RGB11ProxyTransport,
 		TransportEndpoints: []string{proxyEndpoint}, ContractID: issued.ContractID,
@@ -166,7 +166,7 @@ func coreInvoiceTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain
 	// The positive Standard ACK requires complete local recovery material;
 	// remote backup failure is observed separately and cannot undo that ACK.
 	localBeforeStandardACKFault := coreLocalRGBBundleDigests(t, receiver)
-	finishStandardACK := coreRGBBackupOutage(t, receiver, cfg, issued.ContractID)
+	finishStandardACK := coreRGBBackupOutage(t, receiver, cfg, issued.ContractID, false)
 	proxy.mu.Lock()
 	proxy.ackPostHTTPStatus = http.StatusBadGateway // persist the first ACK, then lose its response
 	proxy.mu.Unlock()
@@ -216,7 +216,7 @@ func coreInvoiceTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain
 
 	// The exact signed transaction and intent are local before broadcast;
 	// a subsequent asynchronous backup outage cannot turn that result unknown.
-	finishStandardBroadcast := coreRGBBackupOutage(t, sender, cfg, issued.ContractID)
+	finishStandardBroadcast := coreRGBBackupOutage(t, sender, cfg, issued.ContractID, false)
 	firstBroadcast, err := sender.DeliverAndBroadcastRGB11ProxyTransfer(
 		context.Background(), []string{prepared.State.TransferID})
 	coreRequire(t, "broadcast the locally committed Standard transaction", err)
@@ -270,7 +270,7 @@ func coreInvoiceTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain
 	coreAssert(t, left.Value.Uint64() == 600 && right.Value.Uint64() == 400, "invoice transfer violated asset conservation")
 
 	// Reopen the witness recipient from its account recovery package and spend
-	// part of that received allocation through the ACK-gated Direct path.
+	// part of that received allocation through the Direct mailbox path.
 	beforeColdRestore := chain.broadcastCount()
 	coreWaitPrivateBackup(t, receiver)
 	receiver.StopDKVSSync()
@@ -441,8 +441,8 @@ func coreSendRGB11AddressAmountAndSettle(t *testing.T, chain *coreE2EChain,
 	}, dkvsindexer.RecordVerificationOptions{})
 	coreRequire(t, "prepare cold-recovered allocation re-spend", err)
 	coreAssert(t, chain.broadcastCount() == beforeBroadcast,
-		"cold-recovered allocation prepare broadcast before delivery/ACK")
-	coreDeliverRGB11OfflineACK(t, chain, source, destination, prepared, beforeBroadcast)
+		"cold-recovered allocation prepare broadcast before mailbox delivery")
+	coreDeliverRGB11OfflineMailbox(t, chain, source, destination, prepared, beforeBroadcast)
 	chain.confirm(prepared.TxID)
 	_, err = source.RefreshRGB11State(context.Background())
 	coreRequire(t, "settle cold-recovered spend source", err)
@@ -463,6 +463,7 @@ type coreRejectDirtyManagedCASHTTP struct {
 	requestID      string
 	recordHash     string
 	changedRequest bool
+	timeout        bool
 }
 
 // Gate export before it acquires local RGB read gates or enters the transport
@@ -528,6 +529,9 @@ func (h *coreRejectDirtyManagedCASHTTP) SendPostRequestContext(ctx context.Conte
 			case h.failed <- struct{}{}:
 			default:
 			}
+			if h.timeout {
+				return nil, context.DeadlineExceeded
+			}
 			return nil, &HTTPResponseError{
 				StatusCode: http.StatusServiceUnavailable,
 				Body:       []byte("intentional CoreModules account-data CAS outage"),
@@ -540,7 +544,7 @@ func (h *coreRejectDirtyManagedCASHTTP) SendPostRequestContext(ctx context.Conte
 // Keep one real account module outage across the local business operation and
 // the existing worker's attempted publication. Neither this fixture nor its
 // assertions replace the node, signer, local transaction or backup payload.
-func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, contractID string) func() {
+func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, contractID string, timeout bool) func() {
 	t.Helper()
 	// A device can resume through a foreground operation before its automatic
 	// receiver starts. Establish real account qualification without polling RGB.
@@ -577,7 +581,7 @@ func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, cont
 			manager.managedDataMu.Unlock()
 		})
 	}
-	fault := &coreRejectDirtyManagedCASHTTP{HttpClient: oldHTTP, owner: manager, key: before.Key, failed: make(chan struct{}, 1)}
+	fault := &coreRejectDirtyManagedCASHTTP{HttpClient: oldHTTP, owner: manager, key: before.Key, failed: make(chan struct{}, 1), timeout: timeout}
 	store.client.Http = fault
 	t.Cleanup(func() {
 		releaseExport()
@@ -633,7 +637,12 @@ func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, cont
 				backupErr, isPending, errors.Is(backupErr, context.DeadlineExceeded), asHTTP, httpStatus, asPending, sameRequest, changedRequest, hits)
 		}
 		coreAssert(t, sameRequest && isPending && hits > 0 && !changedRequest,
-			"controlled HTTP503 did not retain its exact request as a pending backup")
+			"failed backup did not retain its exact request as pending")
+		if timeout {
+			_, sendErr, receiveErr := manager.syncDKVSOnceResult()
+			coreRequire(t, "receiver stays online during backup replay", receiveErr)
+			coreAssert(t, errors.Is(sendErr, context.DeadlineExceeded), "backup replay must report the POST timeout")
+		}
 		pending, err := manager.readAccountLocal(accountID, rgb11AccountManagedProviderID, scope)
 		coreRequire(t, "read durable pending RGB module", err)
 		coreAssert(t, pending != nil && pending.Generation > before.Generation && pending.Generation > pending.Confirmed &&
@@ -662,8 +671,16 @@ func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, cont
 		frozenSeq := mutations[0].Record.Seq
 		coreAssertManagedRemoteEqual(t, "failed asynchronous RGB backup", remote, coreManagedRemoteRecords(t, manager, cfg))
 		local := coreLocalRGBBundleDigests(t, manager)
-		coreRequire(t, "upload failure keeps local RGB writable",
-			manager.CheckAccountWrite(rgb11AccountManagedProviderID, scope))
+		err = manager.CheckAccountWrite(rgb11AccountManagedProviderID, scope)
+		if err != nil {
+			manager.mutex.RLock()
+			accountScope := manager.accountWriteScopeLocked()
+			manager.mutex.RUnlock()
+			t.Logf("backup outage: worker_already_running=%t account_ready=%t read_ready=%t write_ready=%t restoring=%t conflict=%t",
+				running, manager.dkvs.scopeReady(accountScope), manager.dkvs.scopeReady(manager.dkvs.sessionKey(store.client, "read")),
+				manager.dkvs.scopeReady(manager.dkvs.sessionKey(store.client, "write")), pending.Restoring, pending.Conflict)
+		}
+		coreRequire(t, "upload failure keeps local RGB writable", err)
 		nextInvoice, err := manager.CreateRGB11Invoice(RGB11InvoiceRequest{
 			Mode: "witness", TransportMode: "out-of-band", ContractID: contractID,
 			AmountRaw: "1", WitnessVout: 1, Expiry: time.Now().Add(time.Hour).Unix(),
@@ -726,8 +743,8 @@ func coreDirectTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 	endpoint, err := receiver.EnableConfiguredRGB11AddressReceive(RGB11ReceiveCapabilityOptions{})
 	coreRequire(t, "publish Direct receive capability", err)
 	coreAssert(t, !endpoint.Temporary, "paid Direct capability downgraded to temporary")
-	// The recipient device is offline until the sender's delivered, unACKed
-	// recovery checkpoint is complete. Its registered public endpoint remains.
+	// Keep the recipient wallet offline until its Core mailbox has durably
+	// accepted the consignment and the sender has broadcast.
 	coreSuspendRGBDevice(t, receiver)
 	before := chain.broadcastCount()
 	prepared, _, err := sender.PrepareConfiguredRGB11AddressTransfer(context.Background(), RGB11AddressSendRequest{
@@ -736,38 +753,54 @@ func coreDirectTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 	}, dkvsindexer.RecordVerificationOptions{})
 	coreRequire(t, "prepare Direct transfer", err)
 	sender = corePendingCheckpoint(t, "02_prepared_sender", sender, cfg, chain, senderMaterial)
-	result, err := sender.DeliverAndBroadcastConfiguredRGB11AddressTransfer(prepared.State.TransferID)
-	coreRequire(t, "deliver Direct consignment via real CoreNode", err)
-	coreAssert(t, result.AwaitingACK && !result.Broadcast && chain.broadcastCount() == before, "Direct broadcast crossed receiver ACK boundary")
-	sender = corePendingCheckpoint(t, "03_delivered_waiting_ACK_sender", sender, cfg, chain, senderMaterial)
-	// Join this sender before the recipient goes online and publishes its ACK.
-	// It resumes only after its own broadcast-backup fault has been installed.
 	coreSuspendRGBDevice(t, sender)
+	result, err := sender.rgbManager.deliverRGBAddress(prepared.State.TransferID)
+	coreRequire(t, "deliver Direct consignment via real CoreNode", err)
+	coreAssert(t, result.RecordHash != "" && !result.Broadcast && chain.broadcastCount() == before, "delivery-only checkpoint must retain the committed mailbox receipt")
+	// Keep the restored device's mailbox worker stopped so the foreground
+	// broadcast, not automatic continuation, runs inside the backup fault.
+	const keepRecoveredOffline = true
+	sender = corePendingCheckpoint(t, "03_mailbox_committed_sender", sender, cfg, chain, senderMaterial, keepRecoveredOffline)
+	finishDirectBroadcast := coreRGBBackupOutage(t, sender, cfg, issued.ContractID, false)
+	delivery, err := sender.DeliverAndBroadcastConfiguredRGB11AddressTransfer(prepared.State.TransferID)
+	coreRequire(t, "broadcast Direct after durable Core mailbox commit", err)
+	coreAssert(t, delivery != nil && delivery.Broadcast && !delivery.AwaitingACK &&
+		delivery.TxID == prepared.TxID && chain.broadcastCount() == before+1,
+		"Direct Core mailbox commit did not broadcast exactly once")
+	retainedDirectPending, err := sender.rgbManager.projectionStore.LoadPendingTransfer(prepared.State.TransferID)
+	coreRequire(t, "load locally retained Direct transaction", err)
+	raw, err := chain.GetRawTx(prepared.TxID)
+	coreRequire(t, "read exact Direct transaction from the mempool", err)
+	coreAssert(t, retainedDirectPending != nil && retainedDirectPending.State.WitnessTxID == prepared.TxID &&
+		!retainedDirectPending.State.DeliveryAcknowledged && rgbDeliveryReady(retainedDirectPending) &&
+		rgb11PendingHasWitness(retainedDirectPending) && bytes.Equal(retainedDirectPending.SignedTx, raw) &&
+		rgb11TransferKeepsInputsLocked(&retainedDirectPending.State),
+		"Direct broadcast lost its signed identity, mailbox commit or input lock")
+	coreAssertRGB11Reservation(t, sender, prepared.State.TransferID, true)
+	finishDirectBroadcast()
+	sender = corePendingCheckpoint(t, "04_broadcast_sender", sender, cfg, chain, senderMaterial, keepRecoveredOffline)
 
-	// Direct receive has the same local commit/ACK boundary as Standard.
+	// The real receipt and ACK must persist even if their own backup is delayed.
 	localBeforeDirectACKFault := coreLocalRGBBundleDigests(t, receiver)
-	finishDirectACK := coreRGBBackupOutage(t, receiver, cfg, issued.ContractID)
+	finishDirectACK := coreRGBBackupOutage(t, receiver, cfg, issued.ContractID, false)
 	directACK, err := receiver.SyncConfiguredRGB11AddressMailbox(context.Background(),
 		dkvsindexer.RecordVerificationOptions{})
 	coreRequire(t, "locally accept and ACK Direct consignment", err)
-	coreAssert(t, directACK != nil && directACK.Received == 1 && chain.broadcastCount() == before,
-		"Direct receive did not commit exactly once ahead of Bitcoin broadcast")
+	coreAssert(t, directACK != nil && directACK.Received == 1 && chain.broadcastCount() == before+1,
+		"Direct receive did not accept exactly once without rebroadcasting")
 	localAfterDirectACKFault := coreLocalRGBBundleDigests(t, receiver)
 	coreAssert(t, coreDigest(localAfterDirectACKFault) != coreDigest(localBeforeDirectACKFault),
 		"Direct receive discarded its locally accepted material")
 	directReceiveState, err := receiver.rgbManager.projectionStore.LoadTransferState(prepared.State.TransferID)
 	coreRequire(t, "load locally durable Direct ACK", err)
-	coreAssert(t, directReceiveState.Direction == "receive" && directReceiveState.Status == "awaiting_broadcast" &&
+	coreAssert(t, directReceiveState.Direction == "receive" && directReceiveState.Status == "pending" &&
 		directReceiveState.AckStatus == "ack-sent" && directReceiveState.DeliveryAcknowledged &&
-		directReceiveState.WitnessTxID == prepared.TxID,
-		"Direct ACK lost the exact accepted transition")
-	directRequestID, err := receiver.rgbManager.projectionStore.LoadPreparedReceive(prepared.State.TransferID)
-	coreRequire(t, "load retained Direct prepared receive request", err)
-	directRequest, err := receiver.rgbManager.engine.LoadReceive(directRequestID)
-	coreRequire(t, "reload retained Direct receive request", err)
-	coreAssert(t, directRequest.TransferID == prepared.State.TransferID &&
-		directRequest.ObjectHash == prepared.State.ConsignmentHash,
-		"failed Direct ACK barrier lost the original request or consignment binding")
+		directReceiveState.WitnessTxID == prepared.TxID && directReceiveState.ConsignmentHash == prepared.State.ConsignmentHash,
+		"Direct ACK lost the exact pending receive")
+	receipt, err := receiver.rgbManager.projectionStore.LoadValidationReceipt(prepared.State.ConsignmentHash)
+	coreRequire(t, "read locally retained Direct validation receipt", err)
+	coreAssert(t, receipt != nil && receipt.ConsignmentHash == prepared.State.ConsignmentHash,
+		"failed Direct backup lost the original validation receipt")
 	ackMessageID, err := rgb11AddressMessageID(prepared.State.TransferID)
 	coreRequire(t, "derive Direct ACK mailbox identity", err)
 	senderRoot, err := sender.accountManagementRootWallet()
@@ -783,32 +816,11 @@ func coreDirectTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 	}
 	coreAssert(t, ackCount == 1, "Direct receive did not publish exactly one identity-bound ACK")
 	finishDirectACK()
-	coreWaitRGB11MailboxACK(t, chain, receiver, prepared, before)
-	coreAssertRGB11ACKRecoveryPublished(t, receiver, prepared)
-	receiver = corePendingCheckpoint(t, "04_receiver_ACK_committed", receiver, cfg, chain, receiverMaterial)
-	coreAssert(t, chain.broadcastCount() == before, "passive receiver recovery broadcast sender transaction")
-	// Backup runs after the locally recorded ACK and actual broadcast. Keep
-	// the same reservation and transaction across its controlled outage.
-	senderRootView, err := sender.captureRGB11NetworkScope(true)
-	coreRequire(t, "capture Direct sender scope", err)
-	finishDirectBroadcast := coreRGBBackupOutage(t, sender, cfg, issued.ContractID)
-	_, err = sender.SyncConfiguredRGB11AddressMailbox(context.Background(),
-		dkvsindexer.RecordVerificationOptions{})
-	coreRequire(t, "consume Direct ACK and broadcast local transaction", err)
-	coreAssert(t, chain.broadcastCount() == before+1, "Direct ACK did not broadcast exactly once")
-	retainedDirectPending, err := senderRootView.rgbManager.projectionStore.LoadPendingTransfer(prepared.State.TransferID)
-	coreRequire(t, "load locally retained Direct transaction", err)
-	coreAssert(t, retainedDirectPending.State.WitnessTxID == prepared.TxID &&
-		retainedDirectPending.State.AckStatus == "accepted" &&
-		rgb11TransferKeepsInputsLocked(&retainedDirectPending.State),
-		"Direct backup outage lost the accepted identity or input lock")
-	coreAssertRGB11Reservation(t, sender, prepared.State.TransferID, true)
-	finishDirectBroadcast()
+	coreWaitRGB11MailboxACK(t, chain, receiver, prepared, before+1)
+	coreAssertRGB11DirectMempoolRecovery(t, receiver, prepared)
+	receiver = corePendingCheckpoint(t, "05_receiver_ACK_committed", receiver, cfg, chain, receiverMaterial)
 	coreWaitRGB11MailboxBroadcast(t, chain, sender, prepared, before)
-	sender = corePendingCheckpoint(t, "05_ACK_and_broadcast_sender", sender, cfg, chain, senderMaterial)
-	_, err = receiver.SyncConfiguredRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
-	coreRequire(t, "receiver discovers broadcast", err)
-	receiver = corePendingCheckpoint(t, "06_broadcast_receiver", receiver, cfg, chain, receiverMaterial)
+	sender = corePendingCheckpoint(t, "06_ACK_recorded_sender", sender, cfg, chain, senderMaterial)
 
 	chain.confirm(prepared.TxID)
 	_, err = sender.RefreshRGB11State(context.Background())
@@ -861,16 +873,19 @@ func coreDirectTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 func coreProxySafetyE2E(t *testing.T, chain *coreE2EChain, sender, receiver *Manager) bool {
 	controlled, ok := sender.l1IndexerClient.getActiveIndexer().(*coreE2EL1Indexer)
 	coreAssert(t, ok && controlled.chain == chain, "proxy safety fixture is not using its controlled Bitcoin indexer")
+	// Each case uses a fresh proxy, invoice and reservation for the same public contract.
+	issued, err := sender.IssueRGB11Asset(context.Background(), RGB11IssueRequest{
+		Schema: "NIA", Ticker: "SAFE", Name: "Proxy safety", Amounts: []uint64{10},
+	})
+	coreRequire(t, "issue proxy safety asset", err)
+	coreWaitPrivateBackup(t, sender)
+
 	for _, name := range []string{"proxy_no_ack_cancel", "proxy_expired_cancel", "proxy_expired_nack", "proxy_first_ack_retry", "proxy_prepared_expiry"} {
 		if !t.Run(name, func(t *testing.T) {
 			proxy := &rgb11ProxyTestServer{}
 			server := httptest.NewServer(http.HandlerFunc(proxy.serveHTTP))
 			defer server.Close()
 			endpoint := "rpc://" + strings.TrimPrefix(server.URL, "http://")
-			issued, err := sender.IssueRGB11Asset(context.Background(), RGB11IssueRequest{
-				Schema: "NIA", Ticker: "SAFE", Name: name, Amounts: []uint64{10},
-			})
-			coreRequire(t, "issue proxy safety asset", err)
 			expiry := time.Now().Add(time.Hour).Unix()
 			if strings.HasPrefix(name, "proxy_expired_") || name == "proxy_prepared_expiry" {
 				expiry = time.Now().Add(10 * time.Second).Unix()

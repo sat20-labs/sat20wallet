@@ -80,6 +80,7 @@ type RGBAssetView struct {
 	NamingStatus   string `json:"naming_status"`
 	Verified       bool   `json:"verified"`
 	Asset          string `json:"asset"`
+	ChainAsset     string `json:"chain_asset,omitempty"`
 	ContractID     string `json:"contract_id"` // 供资产详情展示，不要求 PWA 解析合约
 	Kind           string `json:"kind"`
 	Ticker         string `json:"ticker"`
@@ -177,10 +178,12 @@ type AccountAPI interface {
 
 	// 在付费前核对用户选中的钱包及密码，返回备份清单，不导出私密备份。
 	PreflightRecovery(password string, walletIDs []int64) (*RecoverySummary, error)
+	GetStorageAvailability(ctx context.Context) ([]StorageOption, error)
 	// 按用户选择的存储容量返回报价；0 表示采用现有默认容量。
 	GetStorageOptions(ctx context.Context, recordCount uint64) ([]StorageOption, error)
 	// 只执行用户确认的报价。已有同一存储授权时继续/复用，不再付款。
 	ConfirmStorage(ctx context.Context, confirmed StorageOption) (*StorageView, error)
+	ActivateRootAccount(ctx context.Context, password string, ids []int64) (*AccountView, error)
 	CancelStorageSetup() error // 放弃未使用的设置授权，不撤销已支付的交易
 	FundAutopay(ctx context.Context, confirmed PaymentQuote) (*PaymentView, error)
 
@@ -192,7 +195,7 @@ type AccountAPI interface {
 	ActivateRecovery(ctx context.Context, sessionID string, req ActivationInput) (*AccountView, error)
 
 	// rehearsal=true 为当前根账户的恢复演练；SDK 限定目标并禁止 Commit。
-	LoadRecovery(ctx context.Context, locator string, rehearsal bool) (*RecoveryView, error)
+	LoadRecovery(ctx context.Context, recoveryFile string, rehearsal bool) (*RecoveryView, error)
 	// 一次提交本次用户输入的全部材料，SDK 验证并返回可确认的恢复清单。
 	// 不再开放 RecoverKnowledge、SetUserShare、ConsumeGuardianResponse。
 	PreviewRecovery(ctx context.Context, sessionID string, factors RecoveryFactors) (*RecoveryView, error)
@@ -297,13 +300,12 @@ type Answer struct {
 
 type RecoveryFactors struct {
 	Answers          []Answer `json:"answers"`
-	UserShare        string   `json:"user_share"`
 	GuardianResponse string   `json:"guardian_response"`
 }
 
 type ActivationInput struct {
 	Password     string          `json:"password"`
-	SavedLocator string          `json:"saved_locator"` // 用户重新输入已保存的最终恢复码，SDK 校验
+	RecoveryFile string          `json:"recovery_file"`
 	Factors      RecoveryFactors `json:"factors"`
 }
 
@@ -353,16 +355,30 @@ type OperationAPI interface {
 }
 
 type OperationView struct {
-	ID        string           `json:"id"`
-	Kind      string           `json:"kind"`
-	Status    string           `json:"status"` // pending、running、succeeded、failed、cancelled
-	CreatedAt int64            `json:"created_at"`
-	UpdatedAt int64            `json:"updated_at"`
-	Amounts   []AssetAmount    `json:"amounts"`
-	TxIDs     []string         `json:"tx_ids"`
-	ErrorCode string           `json:"error_code"`
-	History   []OperationEvent `json:"history"`
+	ID            string           `json:"id"`
+	RGBTransferID string           `json:"rgb_transfer_id,omitempty"`
+	Kind          string           `json:"kind"`
+	Status        string           `json:"status"` // pending、running、succeeded、failed、cancelled
+	CreatedAt     int64            `json:"created_at"`
+	UpdatedAt     int64            `json:"updated_at"`
+	Amounts       []AssetAmount    `json:"amounts"`
+	TxIDs         []string         `json:"tx_ids"`
+	ErrorCode     string           `json:"error_code"`
+	History       []OperationEvent `json:"history"`
+	Contract      *ContractLogView `json:"contract,omitempty"`
 	// 不返回 reservation、原始 DKVS、协议参数或需由 PWA 拼装的执行状态。
+}
+
+type ContractLogView struct {
+	URL    string `json:"url"`
+	Action string `json:"action"`
+	Chain  string `json:"chain"`
+}
+
+type ContractLogResult struct {
+	Status string `json:"status"`
+	TxID   string `json:"txid,omitempty"`
+	Chain  string `json:"chain,omitempty"`
 }
 
 type OperationEvent struct {

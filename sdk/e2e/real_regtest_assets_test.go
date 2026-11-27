@@ -38,6 +38,7 @@ func prepareSDKPWARegtestAccountUsageFunding(t *testing.T, manager *wallet.Manag
 	network *realSatoshiNet, mine func(string, int)) {
 	t.Helper()
 	attachRGB11RegtestWallet(t, manager, network)
+	requireE2EAccountWrite(t, manager)
 	quote, err := manager.GetAccountAutopayFundingStatus()
 	require.NoError(t, err)
 	require.True(t, quote.Required)
@@ -156,10 +157,18 @@ func realRegtestBitcoinCLI(t *testing.T, args ...string) []byte {
 	require.True(t, filepath.IsAbs(cli) && filepath.IsAbs(dataDir))
 	_, err := strconv.Atoi(port)
 	require.NoError(t, err)
-	command := exec.Command(cli, append([]string{"-datadir=" + dataDir, "-regtest", "-rpcport=" + port}, args...)...)
-	output, err := command.CombinedOutput()
-	require.NoError(t, err, "Bitcoin RPC %s: %s", args[0], output)
+	output, err := runRegtestCLI(context.Background(), cli, dataDir, port, args...)
+	require.NoError(t, err)
 	return output
+}
+
+func runRegtestCLI(ctx context.Context, cli, dir, port string, args ...string) ([]byte, error) {
+	command := exec.CommandContext(ctx, cli, append([]string{"-datadir=" + dir, "-regtest", "-rpcport=" + port}, args...)...)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("Bitcoin RPC %s: %w: %s", args[0], err, output)
+	}
+	return output, nil
 }
 
 // The real environment owns these persistent ordinary-wallet databases. This
@@ -288,7 +297,7 @@ func prepareSDKPWARegtestAssetsInternal(t *testing.T, existingOnly ...bool) (*wa
 		Version int `json:"version"`
 	}
 	require.NoError(t, json.Unmarshal(rpc("getnetworkinfo"), &info))
-	require.Equal(t, 310000, info.Version)
+	require.Equal(t, 310300, info.Version)
 	var peerInfo []struct {
 		Addr string `json:"addr"`
 	}
@@ -606,8 +615,27 @@ func prepareSDKPWARegtestRGBBrowserCoinsWithTargets(t *testing.T, a, b *wallet.M
 	previous := txscript.NewCannedPrevOutputFetcher(sourceScript, input.OutValue.Value)
 	tx, err = wallet.SignTxWithWallet(signer, tx, previous)
 	require.NoError(t, err)
+	checkMempool := os.Getenv("SAT20_E2E_LOCAL_REAL") == "1"
+	if checkMempool {
+		existing, err := a.GetIndexerClient().GetExistingUtxos([]string{input.OutPointStr})
+		require.NoError(t, err)
+		require.Equal(t, []string{input.OutPointStr}, existing, "indexer must see the confirmed input before broadcast")
+	}
 	_, err = a.BroadcastTx(tx)
 	require.NoError(t, err, "accept the existing SDK-signed L1 preparation transaction")
+	if checkMempool {
+		txid := tx.TxHash().String()
+		var mempool []string
+		require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
+		require.Contains(t, mempool, txid, "the owned Bitcoin Core must have the unconfirmed transaction")
+		require.Eventually(t, func() bool {
+			existing, err := a.GetIndexerClient().GetExistingUtxos([]string{input.OutPointStr})
+			return err == nil && len(existing) == 0
+		}, 30*time.Second, 200*time.Millisecond, "indexer must observe the spend before mining")
+		require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
+		require.Contains(t, mempool, txid)
+		t.Logf("L1 indexer observed the unconfirmed spend: txid=%s input=%s", txid, input.OutPointStr)
+	}
 	mine(sourceAddress, 1)
 	require.GreaterOrEqual(t, free(a), targetA)
 	require.GreaterOrEqual(t, free(b), targetB)

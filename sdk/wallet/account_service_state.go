@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"bytes"
+	"context"
 	"errors"
 
 	"github.com/sat20-labs/sat20wallet/sdk/account"
@@ -56,6 +57,9 @@ func (p *Manager) accountDiscoveryRootLocked() (common.Wallet, error) {
 // Caller owns the profile gate. Only the verified dependency-group replica is
 // read here. Network work belongs to the existing background account task.
 func (p *Manager) accountServiceStateLocked() (string, error) {
+	if p.IsServerMode() {
+		return "inactive", nil
+	}
 	if p.dkvs == nil {
 		return "unknown", ErrDKVSPathNotSynced
 	}
@@ -110,9 +114,6 @@ func (p *Manager) accountServiceStateLocked() (string, error) {
 		return "unknown", err
 	}
 	defer zeroBytes(payload.Secret)
-	if payload.PackageID == "" {
-		return "unknown", ErrRootAccountWrapperInvalid
-	}
 	// A verified, bound wrapper is durable evidence of activation even when
 	// this device has not restored the backup or reopened an online session.
 	if p.accountProfile == nil || !p.accountProfile.RecoveryConfigured {
@@ -130,16 +131,16 @@ func (p *Manager) accountServiceStateLocked() (string, error) {
 
 // Only an explicit entry/retry discovers an inactive account. Ordinary
 // replaceable backup jobs never rediscover or resume an unactivated account.
-func (p *Manager) refreshAccountService(discover bool) (resultErr error) {
+func (p *Manager) refreshAccountService(ctx context.Context, discover bool) (resultErr error) {
 	finish := p.accountSyncResult("service")
 	defer func() { finish(resultErr) }()
 	p.mutex.RLock()
-	if p.accountProfile == nil || len(p.accountSecret) != 32 || p.accountPassword == "" {
+	if !p.accountDiscoveryUnlockedLocked() {
 		p.mutex.RUnlock()
 		return nil
 	}
-	pending := p.accountProfile.Activation != nil
-	configured := p.accountProfile.RecoveryConfigured
+	pending := p.accountProfile != nil && p.accountProfile.Activation != nil
+	configured := p.accountProfile != nil && p.accountProfile.RecoveryConfigured
 	password := p.accountPassword
 	secret := bytes.Clone(p.accountSecret)
 	p.mutex.RUnlock()
@@ -147,10 +148,9 @@ func (p *Manager) refreshAccountService(discover bool) (resultErr error) {
 	if !configured && !discover {
 		return nil
 	}
-	ctx := p.ensureDKVSManager().requestContext()
 	if pending {
 		return p.runAccountOperation(ctx, func() error {
-			_, err := p.resumePendingActivation(secret, password)
+			_, err := p.resumePendingActivation(ctx, secret, password)
 			return err
 		})
 	}
@@ -161,7 +161,15 @@ func (p *Manager) refreshAccountService(discover bool) (resultErr error) {
 		}
 		return err
 	}
-	if err := p.ensureAccountCoreBindingForSync(); err != nil {
+	root, err := p.accountManagementRootWallet()
+	if err != nil {
+		return err
+	}
+	store, err := p.ensureDKVSManager().primaryStore()
+	if err != nil {
+		return err
+	}
+	if err := verifyBindingOnNode(ctx, store, root, p.rootMessageNode(root)); err != nil {
 		return err
 	}
 	return p.SyncAccountManagementState(ctx)

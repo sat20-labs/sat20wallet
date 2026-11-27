@@ -1,34 +1,43 @@
 <template>
   <LayoutScroll>
-    <div class="p-4 space-y-5 max-w-xl mx-auto">
-      <div class="text-center space-y-1">
+    <div class="mx-auto max-w-md space-y-4 pb-6 pt-6 sm:pt-10">
+      <header class="space-y-2">
         <h1 class="text-2xl font-semibold">{{ rehearsalOnly ? t('accountManagement.ui.rehearsalTitle') : t('accountManagement.ui.restoreTitle') }}</h1>
         <p v-if="rehearsalOnly" class="text-sm text-muted-foreground">{{ t('accountManagement.ui.rehearsalIntro') }}</p>
         <template v-else>
           <p class="text-sm text-muted-foreground">{{ t('accountManagement.ui.restoreIntro') }}</p>
           <p class="text-sm text-muted-foreground">{{ t('accountManagement.ui.resumeHint') }}</p>
         </template>
-      </div>
+      </header>
+      <ol v-if="step < 5" class="grid grid-cols-3 gap-1.5 text-xs" :aria-label="t('pwaUi.design.progress')">
+        <li v-for="(key, index) in recoverySteps" :key="key"
+          class="min-w-0 border-t-2 px-1 pt-2"
+          :class="index === recoveryStep ? 'border-primary font-semibold text-foreground' : 'border-border text-muted-foreground'"
+          :aria-current="index === recoveryStep ? 'step' : undefined">
+          {{ t(key) }}
+        </li>
+      </ol>
 
-      <section v-if="step === 1" class="space-y-3">
-        <label class="font-medium">{{ t('accountManagement.ui.recoveryCode') }}</label>
-        <Textarea v-model="locator" rows="6" :placeholder="t('accountManagement.ui.pasteLocator')" />
-        <Button class="w-full" :disabled="busy || !locator" @click="loadRecovery">
+      <section v-if="step === 1" class="space-y-3 rounded-xl border border-border bg-card p-4">
+        <label for="restore-file" class="block text-sm font-medium">{{ t('accountManagement.ui.recoveryFile') }}</label>
+        <Textarea id="restore-file" v-model="recoveryFile" rows="5" spellcheck="false" autocomplete="off" autocapitalize="off"
+          :placeholder="t('accountManagement.ui.pasteRecoveryFile')" />
+        <Button class="w-full" :disabled="busy || !recoveryFile" @click="loadRecovery">
           <Icon v-if="busy" icon="lucide:loader-2" class="mr-2 h-4 w-4 animate-spin" />
           {{ t('accountManagement.ui.loadBackup') }}
         </Button>
       </section>
 
-      <section v-else-if="step === 2 && loaded" class="space-y-4">
+      <section v-else-if="step === 2 && loaded" class="space-y-4 rounded-xl border border-border bg-card p-4">
         <h2 class="font-medium">{{ t('accountManagement.ui.provideFactors') }}</h2>
         <div v-for="(question,index) in loaded.questions" :key="question.id" class="space-y-1">
-          <label class="text-sm">{{ question.prompt }}</label><Input v-model="answers[index]" type="password" autocomplete="off" />
+          <label :for="`restore-answer-${index}`" class="text-sm">{{ question.prompt }}</label>
+          <Input :id="`restore-answer-${index}`" v-model="answers[index]" type="password" autocomplete="off" />
         </div>
-        <Textarea v-model="userShare" rows="5" :placeholder="t('accountManagement.ui.pasteUserShare')" />
         <Button class="w-full" :disabled="busy" @click="previewRecovery">{{ t('accountManagement.ui.previewRecovery') }}</Button>
       </section>
 
-      <section v-else-if="step === 4 && preview" class="space-y-4">
+      <section v-else-if="step === 4 && preview" class="space-y-4 rounded-xl border border-border bg-card p-4">
         <h2 class="font-medium">{{ rehearsalOnly ? t('accountManagement.ui.factorsVerified') : t('accountManagement.ui.confirmRecovery') }}</h2>
         <div v-for="wallet in preview.wallets" :key="wallet.name" class="rounded-lg border p-3">
           <div class="font-medium">{{ wallet.name }}</div>
@@ -99,15 +108,15 @@ const { t } = useI18n()
 const router = useRouter()
 const route = useRoute()
 const rehearsalOnly = route.query.mode === 'rehearsal'
-const expectedAccountId = ref('')
 const busy = ref(false)
 const error = ref('')
 const failedModules = ref<ModuleView[]>([])
 const step = ref(1)
-const locator = ref('')
+const recoverySteps = ['pwaUi.design.recoveryFile', 'pwaUi.design.recoveryVerify', 'pwaUi.design.recoveryReview']
+const recoveryStep = computed(() => step.value === 1 ? 0 : step.value === 2 ? 1 : 2)
+const recoveryFile = ref('')
 const loaded = ref<RecoveryView | null>(null)
 const answers = ref<string[]>([])
-const userShare = ref('')
 const preview = ref<RecoverySummary | null>(null)
 const password = ref('')
 const confirmPassword = ref('')
@@ -121,7 +130,7 @@ const clearRecovery = () => {
   loaded.value = null
   preview.value = null
   answers.value = []
-  userShare.value = password.value = confirmPassword.value = ''
+  recoveryFile.value = password.value = confirmPassword.value = ''
   if (id) return accountSDK.abortRecovery(id).catch(() => undefined)
 }
 const cancelRecovery = async () => {
@@ -137,9 +146,7 @@ onMounted(async () => {
   try {
     const status = await accountSDK.getAccountView()
     if (disposed) return
-    expectedAccountId.value = status.account_id || ''
-    locator.value = status.locator || ''
-    if (!expectedAccountId.value || !locator.value) error.value = t('accountManagement.ui.recoveryNotConfigured')
+    if (!status.account_id || !status.locator) error.value = t('accountManagement.ui.recoveryNotConfigured')
   } catch (e: any) { if (!disposed) error.value = accountDisplayMessage(t, e?.message) || t('accountManagement.ui.readRecoveryFailed') }
 })
 
@@ -157,7 +164,8 @@ const run = async (task: () => Promise<void>) => {
 }
 
 const loadRecovery = () => run(async () => {
-  const result = await accountSDK.loadRecovery(locator.value.trim(), rehearsalOnly)
+  const result = await accountSDK.loadRecovery(recoveryFile.value, rehearsalOnly)
+  recoveryFile.value = ''
   if (disposed) {
     await accountSDK.abortRecovery(result.session_id)
     return
@@ -171,7 +179,7 @@ const previewRecovery = () => run(async () => {
   if (!loaded.value) return
   const value = await accountSDK.previewRecovery(sessionId.value, {
     answers: loaded.value.questions.map((question,index) => ({question_id: question.id, text: answers.value[index] || ''})).filter(item => item.text),
-    user_share: userShare.value, guardian_response: '',
+    guardian_response: '',
   })
   if (!value.summary) throw new Error(t('accountManagement.ui.recoveryFailed'))
   loaded.value = value; preview.value = value.summary; step.value = 4
@@ -186,7 +194,7 @@ const commitRecovery = () => run(async () => {
   step.value = 6
   loaded.value = null
   answers.value = []
-  userShare.value = password.value = confirmPassword.value = ''
+  password.value = confirmPassword.value = ''
   if (!result.complete) {
     if (!result.failed_modules.length) {
       reloadWallet()

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "releaseId": "0.1.46-20261118T123024Z",
+  "releaseId": "0.1.46-20261126T121057Z",
   "assets": [
     {
       "role": "go-runtime",
@@ -18,8 +18,8 @@
       "mimeTypes": [
         "application/wasm"
       ],
-      "size": 39981824,
-      "sha256": "7d6edd91e4045c02fe24040741a4d0fe3db666d6b7b83bb5f826a4beb2b8ea47"
+      "size": 40378466,
+      "sha256": "dfd8cb87ebb81adf9a8eb1d7120673110e5cf89dfedcbe6e105af3cc2a81f194"
     }
   ]
 }

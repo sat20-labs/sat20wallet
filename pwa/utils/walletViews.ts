@@ -1,3 +1,5 @@
+import type { Chain } from '@/types/index'
+
 export interface RGBSendRequest {
   recipients: RGBRecipient[]
   fee_rate: number
@@ -40,6 +42,7 @@ export interface RGBAssetView {
   naming_status: string
   verified: boolean
   asset: string
+  chain_asset?: string
   contract_id: string
   kind: string
   ticker: string
@@ -51,6 +54,18 @@ export interface RGBAssetView {
   can_invoice: boolean
   can_inflate: boolean
   can_export: boolean
+}
+
+export function assetNameLabel(key: string, assets: readonly RGBAssetView[] = []): string {
+  if (!key.startsWith('rgb11:') || /^rgb11:[^:]+:[a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4}$/.test(key)) return key
+  return assets.find(asset => asset.asset === key)?.canonical_name || 'RGB'
+}
+
+export function assetApprovalLabel(key: string, assets: readonly RGBAssetView[] = []): string {
+  const label = assetNameLabel(key, assets)
+  if (label === 'RGB') return key
+  if (label !== key && key.startsWith('rgb11:')) return `${label} (${key})`
+  return label
 }
 
 export interface RGBRecipientView {
@@ -212,13 +227,12 @@ export interface Answer {
 
 export interface RecoveryFactors {
   answers: Answer[]
-  user_share: string
   guardian_response: string
 }
 
 export interface ActivationInput {
   password: string
-  saved_locator: string
+  recovery_file: string
   factors: RecoveryFactors
 }
 
@@ -260,6 +274,7 @@ export interface RecoveryResult {
 
 export interface OperationView {
   id: string
+  rgb_transfer_id?: string
   kind: string
   status: string
   created_at: number
@@ -268,6 +283,19 @@ export interface OperationView {
   tx_ids: string[]
   error_code: string
   history: OperationEvent[]
+  contract?: {
+    url: string
+    action: string
+    chain: Chain
+  }
+}
+
+export type ContractLogResult = {
+  status: 'ready'
+  txid: string
+  chain: Chain
+} | {
+  status: 'pending' | 'none' | 'unavailable'
 }
 
 export interface OperationEvent {

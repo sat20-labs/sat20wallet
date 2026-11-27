@@ -5,17 +5,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"testing"
+	"time"
+
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	coreissuance "github.com/sat20-labs/rgb11/issuance"
 	"github.com/sat20-labs/rgb11/schemas"
+	"github.com/sat20-labs/rgb11/seals"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
-	"os"
-	"testing"
-	"time"
+	"github.com/stretchr/testify/require"
 )
 
 func newRGB11ActivatedFlowAccount(t *testing.T, mnemonic string, remote *rgb11MemoryDKVSHTTP,
@@ -23,6 +26,7 @@ func newRGB11ActivatedFlowAccount(t *testing.T, mnemonic string, remote *rgb11Me
 	t.Helper()
 	manager := newAccountManagementAutoTestManager(t)
 	configureRGB11DKVSTestManager(manager, remote)
+	useRGB11TestCoreAuthority(t, manager)
 	manager.serverNode = NewNode(client, "message.test", SERVER_NODE, client.CoreNodePubKey(), client.CoreNodePubKey())
 	manager.rgbManager.evidence = evidence
 	manager.l1IndexerClient = NewIndexerRPCClientMgr()
@@ -194,7 +198,7 @@ func newRGB11SendFixture(t *testing.T, rgb11Data bool) (*Manager, *Manager, *RGB
 		}
 		imported = &RGB11ImportResult{ContractID: issued.ContractID, AssetName: issued.AssetName}
 	} else {
-		contract, readErr := os.ReadFile("../../../rgb11/testvectors/rc1/nia-example.rgba")
+		contract, readErr := os.ReadFile("../../../rgb11/testvectors/rc2/nia-example.rgba")
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
@@ -277,8 +281,8 @@ func TestRGB11FullContractProjectionIdentityThroughBatchPrepare(t *testing.T) {
 	assertRGB11ProjectionProofIdentity(t, sender, "after-prepare")
 }
 
-func TestRGB11DirectBatchRequiresEveryOutputACK(t *testing.T) {
-	sender, recipient, imported, evidence, _ := newRGB11GenericSendFixture(t)
+func TestDirectBatchMailboxCommits(t *testing.T) {
+	sender, recipient, imported, evidence, rpc := newRGB11GenericSendFixture(t)
 	request := RGB11AddressSendRequest{ReceiverAddress: recipient.wallet.GetAddress(), AssetName: imported.AssetName, AmountRaw: "20000", FeeRate: 2, MinConfirmations: 1}
 	prepared, err := runRGB11ManagedOperation(sender, context.Background(), rgb11ManagedOperationNew, func(m *rgb11Manager) (*RGB11PreparedTransfer, error) {
 		return m.prepareRGB11AddressBatch(context.Background(), []RGB11AddressSendRequest{request, request}, dkvsindexer.RecordVerificationOptions{})
@@ -294,21 +298,9 @@ func TestRGB11DirectBatchRequiresEveryOutputACK(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		syncResult, err := recipient.rgbManager.SyncConfiguredRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
-		if err != nil || syncResult.Invalid != 0 || syncResult.Received != 1 {
-			transfers, transferErr := recipient.rgbManager.projectionStore.ListTransfers()
-			reservations, reservationErr := recipient.rgbManager.loadRGB11Reservations()
-			engineRecords, engineErr := recipient.rgbManager.engineStore.ExportSnapshot()
-			t.Fatalf("output %d receive=%+v err=%v state=%+v transferErr=%v reservations=%+v reservationErr=%v engineRecords=%+v engineErr=%v preparedStates=%+v",
-				i, syncResult, err, transfers, transferErr, reservations, reservationErr, engineRecords, engineErr, prepared.States)
-		}
-		_, err = sender.rgbManager.SyncConfiguredRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
 		if i == 0 {
 			if _, err := sender.rgbManager.BroadcastRGB11AddressTransfer(state.TransferID); !errors.Is(err, ErrRGB11AddressDeliveryRequired) {
-				t.Fatalf("partial ACK allowed broadcast: %v", err)
+				t.Fatalf("partial mailbox commitment allowed broadcast: %v", err)
 			}
 			evidence.mu.Lock()
 			sent := len(evidence.broadcasted) != 0
@@ -344,31 +336,31 @@ func TestRGB11DirectBatchRequiresEveryOutputACK(t *testing.T) {
 	if err != nil || txid != prepared.TxID || fee <= 0 {
 		t.Fatalf("resume=%s fee=%d err=%v", txid, fee, err)
 	}
+	pending, err := sender.rgbManager.projectionStore.LoadPendingTransfer(prepared.State.TransferID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := acceptRGB11FlowTx(evidence, rpc, pending.SignedTx, txid); err != nil {
+		t.Fatal(err)
+	}
+	evidence.mu.Lock()
+	for point, out := range evidence.utxos {
+		if allocationOutpointTxID(point) == txid {
+			out.Confirmations = 1
+		}
+	}
+	evidence.mu.Unlock()
+	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true, Confirmations: 1})
+	received, err := recipient.SyncConfiguredRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
+	if err != nil || received.Invalid != 0 || received.Received != 2 {
+		t.Fatalf("receive confirmed offline batch: %+v, %v", received, err)
+	}
 	for _, state := range prepared.States {
 		local, err := recipient.rgbManager.projectionStore.LoadTransferState(state.TransferID)
 		if err != nil || len(local.OutputOutPoints) != 1 || local.OutputOutPoints[0] != fmt.Sprintf("%s:%d", txid, state.RecipientVout) {
 			t.Fatalf("recipient state=%+v err=%v", local, err)
 		}
 	}
-	pending, err := sender.rgbManager.projectionStore.LoadPendingTransfer(prepared.State.TransferID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	witness := wire.NewMsgTx(2)
-	if err := witness.Deserialize(bytes.NewReader(pending.SignedTx)); err != nil {
-		t.Fatal(err)
-	}
-	evidence.mu.Lock()
-	evidence.rawTx[txid] = append([]byte(nil), pending.SignedTx...)
-	for _, input := range witness.TxIn {
-		evidence.spendingTx[input.PreviousOutPoint.String()] = txid
-	}
-	for i, output := range witness.TxOut {
-		point := fmt.Sprintf("%s:%d", txid, i)
-		evidence.utxos[point] = &rgb11wallet.BitcoinUTXO{OutPoint: point, Value: output.Value, PkScript: output.PkScript, Confirmations: 1}
-	}
-	evidence.mu.Unlock()
-	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true, Confirmations: 1})
 	if _, err := recipient.RefreshRGB11State(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -447,6 +439,102 @@ func TestGenericBatchSendAssetsRGB11(t *testing.T) {
 				t.Fatalf("receive=%+v err=%v state=%+v transferErr=%v reservations=%+v reservationErr=%v engineRecords=%+v engineErr=%v",
 					syncResult, err, transfers, transferErr, reservations, reservationErr, engineRecords, engineErr)
 			}
+		}
+	}
+}
+
+func TestRGB11CollidingLocalSends(t *testing.T) {
+	sender, recipient, _, evidence, rpc := newRGB11GenericSendFixture(t)
+	sender.rgbManager.evidence = newRGB11AcceptedEvidence(evidence, rpc)
+	oldChain := indexer.CHAIN
+	indexer.CHAIN = "testnet"
+	t.Cleanup(func() { indexer.CHAIN = oldChain })
+	ctx := context.Background()
+	remote := sender.http.(*rgb11MemoryDKVSHTTP)
+	script, err := AddrToPkScript(sender.wallet.GetAddress(), GetChainParam())
+	require.NoError(t, err)
+
+	// These two genuine genesis consignments deterministically share twin@7c9b.
+	assets := make([]indexer.AssetName, 2)
+	var shortName indexer.AssetName
+	for i, timestamp := range []int64{1730000298, 1730000292} {
+		source := seedRGB11FlowEvidenceUTXO(t, evidence.rgb11FlowEvidence, script, 10_000, byte(93+i))
+		output := indexer.NewTxOutput(10_000)
+		output.OutPointStr, output.OutValue.PkScript = source, script
+		rpc.outputs[source] = output
+		point, err := wire.NewOutPointFromString(source)
+		require.NoError(t, err)
+		seal, err := seals.NewGraphBlindSeal(point.Hash[:], point.Index, 1)
+		require.NoError(t, err)
+		issued, err := coreissuance.Issue(coreissuance.Spec{
+			Kind: schemas.NIA, Network: coreissuance.BitcoinTestnet4, Ticker: "TWIN",
+			Name: "RGB11 short name collision", Precision: uint8(i + 1), Timestamp: timestamp,
+			Allocations: []coreissuance.Allocation{{Seal: seal, Amount: 50_000}},
+		})
+		require.NoError(t, err)
+		imported, err := sender.ImportRGB11Contract(ctx, []byte(issued.Armor))
+		require.NoError(t, err)
+		require.Equal(t, 1, imported.Projected)
+		installRGB11PublicContractFixture(t, sender, remote, imported.ContractID)
+		assets[i] = imported.AssetName
+		if i == 0 {
+			shortName = seedRGB11Name(t, sender, assets[i], "TWIN")
+		}
+	}
+	require.NotEqual(t, assets[0], assets[1])
+	otherShort, err := dkvsindexer.RGB11NameTicker("TWIN", assets[1].Ticker)
+	require.NoError(t, err)
+	require.Equal(t, shortName.Ticker, otherShort)
+	_, err = sender.RGB11ChainAsset(&assets[1], false)
+	require.ErrorIs(t, err, dkvsindexer.ErrWriteConflict)
+	require.Nil(t, sender.getSendTickerInfo_SatsNet(&shortName))
+
+	checkBalance := func(manager *Manager, asset *indexer.AssetName, want uint64) {
+		t.Helper()
+		balance, err := manager.GetRGB11AssetBalance(asset)
+		require.NoError(t, err)
+		if want == 0 && balance == nil {
+			return
+		}
+		require.NotNil(t, balance, asset.String())
+		require.Equal(t, want, balance.Value.Uint64(), asset.String())
+	}
+	remaining := [2]uint64{50_000, 50_000}
+	paid := [2]uint64{}
+	for i, name := range []indexer.AssetName{shortName, assets[1]} {
+		txid, err := sender.SendAssetsV3(recipient.wallet.GetAddress(), name.String(), "1.5", 2, nil)
+		require.NoError(t, err)
+		require.NotEmpty(t, txid)
+		evidence.mu.Lock()
+		for point, output := range evidence.utxos {
+			if allocationOutpointTxID(point) == txid {
+				output.Confirmations = 1
+			}
+		}
+		evidence.mu.Unlock()
+		evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true, Confirmations: 1})
+		received, err := recipient.SyncConfiguredRGB11AddressMailbox(ctx, dkvsindexer.RecordVerificationOptions{})
+		require.NoError(t, err)
+		require.NotNil(t, received)
+		require.Equal(t, 1, received.Received, "%+v", received)
+		_, err = recipient.RefreshRGB11State(ctx)
+		require.NoError(t, err)
+		_, err = sender.RefreshRGB11State(ctx)
+		require.NoError(t, err)
+		transfers, err := recipient.rgbManager.projectionStore.ListTransfers()
+		require.NoError(t, err)
+		var receivedAsset indexer.AssetName
+		for _, transfer := range transfers {
+			if transfer.WitnessTxID == txid {
+				receivedAsset = transfer.Asset.Name
+			}
+		}
+		require.Equal(t, assets[i], receivedAsset)
+		paid[i] = [2]uint64{15, 150}[i]
+		remaining[i] -= paid[i]
+		for j := range assets {
+			checkBalance(sender, &assets[j], remaining[j])
+			checkBalance(recipient, &assets[j], paid[j])
 		}
 	}
 }
@@ -541,7 +629,7 @@ func TestRGB11SendDoesNotUseAnotherRGBAssetForFees(t *testing.T) {
 	}
 }
 
-func TestRGB11SendPreservesOtherContractOnSameCarrier(t *testing.T) {
+func TestRGB11SharedAssetFault(t *testing.T) {
 	sender, recipient, imported, evidence, _ := newRGB11GenericSendFixture(t)
 	source := rgb11GenericFixtureSource(t, sender, imported)
 	allocations, err := rgb11IssueAllocations([]string{source}, []uint64{7})
@@ -563,23 +651,21 @@ func TestRGB11SendPreservesOtherContractOnSameCarrier(t *testing.T) {
 		t.Fatalf("import shared carrier: %+v %v", other, err)
 	}
 	request := RGB11AddressSendRequest{ReceiverAddress: recipient.wallet.GetAddress(), AssetName: imported.AssetName, AmountRaw: "20000", FeeRate: 2, MinConfirmations: 1}
-	for _, status := range []string{"settled", "inconsistent"} {
-		proof, err := sender.rgbManager.projectionStore.LoadProof(source, other.AssetName)
-		if err != nil {
-			t.Fatal(err)
-		}
-		proof.Status = status
-		if err := sender.rgbManager.projectionStore.SaveProofState(proof); err != nil {
-			t.Fatal(err)
-		}
-		_, _, err = sender.rgbManager.PrepareConfiguredRGB11AddressTransfer(context.Background(), request, dkvsindexer.RecordVerificationOptions{})
-		if !errors.Is(err, ErrRGB11HistoryMerge) && !errors.Is(err, ErrRGB11AssetPreservation) {
-			t.Fatalf("other contract status=%s did not prevent spending shared carrier: %v", status, err)
-		}
-		transfers, err := sender.rgbManager.projectionStore.ListTransfers()
-		if err != nil || len(transfers) != 0 {
-			t.Fatalf("failed preservation check persisted transfer: %v %v", transfers, err)
-		}
+	proof, err := sender.rgbManager.projectionStore.LoadProof(source, other.AssetName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.Status = "inconsistent"
+	if err := sender.rgbManager.projectionStore.SaveProofState(proof); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = sender.rgbManager.PrepareConfiguredRGB11AddressTransfer(context.Background(), request, dkvsindexer.RecordVerificationOptions{})
+	if !errors.Is(err, ErrRGB11AssetPreservation) {
+		t.Fatalf("invalid proof did not prevent spending shared carrier: %v", err)
+	}
+	transfers, err := sender.rgbManager.projectionStore.ListTransfers()
+	if err != nil || len(transfers) != 0 {
+		t.Fatalf("failed preservation check persisted transfer: %v %v", transfers, err)
 	}
 	evidence.mu.Lock()
 	sent := len(evidence.broadcasted) != 0
@@ -611,23 +697,11 @@ func TestRGB11DirectReservationResumesAfterSDKRestart(t *testing.T) {
 		t.Fatalf("prepared Direct state=%+v", prepared.State)
 	}
 	unsigned := assertRGB11UnsignedPending(t, sender.rgbManager, prepared.State.TransferID)
-	delivery, err := sender.DeliverAndBroadcastConfiguredRGB11AddressTransfer(
-		prepared.State.TransferID,
-	)
+	_, err = sender.rgbManager.deliverRGBAddress(prepared.State.TransferID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !delivery.AwaitingACK || delivery.Broadcast {
-		t.Fatalf("Direct transfer crossed broadcast boundary before ACK: %+v", delivery)
-	}
 	assertRGB11UnsignedPending(t, sender.rgbManager, prepared.State.TransferID)
-	received, err := recipient.SyncConfiguredRGB11AddressMailbox(
-		context.Background(), dkvsindexer.RecordVerificationOptions{},
-	)
-	if err != nil || received == nil || received.Received != 1 || received.Invalid != 0 {
-		t.Fatalf("recipient did not accept exactly the prepared transfer: result=%+v err=%v", received, err)
-	}
-
 	// Simulate the RGB SDK module being recreated while keeping only durable DB,
 	// reservation, wallet and transport state. Stop the old module's background
 	// workers first, just as a real runtime shutdown must do before DB teardown.
@@ -655,7 +729,7 @@ func TestRGB11DirectReservationResumesAfterSDKRestart(t *testing.T) {
 		context.Background(), dkvsindexer.RecordVerificationOptions{},
 	)
 	logRGB11BroadcastState(t, "after-restart-ack", sender, prepared.State.TransferID, accepted)
-	if err != nil || resumed == nil || resumed.ACKs != 1 || resumed.Invalid != 0 {
+	if err != nil || resumed == nil || resumed.ACKs != 0 || resumed.Invalid != 0 {
 		t.Fatalf("restarted module did not consume the original ACK: result=%+v err=%v", resumed, err)
 	}
 
@@ -667,7 +741,7 @@ func TestRGB11DirectReservationResumesAfterSDKRestart(t *testing.T) {
 		t.Fatal("restarted module did not sign the exact restored unsigned operation")
 	}
 	if !rgb11BroadcastCompleteStatus(pending.State.Status) ||
-		!pending.State.DeliveryAcknowledged || pending.State.AckStatus != "accepted" {
+		pending.State.DeliveryAcknowledged || !rgbDeliveryReady(pending) {
 		t.Fatalf("durable Direct reservation did not resume: %+v", pending.State)
 	}
 	reservations, err := restarted.loadRGB11Reservations()
@@ -718,12 +792,30 @@ func TestRGB11DirectPreparedMailboxPolicyMatchesDelivery(t *testing.T) {
 		t.Fatal("Direct preparation claimed a transport receipt before delivery")
 	}
 	transferID, witness := prepared.State.TransferID, prepared.TxID
+	client := sender.serverNode.client.(*rgb11MessageNodeClient)
+	probe := &directReplyProbe{rgb11MessageNodeClient: client, acceptFirst: true}
+	sender.serverNode = NewNode(probe, "message.test", SERVER_NODE, client.CoreNodePubKey(), client.CoreNodePubKey())
+	if _, err := sender.DeliverAndBroadcastConfiguredRGB11AddressTransfer(transferID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected lost Core response: %v", err)
+	}
+	queued, err := sender.DeliverAndBroadcastConfiguredRGB11AddressTransfer(transferID)
+	if err != nil || queued == nil || !queued.AwaitingACK || queued.Broadcast {
+		t.Fatalf("Core has not confirmed storage: %+v, %v", queued, err)
+	}
+	assertRGB11UnsignedPending(t, sender.rgbManager, transferID)
+	probe.committed = true
+	if _, err := sender.SyncConfiguredRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	result, err := sender.DeliverAndBroadcastConfiguredRGB11AddressTransfer(transferID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result == nil || !result.AwaitingACK || result.Broadcast {
-		t.Fatal("Direct delivery crossed the receiver ACK boundary")
+	if result == nil || result.AwaitingACK || !result.Broadcast || result.TxID != witness {
+		t.Fatal("Direct did not broadcast on Core commit with the recipient offline")
+	}
+	if len(probe.attempts) != 3 || !bytes.Equal(probe.attempts[0].Ciphertext, probe.attempts[2].Ciphertext) || probe.attempts[0].MessageID != probe.attempts[2].MessageID {
+		t.Fatal("Core retry changed the Direct message")
 	}
 	root, err := sender.captureRGB11NetworkScope(true)
 	if err != nil {

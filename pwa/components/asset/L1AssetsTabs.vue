@@ -2,9 +2,10 @@
   <div class="space-y-4">
     <!-- Asset Type Tabs -->
     <div class="flex justify-between border-b border-zinc-700 mb-4">
-      <nav class="flex -mb-px gap-4">
+      <nav class="-mb-px flex min-w-0 flex-wrap gap-x-2 sm:gap-x-4">
         <button v-for="(type, index) in assetTypes" :key="index" @click="selectedType = type"
-          class="pb-2 px-1 font-mono font-semibold text-sm relative" :class="{
+          :aria-pressed="selectedType === type"
+          class="relative min-h-11 px-1 font-mono text-sm font-semibold" :class="{
             'text-foreground/90': selectedType === type,
             'text-muted-foreground': selectedType !== type
           }">
@@ -16,8 +17,8 @@
         </button>
       </nav>
       <div class="flex items-center">
-        <Button size="icon" variant="ghost" @click="handlerRefresh">
-          <Icon icon="lets-icons:refresh-2-light" class="text-zinc-300 mb-[1px]" />
+        <Button size="icon" variant="ghost" class="size-11" :aria-label="$t('common.refresh')" @click="handlerRefresh">
+          <Icon icon="lets-icons:refresh-2-light" aria-hidden="true" class="text-muted-foreground" />
         </Button>
         <Button v-if="mempoolUrl" size="icon" variant="ghost" as-child>
           <a :href="mempoolUrl" target="_blank" class="mb-[1px] hover:text-primary"
@@ -30,19 +31,37 @@
 
     <!-- Asset Lists -->
     <div class="space-y-2">
+      <RGBVersion v-if="selectedType === 'RGB11'" />
       <div v-if="selectedType === 'RGB11'" class="rounded-lg border border-zinc-700 p-3 text-xs space-y-3">
         <p v-if="rgb11State.error_code || rgb11Error" class="text-red-400">{{ rgb11State.error_code || rgb11Error }}</p>
         <Button size="sm" variant="outline" @click="emit('issue-rgb11')">{{ $t('rgb11Transfer.issue') }}</Button>
         <Button size="sm" variant="outline" @click="emit('import-rgb11')">{{ $t('rgb11Transfer.import') }}</Button>
-        <div v-for="task in rgb11State.transfers" :key="task.id" class="space-y-2 rounded border border-zinc-700 p-2">
-          <p class="break-all font-mono">{{ task.id }}</p><p>{{ displayRGB11State(task.status) }}</p>
-          <p v-for="(recipient, index) in task.recipients" :key="index" class="break-all">{{ recipient.amount.amount }} · {{ recipient.amount.asset }}</p>
-          <p v-if="task.tx_id" class="break-all font-mono">{{ task.tx_id }}</p>
-          <p v-if="task.error_code" class="text-red-400">{{ task.error_code }}</p>
-          <Button v-if="task.can_confirm || task.can_cancel || task.can_export" size="sm" variant="outline" @click="resumeRGB11Task(task)">{{ $t('rgb11Transfer.retryTask') }}</Button>
-        </div>
+        <section v-if="actionTransfers.length" class="space-y-2">
+          <h3 class="font-medium">{{ $t('rgb11Transfer.actionTransfers') }}</h3>
+          <div v-for="task in actionTransfers" :key="task.id" class="space-y-2 rounded border border-zinc-700 p-2">
+            <p class="font-medium">{{ $t(task.needs_receipts ? 'walletComponents.states_awaiting_receipts' : 'walletComponents.states_prepared') }}</p>
+            <p class="leading-relaxed text-amber-300">
+              {{ $t(task.needs_receipts ? 'rgb11Transfer.taskReceiptHint' : 'rgb11Transfer.taskResumeHint') }}
+            </p>
+            <p class="break-all font-mono text-muted-foreground">{{ task.id }}</p>
+            <p v-for="(recipient, index) in task.recipients" :key="index" class="break-all">{{ recipient.amount.amount }} · {{ assetNameLabel(recipient.amount.asset, rgb11Store.state.assets) }}</p>
+            <p v-if="task.tx_id" class="break-all font-mono text-muted-foreground">{{ task.tx_id }}</p>
+            <p v-if="task.error_code" class="break-words text-red-400">{{ task.error_code }}</p>
+            <Button size="sm" variant="outline" @click="resumeRGB11Task(task)">
+              {{ $t('rgb11Transfer.retryTask') }}
+            </Button>
+          </div>
+        </section>
+        <details v-if="exportableTransfers.length" class="space-y-2">
+          <summary class="cursor-pointer font-medium">{{ $t('rgb11Transfer.completedFiles') }}</summary>
+          <div v-for="task in exportableTransfers" :key="task.id" class="space-y-2 rounded border border-zinc-700 p-2">
+            <p v-for="(recipient, index) in task.recipients" :key="index" class="break-all">{{ recipient.amount.amount }} · {{ assetNameLabel(recipient.amount.asset, rgb11Store.state.assets) }}</p>
+            <p class="break-all font-mono text-muted-foreground">{{ task.tx_id || task.id }}</p>
+            <Button size="sm" variant="outline" @click="resumeRGB11Task(task)">{{ $t('rgb11Transfer.viewTransfer') }}</Button>
+          </div>
+        </details>
       </div>
-      <div v-for="asset in filteredAssets" :key="asset.id"
+      <div v-for="asset in filteredAssets" :key="asset.id" :data-asset-key="asset.key"
         class="flex min-w-0 overflow-hidden pl-1 pr-3 py-3 rounded-lg bg-muted border hover:border-primary/40 transition-colors">
         <!-- 圆形背景 + 居中 Icon -->
         <div
@@ -62,18 +81,11 @@
                 class="truncate text-xs text-zinc-400" :title="asset.display_name">
                 {{ asset.display_name }}
               </div>
-              <div v-if="asset.protocol === 'rgb11'" class="break-all font-mono text-[10px] leading-4 text-zinc-500"
-                :title="asset.canonical_name || asset.key || `rgb11:${asset.type || 'f'}:${asset.ticker}`">
-                {{ $t('rgb11Transfer.assetId') }}: {{ asset.canonical_name || asset.key || `rgb11:${asset.type || 'f'}:${asset.ticker}` }}
-              </div>
-              <div v-if="asset.protocol === 'rgb11' && asset.contract_id" class="break-all font-mono text-[10px] leading-4 text-zinc-500"
-                :title="asset.contract_id">
+              <button v-if="asset.protocol === 'rgb11' && asset.contract_id" type="button" aria-haspopup="dialog"
+                class="rounded-sm py-1 text-left font-mono text-[11px] leading-4 text-primary underline underline-offset-2 break-all focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+                :title="asset.contract_id" @click="detailAsset = rgbAsset(asset) || null">
                 {{ $t('rgb11Transfer.contractId') }}: {{ asset.contract_id }}
-              </div>
-              <div v-if="asset.protocol === 'rgb11'" class="text-[10px] leading-4 text-zinc-500">
-                {{ $t('rgb11Transfer.fingerprint') }}: {{ asset.fingerprint || $t('rgb11Transfer.legacyFingerprint') }} ·
-                {{ $t('rgb11Transfer.certification') }}: {{ $t(asset.verified ? 'rgb11Transfer.verified' : 'rgb11Transfer.unverified') }}
-              </div>
+              </button>
             </div>
             <div class="shrink-0 text-right text-sm font-semibold text-zinc-300">
               {{ formatAmount(asset) }}
@@ -88,7 +100,7 @@
           </div>
 
           <!-- 第二行：操作按钮 -->
-          <div class="flex justify-end gap-2 mt-2">
+          <div class="mt-2 flex flex-wrap justify-end gap-2">
             <!-- Lightning 模式按钮 -->
             <template v-if="mode === 'lightning'">
               <Button v-if="asset.protocol !== 'rgb11'" size="sm" variant="outline" @click="handleSend(asset)"
@@ -141,24 +153,12 @@
                 {{ $t('l1AssetsTabs.deposit') }}
               </Button>
             </template>
-            <Button v-if="asset.protocol === 'rgb11' && asset.contract_id" size="sm" variant="outline"
-              :disabled="rgb11Exporting === asset.contract_id" @click="exportRGB11Contract(asset)"
-              class="text-zinc-400 border border-zinc-700/50 hover:bg-zinc-700 gap-[1px]">
-              <Icon icon="lucide:download" class="w-4 h-4 mr-1" />
-              {{ $t('rgb11Transfer.downloadContract') }}
-            </Button>
             <Button v-if="asset.protocol === 'rgb11' && asset.type === 'f' && hasIFAControl(asset)"
               size="sm" variant="outline" :disabled="!rgb11State.can_write || !!rgb11Error"
               @click="inflationAsset = asset; showInflation = true">
               {{ $t('rgb11Transfer.inflate') }}
             </Button>
           </div>
-          <div v-if="asset.protocol === 'rgb11' && rgb11ExportMessages[asset.contract_id || '']"
-            class="mt-1 break-all text-right text-[11px]"
-            :class="rgb11ExportMessages[asset.contract_id || ''].success ? 'text-emerald-400' : 'text-red-400'">
-            {{ rgb11ExportMessages[asset.contract_id || ''].text }}
-          </div>
-
         </div>
       </div>
       <div v-if="selectedType === 'RGB11' && !filteredAssets.length"
@@ -170,7 +170,8 @@
         {{ $t('l1AssetsTabs.noAssets', { type: $t(`l1AssetsTabs.assetType.${selectedType}`), network }) }}
       </div>
     </div>
-    <RGB11SendDialog v-if="resumeTaskAsset" :key="resumeTaskId" v-model:open="showResumeTask"
+    <RGB11ContractDialog v-if="detailAsset" :key="detailAsset.asset" :asset="detailAsset" @close="detailAsset = null" />
+    <RGB11SendDialog v-if="resumeTaskId" :key="resumeTaskId" v-model:open="showResumeTask"
       :asset="resumeTaskAsset" :resume-transfer-id="resumeTaskId" @completed="refreshRGB11TaskState" />
     <RGB11SendDialog v-if="inflationAsset" :key="inflationAsset.id" v-model:open="showInflation"
       :asset="inflationAsset" inflation @completed="refreshRGB11TaskState" />
@@ -179,7 +180,9 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onUnmounted } from 'vue'
+import RGB11ContractDialog from '@/components/wallet/RGB11ContractDialog.vue'
 import RGB11SendDialog from '@/components/wallet/RGB11SendDialog.vue'
+import RGBVersion from '@/components/asset/RGBVersion.vue'
 import { Button } from '@/components/ui/button'
 import { Icon } from '@iconify/vue'
 import { useRGB11Store, useWalletStore } from '@/store'
@@ -188,9 +191,8 @@ import { Chain } from '@/types/index'
 import { generateMempoolUrl, formatLargeNumber } from '@/utils'
 import { useGlobalStore } from '@/store/global'
 import walletManager from '@/utils/sat20'
-import { saveExportFile } from '@/utils/accountManagement'
-import type { RGBTransferView } from '@/utils/walletViews'
-import { walletRequestSessionGuard } from '@/lib/walletSession'
+import type { RGBAssetView, RGBTransferView } from '@/utils/walletViews'
+import { assetNameLabel } from '@/utils/walletViews'
 import { useI18n } from 'vue-i18n'
 // 类型定义
 interface Asset {
@@ -207,8 +209,6 @@ interface Asset {
   contract_id?: string
   display_name?: string
   symbol?: string
-  fingerprint?: string
-  verified?: boolean
   available_amount?: string
   pending_amount?: string
 }
@@ -237,12 +237,13 @@ const globalStore = useGlobalStore()
 const { address, network } = storeToRefs(walletStore)
 const { env, hideBalance } = storeToRefs(globalStore)
 const { state: rgb11State, error: rgb11Error } = storeToRefs(rgb11Store)
-const { t, te } = useI18n()
-const displayRGB11State = (value: unknown) => {
-  const raw = String(value ?? '')
-  const key = `walletComponents.states_${raw.replace(/-/g, '_')}`
-  return te(key) ? t(key) : raw
-}
+const { t } = useI18n()
+const actionTransfers = computed(() => rgb11State.value.transfers.filter(task =>
+  task.can_confirm && (task.needs_receipts || task.status === 'prepared')
+))
+const exportableTransfers = computed(() => rgb11State.value.transfers.filter(task =>
+  task.status === 'completed' && task.can_export
+))
 
 const mempoolUrl = computed(() => {
   return generateMempoolUrl({
@@ -300,21 +301,9 @@ const resumeTaskId = ref('')
 const resumeTaskAsset = ref<Asset | null>(null)
 const showInflation = ref(false)
 const inflationAsset = ref<Asset | null>(null)
-const rgb11Exporting = ref('')
-const rgb11ExportMessages = ref<Record<string, {success: boolean; text: string}>>({})
+const detailAsset = ref<RGBAssetView | null>(null)
 const rgbAsset = (asset: Asset) => rgb11State.value.assets.find(item => item.asset === (asset.key || asset.id))
 const hasIFAControl = (asset: Asset) => rgbAsset(asset)?.can_inflate === true
-const exportRGB11Contract = async (asset: Asset) => {
-  const id = asset.contract_id || ''
-  rgb11Exporting.value = id
-  try {
-    const [error, files] = await walletManager.exportRGB11Contract(asset.key || asset.id)
-    if (error) throw error
-    for (const file of files || []) saveExportFile(file)
-    rgb11ExportMessages.value[id] = {success: true, text: t('rgb11Transfer.exportContractSucceeded')}
-  } catch (error) { rgb11ExportMessages.value[id] = {success: false, text: String(error)} }
-  finally { rgb11Exporting.value = '' }
-}
 const resumeRGB11Task = (task: RGBTransferView) => {
   resumeTaskId.value = task.id
   resumeTaskAsset.value = props.assets.find(asset => (asset.key || asset.id) === task.recipients[0]?.amount.asset) || null
@@ -327,6 +316,7 @@ const refreshRGB11TaskState = async () => {
 }
 watch(selectedType, value => emit('update:modelValue', value), {immediate: true})
 watch(() => [walletStore.walletId, walletStore.accountIndex, walletStore.network], () => {
+  detailAsset.value = null
   showResumeTask.value = false; resumeTaskAsset.value = null
   showInflation.value = false; inflationAsset.value = null
 })
