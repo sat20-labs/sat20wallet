@@ -199,6 +199,7 @@ func (p *Manager) clearAccountManagementSessionLocked() {
 	zeroBytes(p.accountSecret)
 	p.accountSecret = nil
 	p.accountPassword = ""
+	p.accountEntryRoot, p.accountEntryState = "", ""
 	p.bumpAccountGenerationLocked()
 }
 

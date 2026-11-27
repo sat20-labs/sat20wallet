@@ -147,7 +147,7 @@ func (c *compactLive) psxtAccepted(slot byte, p *xapsdk.PreparedAction, page ind
 	if len(page.Actions) != 1 || page.Actions[0].TxID != indexapi.Hex(p.TxID()) || !bytes.Equal(page.Actions[0].Envelope, p.Bytes()) {
 		c.t.Fatal("accepted PSXT identity/body mismatch")
 	}
-	c.publications = append(c.publications, compactPublication{Chain: c.chain(slot), HostTxID: id, Height: page.Height, Hash: page.BlockHash, TxID: page.Actions[0].TxID, Bytes: len(p.Bytes()), Fee: c.feeForAction(p).String()})
+	c.publications = append(c.publications, compactPublication{Chain: c.chain(slot), HostTxID: id, Height: page.Height, Hash: page.BlockHash, TxID: page.Actions[0].TxID, Bytes: len(p.Bytes()), Fee: c.feeForActionAt(p, page.Height).String()})
 }
 
 // Fees belong to the action's current host block. A rejected carrier must
@@ -156,18 +156,15 @@ func (c *compactLive) psxtVerifyFee(slot byte, p *xapsdk.PreparedAction, origin 
 	c.t.Helper()
 	page, err := c.client.CompactBlock(c.ctx, indexapi.ScanRequest{Chain: c.chain(slot), Height: origin.Height, BlockHash: origin.BlockHash, Limit: 100})
 	compactOK(c.t, err)
-	want := c.feeForAction(p)
-	if page.BlockHash != origin.BlockHash || page.Fee == nil || page.Fee.OriginHeight != origin.Height || page.Fee.OriginHash != origin.BlockHash || page.Fee.Amount != want.String() {
-		c.t.Fatal("current-block PSXT fee not exact/unique", page.BlockHash, page.Fee, want)
+	want := c.feeForActionAt(p, page.Height)
+	if slot == 1 {
+		want = new(big.Int) // SatoshiNet network fees do not enter the XAP pool
 	}
-	coin, err := xapsdk.RecoverCompactFee(page, c.network)
-	compactOK(c.t, err)
-	if coin == nil || c.amount(*coin, c.gasRef).Cmp(want) != 0 {
-		c.t.Fatal("current-block fee recovery")
+	if page.BlockHash != origin.BlockHash || page.Fee != nil || page.TotalFee != want.String() {
+		c.t.Fatal("current-block PSXT protocol fee not exact/unique", page.BlockHash, page.TotalFee, want)
 	}
-	// Preserve existing caller readiness: fee recovery is checked in the
-	// current block, then advance until that exact Note reaches its normal
-	// maturity/stable horizon.
+	c.absentFee(page.BlockHash + ":0")
+	// Preserve the existing caller's maturity/stable horizon.
 	depth, err := asset.MintDepth(c.chain(slot))
 	compactOK(c.t, err)
 	c.advance(slot, origin.Height+depth)
@@ -177,8 +174,8 @@ func (c *compactLive) psxtNoFee(slot byte, origin indexapi.CompactBlock) {
 	c.t.Helper()
 	page, err := c.client.CompactBlock(c.ctx, indexapi.ScanRequest{Chain: c.chain(slot), Height: origin.Height, BlockHash: origin.BlockHash, Limit: 100})
 	compactOK(c.t, err)
-	if page.BlockHash != origin.BlockHash || page.Fee != nil {
-		c.t.Fatal("rejected carrier created a current-block fee", page.BlockHash, page.Fee)
+	if page.BlockHash != origin.BlockHash || page.Fee != nil || page.TotalFee != "0" {
+		c.t.Fatal("rejected carrier created a current-block fee", page.BlockHash, page.TotalFee)
 	}
 }
 func (c *compactLive) psxtAbsent(p *xapsdk.PreparedAction) {
@@ -274,7 +271,7 @@ func (c *compactLive) gasComplete(slot byte, packet []byte, b []xapsdk.CompactCo
 	if review.Want.ID != indexapi.Hex(c.network.Policy.AssetKey()) || review.Sell.ID != indexapi.Hex(o.Terms.Sell.Record.Key) {
 		c.t.Fatal("wrong Gas exchange identity")
 	}
-	fee := c.fee(envelope.Transfer, []int{1, 1, 1}, []int{1, 1, 1, 1, 1}, 0)
+	fee := c.fee(slot, envelope.Transfer, []int{1, 1, 1}, []int{1, 1, 1, 1, 1}, 0, 0)
 	outs := []txcore.OutputWitness{c.one(o.Terms.Sell.Ref, o.Terms.Sell.Amount, slot, sub), c.one(c.gasRef, new(big.Int).Sub(c.amount(b[0], c.gasRef), o.Terms.Want.Amount), slot, sub), c.one(c.gasRef, new(big.Int).Sub(c.amount(b[1], c.gasRef), fee), slot, sub)}
 	request := xapsdk.PSXTCompleteRequest{ConfirmedOffer: review.Digest, Chain: c.chain(slot), Inputs: []xapsdk.CompactSpend{c.spend(b[0], sub), c.spend(b[1], sub)}, Outputs: outs, ExtraFee: new(big.Int), Sender: c.keys[sub].SenderRecovery}
 	p, err := c.client.CompletePSXT(c.ctx, packet, request, c.network, taker.p, maker.v, taker.v)
@@ -292,13 +289,13 @@ func (c *compactLive) runPSXTAdditional() {
 	// g descends from the BTC h=186 cross-chain output consumed near the end
 	// of runPSXT, so its inherited source lock lasts through BTC h+2D=198.
 	c.mature(g)
-	fee := c.fee(envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0)
+	fee := c.fee(1, envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0, 1)
 	move := c.prepare(xapsdk.CompactRequest{Chain: 258, Inputs: []xapsdk.CompactSpend{c.spend(a, 3), c.spend(g, 3)}, Outputs: []txcore.OutputWitness{
 		c.one(xr, big.NewInt(300), 0, 3), c.one(xr, new(big.Int).Sub(c.amount(a, xr), big.NewInt(300)), 1, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(g, c.gasRef), fee), 1, 3),
 	}})
 	_, moved := c.post(1, move)
 	a, g = moved[0], moved[2]
-	sf := c.fee(envelope.Transfer, []int{1}, []int{1, 1}, 0)
+	sf := c.fee(1, envelope.Transfer, []int{1}, []int{1, 1}, 0, 2)
 	split := c.prepare(xapsdk.CompactRequest{Chain: 258, Inputs: []xapsdk.CompactSpend{c.spend(g, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(1000000), 0, 4), c.one(c.gasRef, new(big.Int).Sub(c.amount(g, c.gasRef), new(big.Int).Add(big.NewInt(1000000), sf)), 0, 4)}})
 	_, bg := c.post(1, split)
 	c.mature(a)
@@ -321,7 +318,7 @@ func (c *compactLive) runPSXTAdditional() {
 	c.assertXAPReservation(packet, false)
 	c.psxtVerifyFee(0, complete, page)
 	a, ag, bg := aa[0], aa[1], bb[1:]
-	c.psxtReport["btc_gas_buy"] = map[string]any{"height": page.Height, "bytes": len(complete.Bytes()), "maker_gas_received": "200", "fee": c.feeForAction(complete).String()}
+	c.psxtReport["btc_gas_buy"] = map[string]any{"height": page.Height, "bytes": len(complete.Bytes()), "maker_gas_received": "200", "fee": c.feeForActionAt(complete, page.Height).String()}
 	t.Logf("PSXT_BTC_GAS_BUY_PASS height=%d A_receives_Gas=200 bytes=%d", page.Height, len(complete.Bytes()))
 	c.psxtEthereumGasSell()
 	c.psxtHost(4, false)
@@ -333,11 +330,11 @@ func (c *compactLive) psxtEthereumGasSell() {
 	c.psxtHost(3, true)
 	x, g := c.business[2], c.gasCoins[2]
 	xr := c.businessRef(x)
-	fee := c.fee(envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0)
+	fee := c.fee(2, envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0, 0)
 	send := c.prepare(xapsdk.CompactRequest{Chain: 514, Inputs: []xapsdk.CompactSpend{c.spend(x, 3), c.spend(g, 3)}, Outputs: []txcore.OutputWitness{c.one(xr, big.NewInt(1000), 2, 4), c.one(xr, new(big.Int).Sub(c.amount(x, xr), big.NewInt(1000)), 2, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(g, c.gasRef), fee), 2, 3)}})
 	_, sent := c.post(2, send)
 	bx, g := sent[0], sent[2]
-	sf := c.fee(envelope.Transfer, []int{1}, []int{1, 1}, 0)
+	sf := c.fee(2, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
 	split := c.prepare(xapsdk.CompactRequest{Chain: 514, Inputs: []xapsdk.CompactSpend{c.spend(g, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(1000), 2, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(g, c.gasRef), new(big.Int).Add(big.NewInt(1000), sf)), 2, 4)}})
 	_, gasCoins := c.post(2, split)
 	ag, bg := gasCoins[0], gasCoins[1]
@@ -363,7 +360,7 @@ func (c *compactLive) psxtEthereumGasSell() {
 	if review.Sell.ID != indexapi.Hex(c.network.Policy.AssetKey()) || review.SellAmount.Int64() != 200 || review.WantAmount.Int64() != 100 {
 		t.Fatal("wrong Gas sell review")
 	}
-	wholeFee := c.fee(envelope.Transfer, []int{1, 1, 1}, []int{1, 1, 1, 1, 1}, 0)
+	wholeFee := c.fee(2, envelope.Transfer, []int{1, 1, 1}, []int{1, 1, 1, 1, 1}, 0, 0)
 	bouts := []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(200), 2, 4), c.one(xr, big.NewInt(900), 2, 4), c.one(c.gasRef, new(big.Int).Sub(c.amount(bg, c.gasRef), wholeFee), 2, 4)}
 	request := xapsdk.PSXTCompleteRequest{ConfirmedOffer: review.Digest, Chain: 514, Inputs: []xapsdk.CompactSpend{c.spend(bx, 4), c.spend(bg, 4)}, Outputs: bouts, ExtraFee: new(big.Int), Sender: c.keys[4].SenderRecovery}
 	bad := request
@@ -380,10 +377,11 @@ func (c *compactLive) psxtEthereumGasSell() {
 	ac := c.psxtRecover(2, p, page, 3, aouts)
 	bc := c.psxtRecover(2, p, page, 4, bouts)
 	c.assertSpent(514, p.InputIDs(), true)
-	selfFee := c.fee(envelope.Transfer, []int{1}, []int{1}, 0)
+	selfFee := c.fee(2, envelope.Transfer, []int{1}, []int{1}, 0, 0)
 	use := c.prepare(xapsdk.CompactRequest{Chain: 514, Inputs: []xapsdk.CompactSpend{c.spend(bc[0], 4)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(big.NewInt(200), selfFee), 2, 4)}, Sender: c.keys[4].SenderRecovery})
 	c.post(2, use)
-	paid := c.prepare(xapsdk.CompactRequest{Chain: 514, Inputs: []xapsdk.CompactSpend{c.spend(ac[1], 3), c.spend(ac[0], 3)}, Outputs: []txcore.OutputWitness{c.one(xr, big.NewInt(50), 2, 4), c.one(xr, big.NewInt(50), 2, 3), c.one(c.gasRef, new(big.Int).Sub(big.NewInt(800), fee), 2, 3)}})
+	payFee := c.fee(2, envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0, 0)
+	paid := c.prepare(xapsdk.CompactRequest{Chain: 514, Inputs: []xapsdk.CompactSpend{c.spend(ac[1], 3), c.spend(ac[0], 3)}, Outputs: []txcore.OutputWitness{c.one(xr, big.NewInt(50), 2, 4), c.one(xr, big.NewInt(50), 2, 3), c.one(c.gasRef, new(big.Int).Sub(big.NewInt(800), payFee), 2, 3)}})
 	c.post(2, paid)
 	c.psxtVerifyFee(2, p, page)
 	c.psxtReport["eth_gas_sell"] = map[string]any{"height": page.Height, "bytes": len(p.Bytes()), "maker_gas_sold": "200", "maker_payment": "100", "fee": wholeFee.String(), "both_respent": true}
@@ -441,7 +439,7 @@ func (c *compactLive) psxtRejectedCases(a, ag xapsdk.CompactCoin, bg []xapsdk.Co
 	oldSigned := c.psxtSignBTC(cancelled)
 	c.psxtFundBTC(4)
 	xr := c.businessRef(a)
-	fee := c.fee(envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0)
+	fee := c.fee(0, envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0, 0)
 	cancel := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(a, 3), c.spend(ag, 3)}, Outputs: []txcore.OutputWitness{c.one(xr, big.NewInt(100), 0, 3), c.one(xr, new(big.Int).Sub(c.amount(a, xr), big.NewInt(100)), 0, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(ag, c.gasRef), fee), 0, 3)}})
 	_, changed := c.post(0, cancel)
 	a = changed[0]
@@ -463,7 +461,7 @@ func (c *compactLive) psxtRejectedCases(a, ag xapsdk.CompactCoin, bg []xapsdk.Co
 	split := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(bg[0], 4), c.spend(bg[1], 4)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(total, new(big.Int).Add(big.NewInt(300), fee)), 0, 4), c.one(c.gasRef, big.NewInt(100), 0, 6), c.one(c.gasRef, big.NewInt(200), 0, 6)}, Sender: c.keys[4].SenderRecovery})
 	_, funded := c.post(0, split)
 	other := funded[1:]
-	sf := c.fee(envelope.Transfer, []int{1}, []int{1, 1}, 0)
+	sf := c.fee(0, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
 	divide := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(funded[0], 4)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(1000), 0, 4), c.one(c.gasRef, new(big.Int).Sub(c.amount(funded[0], c.gasRef), new(big.Int).Add(big.NewInt(1000), sf)), 0, 4)}, Sender: c.keys[4].SenderRecovery})
 	_, bg = c.post(0, divide)
 	c.psxtFundBTC(4)
@@ -518,10 +516,10 @@ func (c *compactLive) psxtRejectedCases(a, ag xapsdk.CompactCoin, bg []xapsdk.Co
 	c.assertSpent(2, loser.InputIDs()[1:], false)
 	c.psxtAbsent(loser)
 	c.psxtFundBTC(6)
-	rf := c.fee(envelope.Transfer, []int{1}, []int{1}, 0)
+	rf := c.fee(0, envelope.Transfer, []int{1}, []int{1}, 0, 0)
 	reuse := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(other[0], 6)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(big.NewInt(100), rf), 0, 6)}, Sender: c.keys[6].SenderRecovery})
 	c.post(0, reuse)
-	c.psxtReport["expiry_cancel_competition"] = map[string]any{"expiry_rejected_after_inclusion": true, "cancel_rejected_after_inclusion": true, "competition_height": won.Height, "winner": winSigned.HostTxID(), "loser": loseSigned.HostTxID(), "same_block": true, "only_one_fee": c.feeForAction(winner).String(), "restart_verified": true, "loser_input_respent": true}
+	c.psxtReport["expiry_cancel_competition"] = map[string]any{"expiry_rejected_after_inclusion": true, "cancel_rejected_after_inclusion": true, "competition_height": won.Height, "winner": winSigned.HostTxID(), "loser": loseSigned.HostTxID(), "same_block": true, "only_one_fee": c.feeForActionAt(winner, won.Height).String(), "restart_verified": true, "loser_input_respent": true}
 	t.Logf("PSXT_COMPETITION_ONCHAIN_PASS height=%d only winner consumed; loser re-spent after restart", won.Height)
 	c.runStableDeepReorg(winner, won, packet, bg, hostB, indexB)
 }

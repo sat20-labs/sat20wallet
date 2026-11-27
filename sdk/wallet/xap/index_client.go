@@ -269,6 +269,24 @@ func (c *IndexClient) Spent(ctx context.Context, q indexapi.SpentRequest) (index
 	}
 	return r, nil
 }
+// FeeRange returns gross historical collections, not a withdrawal balance.
+func (c *IndexClient) FeeRange(ctx context.Context, q indexapi.FeeRangeRequest) (indexapi.FeeRange, error) {
+	if err := q.Validate(); err != nil {
+		return indexapi.FeeRange{}, err
+	}
+	var r indexapi.FeeRange
+	if err := c.call(ctx, indexapi.FeeRangePath, q, &r); err != nil {
+		return indexapi.FeeRange{}, err
+	}
+	if err := c.checkView(q.Query, r.View); err != nil {
+		return indexapi.FeeRange{}, err
+	}
+	if err := r.Validate(q); err != nil {
+		return indexapi.FeeRange{}, err
+	}
+	return r, nil
+}
+
 func (c *IndexClient) ScanPage(ctx context.Context, q indexapi.ScanRequest) (indexapi.ScanResponse, error) {
 	if e := q.Validate(); e != nil {
 		return indexapi.ScanResponse{}, e
@@ -278,6 +296,9 @@ func (c *IndexClient) ScanPage(ctx context.Context, q indexapi.ScanRequest) (ind
 		return indexapi.ScanResponse{}, e
 	}
 	if e := c.checkView(q.Query, r.View); e != nil {
+		return indexapi.ScanResponse{}, e
+	}
+	if _, e := indexapi.ParseBlockFee(r.Chain, r.TotalFee); e != nil {
 		return indexapi.ScanResponse{}, e
 	}
 	if r.Chain != q.Chain || r.Height != q.Height || len(r.Actions) > q.Limit || uint64(r.NextOffset) != uint64(q.Offset)+uint64(len(r.Actions)) || !r.Done && len(r.Actions) == 0 {
@@ -332,6 +353,8 @@ func (c *IndexClient) ScanBlock(ctx context.Context, q indexapi.ScanRequest) (in
 		if len(all.Actions) == 0 && all.BlockHash == "" {
 			all = page
 			all.Actions = []indexapi.Action{}
+		} else if all.TotalFee != page.TotalFee {
+			return indexapi.ScanResponse{}, indexapi.ErrChanged
 		}
 		for _, a := range page.Actions {
 			p, _ := indexapi.DecimalUint(a.Position)

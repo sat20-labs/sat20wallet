@@ -5,14 +5,16 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"github.com/sat20-labs/xaplib/envelope"
 	"math/big"
+	"slices"
 	"strings"
 
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
+	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
+	"github.com/sat20-labs/xaplib/txcore"
 )
 
 // EthereumNetwork is trusted caller configuration, not values learned from an
@@ -116,21 +118,76 @@ func ethCarrierNumber(x *big.Int, positive bool) bool {
 	return x != nil && x.Sign() >= 0 && x.BitLen() <= 256 && (!positive || x.Sign() > 0)
 }
 
+// Snapshot caller-owned numbers before any wallet or network calls. Both host
+// profiles pay their own native gas; neither carries ETH value to the recipient.
+func ethereumCarrierFeeTemplate(chainID *big.Int, b EthereumFeeBudget) (*types.DynamicFeeTx, *big.Int, error) {
+	if !ethCarrierNumber(chainID, true) || !ethCarrierNumber(b.MaxPriorityFeePerGas, false) ||
+		!ethCarrierNumber(b.MaxFeePerGas, true) || !ethCarrierNumber(b.MaxFeeWei, true) ||
+		b.GasLimit < 21000 || b.MaxPriorityFeePerGas.Cmp(b.MaxFeePerGas) > 0 {
+		return nil, nil, indexapi.ErrRequest
+	}
+	cap := new(big.Int).Set(b.MaxFeePerGas)
+	maxFee := new(big.Int).Mul(new(big.Int).SetUint64(b.GasLimit), cap)
+	if maxFee.Cmp(b.MaxFeeWei) > 0 {
+		return nil, nil, errors.New("Ethereum gas exceeds approved maximum fee")
+	}
+	return &types.DynamicFeeTx{
+		ChainID: new(big.Int).Set(chainID), Nonce: b.Nonce,
+		GasTipCap: new(big.Int).Set(b.MaxPriorityFeePerGas), GasFeeCap: cap,
+		Gas: b.GasLimit, Value: new(big.Int),
+	}, maxFee, nil
+}
+
+func ethereumCarrierTo(fees *types.DynamicFeeTx, to ethcommon.Address, data []byte) *types.Transaction {
+	fees.To, fees.Data = &to, data
+	return types.NewTx(fees)
+}
+
+// BuildEthereumPaidMint builds an unsigned type-2 intent for ordinary,
+// transparent non-Gas minting. The mint recipient is To, and the ETH value
+// is zero. Calldata binds the canonical ticker, explicit XAP Gas inputs and
+// optional transparent Gas change; it does not carry the minted amount.
+//
+// hostBudget caps ETH fees only and never substitutes for XAP Gas. This
+// builder checks the wire intent, not the instance, deployment, input
+// authority, exact protocol fee or recipient code at execution. It neither
+// estimates native gas nor signs, submits or returns a PreparedAction.
+func BuildEthereumPaidMint(xctx envelope.Context, chainID *big.Int, recipient, ticker string,
+	gasInputs []envelope.OutPoint, change *txcore.TieredTransferOutput, hostBudget EthereumFeeBudget, maxBytes int) (*types.Transaction, error) {
+	if !ethcommon.IsHexAddress(recipient) || maxBytes <= 0 || maxBytes > indexapi.MaxBytes {
+		return nil, indexapi.ErrRequest
+	}
+	fees, _, err := ethereumCarrierFeeTemplate(chainID, hostBudget)
+	if err != nil {
+		return nil, err
+	}
+	calldata, err := txcore.PackEthereumPaidMint(xctx, ticker, gasInputs, change, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	unsigned := ethereumCarrierTo(fees, ethcommon.HexToAddress(recipient), calldata)
+	actual := unsigned.Data()
+	parsed, err := txcore.ParseEthereumPaidMint(actual, xctx.Chain, maxBytes)
+	if err != nil || !bytes.Equal(actual, calldata) || parsed.Context != xctx || parsed.Ticker != ticker ||
+		!slices.Equal(parsed.GasInputs, gasInputs) || (parsed.Change == nil) != (change == nil) {
+		return nil, indexapi.ErrRequest
+	}
+	return unsigned, nil
+}
+
 // SignEthereumCarrier encodes the exact self-verified XAP envelope as the data
 // of a zero-value EOA self-send. XAP recipient networks live inside that envelope;
 // they are NOT Ethereum 'to' destinations. The wallet signs locally. No contract
 // invocation, key export, node fallback or broadcast is performed here.
 func (c *IndexClient) SignEthereumCarrier(ctx context.Context, p *PreparedAction, w *HostWallet, network EthereumNetwork, budget EthereumFeeBudget) (*SignedEthereumCarrier, error) {
-	if c == nil || p == nil || w == nil || ctx == nil || p.context.Chain>>8 != 2 || !ethCarrierNumber(network.ChainID, true) || !ethCarrierGenesis(network.Genesis) || !ethCarrierNumber(budget.MaxPriorityFeePerGas, false) || !ethCarrierNumber(budget.MaxFeePerGas, true) || !ethCarrierNumber(budget.MaxFeeWei, true) || budget.GasLimit < 21000 || budget.MaxPriorityFeePerGas.Cmp(budget.MaxFeePerGas) > 0 {
+	if c == nil || p == nil || w == nil || ctx == nil || p.context.Chain>>8 != 2 || !ethCarrierGenesis(network.Genesis) {
 		return nil, indexapi.ErrRequest
 	}
-	chainID := new(big.Int).Set(network.ChainID)
-	cap := new(big.Int).Set(budget.MaxFeePerGas)
-	tip := new(big.Int).Set(budget.MaxPriorityFeePerGas)
-	maxFee := new(big.Int).Mul(new(big.Int).SetUint64(budget.GasLimit), cap)
-	if maxFee.Cmp(budget.MaxFeeWei) > 0 {
-		return nil, errors.New("Ethereum gas exceeds approved maximum fee")
+	fees, maxFee, err := ethereumCarrierFeeTemplate(network.ChainID, budget)
+	if err != nil {
+		return nil, err
 	}
+	chainID := fees.ChainID
 	if err := c.CheckPrepared(ctx, p); err != nil {
 		return nil, err
 	}
@@ -152,7 +209,7 @@ func (c *IndexClient) SignEthereumCarrier(ctx context.Context, p *PreparedAction
 		return nil, err
 	}
 	to := ethcommon.HexToAddress(address)
-	unsigned := types.NewTx(&types.DynamicFeeTx{ChainID: chainID, Nonce: budget.Nonce, GasTipCap: tip, GasFeeCap: cap, Gas: budget.GasLimit, To: &to, Value: new(big.Int), Data: p.Bytes()})
+	unsigned := ethereumCarrierTo(fees, to, p.Bytes())
 	intent, err := unsigned.MarshalBinary()
 	if err != nil {
 		return nil, err

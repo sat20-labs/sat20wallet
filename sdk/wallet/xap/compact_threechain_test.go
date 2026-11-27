@@ -61,8 +61,11 @@ type compactLive struct {
 	manifest             config.CompactParameters
 	network              xapsdk.CompactNetwork
 	proofs               map[string]compactProof
+	ethFull              *config.EthereumLocalFullProofs // only the paired local ETH F fixture
+	ethSemi              *etSemiCase                     // only the tagged paired local ETH M fixture
 	client               *xapsdk.IndexClient
 	instance, endpoint   string
+	nativeT              bool // explicitly selected owned two-host test profile
 	stop                 func()
 	session              int
 	root                 *satwallet.InternalWallet
@@ -131,7 +134,11 @@ func (c *compactLive) waitHeads() {
 	c.t.Helper()
 	want := map[uint32]uint64{}
 	hashes := map[uint32]string{}
-	for _, slot := range []byte{0, 1, 2} {
+	slots := []byte{0, 1, 2}
+	if c.nativeT {
+		slots = slots[:2]
+	}
+	for _, slot := range slots {
 		height := c.tip(slot)
 		want[c.chain(slot)] = height
 		if slot == 2 {
@@ -187,7 +194,163 @@ func (c *compactLive) waitHeads() {
 }
 func (c *compactLive) start() { c.startWith(boundaryService{}) }
 func (c *compactLive) startWith(o boundaryService) {
+	c.startWithProfile(o, "")
+}
+
+func (c *compactLive) startWithProfile(o boundaryService, nativeMBootstrap string, nativeMRelations ...indexapi.Relation) {
+	c.startCompactSidecar(o, nativeMBootstrap, nativeMRelations, nil)
+}
+
+// The tagged fixtures supply their explicit, scope-specific launch authority.
+// The ordinary and M entrypoints cannot select F or T by environment alone.
+type compactPrivateStart struct {
+	bootstrap string
+	env       []string
+	status    func(context.Context, string) (indexapi.Status, error)
+	transport http.RoundTripper
+}
+
+type compactFStart = compactPrivateStart
+type compactTStart compactPrivateStart
+
+const (
+	etSemiEnv      = "XAP_SDK_ET_LOCAL_M"
+	etSemiLiveData = "compact-et-semi-live"
+	etSemiColdData = "compact-et-semi-cold"
+)
+
+// Only the tagged named fixture may supply the two loaded verified pins and
+// scenario. Ordinary builds need no provisional M prover or key type.
+type etSemiCase struct {
+	pins []indexapi.Relation
+	run  func(*compactLive, string, string, asset.Ref) func(*compactLive) map[string]any
+}
+
+func checkETSemiSelection(t *testing.T) bool {
+	t.Helper()
+	v, set := os.LookupEnv(etSemiEnv)
+	if !set || v == "0" {
+		return false
+	}
+	localT, hasT := os.LookupEnv(etLocalTEnv)
+	full, hasF := os.LookupEnv(etFullEnv)
+	if v != "1" || !compactETMode() || os.Getenv("XAP_SDK_COMPACT") != "1" || os.Getenv("XAP_SDK_BTC_SN") != "1" ||
+		hasT && localT != "0" || hasF && full != "0" || os.Getenv(compactNativeMMode) == "1" || compactM2Enabled() ||
+		os.Getenv(compactNativeFMode) == "1" || os.Getenv(compactNativeTMode) == "1" || os.Getenv(compactNativeTETHD3Mode) == "1" ||
+		os.Getenv("XAP_SDK_BTC_NATIVE_T_D3") != "" || os.Getenv("XAP_DEPLOYMENT") == "1" || os.Getenv("XAP_DEPLOYMENT_BOUNDARY") == "1" ||
+		os.Getenv("XAP_GAS_MULTIBATCH") == "1" || os.Getenv("XAP_PSXT") == "1" {
+		t.Fatal("local ETH M requires its exclusive named owned E-T fixture")
+	}
+	return true
+}
+
+func checkETSemiLive(t *testing.T) bool {
+	t.Helper()
+	if !checkETSemiSelection(t) {
+		return false
+	}
+	if os.Getenv("XAP_SDK_ET_TOPOLOGY") != "1" {
+		t.Fatal("local ETH M requires the actual owned E-T live topology")
+	}
+	return true
+}
+
+const (
+	compactNativeTETHD3Mode = "XAP_SDK_NATIVE_T_ETH_D3"
+	etD3Data                = "compact-native-t-eth-d3-data"
+	ethSNMode               = "XAP_SDK_ETH_SN_NATIVE_T"
+	ethSNLiveData           = "compact-native-eth-sn-t-data"
+	ethSNColdData           = "compact-native-eth-sn-t-cold"
+)
+
+func (c *compactLive) startCompactSidecar(o boundaryService, nativeMBootstrap string, pins []indexapi.Relation, f *compactFStart) {
+	c.startScopedSidecar(o, nativeMBootstrap, pins, f, false, false, false, false)
+}
+
+func (c *compactLive) startCompactTSidecar(o boundaryService, t *compactTStart, d3 bool) {
+	c.startScopedSidecar(o, "", nil, (*compactPrivateStart)(t), true, d3, false, false)
+}
+
+func (c *compactLive) startETD3Sidecar(o boundaryService, t *compactTStart) {
+	c.startScopedSidecar(o, "", nil, (*compactPrivateStart)(t), true, false, true, false)
+}
+
+func (c *compactLive) startETHSNSidecar(o boundaryService, x *compactPrivateStart) {
+	c.startScopedSidecar(o, "", nil, x, false, false, false, true)
+}
+
+func (c *compactLive) startScopedSidecar(o boundaryService, nativeMBootstrap string, pins []indexapi.Relation, f *compactPrivateStart, transparent, d3, ethD3, ethSN bool) {
 	c.t.Helper()
+	nativeM := nativeMBootstrap != ""
+	m2 := nativeM && compactM2Enabled()
+	localET := checkETLocalTMode(c.t)
+	localFull := c.ethFull != nil
+	localSemi := c.ethSemi != nil
+	if checkETFullMode(c.t) != localFull {
+		c.t.Fatal("local ETH F requires the paired fixture's loaded proofs")
+	}
+	if checkETSemiLive(c.t) != localSemi {
+		c.t.Fatal("local ETH M requires its paired named fixture and two actual loaded proof handles")
+	}
+	if localSemi {
+		if localET || localFull || !o.btcPublic || o.partial || o.btc != "" || nativeM || f != nil || transparent || d3 || ethD3 || len(pins) != 0 ||
+			(o.data != etSemiLiveData || o.ascendSocket == "") && (o.data != etSemiColdData || o.ascendSocket != "") ||
+			c.ethSemi.run == nil || len(c.ethSemi.pins) != 2 || c.ethSemi.pins[0].Name >= c.ethSemi.pins[1].Name {
+			c.t.Fatal("local ETH M requires its exact two pinned relations and named live or empty replay sidecar")
+		}
+		if _, err := os.Lstat(filepath.Join(c.dir, o.data)); !os.IsNotExist(err) {
+			c.t.Fatal("local ETH M must start each sidecar with a fresh owned workspace")
+		}
+		pins = c.ethSemi.pins
+	}
+	if localFull {
+		if localET || !o.btcPublic || o.partial || o.btc != "" || nativeM || f != nil || transparent || d3 || len(pins) != 0 ||
+			(o.data != etFullLiveData || o.ascendSocket == "") && (o.data != etFullColdData || o.ascendSocket != "") {
+			c.t.Fatal("local ETH F requires its named live or fresh replay sidecar")
+		}
+		if _, err := os.Lstat(filepath.Join(c.dir, o.data)); !os.IsNotExist(err) {
+			c.t.Fatal("local ETH F must start with a fresh owned workspace")
+		}
+		want := etFullProofPins(c.t, c.ethFull)
+		pins = want[:]
+	}
+	if localET && (!o.btcPublic || o.partial || nativeM || f != nil || transparent ||
+		o.data != "compact-et-live" && o.data != "compact-et-cold") {
+		c.t.Fatal("local ETH T requires the named owned E-T sidecars only")
+	}
+	if nativeM && (os.Getenv(compactNativeMMode) != "1" || !o.partial || !o.btcPublic || o.ascendSocket == "" ||
+		!m2 && len(pins) != 1 || m2 && len(pins) != 2) {
+		c.t.Fatal("native M indexer requires its separate listener-first test profile")
+	}
+	tMode := os.Getenv(compactNativeTMode) == "1"
+	if ethD3 != (os.Getenv(compactNativeTETHD3Mode) == "1") {
+		c.t.Fatal("the ETH D3 mode requires its named sidecar, with no fallback to another fixture")
+	}
+	paired, set := os.LookupEnv(ethSNMode)
+	if set && paired != "0" && paired != "1" || ethSN != (paired == "1") {
+		c.t.Fatal("ETH→SN requires its exact named sidecar with no ordinary fallback")
+	}
+	if ethSN && (transparent || d3 || ethD3 || tMode || nativeM || localET || localFull || localSemi || c.nativeT || f == nil ||
+		!o.partial || !o.btcPublic || o.btc != "" || o.ascendSocket == "" || len(pins) != 0 ||
+		(o.data != ethSNLiveData && o.data != ethSNColdData) || c.eth == "" || len(c.network.Slots) != 3 ||
+		c.chain(0) != 2 || c.chain(1) != 258 || c.chain(2) != 514 || f.bootstrap == "" || len(f.env) == 0 || f.status == nil || f.transport == nil) {
+		c.t.Fatal("ETH→SN requires the exclusive paired three-host profile, owned private source, and exact live or empty replay")
+	}
+	if ethD3 && (!transparent || d3 || tMode || o.data != etD3Data ||
+		c.eth == "" || len(c.network.Slots) != 3 || c.chain(0) != 2 || c.chain(1) != 258 || c.chain(2) != 514) {
+		c.t.Fatal("ETH D3 indexer requires its separately named, explicit three-host native T fixture")
+	}
+	if transparent && (!c.nativeT || f == nil || nativeM || !ethD3 && !tMode || !o.partial || !o.btcPublic ||
+		o.ascendSocket == "" || len(pins) != 0 || f.bootstrap == "" || len(f.env) == 0 || f.status == nil || f.transport == nil) {
+		c.t.Fatal("native T indexer requires its separate listener-first test profile")
+	}
+	if d3 && !transparent {
+		c.t.Fatal("native T D3 requires the explicit native T public fixture")
+	}
+	if !transparent && !ethSN && f != nil && (nativeM || os.Getenv(compactNativeFMode) != "1" || !o.partial || !o.btcPublic || o.ascendSocket == "" ||
+		len(pins) != 1 || f.bootstrap == "" || len(f.env) == 0 || f.status == nil || f.transport == nil) {
+		c.t.Fatal("native F indexer requires its separate listener-first test profile")
+	}
 	if o.data == "" {
 		o.data = "compact-service-data"
 	}
@@ -198,18 +361,75 @@ func (c *compactLive) startWith(o boundaryService) {
 	logPath := filepath.Join(c.dir, fmt.Sprintf("compact-service-%d.log", c.session))
 	log, e := os.OpenFile(logPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	compactOK(c.t, e)
-	args := []string{"-trusted-regtest", "-config", filepath.Join(c.dir, "compact-networks.toml"), "-data", filepath.Join(c.dir, o.data), "-universe", indexapi.Hex(compactUniverse), "-compact-params", filepath.Join(c.dir, "compact-params"), "-listen", "127.0.0.1:0", "-poll", "100ms", "-batch", o.batch}
-	cmd := exec.Command(filepath.Join(c.dir, "xap-indexer"), args...)
-	if o.btc != "" {
-		for _, entry := range os.Environ() {
-			if !strings.HasPrefix(entry, "XAP_NETWORK_BTC_RPC=") {
-				cmd.Env = append(cmd.Env, entry)
-			}
+	universe := c.network.Policy.Instance().Universe
+	args := []string{"-trusted-regtest", "-config", filepath.Join(c.dir, "compact-networks.toml"), "-data", filepath.Join(c.dir, o.data), "-universe", indexapi.Hex(universe), "-compact-params", filepath.Join(c.dir, "compact-params"), "-listen", "127.0.0.1:0", "-poll", "100ms", "-batch", o.batch}
+	if o.btcPublic {
+		args = append(args, "-btc-public-regtest")
+	}
+	if localET {
+		args = append(args, "-eth-local-transparent-regtest")
+	}
+	if localFull {
+		args = append(args, "--eth-local-full-regtest")
+	}
+	if localSemi {
+		args = append(args, "--eth-local-semi-regtest")
+	}
+	if nativeM {
+		args = append(args, "-btc-native-m-regtest", "-sn-native-m-bootstrap-pubkey="+nativeMBootstrap)
+	}
+	if transparent {
+		args = append(args, "-btc-native-t-regtest", "-sn-native-t-bootstrap-pubkey="+f.bootstrap)
+		if d3 {
+			args = append(args, "--btc-native-t-d3-regtest")
 		}
-		cmd.Env = append(cmd.Env, "XAP_NETWORK_BTC_RPC="+o.btc)
+		if ethD3 {
+			args = append(args, "--native-t-eth-d3-regtest")
+		}
+	} else if ethSN {
+		args = append(args, "--native-eth-t-regtest", "--sn-native-eth-t-bootstrap-pubkey="+f.bootstrap)
+	} else if f != nil {
+		args = append(args, "-btc-native-f-regtest", "-sn-native-f-bootstrap-pubkey="+f.bootstrap)
+	}
+	cmd := exec.Command(filepath.Join(c.dir, "xap-indexer"), args...)
+	if f != nil {
+		cmd.Env = f.env
+	} else if o.btc != "" || o.btcPublic {
+		cmd.Env = []string{}
+		for _, entry := range os.Environ() {
+			if o.btc != "" && strings.HasPrefix(entry, "XAP_NETWORK_BTC_RPC=") || o.btcPublic && strings.HasPrefix(entry, "XAP_DEV_ASCEND_SOCKET=") {
+				continue
+			}
+			if nativeM && strings.HasPrefix(entry, "XAP_NATIVE_M_") {
+				continue // Do not pass either node's fixture credentials to the sidecar.
+			}
+			if nativeM && strings.HasPrefix(entry, "XAP_DEV_NATIVE_M_TO_T_PROOF=") {
+				continue // This is selected only by the explicit M2 fixture.
+			}
+			if (localFull || localSemi) && (strings.HasPrefix(entry, "XAP_DEV_") || strings.HasPrefix(entry, "XAP_NATIVE_") ||
+				strings.HasPrefix(entry, "SATOSHINET_") || strings.HasPrefix(entry, "XAP_NETWORK_")) {
+				continue // Named local ETH cases do not inherit a native scope or unrelated endpoint.
+			}
+			cmd.Env = append(cmd.Env, entry)
+		}
+		if localFull || localSemi {
+			cmd.Env = append(cmd.Env, "XAP_NETWORK_BTC_RPC="+c.btc, "XAP_NETWORK_SN_RPC="+c.sn, "XAP_NETWORK_ETH_RPC="+c.eth)
+		}
+		if o.btc != "" {
+			cmd.Env = append(cmd.Env, "XAP_NETWORK_BTC_RPC="+o.btc)
+		}
+		if o.ascendSocket != "" {
+			cmd.Env = append(cmd.Env, "XAP_DEV_ASCEND_SOCKET="+o.ascendSocket)
+		}
+		if m2 {
+			cmd.Env = append(cmd.Env, "XAP_DEV_NATIVE_M_TO_T_PROOF=1")
+		}
 	}
 	cmd.Stdout, cmd.Stderr = log, log
-	compactOK(c.t, cmd.Start())
+	if e := cmd.Start(); e != nil {
+		_ = log.Close()
+		c.t.Fatal(e)
+	}
 	done := make(chan struct{})
 	var result error
 	go func() { result = cmd.Wait(); close(done) }()
@@ -257,17 +477,45 @@ func (c *compactLive) startWith(o boundaryService) {
 	}
 	// Test enrollment validates all offline relation fingerprints and host identity
 	// before pinning this endpoint. Restart must retain the identical instance ID.
-	response, e := http.Get(endpoint + "/v1/xap/status")
-	compactOK(c.t, e)
 	var status indexapi.Status
-	e = json.NewDecoder(io.LimitReader(response.Body, indexapi.MaxBytes)).Decode(&status)
-	response.Body.Close()
+	var transport http.RoundTripper
+	if f != nil {
+		status, e = f.status(c.ctx, endpoint)
+		transport = f.transport
+	} else if localFull || localSemi {
+		status, e = readETFullStatus(c.ctx, endpoint)
+		transport = etHTTPClient.Transport
+	} else {
+		response, err := http.Get(endpoint + "/v1/xap/status")
+		compactOK(c.t, err)
+		e = json.NewDecoder(io.LimitReader(response.Body, indexapi.MaxBytes)).Decode(&status)
+		response.Body.Close()
+	}
 	compactOK(c.t, e)
 	compactOK(c.t, status.Validate())
-	if status.Identity.Universe != indexapi.Hex(compactUniverse) {
+	if status.Identity.Universe != indexapi.Hex(universe) {
 		c.t.Fatal("service universe mismatch")
 	}
-	if len(status.Identity.Relations) != len(c.proofs) {
+	wantRelations := len(c.proofs) + len(pins)
+	for _, pin := range pins {
+		found := false
+		for _, r := range status.Identity.Relations {
+			found = found || r == pin
+		}
+		if !found {
+			if f != nil {
+				c.t.Fatal("native F offline/service verifier mismatch")
+			}
+			if localFull {
+				c.t.Fatal("local ETH F offline/service verifier mismatch")
+			}
+			if localSemi {
+				c.t.Fatal("local ETH M offline/service verifier mismatch")
+			}
+			c.t.Fatal("native M offline/service verifier mismatch")
+		}
+	}
+	if len(status.Identity.Relations) != wantRelations {
 		c.t.Fatal("wrong configured parameter set")
 	}
 	for _, profile := range c.manifest.Profiles {
@@ -289,13 +537,24 @@ func (c *compactLive) startWith(o boundaryService) {
 	}
 	c.instance = status.Identity.Instance
 	c.endpoint = endpoint
-	c.client, e = xapsdk.NewIndexClient(endpoint, c.instance, nil)
+	c.client, e = xapsdk.NewIndexClient(endpoint, c.instance, transport)
 	compactOK(c.t, e)
 	if !o.partial {
 		c.waitHeads()
 	}
 }
 func (c *compactLive) tickSN() {
+	c.t.Helper()
+	raw, _ := c.submitSNFundingTick()
+	var blocks []string
+	regtestRPC(c.t, c.sn, "generate", []any{1}, false, &blocks)
+	if len(blocks) != 1 {
+		c.t.Fatal("no actual SN tick block")
+	}
+	c.funding[1] = raw
+	c.fundIndex[1] = 0
+}
+func (c *compactLive) submitSNFundingTick() ([]byte, string) {
 	c.t.Helper()
 	var prev snwire.MsgTx
 	compactOK(c.t, prev.Deserialize(bytes.NewReader(c.funding[1])))
@@ -317,13 +576,10 @@ func (c *compactLive) tickSN() {
 	compactOK(c.t, final.Serialize(&raw))
 	var id string
 	regtestRPC(c.t, c.sn, "sendrawtransaction", []any{hex.EncodeToString(raw.Bytes()), false}, false, &id)
-	var blocks []string
-	regtestRPC(c.t, c.sn, "generate", []any{1}, false, &blocks)
-	if len(blocks) != 1 {
-		c.t.Fatal("no actual SN tick block")
+	if id != final.TxHash().String() {
+		c.t.Fatal("SatoshiNet returned a different native funding tick")
 	}
-	c.funding[1] = raw.Bytes()
-	c.fundIndex[1] = 0
+	return raw.Bytes(), id
 }
 func (c *compactLive) tickETH() {
 	c.t.Helper()
@@ -508,10 +764,9 @@ func (c *compactLive) post(slot byte, p *xapsdk.PreparedAction) (indexapi.Compac
 		}
 		notes[i] = coin
 	}
-	fee := c.feeForAction(p).String()
+	fee := c.feeForActionAt(p, page.Height).String()
 	if page.Fee != nil {
-		_, e = xapsdk.RecoverCompactFee(page, c.network)
-		compactOK(c.t, e)
+		c.t.Fatal("synthetic fee output in accepted block")
 	}
 	c.publications = append(c.publications, compactPublication{Chain: c.chain(slot), HostTxID: txid, Height: page.Height, Hash: page.BlockHash, TxID: indexapi.Hex(p.TxID()), Bytes: len(p.Bytes()), Fee: fee})
 	c.t.Logf("REAL_COMPACT chain=%d height=%d tx=%s xap_bytes=%d fee=%s", c.chain(slot), page.Height, txid, len(p.Bytes()), fee)
@@ -566,7 +821,7 @@ func (c *compactLive) prepareOrderedPackagePair(slot byte) (*xapsdk.PreparedActi
 	c.t.Helper()
 	gas := c.gasCoins[slot]
 	c.mature(gas)
-	fee := c.fee(envelope.Transfer, []int{1}, []int{1}, 0)
+	fee := c.fee(slot, envelope.Transfer, []int{1}, []int{1}, 0, 0)
 	parent := c.prepare(xapsdk.CompactRequest{
 		Chain:   c.chain(slot),
 		Inputs:  []xapsdk.CompactSpend{c.spend(gas, 3)},
@@ -577,7 +832,7 @@ func (c *compactLive) prepareOrderedPackagePair(slot byte) (*xapsdk.PreparedActi
 	if len(coins) != 1 {
 		c.t.Fatal("ordered package parent output recovery", len(coins))
 	}
-	childFee := c.fee(envelope.Transfer, []int{1}, []int{1}, 0)
+	childFee := c.fee(slot, envelope.Transfer, []int{1}, []int{1}, 0, 0)
 	child := c.prepare(xapsdk.CompactRequest{
 		Chain:   c.chain(slot),
 		Inputs:  []xapsdk.CompactSpend{c.spend(coins[0], 3)},
@@ -694,10 +949,9 @@ func (c *compactLive) checkOrderedPackageAction(slot byte, p *xapsdk.PreparedAct
 	if len(coins) != 1 {
 		c.t.Fatal("ordered package child output recovery", slot, len(coins))
 	}
-	fee := c.feeForAction(p).String()
+	fee := c.feeForActionAt(p, page.Height).String()
 	if page.Fee != nil {
-		_, err = xapsdk.RecoverCompactFee(page, c.network)
-		compactOK(c.t, err)
+		c.t.Fatal("synthetic fee output in accepted package block")
 	}
 	c.publications = append(c.publications, compactPublication{Chain: c.chain(slot), HostTxID: id, Height: page.Height, Hash: page.BlockHash, TxID: indexapi.Hex(p.TxID()), Bytes: len(p.Bytes()), Fee: fee})
 	return coins[0]
@@ -766,12 +1020,14 @@ func (c *compactLive) runOrderedPackageChain(slot byte) {
 		if !page.Done || len(page.Actions) != 2 || page.Actions[0].TxID != indexapi.Hex(parent.TxID()) || page.Actions[1].TxID != indexapi.Hex(child.TxID()) {
 			c.t.Fatal("BTC/SatoshiNet package block did not retain both accepted actions", slot, len(page.Actions))
 		}
-		coinbase, err := xapsdk.RecoverCompactFee(page, c.network)
-		compactOK(c.t, err)
-		wantFee := new(big.Int).Add(c.feeForAction(parent), c.feeForAction(child))
-		if coinbase == nil || c.amount(*coinbase, c.gasRef).Cmp(wantFee) != 0 {
-			c.t.Fatal("same-block package fee recovery does not equal the two accepted actions", slot, coinbase, wantFee)
+		wantFee := new(big.Int).Add(c.feeForActionAt(parent, page.Height), c.feeForActionAt(child, page.Height))
+		if slot == 1 {
+			wantFee.SetInt64(0) // native network fees are not XAP pool income
 		}
+		if page.Fee != nil || page.TotalFee != wantFee.String() {
+			c.t.Fatal("same-block package protocol fee mismatch", slot, page.TotalFee, wantFee)
+		}
+		c.absentFee(page.BlockHash + ":0")
 	} else {
 		parentState, err := c.client.TransactionStatus(c.ctx, c.chain(slot), parentID)
 		compactOK(c.t, err)
@@ -819,7 +1075,7 @@ func (c *compactLive) checkLockedParentPackageChild(parent *xapsdk.PreparedActio
 	if business == nil || gas == nil {
 		c.t.Fatal("cross-chain package parent recovery omitted business or Gas output", len(coins))
 	}
-	fee := c.fee(envelope.Transfer, []int{1, 1}, []int{2}, 0)
+	fee := c.fee(1, envelope.Transfer, []int{1, 1}, []int{2}, 0, 0)
 	output := c.out(1, 3,
 		c.entry(businessRef, c.amount(*business, businessRef)),
 		c.entry(c.gasRef, new(big.Int).Sub(c.amount(*gas, c.gasRef), fee)),
@@ -871,8 +1127,49 @@ func (c *compactLive) spend(coin xapsdk.CompactCoin, sub uint32) xapsdk.CompactS
 	return xapsdk.CompactSpend{Coin: coin, Keys: c.keys[sub]}
 }
 func TestCompactThreeChainRegtest(t *testing.T) {
+	if mode, set := os.LookupEnv(ethSNMode); set && mode != "0" {
+		t.Fatal("use the separately named ETH→SN fixture; no legacy three-chain fallback")
+	}
+	if mode, set := os.LookupEnv(compactNativeTETHD3Mode); set && mode != "0" {
+		t.Fatal("use the separately named native T to ETH D3 fixture; no legacy three-chain fallback")
+	}
+	if mode, set := os.LookupEnv(etSemiEnv); set && mode != "0" {
+		t.Fatal("use the separately named local ETH M fixture; no legacy three-chain fallback")
+	}
+	if checkETFullMode(t) {
+		// Python uses this same entrypoint for the real E-T topology. The
+		// explicitly selected F branch loads a prior offline setup, never
+		// generating missing material or entering the ordinary fixture.
+		testCompactThreeChain(t, loadETFullFixture(t))
+		return
+	}
+	testCompactThreeChain(t, nil)
+}
+
+func testCompactThreeChain(t *testing.T, full *config.EthereumLocalFullProofs) {
+	testCompactNamedET(t, full, nil)
+}
+
+func testCompactNamedET(t *testing.T, full *config.EthereumLocalFullProofs, semi *etSemiCase) {
+	t.Helper()
+	if checkETSemiLive(t) != (semi != nil) || semi != nil && full != nil {
+		t.Fatal("local ETH M requires its paired named runner; no other ETH fixture fallback")
+	}
+	if checkETFullMode(t) != (full != nil) {
+		t.Fatal("local ETH F requires its paired prepared runner; no ordinary fixture fallback")
+	}
+	if full != nil {
+		etFullProofPins(t, full)
+		if os.Getenv("XAP_QUERY_RUN_DIR") == "" {
+			t.Fatal("local ETH F requires its owned three-host run directory")
+		}
+	}
+	checkETLocalTMode(t)
 	if os.Getenv("XAP_SDK_COMPACT") != "1" {
 		t.Skip("explicit owned real three-node runner required")
+	}
+	if compactETMode() && os.Getenv("XAP_SDK_ET_TOPOLOGY") != "1" {
+		t.Fatal("E-T requires the existing owned runner's Bootstrap/Core phase")
 	}
 	dir := regtestRunDir(t)
 	duration := 30 * time.Minute
@@ -882,6 +1179,8 @@ func TestCompactThreeChainRegtest(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), duration)
 	defer cancel()
 	c := &compactLive{t: t, ctx: ctx, dir: dir, proofs: make(map[string]compactProof), keys: map[uint32]*xapsdk.PersonalKeys{}, btc: os.Getenv("XAP_NETWORK_BTC_RPC"), sn: os.Getenv("XAP_NETWORK_SN_RPC"), eth: os.Getenv("XAP_NETWORK_ETH_RPC"), gasCoins: map[byte]xapsdk.CompactCoin{}, business: map[byte]xapsdk.CompactCoin{}, secondary: map[byte]xapsdk.CompactCoin{}, assets: map[asset.Ref]txcore.Asset{}}
+	c.ethFull = full
+	c.ethSemi = semi
 	if c.btc == "" || c.sn == "" || c.eth == "" {
 		t.Fatal("missing owned node endpoints")
 	}
@@ -891,6 +1190,16 @@ func TestCompactThreeChainRegtest(t *testing.T) {
 	var err error
 	c.manifest, err = config.ReadCompactManifest(filepath.Join(dir, "compact-params"))
 	compactOK(t, err)
+	if full != nil && (full.Budget() != c.manifest.Budget || len(c.manifest.Profiles) != 1 ||
+		len(c.manifest.SemiProfiles) != 0 || len(c.manifest.FullNativeProfiles) != 0 ||
+		len(c.manifest.Slots) != 3 || c.manifest.Slots[0] != 2 || c.manifest.Slots[1] != 258 || c.manifest.Slots[2] != etFullChain) {
+		t.Fatal("local ETH F is not paired with the exact three-host Compact profile")
+	}
+	if semi != nil && (len(c.manifest.Profiles) != 1 || c.manifest.Budget != liveBudget || len(c.manifest.SemiProfiles) != 0 ||
+		len(c.manifest.FullNativeProfiles) != 0 || len(c.manifest.Slots) != 3 ||
+		c.manifest.Slots[0] != 2 || c.manifest.Slots[1] != 258 || c.manifest.Slots[2] != etFullChain) {
+		t.Fatal("local ETH M is not paired with the exact three-host Compact profile")
+	}
 	policy, err := gas.NewPolicy(c.manifest.Gas)
 	compactOK(t, err)
 	c.network = xapsdk.CompactNetwork{Policy: policy, Slots: c.manifest.Slots, Budget: c.manifest.Budget}
@@ -989,6 +1298,10 @@ func TestCompactThreeChainRegtest(t *testing.T) {
 		}
 	}
 	safetySave(t, filepath.Join(dir, "compact-networks.toml"), []byte(cfg.String()))
+	if compactETMode() {
+		c.runCompactET()
+		return
+	}
 	c.start()
 	if os.Getenv("XAP_DEPLOYMENT") == "1" {
 		if os.Getenv("XAP_DEPLOYMENT_BOUNDARY") == "1" {

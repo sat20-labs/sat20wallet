@@ -31,7 +31,7 @@ func (c *compactLive) namingTamper(reg asset.Registration, slot byte) {
 	c.mature(gc)
 	s := shape(envelope.Deploy, 0, []int{1}, []int{1})
 	p := c.proofs[s.Relation()]
-	fee := c.fee(envelope.Deploy, s.Inputs, s.Outputs, 0)
+	fee := c.fee(slot, envelope.Deploy, s.Inputs, s.Outputs, 0, 0)
 	_, err := c.client.PrepareCompact(c.ctx, xapsdk.CompactRequest{Chain: c.chain(slot), Deployment: &bad, Authority: c.keys[3].SpendSecret, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), fee), slot, 3)}, ExtraFee: new(big.Int), Sender: c.keys[3].SenderRecovery}, c.network, p.p, p.v)
 	if !errors.Is(err, txcore.ErrInvalid) {
 		c.t.Fatal("SDK did not reject mutated complete naming authorization", err)
@@ -87,7 +87,7 @@ func (c *compactLive) checkNames() {
 		reg := c.manifest.Gas.Registration.Clone()
 		reg.Ticker = "otherhost"
 		reg.Nonce = [32]byte{90 + slot}
-		fee := c.fee(envelope.Deploy, []int{1}, []int{1}, 0)
+		fee := c.fee(slot, envelope.Deploy, []int{1}, []int{1}, 0, 0)
 		_, err := c.client.PrepareCompact(c.ctx, xapsdk.CompactRequest{Chain: c.chain(slot), Deployment: &reg, Authority: c.keys[3].SpendSecret, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), fee), slot, 3)}, ExtraFee: new(big.Int), Sender: c.keys[3].SenderRecovery}, c.network, profile.p, profile.v)
 		if !errors.Is(err, txcore.ErrInvalid) || !strings.Contains(err.Error(), "native deployment requires Bitcoin") {
 			c.t.Fatal("SDK did not reject non-Bitcoin deployment", c.chain(slot), err)
@@ -137,15 +137,16 @@ func (c *compactLive) checkNameConsensus() {
 	// the only reason the second fully valid issuer cannot deploy.
 	gc := c.gasCoins[0]
 	c.mature(gc)
-	splitFee := c.fee(envelope.Transfer, []int{1}, []int{1, 1}, 0)
-	split := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(2000), 0, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), new(big.Int).Add(big.NewInt(2000), splitFee)), 0, 3)}})
+	splitFee := c.fee(0, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
+	split := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(200000), 0, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), new(big.Int).Add(big.NewInt(200000), splitFee)), 0, 3)}})
 	_, coins := c.post(0, split)
 	c.gasCoins[0] = coins[1]
-	split = c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(coins[0], 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(1000), 0, 3), c.one(c.gasRef, new(big.Int).Sub(big.NewInt(1000), splitFee), 0, 3)}})
+	splitFee = c.fee(0, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
+	split = c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(coins[0], 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(100000), 0, 3), c.one(c.gasRef, new(big.Int).Sub(big.NewInt(100000), splitFee), 0, 3)}})
 	_, funds := c.post(0, split)
 	c.mature(funds[0])
 	c.mature(funds[1])
-	fee := c.fee(envelope.Deploy, []int{1}, []int{1}, 0)
+	fee := c.fee(0, envelope.Deploy, []int{1}, []int{1}, 0, 0)
 	addresses := make(map[uint32]string)
 	prepare := func(sub uint32, nonce byte, coin xapsdk.CompactCoin) *xapsdk.PreparedAction {
 		reg := c.manifest.Gas.Registration.Clone()
@@ -196,7 +197,7 @@ func (c *compactLive) checkNameConsensus() {
 	page := c.psxtReceipt(0, aID, "accepted")
 	c.psxtReceipt(0, bID, "rejected")
 	c.psxtReceipt(0, sameID, "rejected")
-	if len(page.Actions) != 1 || page.Actions[0].TxID != indexapi.Hex(a.TxID()) || page.Fee == nil || page.Fee.Amount != fee.String() {
+	if len(page.Actions) != 1 || page.Actions[0].TxID != indexapi.Hex(a.TxID()) || page.Fee != nil || page.TotalFee != c.feeAt(0, page.Height, envelope.Deploy, []int{1}, []int{1}, 0, 0).String() {
 		c.t.Fatal("invalid/duplicate deployment acquired effects or fees", page)
 	}
 	oldRef := c.deploymentRef(0, page)
@@ -237,7 +238,7 @@ func (c *compactLive) checkNameConsensus() {
 	newer := c.psxtReceipt(0, newB, "accepted")
 	c.psxtReceipt(0, newA, "rejected")
 	newRef := c.deploymentRef(0, newer)
-	if newRef == oldRef || len(newer.Actions) != 1 || newer.Actions[0].TxID != indexapi.Hex(b.TxID()) || newer.Fee == nil || newer.Fee.Amount != fee.String() {
+	if newRef == oldRef || len(newer.Actions) != 1 || newer.Actions[0].TxID != indexapi.Hex(b.TxID()) || newer.Fee != nil || newer.TotalFee != c.feeAt(0, newer.Height, envelope.Deploy, []int{1}, []int{1}, 0, 0).String() {
 		c.t.Fatal("canonical redeployment position/fees incorrect")
 	}
 	check(b, newRef)

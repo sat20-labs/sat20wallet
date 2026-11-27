@@ -30,6 +30,7 @@ type ethereumIdentity struct {
 }
 type ethereumReceipt struct {
 	TransactionHash   string `json:"transactionHash"`
+	TransactionIndex  string `json:"transactionIndex"`
 	BlockHash         string `json:"blockHash"`
 	BlockNumber       string `json:"blockNumber"`
 	Status            string `json:"status"`
@@ -62,6 +63,20 @@ func regtestRunDir(t *testing.T) string {
 }
 func regtestRPC(t *testing.T, endpoint, method string, params []any, wallet bool, result any) {
 	t.Helper()
+	if e := regtestRPCOutcome(t, endpoint, method, params, wallet, result); e != nil {
+		t.Fatal("owned node rejected control", method, e.Code, e.Message)
+	}
+}
+
+type regtestRPCFailure struct {
+	Code    int
+	Message string
+}
+
+// Negative tests may capture a typed node rejection. A transport or JSON
+// failure is never counted as a protocol rejection.
+func regtestRPCOutcome(t *testing.T, endpoint, method string, params []any, wallet bool, result any) *regtestRPCFailure {
+	t.Helper()
 	u, e := url.Parse(endpoint)
 	if e != nil || u.Hostname() != "127.0.0.1" {
 		t.Fatal("not the owned loopback node")
@@ -87,16 +102,13 @@ func regtestRPC(t *testing.T, endpoint, method string, params []any, wallet bool
 	defer res.Body.Close()
 	var answer struct {
 		Result json.RawMessage
-		Error  *struct {
-			Code    int
-			Message string
-		}
+		Error  *regtestRPCFailure
 	}
 	if e = json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&answer); e != nil {
 		t.Fatal("control JSON", method, e)
 	}
 	if answer.Error != nil {
-		t.Fatal("owned node rejected control", method, answer.Error.Code, answer.Error.Message)
+		return answer.Error
 	}
 	if result == nil {
 		t.Fatal("control response needs a concrete target", method)
@@ -104,6 +116,7 @@ func regtestRPC(t *testing.T, endpoint, method string, params []any, wallet bool
 	if e = json.Unmarshal(answer.Result, result); e != nil {
 		t.Fatal("control result", method, e)
 	}
+	return nil
 }
 func safetySave(t *testing.T, path string, raw []byte) {
 	t.Helper()

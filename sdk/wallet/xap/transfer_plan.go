@@ -289,6 +289,11 @@ func planTransfer(snapshot AssetSnapshot, status indexapi.Status, network Compac
 
 func finishTransferPlan(snapshot AssetSnapshot, status indexapi.Status, network CompactNetwork, self txcore.Recipient, r TransferRequest, inputs []AssetBasket, payments []PlannedOutput, metadata map[string]AssetAmount, refs map[string]asset.Ref, totals, needs map[string]*big.Int, gasKey string, extra *big.Int) (TransferPlan, error) {
 	zero := TransferPlan{}
+	tip, ok := snapshot.View.Tip(r.Chain)
+	if !ok || tip.Height < 0 || uint64(tip.Height) >= uint64(^uint32(0)) {
+		return zero, indexapi.ErrNotReady
+	}
+	feeHeight := uint64(tip.Height)+1
 	if len(inputs) == 0 || totals[gasKey] == nil {
 		return zero, ErrPersonalFunds
 	}
@@ -331,10 +336,17 @@ func finishTransferPlan(snapshot AssetSnapshot, status indexapi.Status, network 
 		for _, input := range inputs {
 			shape.Inputs = append(shape.Inputs, len(input.Assets))
 		}
+		cross := 0
 		for _, output := range outputs {
 			shape.Outputs = append(shape.Outputs, len(output.Assets))
+			if output.SpendChain != r.Chain {
+				cross++
+			}
 		}
-		fee, err := network.Policy.Fees(refs[gasKey]).Quote(shape, extra)
+		if r.Chain>>8 == uint32(envelope.SatoshiNet) && cross != 0 {
+			return zero, txcore.ErrProfile // requires the native DeAnchor builder
+		}
+		fee, err := network.Policy.Fees(refs[gasKey]).Quote(r.Chain, feeHeight, shape, cross, extra)
 		if err != nil {
 			return zero, err
 		}

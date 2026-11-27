@@ -155,6 +155,8 @@ type Manager struct {
 	rootCheck                   accountRootCheck
 	accountSecret               []byte
 	accountPassword             string
+	accountEntryRoot            string // Session-only observation, never persisted.
+	accountEntryState           string
 	accountSyncMu               sync.Mutex
 	accountSyncActive           bool
 	accountSyncDone             chan struct{}

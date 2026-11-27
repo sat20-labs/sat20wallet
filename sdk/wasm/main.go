@@ -208,6 +208,12 @@ func parseConfigFromJS(jsConfig js.Value) (*common.Config, error) {
 	}
 	slaveIndexerL2 := jsConfig.Get("SlaveIndexerL2")
 	cfg.SlaveIndexerL2, _ = parseIndexerConfig(slaveIndexerL2)
+	if xap := jsConfig.Get("XAP"); !xap.IsUndefined() && !xap.IsNull() {
+		cfg.XAP = &common.XAPAssetConfig{}
+		if err := parseXAPConfig(xap, cfg.XAP); err != nil {
+			return nil, fmt.Errorf("invalid XAP indexer configuration: %w", err)
+		}
+	}
 
 	return cfg, nil
 }
@@ -1070,6 +1076,16 @@ func getWalletAddress(this js.Value, p []js.Value) any {
 	id := uint32(p[0].Int())
 	if p[0].Float() != float64(id) {
 		return createJsRet(nil, -1, "account index must be an unsigned integer")
+	}
+	query, err := xapQueryArgs(p, 1)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	if query.Protocol == "xap" {
+		return xapReadPromise(func(manager *wallet.Manager) (any, error) {
+			recipient, err := manager.XAPReceive(id)
+			return map[string]any{"protocol": "xap", "recipient": recipient}, err
+		})
 	}
 
 	// wallet := _mgr.GetWallet()
@@ -3151,6 +3167,13 @@ func getTickerInfo(this js.Value, p []js.Value) any {
 		return createJsRet(nil, code, msg)
 	}
 	assetName := p[0].String()
+	if wallet.IsXAPAsset(assetName) {
+		query, err := xapQueryArgs(p, 1)
+		if err != nil {
+			return createJsRet(nil, -1, err.Error())
+		}
+		return xapTickerPromise(assetName, query)
+	}
 
 	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
 		tickerInfo := _mgr.GetTickerInfoV2(assetName)
@@ -3522,6 +3545,18 @@ func getUtxosWithAsset(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "asset name parameter should be a string")
 	}
 	assetName := p[2].String()
+	if wallet.IsXAPAsset(assetName) {
+		if len(p) != 4 {
+			return createJsRet(nil, -1, "XAP selection requires chain and recipient options")
+		}
+		var options wallet.XAPSelectOptions
+		if err := parseXAPConfig(p[3], &options); err != nil {
+			return createJsRet(nil, -1, err.Error())
+		}
+		return xapReadPromise(func(manager *wallet.Manager) (any, error) {
+			return manager.XAPSelect(context.Background(), address, amt, assetName, options)
+		})
+	}
 
 	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
 		utxos, err := _mgr.GetUtxosWithAssetForJS(address, amt, assetName)
@@ -3701,6 +3736,15 @@ func getAssetAmount(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "asset name parameter should be a string")
 	}
 	assetName := p[1].String()
+	if wallet.IsXAPAsset(assetName) {
+		query, err := xapQueryArgs(p, 2)
+		if err != nil {
+			return createJsRet(nil, -1, err.Error())
+		}
+		return xapReadPromise(func(manager *wallet.Manager) (any, error) {
+			return manager.XAPAmount(context.Background(), address, assetName, query)
+		})
+	}
 
 	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
 		available, locked, err := _mgr.GetAssetAmountForJS(address, assetName)
@@ -3757,6 +3801,15 @@ func getAssetSummary(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "address parameter should be a string")
 	}
 	address := strings.TrimSpace(p[0].String())
+	query, err := xapQueryArgs(p, 1)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	if query.Protocol == "xap" {
+		return xapReadPromise(func(manager *wallet.Manager) (any, error) {
+			return manager.XAPSummary(context.Background(), address)
+		})
+	}
 	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
 		summary, err := _mgr.GetAssetSummary(address)
 		if err != nil {
@@ -3782,7 +3835,28 @@ func getAssetSummary(this js.Value, p []js.Value) any {
 		if err := json.Unmarshal(encoded, &payload); err != nil {
 			return nil, -1, err.Error()
 		}
-		return map[string]any{"assets": payload}, 0, "ok"
+		result := map[string]any{"assets": payload}
+		if _mgr.HasXAP() {
+			xap, xapErr := _mgr.XAPSummary(context.Background(), address)
+			// Native assets remain usable while the independent XAP scan is not
+			// ready. Its state is explicit, never presented as a zero balance.
+			state, err := jsonObject(xap.Sync)
+			if err != nil {
+				return nil, -1, err.Error()
+			}
+			result["sync"] = state
+			if xapErr == nil {
+				for _, asset := range xap.Assets {
+					item, err := jsonObject(asset)
+					if err != nil {
+						return nil, -1, err.Error()
+					}
+					payload = append(payload, item)
+				}
+				result["assets"] = payload
+			}
+		}
+		return result, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)
 }

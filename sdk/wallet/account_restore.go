@@ -253,7 +253,7 @@ func (p *Manager) authenticateAccountRestore(accountID, fingerprint string,
 	if !existing {
 		return false, nil
 	}
-	_, err := p.UnlockWallet(password)
+	_, err := p.unlockWalletSession(password)
 	if err != nil && !errors.Is(err, ErrAccountManagedDataImportIncomplete) {
 		return true, err
 	}
@@ -388,6 +388,14 @@ func (p *Manager) restoreAccountCopies(value RecoveredAccountManagementState, se
 	})
 	if err != nil {
 		return nil, err
+	}
+	// Restore has committed an activated profile. Provider import can still
+	// fail, so preserve its markers/error while keeping the original runtime
+	// continuation available on a Manager that was already started.
+	p.resumeActivatedDKVSRuntime()
+	defer p.scheduleAccountManagedStateSync()
+	if refreshErr := p.refreshDKVSRegistrations(); refreshErr != nil {
+		Log.Warningf("post-commit restore DKVS registration failed: %v", refreshErr)
 	}
 	catalog, err := p.accountManagedDataCatalog()
 	if err != nil {

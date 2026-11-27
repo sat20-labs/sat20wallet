@@ -173,7 +173,9 @@ func (c *IndexClient) TransactionStatus(ctx context.Context, chain uint32, txid 
 	}
 	for _, items := range [][]indexapi.CarrierResult{response.Actions, response.KnownActions} {
 		for _, a := range items {
-			if err = a.ValidateLinks(universe, chain, budget); err != nil {
+			// Use the native TxID we asked about, not a virtual/envelope hash
+			// self-reported by one of its candidate receipts.
+			if err = a.ValidateHostLinks(universe, chain, request.HostTxID, budget); err != nil {
 				return indexapi.TransactionResponse{}, err
 			}
 		}

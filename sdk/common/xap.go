@@ -8,15 +8,11 @@ type XAPConfig struct {
 	Universe string `json:"universe" yaml:"universe"`
 }
 
-// XAPGasConfig describes the existing public Gas policy. Decimal strings avoid
-// lossy JavaScript number conversions; the indexer identity pins this policy.
+// XAPGasConfig pins the GAS deployment and pool owner. Fee rates are
+// protocol constants bound to the indexer identity.
 type XAPGasConfig struct {
 	Registration string `json:"registration" yaml:"registration"`
 	PoolOwner    string `json:"pool_owner" yaml:"pool_owner"`
-	SUTXOPrice   string `json:"sutxo_price" yaml:"sutxo_price"`
-	EntryPrice   string `json:"entry_price" yaml:"entry_price"`
-	DeployUnits  string `json:"deploy_units" yaml:"deploy_units"`
-	MintUnits    string `json:"mint_units" yaml:"mint_units"`
 }
 
 type XAPAssetConfig struct {

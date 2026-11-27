@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -95,10 +94,6 @@ func (c *compactLive) compactAppXAPConfig() satwallet.XAPAssetConfig {
 		Gas: satwallet.XAPGasConfig{
 			Registration: base64.StdEncoding.EncodeToString(registration),
 			PoolOwner:    indexapi.Hex(gas.Pool.Owner),
-			SUTXOPrice:   gas.SUTXOPrice.String(),
-			EntryPrice:   gas.EntryPrice.String(),
-			DeployUnits:  strconv.FormatUint(gas.DeployUnits, 10),
-			MintUnits:    strconv.FormatUint(gas.MintUnits, 10),
 		},
 	}
 }
@@ -740,7 +735,7 @@ func (c *compactLive) runTransferPlanChecks() {
 	// one-basket isolation/reorg checks, using an existing [1] -> [1,1] shape.
 	gas := c.gasCoins[1]
 	c.mature(gas)
-	fee := c.fee(envelope.Transfer, []int{1}, []int{1, 1}, 0)
+	fee := c.fee(1, envelope.Transfer, []int{1}, []int{1, 1}, 0, 1)
 	// A same-chain output is immediately usable. Birth on SN and consumption
 	// on ETH exercises the actual cross-chain output maturity lock instead.
 	funding := c.prepare(xapsdk.CompactRequest{Chain: c.chain(1), Inputs: []xapsdk.CompactSpend{c.spend(gas, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(1000), 2, 0), c.one(c.gasRef, new(big.Int).Sub(c.amount(gas, c.gasRef), new(big.Int).Add(big.NewInt(1000), fee)), 1, 3)}})
@@ -862,12 +857,40 @@ func (c *compactLive) businessRef(coin xapsdk.CompactCoin) asset.Ref {
 	c.t.Fatal("no business asset")
 	return 0
 }
-func (c *compactLive) fee(op envelope.Operation, ins, outs []int, extra int64) *big.Int {
-	q, e := c.network.Policy.Fees(c.gasRef).Quote(shape(op, 0, ins, outs), big.NewInt(extra))
+// feeHeightIn uses the next candidate inclusion height from a pinned view.
+func (c *compactLive) feeHeightIn(view indexapi.View, chain uint32) uint64 {
+	c.t.Helper()
+	tip, ok := view.Tip(chain)
+	if !ok || tip.Height < 0 || uint64(tip.Height) >= uint64(^uint32(0)) {
+		c.t.Fatal("missing fee quotation height", chain)
+	}
+	return uint64(tip.Height)+1
+}
+
+func (c *compactLive) feeHeight(chain uint32) uint64 {
+	c.t.Helper()
+	s, err := c.client.Status(c.ctx)
+	compactOK(c.t, err)
+	return c.feeHeightIn(s.LiveView, chain)
+}
+
+func (c *compactLive) fee(slot byte, op envelope.Operation, ins, outs []int, extra int64, crossOutputs int) *big.Int {
+	c.t.Helper()
+	return c.feeAt(slot, c.feeHeight(c.chain(slot)), op, ins, outs, extra, crossOutputs)
+}
+
+func (c *compactLive) feeAt(slot byte, height uint64, op envelope.Operation, ins, outs []int, extra int64, crossOutputs int) *big.Int {
+	c.t.Helper()
+	q, e := c.network.Policy.Fees(c.gasRef).Quote(c.chain(slot), height, shape(op, 0, ins, outs), crossOutputs, big.NewInt(extra))
 	compactOK(c.t, e)
 	return q
 }
 func (c *compactLive) feeForAction(p *xapsdk.PreparedAction) *big.Int {
+	return c.feeForActionAt(p, c.feeHeightIn(p.View(), p.Context().Chain))
+}
+
+func (c *compactLive) feeForActionAt(p *xapsdk.PreparedAction, height uint64) *big.Int {
+	c.t.Helper()
 	env, e := p.Envelope()
 	compactOK(c.t, e)
 	var bs []txcore.Body
@@ -888,22 +911,21 @@ func (c *compactLive) feeForAction(p *xapsdk.PreparedAction) *big.Int {
 		}
 	}
 	if bs[0].Mint != nil && bs[0].Mint.Ref == c.gasRef {
-		// This helper is called after acceptance for GAS. Only the first
-		// successful fixed batch is free, not every mint of the same asset.
-		view, err := c.client.AssetView(c.ctx, indexapi.Query{}, c.network.Policy.AssetKey())
-		compactOK(c.t, err)
-		if view.Issued.Cmp(view.Definition.MintAmount) == 0 {
-			return new(big.Int)
-		}
+		// Every accepted fixed GAS SelfMint is free.
+		return new(big.Int)
 	}
 	s := shape(env.Operation, 0, nil, nil)
 	q := indexapi.IDsRequest{}
 	for _, id := range p.InputIDs() {
 		q.IDs = append(q.IDs, indexapi.Hex(id))
 	}
+	cross := 0
 	for _, b := range bs {
 		for _, out := range b.Outputs {
 			s.Outputs = append(s.Outputs, len(out.Assets))
+			if out.SpendChain != b.Context.Chain {
+				cross++
+			}
 		}
 	}
 	if len(q.IDs) > 0 {
@@ -916,7 +938,7 @@ func (c *compactLive) feeForAction(p *xapsdk.PreparedAction) *big.Int {
 			s.Inputs = append(s.Inputs, len(r.SUTXO.Assets))
 		}
 	}
-	fee, e := c.network.Policy.Fees(c.gasRef).Quote(s, bs[len(bs)-1].ExtraFee)
+	fee, e := c.network.Policy.Fees(c.gasRef).Quote(p.Context().Chain, height, s, cross, bs[len(bs)-1].ExtraFee)
 	compactOK(c.t, e)
 	return fee
 }
@@ -999,7 +1021,7 @@ func (c *compactLive) runCore() {
 		c.namingTamper(reg, 0)
 		gc := c.gasCoins[0]
 		c.mature(gc)
-		df := c.fee(envelope.Deploy, []int{1}, []int{1}, 0)
+		df := c.fee(0, envelope.Deploy, []int{1}, []int{1}, 0, 0)
 		d := c.prepare(xapsdk.CompactRequest{Chain: 2, Deployment: &reg, Authority: c.keys[3].SpendSecret, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), df), 0, 3)}})
 		page, changes := c.post(0, d)
 		c.gasCoins[0] = changes[0]
@@ -1010,7 +1032,11 @@ func (c *compactLive) runCore() {
 		c.advance(0, page.Height+depth-1)
 		gc = c.gasCoins[0]
 		m := txcore.MintData{Ref: ref}
-		mf := c.fee(envelope.Mint, []int{1}, []int{1, 1, 1}, 3)
+		crossOutputs := 0
+		if slot != 0 {
+			crossOutputs = 2
+		}
+		mf := c.fee(0, envelope.Mint, []int{1}, []int{1, 1, 1}, 3, crossOutputs)
 		mint := c.prepare(xapsdk.CompactRequest{Chain: 2, Mint: &m, Authority: c.keys[3].SpendSecret, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)}, ExtraFee: big.NewInt(3), Outputs: []txcore.OutputWitness{c.one(ref, big.NewInt(600000), slot, 3), c.one(ref, big.NewInt(400000), slot, 4), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), mf), 0, 3)}})
 		mpage, coins := c.post(0, mint)
 		if mpage.Height != page.Height+depth {
@@ -1022,19 +1048,11 @@ func (c *compactLive) runCore() {
 		if len(received) != 1 || c.amount(received[0], ref).Int64() != 400000 {
 			t.Fatal("recipient recovery mismatch")
 		}
-		if mpage.Fee == nil || mpage.Fee.OriginHeight != mpage.Height || mpage.Fee.OriginHash != mpage.BlockHash || mpage.Fee.Amount != mf.String() {
-			t.Fatal("deterministic current Mint fee missing or inaccurate", mpage.Fee)
+		if mpage.Fee != nil || mpage.TotalFee != mf.String() {
+			t.Fatal("current Mint protocol fee missing or inaccurate", mpage.TotalFee, mf)
 		}
-		pool, e := xapsdk.RecoverCompactFee(mpage, c.network)
-		compactOK(t, e)
-		if pool == nil || c.amount(*pool, c.gasRef).Cmp(mf) != 0 {
-			t.Fatal("current Mint fee recovery mismatch", pool, mf)
-		}
-		c.mature(*pool)
-		pf := c.fee(envelope.Transfer, []int{1}, []int{1}, 0)
-		spend := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(*pool, 5)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(mf, pf), 0, 5)}, Sender: c.keys[5].SenderRecovery})
-		c.post(0, spend)
-		t.Logf("REAL_NOTEID_ISSUANCE issuance_chain=2 spend_chain=%d DEPLOY=%d MINT=%d current_pool_origin=%d", c.chain(slot), page.Height, mpage.Height, mpage.Fee.OriginHeight)
+		c.absentFee(mpage.BlockHash + ":0")
+		t.Logf("REAL_NOTEID_ISSUANCE issuance_chain=2 spend_chain=%d DEPLOY=%d MINT=%d current_pool_origin=%d", c.chain(slot), page.Height, mpage.Height, mpage.Height)
 	}
 	c.checkNames()
 	c.checkNameConsensus()
@@ -1048,7 +1066,7 @@ func (c *compactLive) runCore() {
 	c.mature(base)
 	c.mature(nativeGas)
 	baseRef := c.businessRef(base)
-	payFee := c.fee(envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0)
+	payFee := c.fee(0, envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0, 1)
 	pay := c.prepare(xapsdk.CompactRequest{Chain: 2,
 		Inputs: []xapsdk.CompactSpend{c.spend(base, 3), c.spend(nativeGas, 3)},
 		Outputs: []txcore.OutputWitness{
@@ -1075,7 +1093,11 @@ func (c *compactLive) runCore() {
 		gc := c.gasCoins[slot]
 		c.mature(gc)
 		ref := c.businessRef(current)
-		fee := c.fee(envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0)
+		crossOutputs := 0
+		if dest != slot {
+			crossOutputs = 2
+		}
+		fee := c.fee(slot, envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0, crossOutputs)
 		p := c.prepare(xapsdk.CompactRequest{Chain: c.chain(slot), Inputs: []xapsdk.CompactSpend{c.spend(current, 3), c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{c.one(ref, new(big.Int).Sub(c.amount(current, ref), big.NewInt(1)), dest, 3), c.one(ref, big.NewInt(1), dest, 4), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), fee), slot, 3)}})
 		_, coins := c.post(slot, p)
 		c.gasCoins[slot] = coins[2]
@@ -1166,7 +1188,7 @@ func (c *compactLive) runCore() {
 	}
 	gc := c.gasCoins[0]
 	ref := c.businessRef(current)
-	fee := c.fee(envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0)
+	fee := c.fee(0, envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0, 0)
 	last := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{{Coin: current, Keys: cold}, c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{c.one(ref, new(big.Int).Sub(c.amount(current, ref), big.NewInt(1)), 0, 3), c.one(ref, big.NewInt(1), 0, 0), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), fee), 0, 3)}})
 	lastPage, lastCoins := c.post(0, last)
 	progress, e = c.syncManagerXAPComplete()
@@ -1247,14 +1269,14 @@ func (c *compactLive) runBasketFlow() {
 	x := c.secondary[slot]
 	gas := c.gasCoins[slot]
 	ref := c.businessRef(x)
-	splitFee := c.fee(envelope.Transfer, []int{1}, []int{1, 1}, 0)
+	splitFee := c.fee(slot, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
 	split := c.prepare(xapsdk.CompactRequest{Chain: c.chain(slot), Inputs: []xapsdk.CompactSpend{c.spend(gas, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(1000), slot, 4), c.one(c.gasRef, new(big.Int).Sub(c.amount(gas, c.gasRef), new(big.Int).Add(big.NewInt(1000), splitFee)), slot, 3)}})
 	_, g := c.post(slot, split)
 	c.gasCoins[slot] = g[1]
-	combineFee := c.fee(envelope.Transfer, []int{1, 1}, []int{2}, 0)
+	combineFee := c.fee(slot, envelope.Transfer, []int{1, 1}, []int{2}, 0, 0)
 	combine := c.prepare(xapsdk.CompactRequest{Chain: c.chain(slot), Inputs: []xapsdk.CompactSpend{c.spend(x, 4), c.spend(g[0], 4)}, Outputs: []txcore.OutputWitness{c.out(slot, 4, c.entry(ref, c.amount(x, ref)), c.entry(c.gasRef, new(big.Int).Sub(big.NewInt(1000), combineFee)))}, Sender: c.keys[4].SenderRecovery})
 	_, basket := c.post(slot, combine)
-	fee := c.fee(envelope.Transfer, []int{2}, []int{2, 2}, 0)
+	fee := c.fee(slot, envelope.Transfer, []int{2}, []int{2, 2}, 0, 0)
 	divide := c.prepare(xapsdk.CompactRequest{Chain: c.chain(slot), Inputs: []xapsdk.CompactSpend{c.spend(basket[0], 4)}, Outputs: []txcore.OutputWitness{c.out(slot, 3, c.entry(ref, big.NewInt(200000)), c.entry(c.gasRef, big.NewInt(100))), c.out(slot, 4, c.entry(ref, big.NewInt(200000)), c.entry(c.gasRef, new(big.Int).Sub(c.amount(basket[0], c.gasRef), new(big.Int).Add(big.NewInt(100), fee))))}, Sender: c.keys[4].SenderRecovery})
 	page, parts := c.post(slot, divide)
 	for _, sub := range []uint32{3, 4} {
@@ -1264,12 +1286,12 @@ func (c *compactLive) runBasketFlow() {
 			t.Fatal("basket recipient lost entries")
 		}
 	}
-	mf := c.fee(envelope.Transfer, []int{2, 2}, []int{2}, 0)
+	mf := c.fee(slot, envelope.Transfer, []int{2, 2}, []int{2}, 0, 0)
 	remaining := new(big.Int).Add(c.amount(parts[0], c.gasRef), c.amount(parts[1], c.gasRef))
 	remaining.Sub(remaining, mf)
 	merge := c.prepare(xapsdk.CompactRequest{Chain: c.chain(slot), Inputs: []xapsdk.CompactSpend{c.spend(parts[0], 3), c.spend(parts[1], 4)}, Outputs: []txcore.OutputWitness{c.out(slot, 4, c.entry(ref, big.NewInt(400000)), c.entry(c.gasRef, remaining))}, Sender: c.keys[4].SenderRecovery})
 	_, merged := c.post(slot, merge)
-	rf := c.fee(envelope.Transfer, []int{2}, []int{2}, 0)
+	rf := c.fee(slot, envelope.Transfer, []int{2}, []int{2}, 0, 0)
 	again := c.prepare(xapsdk.CompactRequest{Chain: c.chain(slot), Inputs: []xapsdk.CompactSpend{c.spend(merged[0], 4)}, Outputs: []txcore.OutputWitness{c.out(slot, 4, c.entry(ref, big.NewInt(400000)), c.entry(c.gasRef, new(big.Int).Sub(remaining, rf)))}, Sender: c.keys[4].SenderRecovery})
 	_, last := c.post(slot, again)
 	c.secondary[slot] = last[0]

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/sat20-labs/xaplib/envelope"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil"
@@ -13,6 +12,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
 )
 
@@ -109,6 +109,47 @@ func (c *IndexClient) SignBitcoinCarrier(ctx context.Context, p *PreparedAction,
 	if !enabled {
 		return nil, indexapi.ErrInstance
 	}
+	changeScript, err := btcWalletScript(w, network)
+	if err != nil {
+		return nil, err
+	}
+	// AddFullData deliberately supports the already approved XAP OP_RETURN
+	// carrier sizes; a public-network relay policy is a separate acceptance gate.
+	carrier, err := txscript.NewScriptBuilder().AddOp(txscript.OP_RETURN).AddFullData(p.raw).Script()
+	if err != nil {
+		return nil, err
+	}
+	fund, err := readBTCFees(inputs, changeScript)
+	if err != nil {
+		return nil, err
+	}
+	tx := wire.NewMsgTx(2)
+	for _, point := range fund.points {
+		tx.AddTxIn(wire.NewTxIn(&point, nil, nil))
+	}
+	if fund.total <= budget.FeeSat || fund.total-budget.FeeSat < budget.MinChangeSat {
+		return nil, errors.New("insufficient native fee funding or native change below approved minimum")
+	}
+	change := fund.total - budget.FeeSat
+	tx.AddTxOut(wire.NewTxOut(0, carrier))
+	tx.AddTxOut(wire.NewTxOut(change, bytes.Clone(changeScript)))
+	final, err := signBTCExact(ctx, w, tx, fund)
+	if err != nil {
+		return nil, err
+	}
+	// The source may have changed while a user/hardware signer was working.
+	if err := c.CheckPrepared(ctx, p); err != nil {
+		return nil, err
+	}
+	var raw bytes.Buffer
+	if err := final.Serialize(&raw); err != nil {
+		return nil, err
+	}
+	weight := int64(final.SerializeSizeStripped()*3 + final.SerializeSize())
+	return &SignedBitcoinCarrier{raw: raw.Bytes(), txid: final.TxHash().String(), fee: budget.FeeSat, change: change, vbytes: (weight + 3) / 4, txID: p.txID}, nil
+}
+
+func btcWalletScript(w *HostWallet, network *chaincfg.Params) ([]byte, error) {
 	address, err := btcutil.DecodeAddress(w.Address(), network)
 	if err != nil || !address.IsForNet(network) {
 		return nil, errors.New("personal fee wallet belongs to another network")
@@ -131,55 +172,68 @@ func (c *IndexClient) SignBitcoinCarrier(ctx context.Context, p *PreparedAction,
 	if !bytes.Equal(changeScript, expected) {
 		return nil, errors.New("wallet P2TR address does not match its signing key")
 	}
-	// AddFullData deliberately supports the already approved XAP OP_RETURN
-	// carrier sizes; a public-network relay policy is a separate acceptance gate.
-	carrier, err := txscript.NewScriptBuilder().AddOp(txscript.OP_RETURN).AddFullData(p.raw).Script()
-	if err != nil {
-		return nil, err
-	}
-	tx := wire.NewMsgTx(2)
-	previous := make([]*wire.MsgTx, len(inputs))
-	utxos := make([]*wire.TxOut, len(inputs))
+	return changeScript, nil
+}
+
+type btcFeeSet struct {
+	points []wire.OutPoint
+	txs    []*wire.MsgTx
+	outs   []*wire.TxOut
+	total  int64
+}
+
+// readBTCFees checks the exact previous tx bytes, value and signer script.
+// This does not show that a funding output is unspent or free of assets.
+func readBTCFees(inputs []BitcoinFeeInput, expected []byte) (btcFeeSet, error) {
+	set := btcFeeSet{points: make([]wire.OutPoint, len(inputs)),
+		txs: make([]*wire.MsgTx, len(inputs)), outs: make([]*wire.TxOut, len(inputs))}
 	seen := make(map[wire.OutPoint]bool, len(inputs))
-	fetcher := txscript.NewMultiPrevOutFetcher(nil)
-	var total int64
 	for i, in := range inputs {
 		if len(in.PreviousTransaction) == 0 || len(in.PreviousTransaction) > indexapi.MaxBytes {
-			return nil, indexapi.ErrRequest
+			return btcFeeSet{}, indexapi.ErrRequest
 		}
 		prev := wire.NewMsgTx(2)
 		r := bytes.NewReader(in.PreviousTransaction)
 		if err := prev.Deserialize(r); err != nil || r.Len() != 0 {
-			return nil, fmt.Errorf("fee input %d: invalid previous transaction", i)
+			return btcFeeSet{}, fmt.Errorf("fee input %d: invalid previous transaction", i)
 		}
 		var canonical bytes.Buffer
 		if err := prev.Serialize(&canonical); err != nil || !bytes.Equal(canonical.Bytes(), in.PreviousTransaction) {
-			return nil, fmt.Errorf("fee input %d: noncanonical previous transaction", i)
+			return btcFeeSet{}, fmt.Errorf("fee input %d: noncanonical previous transaction", i)
 		}
 		if uint64(in.OutputIndex) >= uint64(len(prev.TxOut)) {
-			return nil, fmt.Errorf("fee input %d: missing output", i)
+			return btcFeeSet{}, fmt.Errorf("fee input %d: missing output", i)
 		}
 		out := prev.TxOut[in.OutputIndex]
-		if out.Value <= 0 || out.Value > btcutil.MaxSatoshi || total > btcutil.MaxSatoshi-out.Value || !bytes.Equal(out.PkScript, expected) {
-			return nil, fmt.Errorf("fee input %d: wrong amount or owner", i)
+		if out == nil || out.Value <= 0 || out.Value > btcutil.MaxSatoshi || set.total > btcutil.MaxSatoshi-out.Value || !bytes.Equal(out.PkScript, expected) {
+			return btcFeeSet{}, fmt.Errorf("fee input %d: wrong amount or owner", i)
 		}
 		point := wire.OutPoint{Hash: prev.TxHash(), Index: in.OutputIndex}
 		if seen[point] {
-			return nil, errors.New("duplicate host fee input")
+			return btcFeeSet{}, errors.New("duplicate host fee input")
 		}
 		seen[point] = true
-		total += out.Value
-		previous[i] = prev
-		utxos[i] = wire.NewTxOut(out.Value, bytes.Clone(out.PkScript))
-		fetcher.AddPrevOut(point, utxos[i])
-		tx.AddTxIn(wire.NewTxIn(&point, nil, nil))
+		set.total += out.Value
+		set.points[i], set.txs[i] = point, prev
+		set.outs[i] = wire.NewTxOut(out.Value, bytes.Clone(out.PkScript))
 	}
-	if total <= budget.FeeSat || total-budget.FeeSat < budget.MinChangeSat {
-		return nil, errors.New("insufficient native fee funding or native change below approved minimum")
+	return set, nil
+}
+
+// signBTCExact is shared with the legacy carrier. Check all ordered prevouts,
+// sign using the existing SAT20 PSBT backend, and verify the exact template
+// and full-transaction Schnorr signatures again before returning anything.
+func signBTCExact(ctx context.Context, w *HostWallet, tx *wire.MsgTx, fund btcFeeSet) (*wire.MsgTx, error) {
+	if len(tx.TxIn) != len(fund.points) {
+		return nil, indexapi.ErrRequest
 	}
-	change := total - budget.FeeSat
-	tx.AddTxOut(wire.NewTxOut(0, carrier))
-	tx.AddTxOut(wire.NewTxOut(change, bytes.Clone(changeScript)))
+	fetcher := txscript.NewMultiPrevOutFetcher(nil)
+	for i, in := range tx.TxIn {
+		if in == nil || in.PreviousOutPoint != fund.points[i] {
+			return nil, indexapi.ErrRequest
+		}
+		fetcher.AddPrevOut(fund.points[i], fund.outs[i])
+	}
 	var approved bytes.Buffer
 	if err := tx.SerializeNoWitness(&approved); err != nil {
 		return nil, err
@@ -189,8 +243,8 @@ func (c *IndexClient) SignBitcoinCarrier(ctx context.Context, p *PreparedAction,
 		return nil, err
 	}
 	for i := range packet.Inputs {
-		packet.Inputs[i].WitnessUtxo = utxos[i]
-		packet.Inputs[i].NonWitnessUtxo = previous[i]
+		packet.Inputs[i].WitnessUtxo = fund.outs[i]
+		packet.Inputs[i].NonWitnessUtxo = fund.txs[i]
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -199,7 +253,7 @@ func (c *IndexClient) SignBitcoinCarrier(ctx context.Context, p *PreparedAction,
 	if err != nil {
 		return nil, err
 	}
-	if signed == nil || signed.UnsignedTx == nil || len(signed.Inputs) != len(inputs) {
+	if signed == nil || signed.UnsignedTx == nil || len(signed.Inputs) != len(fund.outs) {
 		return nil, errors.New("wallet returned incomplete PSBT")
 	}
 	var after bytes.Buffer
@@ -223,7 +277,11 @@ func (c *IndexClient) SignBitcoinCarrier(ctx context.Context, p *PreparedAction,
 		return nil, errors.New("finalizer changed approved transaction")
 	}
 	hashes := txscript.NewTxSigHashes(final, fetcher)
-	for i, out := range utxos {
+	for i, out := range fund.outs {
+		in := final.TxIn[i]
+		if len(in.SignatureScript) != 0 || len(in.Witness) != 1 || len(in.Witness[0]) != 64 {
+			return nil, errors.New("final transaction lacks full P2TR default signature")
+		}
 		vm, err := txscript.NewEngine(out.PkScript, final, i, txscript.StandardVerifyFlags, nil, hashes, out.Value, fetcher)
 		if err != nil {
 			return nil, err
@@ -232,14 +290,5 @@ func (c *IndexClient) SignBitcoinCarrier(ctx context.Context, p *PreparedAction,
 			return nil, fmt.Errorf("local host signature verification failed at input %d", i)
 		}
 	}
-	// The source may have changed while a user/hardware signer was working.
-	if err := c.CheckPrepared(ctx, p); err != nil {
-		return nil, err
-	}
-	var raw bytes.Buffer
-	if err := final.Serialize(&raw); err != nil {
-		return nil, err
-	}
-	weight := int64(final.SerializeSizeStripped()*3 + final.SerializeSize())
-	return &SignedBitcoinCarrier{raw: raw.Bytes(), txid: final.TxHash().String(), fee: budget.FeeSat, change: change, vbytes: (weight + 3) / 4, txID: p.txID}, nil
+	return final, nil
 }

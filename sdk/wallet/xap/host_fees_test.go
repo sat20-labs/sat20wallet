@@ -48,7 +48,7 @@ func (c *compactLive) mutatedClient(path string, change func([]byte) ([]byte, er
 func (c *compactLive) checkAction(slot byte) *xap.PreparedAction {
 	g := c.gasCoins[slot]
 	c.mature(g)
-	fee := c.fee(envelope.Transfer, []int{1}, []int{1, 1}, 0)
+	fee := c.fee(slot, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
 	amount := c.amount(g, c.gasRef)
 	amount.Sub(amount, new(big.Int).Add(fee, big.NewInt(10)))
 	return c.prepare(xap.CompactRequest{Chain: c.chain(slot), Inputs: []xap.CompactSpend{c.spend(g, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(10), slot, 4), c.one(c.gasRef, amount, slot, 3)}})

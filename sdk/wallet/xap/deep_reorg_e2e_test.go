@@ -96,7 +96,7 @@ func (c *compactLive) runStableDeepReorg(winner *xapsdk.PreparedAction, won inde
 		t.Fatal("unexpected bought amount")
 	}
 	c.psxtFundBTC(4)
-	fee := c.fee(envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0)
+	fee := c.fee(0, envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0, 2)
 	cross := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(x, 4), c.spend(g, 4)}, Outputs: []txcore.OutputWitness{
 		c.one(xr, big.NewInt(5), 1, 4), c.one(xr, big.NewInt(5), 0, 4), c.one(c.gasRef, new(big.Int).Sub(c.amount(g, c.gasRef), fee), 1, 4),
 	}, Sender: c.keys[4].SenderRecovery})

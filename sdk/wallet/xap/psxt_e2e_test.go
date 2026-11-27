@@ -266,7 +266,7 @@ func (c *compactLive) runPSXT() {
 	xr := c.businessRef(current)
 	c.mature(current)
 	c.mature(gc)
-	fee := c.fee(envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0)
+	fee := c.fee(0, envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0, 2)
 	move := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(current, 3), c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{
 		c.one(xr, new(big.Int).Sub(c.amount(current, xr), big.NewInt(1)), 1, 3), c.one(xr, big.NewInt(1), 1, 4), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), fee), 0, 3),
 	}})
@@ -287,19 +287,20 @@ func (c *compactLive) runPSXT() {
 	// spending either one in the following split/combine transactions.
 	c.mature(current)
 	c.mature(gc)
-	splitFee := c.fee(envelope.Transfer, []int{1}, []int{1, 1}, 0)
+	splitFee := c.fee(1, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
 	split := c.prepare(xapsdk.CompactRequest{Chain: 258, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{
 		c.one(c.gasRef, big.NewInt(1000), 1, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), new(big.Int).Add(big.NewInt(1000), splitFee)), 1, 4),
 	}})
 	_, splitGas := c.post(1, split)
 	y := c.business[1]
 	yr := c.businessRef(y)
+	fundFee := c.fee(1, envelope.Transfer, []int{1, 1}, []int{1, 1, 1}, 0, 0)
 	fund := c.prepare(xapsdk.CompactRequest{Chain: 258, Inputs: []xapsdk.CompactSpend{c.spend(y, 3), c.spend(splitGas[1], 4)}, Outputs: []txcore.OutputWitness{
-		c.one(yr, big.NewInt(1000), 1, 4), c.one(yr, new(big.Int).Sub(c.amount(y, yr), big.NewInt(1000)), 1, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(splitGas[1], c.gasRef), fee), 1, 4),
+		c.one(yr, big.NewInt(1000), 1, 4), c.one(yr, new(big.Int).Sub(c.amount(y, yr), big.NewInt(1000)), 1, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(splitGas[1], c.gasRef), fundFee), 1, 4),
 	}})
 	_, funded := c.post(1, fund)
 	bCoin, bGas := funded[0], funded[2]
-	combineFee := c.fee(envelope.Transfer, []int{1, 1}, []int{2}, 0)
+	combineFee := c.fee(1, envelope.Transfer, []int{1, 1}, []int{2}, 0, 0)
 	combine := c.prepare(xapsdk.CompactRequest{Chain: 258, Inputs: []xapsdk.CompactSpend{c.spend(current, 3), c.spend(splitGas[0], 3)}, Outputs: []txcore.OutputWitness{
 		c.out(1, 3, c.entry(xr, c.amount(current, xr)), c.entry(c.gasRef, new(big.Int).Sub(big.NewInt(1000), combineFee))),
 	}})
@@ -319,7 +320,7 @@ func (c *compactLive) runPSXT() {
 	bobClient, err := xapsdk.NewIndexClient(c.endpoint, c.instance, nil)
 	compactOK(t, err)
 	// An unrelated accepted transaction changes the audit tree, not A's proof.
-	selfFee := c.fee(envelope.Transfer, []int{1}, []int{1}, 0)
+	selfFee := c.fee(1, envelope.Transfer, []int{1}, []int{1}, 0, 0)
 	self := c.prepare(xapsdk.CompactRequest{Chain: 258, Inputs: []xapsdk.CompactSpend{c.spend(bGas, 4)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(c.amount(bGas, c.gasRef), selfFee), 1, 4)}, Sender: c.keys[4].SenderRecovery})
 	_, selfCoins := c.post(1, self)
 	bGas = selfCoins[0]
@@ -328,7 +329,7 @@ func (c *compactLive) runPSXT() {
 	if review.Sell.ID != indexapi.Hex(c.assets[xr].Key) || review.Want.ID != indexapi.Hex(c.assets[yr].Key) || review.Sell.Naming == nil || review.Want.Naming == nil || review.Sell.Naming.Ticker != "pearl" || review.Want.Naming.Ticker != "coral" || review.Sell.Naming.IssuanceChain != 2 || review.Want.Naming.IssuanceChain != 2 || review.SellAmount.Int64() != 1000 || review.WantAmount.Int64() != 200 {
 		t.Fatal("review confused full identities or amounts")
 	}
-	wholeFee := c.fee(envelope.Transfer, []int{2, 1, 1}, []int{2, 1, 1, 1, 1}, 0)
+	wholeFee := c.fee(1, envelope.Transfer, []int{2, 1, 1}, []int{2, 1, 1, 1, 1}, 0, 0)
 	bouts := []txcore.OutputWitness{c.one(xr, big.NewInt(1000), 1, 4), c.one(yr, big.NewInt(800), 1, 4), c.one(c.gasRef, new(big.Int).Sub(c.amount(bGas, c.gasRef), wholeFee), 1, 4)}
 	request := xapsdk.PSXTCompleteRequest{ConfirmedOffer: review.Digest, Chain: 258, Inputs: []xapsdk.CompactSpend{c.spend(bCoin, 4), c.spend(bGas, 4)}, Outputs: bouts, ExtraFee: new(big.Int), Sender: c.keys[4].SenderRecovery}
 	unconfirmed := request

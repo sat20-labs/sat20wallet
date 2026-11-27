@@ -24,8 +24,8 @@ import (
 
 // Only test-owned process arguments differ; original start() retains its defaults.
 type boundaryService struct {
-	data, btc, batch string
-	partial          bool
+	data, btc, batch, ascendSocket string
+	partial, btcPublic             bool
 }
 
 func (c *compactLive) boundaryWait(check func() bool) {
@@ -63,7 +63,7 @@ func (c *compactLive) boundaryPage(host, state, reason string) indexapi.CompactB
 
 func (c *compactLive) boundaryOpenMint() {
 	gc := c.gasCoins[0]
-	fee := c.fee(envelope.Transfer, []int{1}, []int{1, 1}, 0)
+	fee := c.fee(0, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
 	funding := big.NewInt(1000000)
 	_, coins := c.post(0, c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{
 		c.one(c.gasRef, funding, 0, 4), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), new(big.Int).Add(funding, fee)), 0, 3),
@@ -76,7 +76,7 @@ func (c *compactLive) boundaryOpenMint() {
 	c.advance(0, dp.Height+5)
 	proof := c.proofs[shape(envelope.Mint, 0, []int{1}, []int{1, 1}).Relation()]
 	mint := func() (*xapsdk.PreparedAction, error) {
-		fee := c.fee(envelope.Mint, []int{1}, []int{1, 1}, 0)
+		fee := c.fee(0, envelope.Mint, []int{1}, []int{1, 1}, 0, 0)
 		r := xapsdk.MintRequest{Ref: ref, Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(fund, 4)}, Change: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(c.amount(fund, c.gasRef), fee), 0, 4)}}
 		return c.client.PrepareMint(c.ctx, c.keys[4], r, c.network, proof.p, proof.v)
 	}
@@ -100,7 +100,7 @@ func (c *compactLive) boundaryOpenMint() {
 			state = "accepted"
 		}
 		page = c.psxtReceipt(0, host, state)
-		if page.Height != start || len(page.Actions) != 1 || page.Fee == nil || page.Fee.Amount != c.fee(envelope.Mint, []int{1}, []int{1, 1}, 0).String() {
+		if page.Height != start || len(page.Actions) != 1 || page.Fee != nil || page.TotalFee != c.feeAt(0, page.Height, envelope.Mint, []int{1}, []int{1, 1}, 0, 0).String() {
 			c.t.Fatal("shared input/replay charged twice or changed interval boundary", page)
 		}
 	}
@@ -111,6 +111,12 @@ func (c *compactLive) boundaryOpenMint() {
 	compactOK(c.t, err)
 	if len(recovered) != 2 {
 		c.t.Fatal("nonissuer mint recovery", len(recovered))
+	}
+	// A recovery caller cannot move an accepted action to a different fee epoch.
+	wrongHeight := page.Actions[0]
+	wrongHeight.Position = "0"
+	if _, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, 2, wrongHeight, c.network, c.keys[4], false); !errors.Is(err, indexapi.ErrChanged) {
+		c.t.Fatal("recovery accepted an incorrect original inclusion height", err)
 	}
 	found := false
 	for _, coin := range recovered {
@@ -283,7 +289,7 @@ func (c *compactLive) boundarySources() {
 		c.t.Fatal("source proof anchor was replaced rather than restored")
 	}
 	page := c.boundaryPage(host, "accepted", "")
-	if len(page.Actions) != 1 || page.Fee == nil || page.Fee.Amount != c.fee(envelope.Mint, []int{1}, []int{1, 1, 1}, 0).String() {
+	if len(page.Actions) != 1 || page.Fee != nil || page.TotalFee != "0" {
 		c.t.Fatal("restored source did not accept exactly one mint")
 	}
 	c.deploymentIssued(ref, big.NewInt(1000))

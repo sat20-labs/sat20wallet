@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	btcparams "github.com/btcsuite/btcd/chaincfg"
@@ -23,6 +24,8 @@ import (
 var compactUniverse = sha256.Sum256([]byte("XAP-NoteID-basket-three-real-devchains-20261109"))
 var liveBudget = txcore.Budget{Bytes: 64000, Work: 4000000}
 
+const compactNativeTMode = "XAP_SDK_BTC_NATIVE_T"
+
 func compactOK(t *testing.T, e error) {
 	t.Helper()
 	if e != nil {
@@ -30,12 +33,15 @@ func compactOK(t *testing.T, e error) {
 	}
 }
 func compactHD(t *testing.T, sub uint32) *xapsdk.PersonalKeys {
+	return compactHDIn(t, sub, compactUniverse)
+}
+func compactHDIn(t *testing.T, sub uint32, universe [32]byte) *xapsdk.PersonalKeys {
 	t.Helper()
 	root := satwallet.NewInternalWalletWithMnemonic(personalTestMnemonic, "", &btcparams.RegressionNetParams)
 	if root == nil {
 		t.Fatal("wallet unavailable")
 	}
-	k, e := xapsdk.DerivePersonalKeys(root, sub, compactUniverse)
+	k, e := xapsdk.DerivePersonalKeys(root, sub, universe)
 	compactOK(t, e)
 	t.Cleanup(k.Clear)
 	return k
@@ -44,21 +50,50 @@ func shape(op envelope.Operation, role byte, ins, outs []int) txcore.Shape {
 	return txcore.Shape{Operation: op, Role: role, Inputs: ins, Outputs: outs}
 }
 func TestCompactPrepareRegtest(t *testing.T) {
+	if mode, set := os.LookupEnv(ethSNMode); set && mode != "0" {
+		t.Fatal("use the separately named ETH→SN setup entrypoint")
+	}
 	if os.Getenv("XAP_SDK_COMPACT") != "1" {
 		t.Skip("explicit owned NoteID node runner required")
 	}
+	if os.Getenv(compactNativeFMode) == "1" {
+		t.Fatal("use the explicit owned native F setup entrypoint")
+	}
+	if os.Getenv(compactNativeTMode) == "1" {
+		t.Fatal("use the explicit owned native T setup entrypoint")
+	}
+	prepareCompactRegtest(t, nil)
+}
+
+func prepareCompactRegtest(t *testing.T, isolated func(*config.CompactParameters, string)) {
+	t.Helper()
 	dir := regtestRunDir(t)
-	alice, pool := compactHD(t, 3), compactHD(t, 5)
+	nativeM := os.Getenv(compactNativeMMode) == "1"
+	nativeM2 := compactM2Enabled()
+	if nativeM2 && !nativeM {
+		t.Fatal("native M2 needs its existing owned native M runner")
+	}
+	if nativeM && (runtime.GOOS != "darwin" || compactETMode() || os.Getenv("XAP_DEPLOYMENT") == "1" ||
+		os.Getenv("XAP_GAS_MULTIBATCH") == "1" || os.Getenv("XAP_PSXT") == "1") {
+		t.Fatal("native M proof provisioning is only for its owned Darwin fixture")
+	}
+	universe := compactUniverse
+	if compactETMode() || nativeM || isolated != nil {
+		var err error
+		universe, err = envelope.NetworkUniverse(envelope.Regtest)
+		compactOK(t, err)
+	}
+	alice, pool := compactHDIn(t, 3, universe), compactHDIn(t, 5, universe)
 	a, e := xapsdk.CompactRecipient(alice)
 	compactOK(t, e)
 	f, e := xapsdk.CompactRecipient(pool)
 	compactOK(t, e)
 	reg := asset.Registration{Ticker: "gas", IssuerRoot: a.OwnerRoot, Nonce: sha256.Sum256([]byte("noteid-gas-genesis")), Definition: asset.Definition{Mode: asset.Transparent, Precision: 2, MintAmount: big.NewInt(1000000000000), SelfMint: true, Supply: big.NewInt(1000000000000), Authority: a.OwnerRoot}}
-	m := config.CompactParameters{TickerRule: asset.TickerRule{Version: 1, Height: 109}, Version: 2, Budget: liveBudget, Slots: map[byte]uint32{0: 2, 1: 258, 2: 514}, Gas: gas.Params{Context: envelope.Context{Universe: compactUniverse, Chain: 2}, Registration: reg, Pool: gas.Pool{Owner: f.OwnerRoot}, SUTXOPrice: big.NewInt(2), EntryPrice: big.NewInt(1), DeployUnits: 3, MintUnits: 2}}
+	m := config.CompactParameters{TickerRule: asset.TickerRule{Version: 1, Height: 109}, Version: 2, Budget: liveBudget, Slots: map[byte]uint32{0: 2, 1: 258, 2: 514}, Gas: gas.Params{Context: envelope.Context{Universe: universe, Chain: 2}, Registration: reg, Pool: gas.Pool{Owner: f.OwnerRoot}}}
 	if os.Getenv("XAP_DEPLOYMENT") == "1" && os.Getenv("XAP_GAS_MULTIBATCH") != "1" {
 		m.TickerRule.Height = 200 // fixed activation boundary for non-retroactivity
 	}
-	if os.Getenv("XAP_GAS_MULTIBATCH") == "1" {
+	if os.Getenv("XAP_GAS_MULTIBATCH") == "1" || compactETMode() {
 		m.Gas.Registration.Definition.Supply = new(big.Int).Mul(m.Gas.Registration.Definition.MintAmount, big.NewInt(2))
 	}
 	path := filepath.Join(dir, "compact-params")
@@ -87,6 +122,9 @@ func TestCompactPrepareRegtest(t *testing.T) {
 	if os.Getenv("XAP_PSXT") == "1" {
 		shapes = append(shapes, shape(envelope.Transfer, txcore.PSXTMaker, []int{1}, []int{1, 1}), shape(envelope.Transfer, txcore.PSXTTaker, []int{1, 1}, []int{1, 1, 1}))
 	}
+	if compactETMode() || nativeM || isolated != nil { // The public profile still requires one Compact manifest relation.
+		shapes = shapes[:1]
+	}
 	for _, s := range shapes {
 		p, _, e := txcore.NewDevelopment(s, liveBudget)
 		compactOK(t, e)
@@ -97,6 +135,21 @@ func TestCompactPrepareRegtest(t *testing.T) {
 		m.Profiles = append(m.Profiles, profile)
 		t.Logf("OFFLINE_NOTEID op=%d role=%d inputs=%v outputs=%v constraints=%d parameter_bytes=%d", s.OperationKind(), s.Role, s.Inputs, s.Outputs, p.Constraints(), len(raw))
 	}
+	if nativeM {
+		layouts := []txcore.SemiLayout{compactNativeMSemiLayout(nativeM2)}
+		if nativeM2 {
+			layouts = append(layouts, compactNativeM2Layout())
+		}
+		for _, layout := range layouts {
+			raw, digest, err := txcore.PrepareSemiDevelopment(layout, liveBudget)
+			compactOK(t, err)
+			safetySave(t, filepath.Join(path, layout.Relation()+".bin"), raw)
+			m.SemiProfiles = append(m.SemiProfiles, config.SemiProfile{Layout: layout, Digest: digest})
+		}
+	}
+	if isolated != nil {
+		isolated(&m, path)
+	}
 	var encoded bytes.Buffer
 	compactOK(t, gob.NewEncoder(&encoded).Encode(m))
 	safetySave(t, filepath.Join(path, "compact.gob"), encoded.Bytes())
@@ -105,6 +158,8 @@ func TestCompactPrepareRegtest(t *testing.T) {
 	for h := 102; h <= 108; h++ {
 		safetySave(t, filepath.Join(dir, fmt.Sprintf("%d.bin", h)), seed)
 	}
-	prepareSatoshiNetFunding(t)
+	if !nativeM && isolated == nil {
+		prepareSatoshiNetFunding(t)
+	}
 	t.Log("NOTEID_PARAMETERS_READY: offline fixed relations only; no runtime setup or original parameter overwrite")
 }

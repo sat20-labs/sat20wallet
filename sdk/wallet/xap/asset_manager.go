@@ -36,7 +36,6 @@ type assetCacheBlock struct {
 	Height  uint64
 	Hash    string
 	Actions []indexapi.Action
-	Fee     *indexapi.CompactFee
 }
 type SyncProgress struct {
 	Scope    LockerScope       `json:"scope"`
@@ -205,10 +204,6 @@ func (m *AssetManager) Sync(ctx context.Context, keys *PersonalKeys, maxBlocks i
 	if next.Instance != s.Identity.Instance || len(next.Next) != len(s.Identity.Hosts) {
 		return SyncProgress{}, indexapi.ErrInstance
 	}
-	recipient, err := CompactRecipient(keys)
-	if err != nil {
-		return SyncProgress{}, err
-	}
 	count := 0
 	for _, host := range s.Identity.Hosts {
 		height, ok := next.Next[host.Chain]
@@ -244,23 +239,13 @@ func (m *AssetManager) Sync(ctx context.Context, keys *PersonalKeys, maxBlocks i
 						saved.Actions = append(saved.Actions, a)
 					}
 				}
-				if request.Offset == 0 && page.Fee != nil {
-					coin, e := RecoverCompactFee(page, m.network)
-					if e != nil {
-						return SyncProgress{}, e
-					}
-					if coin != nil && coin.SUTXO.OwnerRoot == recipient.OwnerRoot {
-						fee := *page.Fee
-						saved.Fee = &fee
-					}
-				}
 				if page.Done {
 					break
 				}
 				request.Offset = page.NextOffset
 				request.BlockHash = page.BlockHash
 			}
-			if len(saved.Actions) > 0 || saved.Fee != nil {
+			if len(saved.Actions) > 0 {
 				next.Blocks = append(next.Blocks, saved)
 			}
 			height++
@@ -286,10 +271,6 @@ func (m *AssetManager) Sync(ctx context.Context, keys *PersonalKeys, maxBlocks i
 // The caller holds m.mu and has checked cache completeness at q's live view.
 func (m *AssetManager) recoverCoinsLocked(ctx context.Context, q indexapi.Query, keys *PersonalKeys) (map[string]CompactCoin, error) {
 	coins := make(map[string]CompactCoin)
-	recipient, err := CompactRecipient(keys)
-	if err != nil {
-		return nil, err
-	}
 	for _, b := range m.cache.Blocks {
 		for _, a := range b.Actions {
 			recovered, e := m.client.RecoverCompactAction(ctx, q, b.Chain, a, m.network, keys, false)
@@ -303,20 +284,6 @@ func (m *AssetManager) recoverCoinsLocked(ctx context.Context, q indexapi.Query,
 				}
 				coins[id] = coin
 			}
-		}
-		if b.Fee != nil {
-			coin, e := RecoverCompactFee(indexapi.CompactBlock{Chain: b.Chain, Height: b.Height, BlockHash: b.Hash, Fee: b.Fee}, m.network)
-			if e != nil {
-				return nil, e
-			}
-			if coin == nil || coin.SUTXO.OwnerRoot != recipient.OwnerRoot {
-				return nil, indexapi.ErrRequest
-			}
-			id := coin.ID.String()
-			if _, exists := coins[id]; exists {
-				return nil, indexapi.ErrRequest
-			}
-			coins[id] = *coin
 		}
 	}
 	return coins, nil

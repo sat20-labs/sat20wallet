@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"math/big"
 
 	walletcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	xapsdk "github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
@@ -14,10 +13,8 @@ import (
 	"github.com/sat20-labs/xaplib/indexapi"
 )
 
-// XAPGasConfig supplies the existing public Gas policy, not new wallet policy.
-// Registration is the original canonical base64 encoding; amounts and uint64
-// units are decimal strings so a JS bridge cannot round them. The pinned
-// indexer identity must commit to exactly this policy before it is used.
+// XAPGasConfig supplies the fixed GAS deployment and pool owner. The pinned
+// indexer identity must commit to the same deployment and protocol tariff.
 type XAPGasConfig = walletcommon.XAPGasConfig
 type XAPAssetConfig = walletcommon.XAPAssetConfig
 
@@ -50,17 +47,6 @@ func (p *Manager) XAPRecipient(universe string) (XAPRecipient, error) {
 	return XAPRecipient{Universe: indexapi.Hex(recipient.Universe), OwnerRoot: indexapi.Hex(recipient.Owner), ViewPublicKey: indexapi.Hex(recipient.ViewPublicKey)}, nil
 }
 
-func xapPolicyAmount(text string) (*big.Int, error) {
-	if len(text) == 0 || len(text) > 39 {
-		return nil, indexapi.ErrRequest
-	}
-	n, ok := new(big.Int).SetString(text, 10)
-	if !ok || n.Sign() < 0 || n.BitLen() > 128 || n.String() != text {
-		return nil, indexapi.ErrRequest
-	}
-	return n, nil
-}
-
 func xapNetwork(status indexapi.Status, config XAPAssetConfig) (xapsdk.CompactNetwork, error) {
 	var zero xapsdk.CompactNetwork
 	if status.Identity.Instance != config.Instance || status.Identity.Universe != config.Universe || len(config.Gas.Registration) > base64.StdEncoding.EncodedLen(65536) {
@@ -86,23 +72,7 @@ func xapNetwork(status indexapi.Status, config XAPAssetConfig) (xapsdk.CompactNe
 	if err != nil {
 		return zero, err
 	}
-	sutxoPrice, err := xapPolicyAmount(config.Gas.SUTXOPrice)
-	if err != nil {
-		return zero, err
-	}
-	entryPrice, err := xapPolicyAmount(config.Gas.EntryPrice)
-	if err != nil {
-		return zero, err
-	}
-	deploy, err := indexapi.DecimalUint(config.Gas.DeployUnits)
-	if err != nil {
-		return zero, err
-	}
-	mint, err := indexapi.DecimalUint(config.Gas.MintUnits)
-	if err != nil {
-		return zero, err
-	}
-	policy, err := gas.NewPolicy(gas.Params{Context: envelope.Context{Universe: universe, Chain: status.Identity.IssuanceChain}, Registration: registration, Pool: gas.Pool{Owner: owner}, SUTXOPrice: sutxoPrice, EntryPrice: entryPrice, DeployUnits: deploy, MintUnits: mint})
+	policy, err := gas.NewPolicy(gas.Params{Context: envelope.Context{Universe: universe, Chain: status.Identity.IssuanceChain}, Registration: registration, Pool: gas.Pool{Owner: owner}})
 	if err != nil {
 		return zero, err
 	}

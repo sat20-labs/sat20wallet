@@ -1,6 +1,7 @@
 package xap
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math/big"
@@ -315,6 +316,12 @@ func (c *IndexClient) CompactBlock(ctx context.Context, q indexapi.ScanRequest) 
 	if e := c.checkView(q.Query, r.View); e != nil {
 		return r, e
 	}
+	if _, e := indexapi.ParseBlockFee(r.Chain, r.TotalFee); e != nil {
+		return r, e
+	}
+	if r.Fee != nil {
+		return r, indexapi.ErrRequest // no synthetic fee output in the current protocol
+	}
 	tip, ok := r.View.Tip(q.Chain)
 	if !ok || tip.Height < 0 || r.Chain != q.Chain || r.Height != q.Height || r.Height > uint64(tip.Height) || len(r.Actions) > q.Limit || uint64(r.NextOffset) != uint64(q.Offset)+uint64(len(r.Actions)) || !r.Done && len(r.Actions) == 0 {
 		return r, indexapi.ErrRequest
@@ -349,7 +356,7 @@ func (c *IndexClient) CompactBlock(ctx context.Context, q indexapi.ScanRequest) 
 // Recovery reads accepted bytes plus authenticated original input records. It
 // deliberately allows spent originals: cold recovery is not spending admission.
 func (c *IndexClient) RecoverCompactAction(ctx context.Context, q indexapi.Query, chain uint32, a indexapi.Action, n CompactNetwork, keys *PersonalKeys, outgoing bool) ([]CompactCoin, error) {
-	return c.recoverCompactAction(ctx, q, chain, a, n, keys, outgoing, nil)
+	return c.recoverCompactAction(ctx, q, chain, a, n, keys, outgoing, nil, true)
 }
 
 // RecoverPreparedAction opens locally verified ciphertext without claiming the
@@ -360,14 +367,14 @@ func (c *IndexClient) RecoverPreparedAction(ctx context.Context, p *PreparedActi
 	}
 	q := indexapi.Query{Scope: indexapi.Live, ExpectedView: &p.view}
 	a := indexapi.Action{TxID: indexapi.Hex(p.txID), Envelope: p.Bytes()}
-	return c.recoverCompactAction(ctx, q, p.context.Chain, a, n, keys, outgoing, p.parents)
+	return c.recoverCompactAction(ctx, q, p.context.Chain, a, n, keys, outgoing, p.parents, false)
 }
 
-func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query, chain uint32, a indexapi.Action, n CompactNetwork, keys *PersonalKeys, outgoing bool, parents []*PreparedAction) ([]CompactCoin, error) {
+func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query, chain uint32, a indexapi.Action, n CompactNetwork, keys *PersonalKeys, outgoing bool, parents []*PreparedAction, historical bool) ([]CompactCoin, error) {
 	if keys == nil || n.Policy == nil || keys.Universe != n.Policy.Instance().Universe {
 		return nil, indexapi.ErrInstance
 	}
-	q, status, _, e := c.beginPersonal(ctx, q, chain)
+	q, status, xctx, e := c.beginPersonal(ctx, q, chain)
 	if e != nil {
 		return nil, e
 	}
@@ -377,6 +384,13 @@ func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query
 	env, e := envelope.Decode(a.Envelope, status.Identity.MaxActionBytes)
 	if e != nil {
 		return nil, e
+	}
+	const btcRegtest = uint32(envelope.Bitcoin)<<8 | uint32(envelope.Regtest)
+	if xctx.Chain == btcRegtest && txcore.BTCPublicDeployFrame(env) {
+		return nil, c.checkScannedBTCPublicDeploy(ctx, q, a, env, xctx, n)
+	}
+	if native, err := btcGasNoPrivate(a, env, xctx, n); err != nil || native {
+		return nil, err
 	}
 	var bodies []txcore.Body
 	if txcore.PSXTRecognized(env.Data) {
@@ -414,6 +428,28 @@ func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query
 	if outputs == 0 {
 		return nil, nil
 	}
+	// Membership is read at the pinned current view, but a confirmed
+	// action's fee/proof context is its original inclusion height. Never
+	// derive it from the current tip, target spend domain or a wallet hint.
+	var originalHeight uint64
+	if historical {
+		pos, err := indexapi.DecimalUint(a.Position)
+		if err != nil {
+			return nil, err
+		}
+		height, tx, err := sutxo.SplitBirthPosition(pos)
+		if err != nil || tx == sutxo.SystemTxIndex {
+			return nil, indexapi.ErrRequest
+		}
+		origin, err := c.ActionOrigin(ctx, indexapi.ActionOriginRequest{Query: q, TxID: a.TxID})
+		if err != nil {
+			return nil, err
+		}
+		if origin.System || origin.Chain != chain || origin.Block.Height != height {
+			return nil, indexapi.ErrChanged
+		}
+		originalHeight = origin.Block.Height
+	}
 	recipient, e := CompactRecipient(keys)
 	if e != nil {
 		return nil, e
@@ -433,6 +469,9 @@ func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query
 		v, _, err := c.snapshotWithParents(ctx, request, n, parents)
 		if err != nil {
 			return nil, err
+		}
+		if historical {
+			v.Height = originalHeight
 		}
 		bs, id, err := txcore.RecoveryBodies(v, env, n.Budget)
 		if err != nil {
@@ -493,39 +532,79 @@ func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query
 	}
 	return nil, indexapi.ErrTooLarge
 }
-func RecoverCompactFee(block indexapi.CompactBlock, n CompactNetwork) (*CompactCoin, error) {
-	if block.Fee == nil {
-		return nil, nil
+
+// checkScannedBTCPublicDeploy distinguishes a currently accepted v1 DEPLOY
+// with only optional transparent Gas change from the fixed Gas carrier. This
+// does not inspect the native outputs, recover a coin or attest spendability.
+func (c *IndexClient) checkScannedBTCPublicDeploy(ctx context.Context, q indexapi.Query, a indexapi.Action,
+	e envelope.Envelope, xctx envelope.Context, n CompactNetwork) error {
+	if q.ExpectedView == nil {
+		return indexapi.ErrRequest
 	}
-	if n.Policy == nil {
-		return nil, indexapi.ErrRequest
+	d, err := txcore.ParseBTCPublicDeploy(e, n.Budget.Bytes)
+	if err != nil {
+		return err
 	}
-	if block.Fee.OriginHeight != block.Height || block.Fee.OriginHash != block.BlockHash {
-		return nil, indexapi.ErrRequest
+	if d.Context() != xctx {
+		return indexapi.ErrInstance
 	}
-	hash, e := indexapi.ParseID(block.Fee.OriginHash)
-	if e != nil {
-		return nil, e
+	p, err := indexapi.ParseTxID(a.TxID)
+	if err != nil || p == (envelope.TxID{}) {
+		return indexapi.ErrRequest
 	}
-	ref, e := indexapi.DecimalUint(block.Fee.Ref)
-	if e != nil {
-		return nil, e
+	pos, err := indexapi.DecimalUint(a.Position)
+	if err != nil {
+		return err
 	}
-	amount, e := decimal(block.Fee.Amount)
-	if e != nil {
-		return nil, e
+	height, tx, err := sutxo.SplitBirthPosition(pos)
+	if err != nil || tx == 0 || tx == sutxo.SystemTxIndex {
+		return indexapi.ErrRequest
 	}
-	fee, e := n.Policy.Reconstruct(envelope.Context{Universe: n.Policy.Instance().Universe, Chain: block.Chain}, block.Fee.OriginHeight, hash, asset.Ref(ref), amount)
-	if e != nil || fee == nil {
-		return nil, indexapi.ErrRequest
+	q, err = c.beginBTCGas(ctx, q, n) // recheck the same view and configured BTC regtest genesis
+	if err != nil {
+		return err
 	}
-	if indexapi.Hex(fee.TxID) != block.Fee.TxID || indexapi.Hex(fee.SUTXOID) != block.Fee.SUTXOID || indexapi.Hex(fee.Record.Commitment) != block.Fee.Commitment {
-		return nil, indexapi.ErrRequest
+	origin, err := c.ActionOrigin(ctx, indexapi.ActionOriginRequest{Query: q, TxID: a.TxID})
+	if err != nil {
+		return err
 	}
-	for slot, chain := range n.Slots {
-		if chain == block.Chain {
-			return &CompactCoin{ID: fee.SUTXOID, BirthSlot: slot, SUTXO: fee.SUTXO}, nil
+	if origin.System || origin.Chain != xctx.Chain || origin.Block.Height != height {
+		return indexapi.ErrChanged
+	}
+	h, err := indexapi.ParseTxID(origin.HostTxID)
+	if err != nil {
+		return err
+	}
+	expected, _, err := d.HostedIDs(xctx, h)
+	if err != nil {
+		return err
+	}
+	if expected != p {
+		return indexapi.ErrChanged
+	}
+	// Origin supplies H and the exact block, but not the transaction position
+	// or raw envelope. Check that those match the accepted block row as well.
+	block, err := c.ScanBlock(ctx, indexapi.ScanRequest{
+		Query: q, Chain: origin.Chain, Height: height, BlockHash: origin.Block.Hash, Limit: indexapi.MaxItems,
+	})
+	if err != nil {
+		return err
+	}
+	for _, row := range block.Actions {
+		if row.Position == a.Position {
+			if row.TxID == a.TxID && bytes.Equal(row.Envelope, a.Envelope) {
+				return nil
+			}
+			break
 		}
 	}
-	return nil, indexapi.ErrRequest
+	return indexapi.ErrChanged
+}
+
+// Obsolete fixture entry point. Fee accounting cannot be recovered as a coin.
+func RecoverCompactFee(block indexapi.CompactBlock, n CompactNetwork) (*CompactCoin, error) {
+	if block.Fee != nil {
+		return nil, indexapi.ErrRequest
+	}
+	return nil, nil
 }

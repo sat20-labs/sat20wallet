@@ -56,7 +56,7 @@ func (c *compactLive) deployDefinition(name string, d asset.Definition) (asset.R
 	gc := c.gasCoins[0]
 	c.mature(gc)
 	reg := asset.Registration{Ticker: name, Nonce: sha256.Sum256([]byte(name)), IssuerRoot: c.cap(3).OwnerRoot, Definition: d}
-	fee := c.fee(envelope.Deploy, []int{1}, []int{1}, 0)
+	fee := c.fee(0, envelope.Deploy, []int{1}, []int{1}, 0, 0)
 	p := c.prepare(xapsdk.CompactRequest{Chain: 2, Deployment: &reg, Authority: c.keys[3].SpendSecret,
 		Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), fee), 0, 3)}})
 	page, coins := c.post(0, p)
@@ -68,7 +68,7 @@ func (c *compactLive) deployDefinition(name string, d asset.Definition) (asset.R
 
 func (c *compactLive) deploymentMint(ref asset.Ref, d asset.Definition, slot byte, gc xapsdk.CompactCoin) xapsdk.CompactRequest {
 	c.t.Helper()
-	fee := c.fee(envelope.Mint, []int{1}, []int{1, 1, 1}, 0)
+	fee := c.fee(slot, envelope.Mint, []int{1}, []int{1, 1, 1}, 0, 0)
 	a := new(big.Int).Quo(d.MintAmount, big.NewInt(2))
 	b := new(big.Int).Sub(d.MintAmount, a)
 	r := xapsdk.CompactRequest{Chain: c.chain(slot), Mint: &txcore.MintData{Ref: ref},
@@ -214,7 +214,7 @@ func (c *compactLive) runDeploymentRules() {
 							c.deploymentSpendable(coins[0], false)
 							c.advance(0, dp.Height+11)
 							c.deploymentSpendable(coins[0], false)
-							spendFee := c.fee(envelope.Transfer, []int{1, 1}, []int{1, 1}, 0)
+							spendFee := c.fee(slot, envelope.Transfer, []int{1, 1}, []int{1, 1}, 0, 0)
 							spend := xapsdk.CompactRequest{Chain: c.chain(slot), Inputs: []xapsdk.CompactSpend{c.spend(coins[0], 3), c.spend(coins[2], 3)},
 								Outputs: []txcore.OutputWitness{c.one(ref, big.NewInt(500), slot, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(coins[2], c.gasRef), spendFee), slot, 3)}}
 							if cases < 6 {
@@ -261,7 +261,7 @@ func (c *compactLive) runDeploymentRules() {
 func (c *compactLive) deploymentInvalid() {
 	c.t.Helper()
 	gc := c.gasCoins[0]
-	fee := c.fee(envelope.Deploy, []int{1}, []int{1}, 0)
+	fee := c.fee(0, envelope.Deploy, []int{1}, []int{1}, 0, 0)
 	base := asset.Registration{Ticker: "validcandidate", Nonce: sha256.Sum256([]byte("invalid-deployment-cases")), IssuerRoot: c.cap(3).OwnerRoot,
 		Definition: asset.Definition{Mode: asset.Transparent, MintAmount: big.NewInt(1000), Supply: big.NewInt(2000)}}
 	request := func(reg asset.Registration) xapsdk.CompactRequest {
@@ -309,7 +309,7 @@ func (c *compactLive) deploymentConcurrency() {
 	var funds []xapsdk.CompactCoin
 	for i := 0; i < 3; i++ {
 		gc := c.gasCoins[0]
-		fee := c.fee(envelope.Transfer, []int{1}, []int{1, 1}, 0)
+		fee := c.fee(0, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
 		p := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)},
 			Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(1000), 0, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), new(big.Int).Add(big.NewInt(1000), fee)), 0, 3)}})
 		_, coins := c.post(0, p)
@@ -366,7 +366,7 @@ func (c *compactLive) deploymentConvenience() {
 	proof := c.proofs[shape(envelope.Mint, 0, []int{1}, []int{1, 1}).Relation()]
 	for _, recipient := range []uint32{3, 4} {
 		gc := c.gasCoins[0]
-		fee := c.fee(envelope.Mint, []int{1}, []int{1, 1}, 0)
+		fee := c.fee(0, envelope.Mint, []int{1}, []int{1, 1}, 0, 0)
 		r := xapsdk.MintRequest{Ref: ref, Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)},
 			Change: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), fee), 0, 3)}}
 		if recipient == 4 {
@@ -456,12 +456,12 @@ func (c *compactLive) deploymentSourceRules() {
 	regtestRPC(c.t, c.btc, "getblockhash", []any{dp.Height + 6}, false, &anchor)
 	mint := c.prepare(r)
 	mintPage, coins := c.post(1, mint)
-	if mintPage.Fee == nil {
-		c.t.Fatal("missing mint system fee")
+	if mintPage.Fee != nil || mintPage.TotalFee != "0" {
+		c.t.Fatal("SatoshiNet mint must not create an XAP protocol pool fee")
 	}
 	mintHost := c.publications[len(c.publications)-1].HostTxID
 	c.deploymentSpendable(coins[0], false)
-	fee := c.fee(envelope.Transfer, []int{1, 1}, []int{1, 1}, 0)
+	fee := c.fee(1, envelope.Transfer, []int{1, 1}, []int{1, 1}, 0, 0)
 	outputs := []txcore.OutputWitness{c.one(ref, big.NewInt(500), 1, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(coins[2], c.gasRef), fee), 1, 3)}
 	q := indexapi.CompactRequest{Chain: c.chain(1), Refs: []string{indexapi.RefText(c.gasRef), indexapi.RefText(ref)}, Inputs: []string{indexapi.Hex(coins[0].ID), indexapi.Hex(coins[2].ID)}}
 	v, _, err := c.client.CompactSnapshot(c.ctx, q, c.network)
@@ -481,7 +481,7 @@ func (c *compactLive) deploymentSourceRules() {
 		page := c.psxtReceipt(1, host, "rejected")
 		status, err := c.client.TransactionStatus(c.ctx, c.chain(1), host)
 		compactOK(c.t, err)
-		if len(status.Actions) != 1 || status.Actions[0].Reason != "awaiting_maturity" || len(page.Actions) != 0 || page.Fee != nil {
+		if len(status.Actions) != 1 || status.Actions[0].Reason != "awaiting_maturity" || len(page.Actions) != 0 || page.Fee != nil || page.TotalFee != "0" {
 			c.t.Fatal("unmature full proof obtained effects/fees or wrong waiting cause", status, page)
 		}
 		c.assertSpent(c.chain(1), result.SpentSUTXOIDs, false)
@@ -497,7 +497,7 @@ func (c *compactLive) deploymentSourceRules() {
 	waiting()
 	c.advance(0, dp.Height+12)
 	accepted := c.psxtReceipt(1, host, "accepted")
-	if len(accepted.Actions) != 1 || accepted.Actions[0].TxID != indexapi.Hex(result.TxID) || accepted.Fee == nil || accepted.Fee.Amount != fee.String() {
+	if len(accepted.Actions) != 1 || accepted.Actions[0].TxID != indexapi.Hex(result.TxID) || accepted.Fee != nil || accepted.TotalFee != "0" {
 		c.t.Fatal("source h+2D did not reconsider complete waiting proof", accepted)
 	}
 	c.assertSpent(c.chain(1), result.SpentSUTXOIDs, true)
@@ -521,8 +521,8 @@ func (c *compactLive) deploymentSourceRules() {
 		c.t.Fatal("deep source test did not replace h+D hash")
 	}
 	checkRollback := func() {
-		c.absentFee(mintPage.Fee.SUTXOID)
-		c.absentFee(accepted.Fee.SUTXOID)
+		c.absentFee(mintPage.BlockHash + ":0")
+		c.absentFee(accepted.BlockHash + ":0")
 		c.deploymentIssued(ref, new(big.Int))
 		c.psxtReceipt(1, mintHost, "rejected")
 		c.psxtReceipt(1, host, "rejected")
@@ -553,8 +553,8 @@ func (c *compactLive) runGasBatches() {
 	if !view.GasReady {
 		c.t.Fatal("first successful GAS batch did not set ready before cap")
 	}
-	fee := c.fee(envelope.Mint, nil, []int{1, 1, 1}, 0)
-	net := new(big.Int).Sub(q, fee)
+	fee := new(big.Int)
+	net := new(big.Int).Set(q)
 	a := new(big.Int).Quo(net, big.NewInt(3))
 	b := new(big.Int).Sub(net, new(big.Int).Mul(a, big.NewInt(2)))
 	outs := []txcore.OutputWitness{c.one(c.gasRef, a, 0, 3), c.one(c.gasRef, a, 0, 4), c.one(c.gasRef, b, 0, 3)}
@@ -562,28 +562,29 @@ func (c *compactLive) runGasBatches() {
 	p := c.prepare(r)
 	page, coins := c.post(0, p)
 	c.deploymentIssued(c.gasRef, cap)
-	if len(p.InputIDs()) != 0 || page.Fee == nil || page.Fee.Amount != fee.String() {
-		c.t.Fatal("subsequent GAS mint did not pay from fixed new issuance", page.Fee)
+	if len(p.InputIDs()) != 0 || page.Fee != nil || page.TotalFee != "0" {
+		c.t.Fatal("authorized subsequent GAS SelfMint must have zero inputs and zero protocol fee", page.Fee)
 	}
 	total := new(big.Int)
 	for _, coin := range coins {
 		total.Add(total, c.amount(coin, c.gasRef))
 	}
-	if total.Cmp(net) != 0 || new(big.Int).Add(total, fee).Cmp(q) != 0 {
-		c.t.Fatal("GAS total issuance/net proceeds/fee conservation mismatch")
+	if total.Cmp(q) != 0 {
+		c.t.Fatal("GAS SelfMint must distribute the complete fixed issuance amount")
 	}
 	c.deploymentReject(r, "supply exhausted")
 	c.stop()
 	c.start()
 	c.deploymentIssued(c.gasRef, cap)
-	feeCoin, err := xapsdk.RecoverCompactFee(page, c.network)
+	coldPage, err := c.client.CompactBlock(c.ctx, indexapi.ScanRequest{Chain: 2, Height: page.Height, BlockHash: page.BlockHash, Limit: 100})
 	compactOK(c.t, err)
-	if feeCoin == nil || c.amount(*feeCoin, c.gasRef).Cmp(fee) != 0 {
-		c.t.Fatal("cold recovery of collected second-mint fee failed")
+	if coldPage.BlockHash != page.BlockHash || coldPage.Fee != nil || coldPage.TotalFee != "0" {
+		c.t.Fatal("cold replay changed the second mint block or invented a fee")
 	}
+	c.absentFee(coldPage.BlockHash + ":0")
 	report := map[string]any{"result": "PASS", "scope": "controlled two-batch GAS instance only; main cap remains 10,000,000,000 GAS", "mint_amount_base_units": q.String(), "cap_base_units": cap.String(), "first_batch_ready": true, "second_batch_no_old_inputs": true, "second_batch_fee": fee.String(), "second_batch_net": net.String(), "third_batch_rejected": true, "cold_restart": true, "transactions": c.publications}
 	raw, err := json.MarshalIndent(report, "", "  ")
 	compactOK(c.t, err)
 	safetySave(c.t, filepath.Join(c.dir, "compact-threechain-report.json"), raw)
-	c.t.Log("GAS_MULTIBATCH_PASS: controlled cap=2q, first batch ready/free, second fixed batch pays own normal fee, no fee reissuance, cap enforcement and cold restore")
+	c.t.Log("GAS_MULTIBATCH_PASS: controlled cap=2q, both authorized fixed batches free, no fee issuance, cap enforcement and cold restore")
 }
