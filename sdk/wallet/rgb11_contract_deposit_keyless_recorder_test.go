@@ -143,6 +143,7 @@ func TestRGB11DepositKeylessSigner(t *testing.T) {
 	}
 	point := seedRGB11FlowEvidenceUTXO(t, base, script, 100_000, 73)
 	output := indexer.NewTxOutput(100_000)
+	output.UtxoId = indexer.ToUtxoId(1, 73, 0) // Matches the confirmed evidence fixture.
 	output.OutPointStr, output.OutValue.PkScript = point, script
 	rpc.outputs[point] = output
 	rpc.plain = []*indexerwire.TxOutputInfo{{OutPoint: point, Value: output.Value(), PkScript: script}}

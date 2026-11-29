@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	"strings"
 	"sync"
@@ -170,12 +171,14 @@ func coreRGB11ContractIdentityAndCacheE2E(t *testing.T, cfg coreE2EConfig,
 		Schema: "NIA", Ticker: "E2EDUP", Name: "E2E duplicate ticker first contract", Amounts: []uint64{111},
 	})
 	coreRequire(t, "issue first duplicate-ticker contract", err)
-	second, err := sender.IssueRGB11Asset(context.Background(), RGB11IssueRequest{
-		Schema: "NIA", Ticker: "E2EDUP", Name: "E2E duplicate ticker second contract", Amounts: []uint64{222},
+	_, err = sender.IssueRGB11Asset(context.Background(), RGB11IssueRequest{
+		Schema: "NIA", Ticker: "e2edup", Name: "E2E duplicate ticker second contract", Amounts: []uint64{222},
 	})
-	coreRequire(t, "issue second duplicate-ticker contract", err)
-	coreAssert(t, first.ContractID != second.ContractID && first.AssetName != second.AssetName,
-		"same ticker issuance reused a contract-derived asset identity")
+	coreAssert(t, errors.Is(err, ErrRGB11TickerAlreadyExists), "same wallet issued the same base ticker twice")
+	second, err := sender.IssueRGB11Asset(context.Background(), RGB11IssueRequest{
+		Schema: "NIA", Ticker: "E2EALT", Name: "E2E alternate ticker contract", Amounts: []uint64{222},
+	})
+	coreRequire(t, "issue second distinct contract", err)
 
 	coreSuspendRGBDevice(t, sender)
 	cold := coreRestoreE2E(t, cfg, chain, senderMaterial)

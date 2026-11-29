@@ -844,6 +844,7 @@ func TestRGB11IssuedUDASendReceive(t *testing.T) {
 	rpc := &rgb11FlowIndexer{outputs: make(map[string]*TxOutput)}
 	sourceOutpoint := seedRGB11FlowEvidenceUTXO(t, evidence, senderScript, 10_000, 151)
 	sourceOutput := indexer.NewTxOutput(10_000)
+	sourceOutput.UtxoId = indexer.ToUtxoId(1, 1, 0)
 	sourceOutput.OutPointStr, sourceOutput.OutValue.PkScript = sourceOutpoint, senderScript
 	rpc.outputs[sourceOutpoint] = sourceOutput
 	rpc.plain = []*indexerwire.TxOutputInfo{{OutPoint: sourceOutpoint, Value: 10_000, PkScript: senderScript}}
@@ -1072,6 +1073,7 @@ func TestRGB11IssuedFungibleFirstReleaseSchemasSendReceive(t *testing.T) {
 				}
 				rpc.plain = append(rpc.plain, &indexerwire.TxOutputInfo{OutPoint: outpoint, Value: value, PkScript: senderScript})
 				output := indexer.NewTxOutput(value)
+				output.UtxoId = indexer.ToUtxoId(1, index+1, 0)
 				output.OutPointStr = outpoint
 				output.OutValue.PkScript = append([]byte(nil), senderScript...)
 				rpc.outputs[outpoint] = output

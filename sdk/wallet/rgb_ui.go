@@ -111,31 +111,41 @@ func rgbBatch(state *RGB11State, id string) ([]*rgb.TransferState, error) {
 	if first == nil {
 		return nil, fmt.Errorf("RGB transfer not found in current wallet")
 	}
+	return rgbBatchMembers(first, func(id string) *rgb.TransferState {
+		for _, t := range state.Transfers {
+			if t.Direction == "send" && t.TransferID == id {
+				return t
+			}
+		}
+		return nil
+	})
+}
+
+func rgbBatchMembers(first *rgb.TransferState, lookup func(string) *rgb.TransferState) ([]*rgb.TransferState, error) {
 	ids := first.BatchTransferIDs
 	if len(ids) == 0 {
 		ids = []string{first.TransferID}
 	}
 	result := make([]*rgb.TransferState, 0, len(ids))
-	for _, member := range ids {
-		found := false
-		for _, t := range state.Transfers {
-			if t.Direction == "send" && t.TransferID == member {
-				result = append(result, t)
-				found = true
-				break
-			}
-		}
-		if !found {
+	for _, id := range ids {
+		member := lookup(id)
+		if member == nil {
 			return nil, fmt.Errorf("RGB transfer batch is incomplete")
 		}
+		result = append(result, member)
 	}
 	return result, nil
 }
+
 func (p *Manager) rgbTransferView(state *RGB11State, id string) (*RGBTransferView, error) {
 	members, err := rgbBatch(state, id)
 	if err != nil {
 		return nil, err
 	}
+	return p.rgbTransferMembersView(members)
+}
+
+func (p *Manager) rgbTransferMembersView(members []*rgb.TransferState) (*RGBTransferView, error) {
 	first := members[0]
 	view := &RGBTransferView{ID: first.TransferID, Status: first.Status, TxID: first.WitnessTxID, ErrorCode: first.RejectReason}
 	for _, m := range members {
@@ -216,6 +226,25 @@ func (p *Manager) GetRGBView() (*RGBView, error) {
 	for _, t := range state.TickerInfos {
 		view.Assets = append(view.Assets, p.rgbAssetView(t, state))
 	}
+	sends := make(map[string]*rgb.TransferState)
+	sendAliases := make(map[string]*rgb.TransferState)
+	received := make(map[string]*rgb.TransferState)
+	for _, t := range state.Transfers {
+		if t.Direction == "send" {
+			if sends[t.TransferID] == nil {
+				sends[t.TransferID] = t
+			}
+			for _, id := range []string{t.TransferID, t.BatchID} {
+				if id != "" && sendAliases[id] == nil {
+					sendAliases[id] = t
+				}
+			}
+		}
+		// Direct messages are not invoice requests.
+		if t.Direction == "receive" && !t.AddressMode && t.ReceiveRequestID != "" && received[t.ReceiveRequestID] == nil {
+			received[t.ReceiveRequestID] = t
+		}
+	}
 	seen := make(map[string]bool)
 	for _, t := range state.Transfers {
 		if t.Direction != "send" {
@@ -229,27 +258,36 @@ func (p *Manager) GetRGBView() (*RGBView, error) {
 			continue
 		}
 		seen[key] = true
-		v, err := p.rgbTransferView(state, t.TransferID)
+		first := sendAliases[t.TransferID]
+		if first == nil {
+			return nil, fmt.Errorf("RGB transfer not found in current wallet")
+		}
+		members, err := rgbBatchMembers(first, func(id string) *rgb.TransferState { return sends[id] })
+		if err != nil {
+			return nil, err
+		}
+		v, err := p.rgbTransferMembersView(members)
 		if err != nil {
 			return nil, err
 		}
 		view.Transfers = append(view.Transfers, *v)
 	}
 	receiveIDs := make(map[string]bool)
+	reservations := make(map[string]*rgb.RGB11Reservation)
 	for _, r := range state.Reservations {
+		if reservations[r.RequestID] == nil {
+			reservations[r.RequestID] = r
+		}
 		if r.Direction == "receive" && r.RequestID != "" {
 			receiveIDs[r.RequestID] = true
 		}
 	}
-	// Settled reservations leave the active list; their existing transfers
-	// retain the receive history. Direct messages are not invoice requests.
-	for _, t := range state.Transfers {
-		if t.Direction == "receive" && !t.AddressMode && t.ReceiveRequestID != "" {
-			receiveIDs[t.ReceiveRequestID] = true
-		}
+	// Settled reservations are no longer active; their transfers retain the history.
+	for id := range received {
+		receiveIDs[id] = true
 	}
 	for id := range receiveIDs {
-		v, err := p.rgbReceiveView(state, id)
+		v, err := p.rgbReceiveRecordsView(state, id, reservations[id], received[id])
 		if err != nil {
 			return nil, err
 		}
@@ -688,6 +726,11 @@ func (p *Manager) rgbReceiveView(state *RGB11State, id string) (*RGBReceiveView,
 			break
 		}
 	}
+	return p.rgbReceiveRecordsView(state, id, resv, transfer)
+}
+
+func (p *Manager) rgbReceiveRecordsView(state *RGB11State, id string, resv *rgb.RGB11Reservation,
+	transfer *rgb.TransferState) (*RGBReceiveView, error) {
 	if resv == nil && transfer == nil {
 		return nil, fmt.Errorf("RGB receive request not found")
 	}

@@ -3,6 +3,7 @@ package wallet
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"reflect"
@@ -44,6 +45,23 @@ type STPAssetFundingMetadata interface {
 }
 
 func (p *Manager) GetSTPFundingTickerInfo(asset *indexer.AssetName, funding map[string][]byte) (*indexer.TickerInfo, error) {
+	return p.getSTPFundingTickerInfo(asset, funding, nil)
+}
+
+// GetSTPRGBPeerFundingTickerInfo reuses the proof evidence collected for the
+// exact incoming message. The regular funding metadata entry remains unchanged.
+func (p *Manager) GetSTPRGBPeerFundingTickerInfo(channel *Channel, asset *indexer.AssetName,
+	funding map[string][]byte, request []byte, evidence *STPRGBReservationEvidence) (*indexer.TickerInfo, error) {
+	if evidence == nil || evidence.fundingName == nil || evidence.manager != p || evidence.channel != channel ||
+		asset == nil || evidence.fundingName.chain != *asset || evidence.requestHash != sha256.Sum256(request) ||
+		evidence.peerFundingHash != sha256.Sum256(funding["rgb11"]) {
+		return nil, fmt.Errorf("RGB funding metadata evidence does not match the request")
+	}
+	return p.getSTPFundingTickerInfo(asset, funding, evidence.newView())
+}
+
+func (p *Manager) getSTPFundingTickerInfo(asset *indexer.AssetName, funding map[string][]byte,
+	view *stpRGBEvidenceView) (*indexer.TickerInfo, error) {
 	if asset == nil {
 		return nil, fmt.Errorf("missing funding asset")
 	}
@@ -51,6 +69,7 @@ func (p *Manager) GetSTPFundingTickerInfo(asset *indexer.AssetName, funding map[
 	if err != nil {
 		return nil, err
 	}
+	protocol = stpProtocolWithRGBView(protocol, view)
 	if proofAdapter, ok := protocol.(STPAssetFundingMetadata); ok && len(funding[asset.Protocol]) != 0 {
 		info, err := proofAdapter.TickerFromFunding(p, asset, funding[asset.Protocol])
 		if err != nil {
@@ -58,6 +77,16 @@ func (p *Manager) GetSTPFundingTickerInfo(asset *indexer.AssetName, funding map[
 		}
 		if info == nil || info.AssetName != *asset {
 			return nil, fmt.Errorf("channel funding metadata identity mismatch")
+		}
+		return info, nil
+	}
+	if view != nil {
+		info, err := loadTickerInfo(p.db, asset)
+		if err != nil {
+			return nil, err
+		}
+		if info == nil || info.AssetName != *asset || info.ContractID != view.facts.fundingName.contractID {
+			return nil, ErrRGB11PublicIdentityMismatch
 		}
 		return info, nil
 	}

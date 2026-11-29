@@ -119,10 +119,14 @@ func (s *rgb11EvidenceRPCStub) BroadcastBitcoinTx(rawTx []byte) (string, error) 
 }
 
 func TestRGB11EvidenceUsesBitcoinFactsV3Adapter(t *testing.T) {
+	previousChain := _chain
+	_chain = "regtest"
+	t.Cleanup(func() { _chain = previousChain })
+	wantGenesis := chaincfg.RegressionNetParams.GenesisHash.String()
 	client := &rgb11EvidenceRPCStub{TestIndexerClient: &TestIndexerClient{}, calls: make(map[string]int)}
 	provider := newIndexerBitcoinEvidenceProvider(client)
 	genesisHash, err := provider.GetGenesisHash()
-	if err != nil || genesisHash != chaincfg.TestNet4Params.GenesisHash.String() {
+	if err != nil || genesisHash != wantGenesis {
 		t.Fatalf("genesis=%q err=%v", genesisHash, err)
 	}
 	outpoint := "0000000000000000000000000000000000000000000000000000000000000001:0"
@@ -149,10 +153,14 @@ func TestRGB11EvidenceUsesBitcoinFactsV3Adapter(t *testing.T) {
 	if txid, err := provider.Broadcast([]byte{2, 3}); err != nil || txid != "broadcast-txid" {
 		t.Fatalf("broadcast txid=%q err=%v", txid, err)
 	}
-	for _, name := range []string{"genesis", "utxo", "rawtx", "txstatus", "outspend", "tip", "broadcast"} {
+	for _, name := range []string{"utxo", "rawtx", "txstatus", "outspend", "tip", "broadcast"} {
 		if client.calls[name] != 1 {
 			t.Fatalf("%s calls=%d", name, client.calls[name])
 		}
+	}
+
+	if client.calls["genesis"] != 0 {
+		t.Fatal("Bitcoin genesis was fetched from the evidence endpoint")
 	}
 
 	t.Run("scope_keeps_one_endpoint_across_switch_and_error", func(t *testing.T) {
@@ -173,8 +181,8 @@ func TestRGB11EvidenceUsesBitcoinFactsV3Adapter(t *testing.T) {
 			source   *rgb11EvidenceRPCStub
 		}{{"old scope", oldScope, a}, {"new scope", newScope, b}} {
 			genesis, err := test.provider.GetGenesisHash()
-			if err != nil || genesis != test.source.genesisHash {
-				t.Fatalf("%s mixed genesis source: %q err=%v", test.name, genesis, err)
+			if err != nil || genesis != wantGenesis {
+				t.Fatalf("%s changed configured genesis: %q err=%v", test.name, genesis, err)
 			}
 			raw, err := test.provider.GetRawTx("tx")
 			if err != nil || hex.EncodeToString(raw) != test.source.rawTx {
@@ -188,8 +196,8 @@ func TestRGB11EvidenceUsesBitcoinFactsV3Adapter(t *testing.T) {
 		// This error would trigger the manager's ordinary failover policy.
 		// An in-flight scope must instead return the captured source's error.
 		a.readErr = errors.New("connection refused by captured endpoint A")
-		if _, err := oldScope.GetGenesisHash(); !errors.Is(err, a.readErr) {
-			t.Fatalf("genesis error switched endpoint: %v", err)
+		if genesis, err := oldScope.GetGenesisHash(); err != nil || genesis != wantGenesis {
+			t.Fatalf("configured genesis depends on endpoint health: %q, %v", genesis, err)
 		}
 		if _, err := oldScope.GetRawTx("tx"); !errors.Is(err, a.readErr) {
 			t.Fatalf("transaction error switched endpoint: %v", err)
@@ -197,10 +205,13 @@ func TestRGB11EvidenceUsesBitcoinFactsV3Adapter(t *testing.T) {
 		if _, err := oldScope.GetTip(); !errors.Is(err, a.readErr) {
 			t.Fatalf("tip error switched endpoint: %v", err)
 		}
-		for _, name := range []string{"genesis", "rawtx", "tip"} {
+		for _, name := range []string{"rawtx", "tip"} {
 			if a.calls[name] != 2 || b.calls[name] != 1 {
 				t.Fatalf("%s escaped its captured source: A=%d B=%d", name, a.calls[name], b.calls[name])
 			}
+		}
+		if a.calls["genesis"] != 0 || b.calls["genesis"] != 0 {
+			t.Fatal("a scoped provider fetched genesis over the network")
 		}
 		if manager.getActiveIndexer() != b {
 			t.Fatal("captured endpoint error changed the manager's active endpoint")
@@ -720,7 +731,7 @@ func TestRGB11SignsInternalCarrierAndActiveFeeInput(t *testing.T) {
 	}}}
 	mpcCommitment := sha256.Sum256([]byte("SAT20 RGB11 mixed-key transaction"))
 	tx, prevFetcher, _, signingKeys, _, err := manager.rgbManager.buildRGB11WitnessTx(
-		selected, [][]byte{activeScript}, activeScript, anchors.OpretScript(mpcCommitment), 1,
+		selected, [][]byte{activeScript}, activeScript, anchors.OpretScript(mpcCommitment), 1, nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -798,7 +809,7 @@ func TestRGB11WitnessBuilderSpendsTapretCarrier(t *testing.T) {
 	}}}
 	mpcCommitment := sha256.Sum256([]byte("SAT20 RGB11 outgoing Opret commitment"))
 	tx, prevFetcher, _, roots, _, err := manager.rgbManager.buildRGB11WitnessTx(
-		selected, [][]byte{walletScript}, walletScript, anchors.OpretScript(mpcCommitment), 1,
+		selected, [][]byte{walletScript}, walletScript, anchors.OpretScript(mpcCommitment), 1, nil,
 	)
 	if err != nil {
 		t.Fatal(err)

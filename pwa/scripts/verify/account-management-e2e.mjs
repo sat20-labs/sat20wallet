@@ -846,8 +846,10 @@ async function device(sharedContext, waitForReady = true, beforeGoto, diagnostic
       // Keep background reconciliation failures observable in private evidence.
       // Only logging and this group's connection addresses are changed.
       const source = await response.text()
-      assert.equal((source.match(/\bconst logLevel = 2\b/g) ?? []).length, 1)
-      const diagnosticSource = source.replace(/\bconst logLevel = 2\b/, `const logLevel = ${process.env.SAT20_PWA_DIAGNOSTIC === 'debug' ? 5 : 3}`)
+      const logLevelDeclaration = /^([ \t]*(?:export[ \t]+)?const[ \t]+logLevel[ \t]*=[ \t]*)[^\r\n;]+/gm
+      assert.equal([...source.matchAll(logLevelDeclaration)].length, 1, 'expected one PWA logLevel declaration')
+      const diagnosticLevel = process.env.SAT20_PWA_DIAGNOSTIC === 'debug' ? 5 : 3
+      const diagnosticSource = source.replace(logLevelDeclaration, (_, assignment) => `${assignment}${diagnosticLevel}`)
       const connectionConfig = {
         l1Host: config.IndexerL1.Host,
         l2Host: config.IndexerL2.Host,

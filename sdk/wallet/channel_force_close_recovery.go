@@ -204,28 +204,45 @@ func (p *Manager) confirmedCloseTx(resv *ClosingReservation) (*wire.MsgTx, error
 	if p.GetIndexerRPCClient() == nil || resv.CloseTx == nil || !p.GetIndexerRPCClient().IsTxConfirmed(resv.CloseTx.TxID()) {
 		return nil, fmt.Errorf("channel force-close transaction is awaiting confirmation")
 	}
-	raw, err := p.GetIndexerRPCClient().GetRawTx(resv.CloseTx.TxID())
+	return p.loadCanonicalCloseTx(resv.CloseTx)
+}
+
+func (p *Manager) loadCanonicalCloseTx(closeTx *wire.MsgTx) (*wire.MsgTx, error) {
+	raw, err := p.GetIndexerRPCClient().GetRawTx(closeTx.TxID())
 	if err != nil {
 		return nil, err
 	}
 	tx, err := DecodeMsgTx(raw)
-	if err != nil || tx.TxID() != resv.CloseTx.TxID() {
+	if err != nil || tx.TxID() != closeTx.TxID() {
 		return nil, fmt.Errorf("channel force-close canonical transaction is unavailable")
 	}
 	return tx, nil
 }
 
-func (p *Manager) forceCloseConfirmedLocked(resv *ClosingReservation) error {
-	tx, err := p.confirmedCloseTx(resv)
+// Use one confirmed status for both the transition and its CSV base height.
+func (p *Manager) forceCloseConfirmationHeight(resv *ClosingReservation) (int, bool) {
+	client := p.GetIndexerRPCClient()
+	if client == nil || resv.CloseTx == nil {
+		return 0, false
+	}
+	txid := resv.CloseTx.TxID()
+	info, err := client.GetTxInfo(txid)
+	if err != nil || info == nil || info.TxID != txid || info.Confirmations == 0 {
+		return 0, false
+	}
+	return int(info.BlockHeight), true
+}
+
+func (p *Manager) forceCloseConfirmedLocked(resv *ClosingReservation, height int) error {
+	if height <= 0 {
+		return fmt.Errorf("channel force-close confirmation height is unavailable")
+	}
+	tx, err := p.loadCanonicalCloseTx(resv.CloseTx)
 	if err != nil {
 		return err
 	}
 	if err := p.ImportSTPChannelSettlement(tx, resv.AssetProofs); err != nil {
 		return err
-	}
-	height, err := p.GetIndexerRPCClient().GetTxHeight(tx.TxID())
-	if err != nil || height <= 0 {
-		return fmt.Errorf("channel force-close confirmation height is unavailable: %w", err)
 	}
 	next := resv.ClosingDataInDB
 	next.CloseHeight = height
@@ -493,8 +510,8 @@ func (p *Manager) RetryForceClose(resv *ClosingReservation) (bool, error) {
 	switch resv.Channel.Status {
 	case CS_CLOSE_FORCELY_BROADCASTED:
 		err := p.broadcastForceCloseLocked(resv)
-		if p.GetIndexerRPCClient() != nil && p.GetIndexerRPCClient().IsTxConfirmed(resv.CloseTx.TxID()) {
-			return true, p.forceCloseConfirmedLocked(resv)
+		if height, confirmed := p.forceCloseConfirmationHeight(resv); confirmed {
+			return true, p.forceCloseConfirmedLocked(resv, height)
 		}
 		return true, err
 	case CS_CLOSE_FORCELY_CONFIRMED:

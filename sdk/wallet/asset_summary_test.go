@@ -42,6 +42,11 @@ func TestGetAssetSummaryMergesLocalRGB11AndExcludesCarrierSats(t *testing.T) {
 	}
 	for index := 0; index < 3; index++ {
 		outpoint := seedRGB11FlowEvidenceUTXO(t, evidence, walletScript, 10_000, byte(index+1))
+		output := indexer.NewTxOutput(10_000)
+		output.UtxoId = indexer.ToUtxoId(1, index+1, 0)
+		output.OutPointStr = outpoint
+		output.OutValue.PkScript = append([]byte(nil), walletScript...)
+		flow.outputs[outpoint] = output
 		flow.plain = append(flow.plain, &indexerwire.TxOutputInfo{
 			OutPoint: outpoint, Value: 10_000, PkScript: walletScript,
 		})
@@ -172,6 +177,11 @@ func TestGetAssetSummaryPreservesIndexerAssetsWhenRGB11ProofIsMissing(t *testing
 	}
 	for index := 0; index < 2; index++ {
 		outpoint := seedRGB11FlowEvidenceUTXO(t, evidence, walletScript, 10_000, byte(index+1))
+		output := indexer.NewTxOutput(10_000)
+		output.UtxoId = indexer.ToUtxoId(1, index+1, 0)
+		output.OutPointStr = outpoint
+		output.OutValue.PkScript = append([]byte(nil), walletScript...)
+		flow.outputs[outpoint] = output
 		flow.plain = append(flow.plain, &indexerwire.TxOutputInfo{
 			OutPoint: outpoint, Value: 10_000, PkScript: walletScript,
 		})

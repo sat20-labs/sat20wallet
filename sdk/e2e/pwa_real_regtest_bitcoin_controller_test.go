@@ -89,6 +89,41 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 			_ = json.NewEncoder(w).Encode(result)
 			return
 		}
+		// A browser sees only its serving core, but public RGB deposits
+		// require an independent acknowledgement from both channel owners.
+		if r.Method == http.MethodPost && r.URL.Path == "/rgb-contract-readiness" && len(nodes) == 1 {
+			var request struct {
+				Contract string `json:"contract"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&request); err != nil ||
+				!localRGBPool.MatchString(request.Contract) || nodes[0].Core == nil || nodes[0].Bootstrap == nil {
+				http.Error(w, "invalid regtest RGB contract readiness request", http.StatusBadRequest)
+				return
+			}
+			type readiness struct {
+				Active     bool   `json:"active"`
+				HeightL1   int    `json:"height_l1"`
+				EnableL1   int    `json:"enable_l1"`
+				EnableTxID string `json:"enable_txid"`
+			}
+			result := make(map[string]readiness, 2)
+			for role, node := range map[string]*testHarness{"core": nodes[0].Core, "bootstrap": nodes[0].Bootstrap} {
+				raw, err := rgb11RegtestContractRead(node, "/info/contract/"+request.Contract)
+				if err != nil {
+					http.Error(w, role+" contract status unavailable: "+err.Error(), http.StatusBadGateway)
+					return
+				}
+				var runtime wallet.ContractRuntimeBase
+				if err := json.Unmarshal(raw, &runtime); err != nil {
+					http.Error(w, role+" malformed contract status", http.StatusBadGateway)
+					return
+				}
+				result[role] = readiness{runtime.IsActive(), runtime.CurrBlockL1, runtime.EnableBlockL1, runtime.EnableTxId}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(result)
+			return
+		}
 		sdkWasmMine := r.Method == http.MethodPost && r.URL.Path == "/mine" && len(nodes) == 1
 		var sdkWasmConfirmation map[string]any
 		var sdkWasmConfirmedHeight int32

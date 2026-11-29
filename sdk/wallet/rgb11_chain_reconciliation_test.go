@@ -122,6 +122,7 @@ func TestRGB11AccountManagedRecoveryIncludesBroadcastObligationAfterRestart(t *t
 		}
 		evidenceBase.utxos[outpoint] = utxo
 		output := indexer.NewTxOutput(utxo.Value)
+		output.UtxoId = indexer.ToUtxoId(1, index+1, 0)
 		output.OutPointStr = outpoint
 		output.OutValue.PkScript = append([]byte(nil), senderScript...)
 		rpc.outputs[outpoint] = output

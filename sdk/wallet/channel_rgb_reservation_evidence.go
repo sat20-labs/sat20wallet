@@ -16,7 +16,7 @@ var errSTPRGBEvidenceMissing = errors.New("RGB reservation evidence is missing o
 
 // STPRGBReservationEvidence belongs only to one runtime reservation phase.
 // Query preparation fills these private facts before the business channel lock;
-// consumers never retain a network provider or persist these observations.
+// consumers do not perform network reads or persist these observations.
 // A later protocol message must refresh mutable chain observations.
 type STPRGBReservationEvidence struct {
 	channelID   string
@@ -65,7 +65,8 @@ type STPRGBReservationEvidence struct {
 	closedSourceBackup  []byte
 
 	// Verified immutable name record and its exact RGB funding asset.
-	fundingName *stpRGBFundingName
+	fundingName     *stpRGBFundingName
+	peerFundingHash [32]byte
 }
 
 type stpRGBFundingName struct {

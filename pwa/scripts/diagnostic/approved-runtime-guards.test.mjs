@@ -53,6 +53,28 @@ test('closed current channels clear balances without clearing closing channels o
   respond({ status: 0, localbalanceL1: [] })
   await current
   assert.equal(store.channel.value, null)
+  const beforeOpen = store.getCurrentChannel()
+  const card = read('components/wallet/ChannelCard.vue')
+  const open = card.slice(card.indexOf('const confirmOpenChannel ='), card.indexOf('const channelStatusText ='))
+  await runInNewContext(`${open}; confirmOpenChannel()`, {
+    channelStore: store,
+    feePreview: { value: { valid: true } },
+    loading: { value: false },
+    showConfirmDialog: { value: true },
+    btcFeeRate: { value: 1 },
+    confirmAmount: { value: 50000 },
+    satsnetStp: { openChannel: async () => [null, 'new-channel'] },
+    toast() {}, clear() {}, t: (key) => key,
+    console: { warn() {} },
+  })
+  assert.equal(requests.length, 2, 'opening must fetch a new channel view')
+  const afterOpen = store.getCurrentChannel()
+  const staleResponse = requests.shift()
+  respond({ channelId: 'new-channel', status: 1, localbalanceL1: [] })
+  await afterOpen
+  staleResponse([null, null])
+  await beforeOpen
+  assert.equal(store.channel.value.channelId, 'new-channel', 'stale response must not erase the new channel')
   const page = read('entrypoints/popup/pages/wallet/index.vue')
   assert.match(page, /case 'channelclosed':[\s\S]*?channelStore\.invalidateCurrentChannel\(\)[\s\S]*?await channelHandler\(\)/)
 })
@@ -244,7 +266,10 @@ test('network identity uses mainnet and migrates legacy livenet storage', () => 
   assert.doesNotMatch(types, /LIVENET/)
   const source = `${types}\n${config.replace(/^import .*$/gm, '')}`
   const { code } = transformSync(source, { loader: 'ts', target: 'es2022', format: 'cjs' })
-  const getConfig = runInNewContext(`${code}\nmodule.exports.getConfig`, { module: { exports: {} } })
+  const getConfig = runInNewContext(`${code}\nmodule.exports.getConfig`, {
+    module: { exports: {} },
+    isDebugEnabled: () => false,
+  })
   for (const env of ['dev', 'test', 'prd']) {
     const mainnet = getConfig(env, 'mainnet')
     assert.equal(mainnet.Chain, 'mainnet')

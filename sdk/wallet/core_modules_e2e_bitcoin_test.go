@@ -51,6 +51,7 @@ func (c *coreE2EChain) fund(t *testing.T, address string, count int) {
 		id := tx.TxID()
 		point := id + ":0"
 		output := indexer.NewTxOutput(100000)
+		output.UtxoId = indexer.ToUtxoId(95, int(c.sequence), 0)
 		output.OutPointStr = point
 		output.OutValue.PkScript = append([]byte(nil), script...)
 		c.outputs[point] = output
@@ -171,6 +172,15 @@ func (c *coreE2EChain) confirm(id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.status[id] = rgb11wallet.BitcoinTxStatus{TxID: id, Confirmed: true, Confirmations: 6}
+	// Mirror the confirmed transaction in the indexer view, not just in the
+	// transaction status response. Mint input selection reads both views.
+	c.sequence++
+	for point, output := range c.outputs {
+		outpoint, err := wire.NewOutPointFromString(point)
+		if err == nil && outpoint.Hash.String() == id {
+			output.UtxoId = indexer.ToUtxoId(95, c.sequence, int(outpoint.Index))
+		}
+	}
 }
 func (c *coreE2EChain) broadcastCount() int { c.mu.Lock(); defer c.mu.Unlock(); return c.broadcasts }
 

@@ -1,14 +1,14 @@
 {
   "version": "0.1.46",
-  "buildId": "20261127T064223Z",
-  "commit": "6311329f1918",
+  "buildId": "20261128T035307Z",
+  "commit": "046ab5b974b6",
   "releaseNotes": "Check RGB withdrawal eligibility before signing",
   "forceUpdate": false,
   "minVersion": "0.1.0",
-  "publishedAt": "2026-11-27T06:42:23.362Z",
+  "publishedAt": "2026-11-28T03:53:07.184Z",
   "serviceWorker": {
     "schemaVersion": 1,
-    "releaseId": "0.1.46-20261127T064223Z",
+    "releaseId": "0.1.46-20261128T035307Z",
     "killSwitch": false
   }
 }

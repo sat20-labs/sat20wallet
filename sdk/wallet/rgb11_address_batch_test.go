@@ -85,6 +85,7 @@ func rgb11SendFixture(t *testing.T, carrierValue int64, precision uint8, prepare
 	addOutput := func(value int64, marker byte) string {
 		point := seedRGB11FlowEvidenceUTXO(t, base, script, value, marker)
 		output := indexer.NewTxOutput(value)
+		output.UtxoId = indexer.ToUtxoId(1, int(marker), 0) // Matches the confirmed evidence fixture.
 		output.OutPointStr, output.OutValue.PkScript = point, append([]byte(nil), script...)
 		rpc.outputs[point] = output
 		rpc.plain = append(rpc.plain, &indexerwire.TxOutputInfo{OutPoint: point, Value: value, PkScript: append([]byte(nil), script...)})

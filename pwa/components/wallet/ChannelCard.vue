@@ -154,7 +154,6 @@ import satsnetStp from '@/utils/stp'
 import { useToast } from '@/components/ui/toast-new'
 import { getChannelStatusText } from '@/composables'
 import ChannelAssetsTabs from '@/components/asset/ChannelAssetsTabs.vue'
-import { sleep } from 'radash'
 import type { ChannelOpenFeeInfo } from '@/utils/stp'
 
 const selectedType = defineModel<string>('selectedType')
@@ -309,8 +308,10 @@ const confirmOpenChannel = async () => {
     return
   }
   
-  await sleep(1000)
-  channelStore.getCurrentChannel()
+  channelStore.invalidateCurrentChannel()
+  void channelStore.getCurrentChannel().catch((error) => {
+    console.warn('Channel refresh failed after opening:', error)
+  })
   clear()
   loading.value = false
   

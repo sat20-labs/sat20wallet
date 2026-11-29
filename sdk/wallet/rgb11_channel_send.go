@@ -359,7 +359,7 @@ func sameRGB11ChannelSend(a, b *rgb11wallet.ChannelSendData) bool {
 // A peer or another device may have broadcast and lost its response. Recover the
 // complete witness from Bitcoin using the already committed txid; never ask
 // for a different transaction or release the shared RGB carrier.
-func (p *rgb11Manager) recoverRGB11BroadcastWitness(batch []*rgb11wallet.PendingTransfer) error {
+func (p *rgb11Manager) recoverRGB11BroadcastWitness(batch []*rgb11wallet.PendingTransfer, raw []byte) error {
 	baseline := cloneRGB11PendingBatch(batch)
 	first := batch[0]
 	stored, err := decodeRGB11BroadcastTx(first.SignedTx)
@@ -369,9 +369,11 @@ func (p *rgb11Manager) recoverRGB11BroadcastWitness(batch []*rgb11wallet.Pending
 	if stored.HasWitness() && (first.ChannelSend == nil || first.ChannelSend.Signed) {
 		return nil
 	}
-	raw, err := p.evidence.GetRawTx(first.State.WitnessTxID)
-	if err != nil {
-		return err
+	if len(raw) == 0 {
+		raw, err = p.evidence.GetRawTx(first.State.WitnessTxID)
+		if err != nil {
+			return err
+		}
 	}
 	tx := wire.NewMsgTx(2)
 	if err := tx.Deserialize(bytes.NewReader(raw)); err != nil {

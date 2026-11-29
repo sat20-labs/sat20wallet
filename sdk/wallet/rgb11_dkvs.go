@@ -653,7 +653,7 @@ func (p *rgb11Manager) commitDirectReceipt(ctx context.Context, current, next *R
 			return err
 		}
 	}
-	local := &rgb11ResolvedRecoveryProjection{directPoint: point, faults: p.rgb11ScopeState().ProofFaults}
+	local := &rgb11ResolvedRecoveryProjection{preserveFaults: true, faults: p.rgb11ScopeState().ProofFaults}
 	return p.importRGB11ReservationSnapshotWithMutation(ctx, next, info, map[string]string{point: sdkcommon.UtxoLockRGB}, nil, ctx.Err, current, true, local, nil)
 }
 
@@ -1779,6 +1779,10 @@ func rgb11RecipientTransferPackage(pending *rgb11wallet.PendingTransfer, recipie
 }
 
 func (p *rgb11Manager) BroadcastRGB11OutOfBand(transferIDs []string) (string, error) {
+	return p.broadcastRGB11OutOfBand(transferIDs, nil)
+}
+
+func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rgb11BroadcastObservedValidator) (string, error) {
 	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil ||
 		p.rgbManager.evidence == nil || len(transferIDs) == 0 {
 		return "", ErrRGB11BatchAckRequired
@@ -1830,6 +1834,9 @@ func (p *rgb11Manager) BroadcastRGB11OutOfBand(transferIDs []string) (string, er
 		pending.State.AckStatus = "accepted-out-of-band"
 	}
 	if allComplete {
+		if _, err := p.observeCompletedRGB11Witness(first, validate); err != nil {
+			return first.State.WitnessTxID, &RGB11BroadcastResultUnknownError{TxID: first.State.WitnessTxID, Err: err}
+		}
 		return first.State.WitnessTxID, nil
 	}
 	// Persist the user's out-of-band acceptance before the irreversible
@@ -1837,7 +1844,7 @@ func (p *rgb11Manager) BroadcastRGB11OutOfBand(transferIDs []string) (string, er
 	if err := p.rgbManager.projectionStore.CompareAndSavePendingTransferStates(baseline, pendingList); err != nil {
 		return "", err
 	}
-	return p.broadcastRGB11PendingBatch(pendingList, nil)
+	return p.broadcastRGB11WithObservation(pendingList, nil, validate)
 }
 
 func (p *rgb11Manager) CancelRGB11OutOfBandTransfer(transferID string) error {

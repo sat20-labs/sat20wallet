@@ -55,6 +55,7 @@ type rgb11LockPlan struct {
 	DesiredOwners  map[string]rgb11ReservationLockTarget
 	Consumed       map[string]struct{}
 	Reasons        map[string]string
+	NewCarriers    map[string]struct{}
 }
 
 var (
@@ -519,6 +520,11 @@ func (p *UtxoLocker) stageRGB11LockPlan(batch db.WriteBatch, plan rgb11LockPlan)
 		}
 	}
 
+	for point := range plan.NewCarriers {
+		if current[point] != nil || p.lockmap[point] != nil {
+			return nil, fmt.Errorf("%w: new RGB11 carrier %s", ErrUtxoReserved, point)
+		}
+	}
 	allowedOwners := make(map[string]struct{}, len(plan.ReplacedOwners)+len(plan.DesiredOwners))
 	for owner := range plan.ReplacedOwners {
 		if owner != "" {

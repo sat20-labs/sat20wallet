@@ -271,7 +271,11 @@ func (p *Manager) HandleChannelForceCloseConfirmed(resv *ClosingReservation) err
 		defer resv.Unlock()
 		resv.Channel.Mutex.Lock()
 		defer resv.Channel.Mutex.Unlock()
-		return p.forceCloseConfirmedLocked(resv)
+		height, confirmed := p.forceCloseConfirmationHeight(resv)
+		if !confirmed {
+			return fmt.Errorf("channel force-close transaction is awaiting confirmation")
+		}
+		return p.forceCloseConfirmedLocked(resv, height)
 	}
 	if err := p.ImportSTPChannelSettlement(resv.Channel.ClosingTx, resv.AssetProofs); err != nil {
 		return err

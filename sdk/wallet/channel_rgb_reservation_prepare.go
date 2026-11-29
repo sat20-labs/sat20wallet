@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/wire"
@@ -52,6 +54,19 @@ func (p *Manager) prepareSTPRGBExpansionEvidence(channel *Channel, asset *indexe
 // no business mutation, signing, import, or peer request occurs here.
 func (p *Manager) PrepareSTPRGBSplicingEvidence(channel *Channel, asset *indexer.AssetName,
 	inputs []string, funding map[string][]byte, request []byte, prior *STPRGBReservationEvidence) (*STPRGBReservationEvidence, error) {
+	return p.prepareSTPRGBSplicingEvidence(channel, asset, inputs, funding, request, prior, false)
+}
+
+// PrepareSTPRGBPeerSplicingInEvidence independently checks public registration
+// and passes the same authenticated name binding into Bitcoin proof collection.
+func (p *Manager) PrepareSTPRGBPeerSplicingInEvidence(channel *Channel, asset *indexer.AssetName,
+	inputs []string, funding map[string][]byte, request []byte) (*STPRGBReservationEvidence, error) {
+	return p.prepareSTPRGBSplicingEvidence(channel, asset, inputs, funding, request, nil, true)
+}
+
+func (p *Manager) prepareSTPRGBSplicingEvidence(channel *Channel, asset *indexer.AssetName,
+	inputs []string, funding map[string][]byte, request []byte, prior *STPRGBReservationEvidence,
+	requirePublic bool) (*STPRGBReservationEvidence, error) {
 	if channel == nil {
 		return nil, fmt.Errorf("missing RGB evidence channel")
 	}
@@ -65,8 +80,25 @@ func (p *Manager) PrepareSTPRGBSplicingEvidence(channel *Channel, asset *indexer
 	if err != nil || facts == nil {
 		return facts, err
 	}
+	if requirePublic && asset != nil && asset.Protocol == rgb11wallet.Protocol {
+		if asset.Type != indexer.ASSET_TYPE_FT {
+			return nil, ErrRGB11PublicIdentityMismatch
+		}
+		if _, err := p.rgb11WalletAsset(asset); err != nil {
+			return nil, err
+		}
+	}
 	if err := p.captureSTPRGBFundingName(facts, asset); err != nil {
+		if requirePublic && asset != nil && asset.Protocol == rgb11wallet.Protocol {
+			return nil, stpRGBPublicFundingNameError(asset, err)
+		}
 		return nil, err
+	}
+	if requirePublic && facts.fundingName != nil {
+		facts.peerFundingHash = sha256.Sum256(funding[rgb11wallet.Protocol])
+		if err := p.requireRGB11PublicRegistrationForID(asset, facts.fundingName.contractID); err != nil {
+			return nil, err
+		}
 	}
 	// Client-owned sources are local projection objects. Copy their exact
 	// material before querying; peer inventories are already request-owned.
@@ -101,7 +133,7 @@ func (p *Manager) PrepareSTPRGBSplicingEvidence(channel *Channel, asset *indexer
 			inventories = append(inventories, raw)
 		}
 	}
-	if err := p.querySTPRGBEvidence(facts, inventories, packages); err != nil {
+	if err := p.querySTPRGBEvidenceWithReuse(facts, inventories, packages, asset != nil && asset.Protocol == rgb11wallet.Protocol); err != nil {
 		return nil, err
 	}
 	return facts, nil
@@ -150,7 +182,7 @@ func (p *Manager) PrepareSTPRGBSplicingReservationEvidence(resv *SplicingReserva
 	if err := p.captureSTPRGBFundingName(facts, asset); err != nil {
 		return nil, err
 	}
-	if err := p.querySTPRGBEvidence(facts, inventories, packages); err != nil {
+	if err := p.querySTPRGBEvidenceWithReuse(facts, inventories, packages, asset != nil && asset.Protocol == rgb11wallet.Protocol); err != nil {
 		return nil, err
 	}
 	return facts, nil
@@ -186,6 +218,17 @@ func (p *Manager) PrepareSTPRGBPaymentReservationEvidence(resv *PaymentReservati
 		return nil, err
 	}
 	return facts, nil
+}
+
+func stpRGBPublicFundingNameError(asset *indexer.AssetName, err error) error {
+	switch {
+	case errors.Is(err, ErrRGB11PublicIdentityMismatch):
+		return err
+	case errors.Is(err, dkvs.ErrRecordNotFound):
+		return fmt.Errorf("%w: %s", ErrRGB11PublicRegistrationRequired, asset.String())
+	default:
+		return fmt.Errorf("%w: %v", ErrRGB11PublicDataUnavailable, err)
+	}
 }
 
 // Resolve and copy the authenticated record outside the channel lock. Local
@@ -347,34 +390,85 @@ func (f *STPRGBReservationEvidence) captureConstructedProof(tx *wire.MsgTx, raw 
 	return nil
 }
 
+// One RGB splice phase can reuse positive transaction bytes observed by its
+// history discovery. Live status and outspend checks still run independently.
+type stpRGBSpliceReads struct {
+	rgb11wallet.BitcoinEvidenceProvider
+	genesis string
+	raw     map[string][]byte
+}
+
+func (r *stpRGBSpliceReads) GetGenesisHash() (string, error) {
+	return r.genesis, nil
+}
+
+func (r *stpRGBSpliceReads) GetRawTx(txid string) ([]byte, error) {
+	if raw, ok := r.raw[txid]; ok {
+		return bytes.Clone(raw), nil
+	}
+	raw, err := r.BitcoinEvidenceProvider.GetRawTx(txid)
+	if err == nil && len(raw) != 0 {
+		reader := bytes.NewReader(raw)
+		tx := wire.NewMsgTx(wire.TxVersion)
+		if tx.Deserialize(reader) == nil && reader.Len() == 0 && tx.TxID() == txid {
+			r.raw[txid] = bytes.Clone(raw)
+		}
+	}
+	return raw, err
+}
+
 func (p *Manager) querySTPRGBEvidence(f *STPRGBReservationEvidence, inventories, packages [][]byte) error {
-	evidence, err := stpRGB11Evidence(p)
-	if err != nil {
-		return err
+	return p.querySTPRGBEvidenceWithReuse(f, inventories, packages, false)
+}
+
+type stpRGBMaterial struct {
+	raw       []byte
+	validator *rgb11wallet.RGB11ConsensusValidator
+}
+
+func stpRGBEvidenceMaterials(inventories, packages [][]byte) ([]stpRGBMaterial, []string, error) {
+	var materials []stpRGBMaterial
+	var points []string
+	seen := make(map[[32]byte]bool)
+	addMaterial := func(raw []byte, encodedReveals [][]byte) error {
+		digest := sha256.New()
+		var length [8]byte
+		writeField := func(field []byte) {
+			binary.BigEndian.PutUint64(length[:], uint64(len(field)))
+			digest.Write(length[:])
+			digest.Write(field)
+		}
+		writeField(raw)
+		var reveals []seals.GraphBlindSeal
+		for _, encoded := range encodedReveals {
+			seal, err := seals.DecodeGraphBlindSeal(encoded)
+			if err != nil {
+				return err
+			}
+			reveals = append(reveals, seal)
+			writeField(encoded)
+		}
+		var key [32]byte
+		digest.Sum(key[:0])
+		if !seen[key] {
+			seen[key] = true
+			materials = append(materials, stpRGBMaterial{raw, rgb11wallet.NewRGB11ValidatorWithReveals(reveals...)})
+		}
+		return nil
 	}
-	evidence = rgb11wallet.ScopedBitcoinEvidence(evidence)
-	genesisHash, err := evidence.GetGenesisHash()
-	if err != nil {
-		return err
-	}
-	f.genesisHash = genesisHash
-	txids, points := make(map[string]bool), make(map[string]bool)
-	type material struct {
-		raw     []byte
-		reveals [][]byte
-	}
-	var materials []material
-	addSource := func(source rgb11wallet.ChannelFunding) {
-		points[source.OutPoint] = true
-		materials = append(materials, material{source.Consignment, source.Reveals})
+	addSource := func(source rgb11wallet.ChannelFunding) error {
+		points = append(points, source.OutPoint)
+		return addMaterial(source.Consignment, source.Reveals)
 	}
 	for _, raw := range inventories {
 		inv, err := rgb11wallet.DecodeChannelInventory(raw)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		for _, source := range inv.Sources {
-			addSource(source)
+			if err := addSource(source); err != nil {
+				return nil, nil, err
+			}
 		}
 		if len(inv.LastPackage) != 0 {
 			packages = append(packages, inv.LastPackage)
@@ -383,66 +477,121 @@ func (p *Manager) querySTPRGBEvidence(f *STPRGBReservationEvidence, inventories,
 	for _, raw := range packages {
 		pkg, err := rgb11wallet.DecodeChannelPackage(raw)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		for _, source := range pkg.Funding {
-			addSource(source)
+			if err := addSource(source); err != nil {
+				return nil, nil, err
+			}
 		}
 		for _, step := range pkg.Steps {
 			for _, source := range step.Sources {
-				addSource(source)
+				if err := addSource(source); err != nil {
+					return nil, nil, err
+				}
 			}
-			materials = append(materials, material{step.Consignment, step.Reveals})
+			if err := addMaterial(step.Consignment, step.Reveals); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
-	seen := make(map[[32]byte]bool)
+	return materials, points, nil
+}
+
+type stpRGBEvidenceKeys struct {
+	txids, points map[string]bool
+}
+
+func stpRGBDiscoverEvidence(materials []stpRGBMaterial, sources []string,
+	evidence rgb11wallet.BitcoinEvidenceProvider, afterEach func() error) (stpRGBEvidenceKeys, error) {
+	keys := stpRGBEvidenceKeys{txids: make(map[string]bool), points: make(map[string]bool)}
+	for _, point := range sources {
+		keys.points[point] = true
+	}
 	for _, m := range materials {
-		// Discovery validates material history, not current wallet balances.
-		key := sha256.Sum256(append(append([]byte(nil), m.raw...), bytes.Join(m.reveals, nil)...))
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		var reveals []seals.GraphBlindSeal
-		for _, raw := range m.reveals {
-			seal, err := seals.DecodeGraphBlindSeal(raw)
-			if err != nil {
-				return err
-			}
-			reveals = append(reveals, seal)
-		}
-		validator := rgb11wallet.NewRGB11ValidatorWithReveals(reveals...)
-		report, err := validator.ValidatePreparedHistoryConsignmentReport(context.Background(), m.raw, evidence)
+		report, err := m.validator.ValidatePreparedHistoryConsignmentReport(context.Background(), m.raw, evidence)
 		if err != nil {
-			return err
+			return keys, err
+		}
+		if afterEach != nil {
+			if err := afterEach(); err != nil {
+				return keys, err
+			}
+		}
+		addAllocation := func(allocation rgb11wallet.ValidatedAllocation) {
+			keys.points[allocation.OutPoint] = true
+			if allocation.WitnessTxID != "" {
+				keys.txids[allocation.WitnessTxID] = true
+			}
 		}
 		for _, allocation := range report.HistoricalAllocations {
-			points[allocation.Allocation.OutPoint] = true
-			if allocation.Allocation.WitnessTxID != "" {
-				txids[allocation.Allocation.WitnessTxID] = true
-			}
+			addAllocation(allocation.Allocation)
 		}
 		for _, allocation := range report.Allocations {
-			points[allocation.OutPoint] = true
-			if allocation.WitnessTxID != "" {
-				txids[allocation.WitnessTxID] = true
-			}
+			addAllocation(allocation)
 		}
 		for _, edge := range report.Consumers {
 			if edge.WitnessTxID != "" {
-				txids[edge.WitnessTxID] = true
+				keys.txids[edge.WitnessTxID] = true
 			}
 		}
 		for _, id := range report.WitnessTxIDs {
-			txids[id] = true
+			keys.txids[id] = true
 		}
 	}
-	for point := range points {
+	for point := range keys.points {
 		parsed, err := wire.NewOutPointFromString(point)
+		if err != nil {
+			return keys, err
+		}
+		keys.txids[parsed.Hash.String()] = true
+	}
+	return keys, nil
+}
+
+func (p *Manager) querySTPRGBEvidenceWithReuse(f *STPRGBReservationEvidence, inventories, packages [][]byte, rgbSplice bool) error {
+	evidence, err := stpRGB11Evidence(p)
+	if err != nil {
+		return err
+	}
+	evidence = rgb11wallet.ScopedBitcoinEvidence(evidence)
+	var genesisHash string
+	if rgbSplice {
+		// The configured Bitcoin network is authoritative for RGB splice proofs.
+		genesisHash = GetChainParam().GenesisHash.String()
+		if provider, ok := evidence.(*indexerBitcoinEvidenceProvider); ok {
+			if batch, supported := provider.bitcoinBatchRPC(); supported {
+				materials, sources, err := stpRGBEvidenceMaterials(inventories, packages)
+				if err != nil {
+					return err
+				}
+				used, err := querySTPRGBEvidenceBatch(f, materials, sources, batch, genesisHash)
+				if used || err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if !rgbSplice {
+		genesisHash, err = evidence.GetGenesisHash()
 		if err != nil {
 			return err
 		}
-		txids[parsed.Hash.String()] = true
+	}
+	f.genesisHash = genesisHash
+	if rgbSplice {
+		evidence = &stpRGBSpliceReads{BitcoinEvidenceProvider: evidence, genesis: genesisHash, raw: make(map[string][]byte)}
+	}
+	materials, sources, err := stpRGBEvidenceMaterials(inventories, packages)
+	if err != nil {
+		return err
+	}
+	keys, err := stpRGBDiscoverEvidence(materials, sources, evidence, nil)
+	if err != nil {
+		return err
+	}
+	for point := range keys.points {
 		value, queryErr := evidence.GetOutspend(point)
 		if value != nil {
 			copy := *value
@@ -457,7 +606,7 @@ func (p *Manager) querySTPRGBEvidence(f *STPRGBReservationEvidence, inventories,
 		}
 		f.utxos[point] = stpRGBUTXOFact{value: utxo, err: utxoErr}
 	}
-	for id := range txids {
+	for id := range keys.txids {
 		raw, queryErr := evidence.GetRawTx(id)
 		f.rawTxs[id] = stpRGBRawFact{raw: append([]byte(nil), raw...), err: queryErr}
 		status, statusErr := evidence.GetTxStatus(id)
@@ -467,25 +616,29 @@ func (p *Manager) querySTPRGBEvidence(f *STPRGBReservationEvidence, inventories,
 		}
 		f.statuses[id] = stpRGBStatusFact{value: status, err: statusErr}
 	}
-	// Check the complete query closure using only copied facts. Core can
-	// tolerate an embedded Prepared witness after a resolver error; sticky
-	// missing must reject that case before the business phase can sign.
+	return verifySTPRGBEvidence(f, materials, sources, false)
+}
+
+func verifySTPRGBEvidence(f *STPRGBReservationEvidence, materials []stpRGBMaterial, sources []string, batched bool) error {
+	// Core can tolerate an embedded Prepared witness after a resolver error;
+	// sticky missing must reject any such network absence before the business
+	// phase may sign, except for the exact locally constructed obligations.
 	view := f.useView()
-	for _, m := range materials {
-		var reveals []seals.GraphBlindSeal
-		for _, raw := range m.reveals {
-			seal, err := seals.DecodeGraphBlindSeal(raw)
-			if err != nil {
-				return err
-			}
-			reveals = append(reveals, seal)
+	keys, err := stpRGBDiscoverEvidence(materials, sources, view, view.complete)
+	if err != nil {
+		return err
+	}
+	if !batched {
+		return view.complete()
+	}
+	for id := range keys.txids {
+		if _, ok := f.rawTxs[id]; !ok {
+			return fmt.Errorf("%w: transaction %s not covered by collection", errSTPRGBEvidenceMissing, id)
 		}
-		validator := rgb11wallet.NewRGB11ValidatorWithReveals(reveals...)
-		if _, err := validator.ValidatePreparedHistoryConsignmentReport(context.Background(), m.raw, view); err != nil {
-			return err
-		}
-		if err := view.complete(); err != nil {
-			return err
+	}
+	for point := range keys.points {
+		if _, ok := f.utxos[point]; !ok {
+			return fmt.Errorf("%w: output %s not covered by collection", errSTPRGBEvidenceMissing, point)
 		}
 	}
 	return view.complete()

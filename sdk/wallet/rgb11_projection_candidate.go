@@ -25,12 +25,13 @@ import (
 )
 
 type rgb11ResolvedRecoveryProjection struct {
-	directPoint   string // set only when publishing one confirmed Direct output
-	snapshot      *RGB11WalletSnapshot
-	lockReasons   map[string]string
-	tickerInfos   []*indexer.TickerInfo
-	checkEvidence func() error
-	faults        []rgb11wallet.ProofFault
+	issueBaseTicker string // optional final check under the ticker-write lock
+	preserveFaults  bool   // additive publication does not reclassify existing proofs
+	snapshot        *RGB11WalletSnapshot
+	lockReasons     map[string]string
+	tickerInfos     []*indexer.TickerInfo
+	checkEvidence   func() error
+	faults          []rgb11wallet.ProofFault
 }
 
 var errRGB11SpenderUnknown = errors.New("unidentified spender")

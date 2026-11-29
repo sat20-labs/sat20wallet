@@ -20,6 +20,7 @@ type rgb11L1MonitorIndexer struct {
 	blockStarted chan struct{}
 	blockRelease chan struct{}
 	startOnce    sync.Once
+	onHash       func(int)
 }
 
 func (p *rgb11L1MonitorIndexer) GetSyncHeight() int {
@@ -27,6 +28,9 @@ func (p *rgb11L1MonitorIndexer) GetSyncHeight() int {
 }
 
 func (p *rgb11L1MonitorIndexer) GetBlockHash(height int) (string, error) {
+	if p.onHash != nil {
+		p.onHash(height)
+	}
 	if p.blockStarted != nil {
 		p.startOnce.Do(func() { close(p.blockStarted) })
 	}
@@ -154,9 +158,21 @@ func TestRGB11L1MonitorReconcilesOnHealthyTicksAndReorg(t *testing.T) {
 	if evidence.statusCalls != 0 {
 		t.Fatal("settled transfers were needlessly checked on a healthy tick")
 	}
+	var reads []int
+	chain.onHash = func(height int) { reads = append(reads, height) }
+	if err := manager.handleRGB11L1MonitorTick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(reads, []int{10}) {
+		t.Fatalf("unchanged tip reread its checkpoint: %v", reads)
+	}
+	reads = nil
 	chain.height = 11
 	if err := manager.handleRGB11L1MonitorTick(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(reads, []int{11, 10, 11}) {
+		t.Fatalf("extension reread historical blocks: %v", reads)
 	}
 	if evidence.statusCalls != 0 {
 		t.Fatal("normal block extension checked settled transfers again")

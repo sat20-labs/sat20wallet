@@ -831,6 +831,11 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 	if len(tickerInfos) != 0 {
 		rgb11TickerWriteMu.Lock()
 		defer rgb11TickerWriteMu.Unlock()
+		if local != nil && local.issueBaseTicker != "" {
+			if err := p.accountManagementOwner().checkRGB11LocalIssueTicker(local.issueBaseTicker); err != nil {
+				return err
+			}
+		}
 		seen := make(map[string]bool, len(tickerInfos))
 		for _, info := range tickerInfos {
 			if info == nil || validateRGB11TickerInfoName(info) != nil {
@@ -908,7 +913,7 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 				p.updateRGB11ScopeState(func(state *rgb11ScopeBackupState) {
 					state.ProofFaults = append([]rgb11wallet.ProofFault(nil), swap.to.faults...)
 				})
-			} else if local != nil && local.directPoint == "" {
+			} else if local != nil && !local.preserveFaults {
 				p.updateRGB11ScopeState(func(state *rgb11ScopeBackupState) {
 					state.ProofFaults = append([]rgb11wallet.ProofFault(nil), local.faults...)
 				})

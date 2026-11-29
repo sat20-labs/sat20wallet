@@ -20,6 +20,7 @@ import (
 
 	"github.com/sat20-labs/indexer/indexer/runes/runestone"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet/utils"
 )
 
@@ -921,6 +922,13 @@ func (p *Manager) SendUtxos_SatsNet(destAddr string,
 // 同时发送资产和聪，资产可以是聪
 func (p *Manager) SendAssetsV3_SatsNet(destAddr string,
 	assetName string, amt string, value int64, memo []byte) (string, error) {
+	return p.sendAssetsV3WithTicker_SatsNet(destAddr, assetName, amt, value, memo, nil)
+}
+
+// tickerInfo is optional and only reuses the L2 ticker verified by this RGB
+// withdrawal. Other callers still look it up through the original send path.
+func (p *Manager) sendAssetsV3WithTicker_SatsNet(destAddr string,
+	assetName string, amt string, value int64, memo []byte, tickerInfo *indexer.TickerInfo) (string, error) {
 	if p.wallet == nil {
 		return "", fmt.Errorf("wallet is not created/unlocked")
 	}
@@ -928,7 +936,11 @@ func (p *Manager) SendAssetsV3_SatsNet(destAddr string,
 	if name == nil {
 		return "", fmt.Errorf("invalid asset name %s", assetName)
 	}
-	tickerInfo := p.getSendTickerInfo_SatsNet(name)
+	if tickerInfo == nil {
+		tickerInfo = p.getSendTickerInfo_SatsNet(name)
+	} else if name.Protocol != rgb11wallet.Protocol || tickerInfo.AssetName != *name || tickerInfo.N != 0 {
+		return "", fmt.Errorf("can't get ticker %s info", assetName)
+	}
 	if tickerInfo == nil {
 		return "", fmt.Errorf("can't get ticker %s info", assetName)
 	}

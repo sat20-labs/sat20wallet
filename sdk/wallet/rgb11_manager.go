@@ -1369,11 +1369,12 @@ type rgb11BitcoinEvidenceRPC interface {
 // Bitcoin facts. RGB11 validation never treats Indexer asset projections as
 // authoritative state.
 type indexerBitcoinEvidenceProvider struct {
-	client IndexerRPCClient
+	client  IndexerRPCClient
+	genesis string
 }
 
 func newIndexerBitcoinEvidenceProvider(client IndexerRPCClient) rgb11wallet.BitcoinEvidenceProvider {
-	return &indexerBitcoinEvidenceProvider{client: client}
+	return &indexerBitcoinEvidenceProvider{client: client, genesis: GetChainParam().GenesisHash.String()}
 }
 
 // ScopeBitcoinEvidence fixes the existing active endpoint for this operation.
@@ -1387,14 +1388,15 @@ func (p *indexerBitcoinEvidenceProvider) ScopeBitcoinEvidence() rgb11wallet.Bitc
 	if manager, ok := client.(*IndexerRPCClientMgr); ok {
 		client = manager.getActiveIndexer()
 	}
-	return &indexerBitcoinEvidenceProvider{client: client}
+	return &indexerBitcoinEvidenceProvider{client: client, genesis: p.genesis}
 }
 
 func (p *indexerBitcoinEvidenceProvider) GetGenesisHash() (string, error) {
 	if p == nil || p.client == nil {
 		return "", fmt.Errorf("Bitcoin evidence source is unavailable")
 	}
-	return p.client.GetBlockHash(0)
+	// The chain identity comes from the wallet configuration, not the proof endpoint.
+	return p.genesis, nil
 }
 
 func (p *indexerBitcoinEvidenceProvider) GetUTXO(outpoint string) (*rgb11wallet.BitcoinUTXO, error) {
@@ -1482,7 +1484,7 @@ func (p *indexerBitcoinEvidenceProvider) GetTxStatus(txid string) (*rgb11wallet.
 		Confirmations: int64(info.Confirmations),
 	}
 	if status.Confirmed {
-		status.BlockHash, err = p.client.GetBlockHash(int(info.BlockHeight))
+		status.BlockHash, err = p.blockHashAt(info.BlockHeight)
 		if err != nil {
 			return nil, err
 		}
@@ -1520,11 +1522,18 @@ func (p *indexerBitcoinEvidenceProvider) GetTip() (*rgb11wallet.BitcoinTip, erro
 	if height < 0 {
 		return nil, fmt.Errorf("Bitcoin tip is unavailable")
 	}
-	hash, err := p.client.GetBlockHash(int(height))
+	hash, err := p.blockHashAt(height)
 	if err != nil {
 		return nil, err
 	}
 	return &rgb11wallet.BitcoinTip{Height: height, BlockHash: hash}, nil
+}
+
+func (p *indexerBitcoinEvidenceProvider) blockHashAt(height int64) (string, error) {
+	if height == 0 {
+		return p.GetGenesisHash()
+	}
+	return p.client.GetBlockHash(int(height))
 }
 
 func (p *indexerBitcoinEvidenceProvider) Broadcast(rawTx []byte) (string, error) {
@@ -1555,7 +1564,7 @@ func (p *rgb11Manager) IssueRGB11Asset(ctx context.Context, request RGB11IssueRe
 	defer func() {
 		Log.Infof("RGB11 issue finished in %v", time.Since(started))
 	}()
-	if p == nil || p.wallet == nil || p.l1IndexerClient == nil || p.rgbManager.evidence == nil || p.utxoLockerL1 == nil {
+	if p == nil || p.wallet == nil || p.l1IndexerClient == nil || p.utxoLockerL1 == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	kind, err := parseRGB11IssueSchema(request.Schema)
@@ -1566,9 +1575,6 @@ func (p *rgb11Manager) IssueRGB11Asset(ctx context.Context, request RGB11IssueRe
 	if kind == schemas.IFA && params.Net == chaincfg.MainNetParams.Net {
 		return nil, ErrRGB11IFAMainnet
 	}
-	if request.MinConfirmations <= 0 {
-		request.MinConfirmations = 1
-	}
 	amountCount := len(request.Amounts) + len(request.InflationAmounts)
 	if kind == schemas.UDA {
 		if len(request.Amounts) == 0 {
@@ -1576,12 +1582,23 @@ func (p *rgb11Manager) IssueRGB11Asset(ctx context.Context, request RGB11IssueRe
 		}
 		amountCount = len(request.Amounts)
 	}
+	if amountCount <= 0 {
+		return nil, coreissuance.ErrInvalidSpec
+	}
+	baseTicker, err := rgb11wallet.NormalizeRGB11Ticker(request.Ticker)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.accountManagementOwner().checkRGB11LocalIssueTicker(baseTicker); err != nil {
+		return nil, err
+	}
 	phaseStarted := time.Now()
-	selected, err := p.selectRGB11IssueOutpoints(amountCount, request.MinConfirmations)
+	issue, selected, err := p.prepareRGB11Issue(ctx, amountCount)
 	Log.Infof("RGB11 issue UTXO selection finished in %v (selected=%d, err=%v)", time.Since(phaseStarted), len(selected), err)
 	if err != nil {
 		return nil, err
 	}
+	issue.baseTicker = baseTicker
 	phaseStarted = time.Now()
 	allocations, err := rgb11IssueAllocations(selected[:len(request.Amounts)], request.Amounts)
 	if err != nil {
@@ -1604,7 +1621,7 @@ func (p *rgb11Manager) IssueRGB11Asset(ctx context.Context, request RGB11IssueRe
 		return nil, err
 	}
 	phaseStarted = time.Now()
-	imported, err := p.ImportRGB11Contract(ctx, []byte(issued.Armor))
+	imported, err := p.ImportRGB11Contract(rgb11IssueContext{Context: ctx, evidence: issue}, []byte(issued.Armor))
 	Log.Infof("RGB11 issue contract import finished in %v (err=%v)", time.Since(phaseStarted), err)
 	if err != nil {
 		return nil, err
@@ -1746,7 +1763,10 @@ func rgb11IssuanceNetwork(params *chaincfg.Params) coreissuance.ChainNet {
 // wallet. The Indexer contributes UTXO facts only; it never contributes RGB
 // balances or allocation state.
 func (p *rgb11Manager) ImportRGB11Contract(ctx context.Context, raw []byte) (*RGB11ImportResult, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || p.rgbManager.evidence == nil || p.wallet == nil {
+	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || p.wallet == nil {
+		return nil, ErrRGB11Inconsistent
+	}
+	if _, issuing := ctx.(rgb11IssueContext); !issuing && p.rgbManager.evidence == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	container, err := coreconsignment.Decode(raw)
@@ -1927,9 +1947,14 @@ func (p *rgb11Manager) importRGB11Contract(ctx context.Context, raw []byte,
 		return nil, err
 	}
 	raw = canonicalRaw
+	issue, issuing := ctx.(rgb11IssueContext)
+	evidence := p.rgbManager.evidence
+	if issuing {
+		evidence = issue.evidence
+	}
 	validator := rgb11wallet.NewRGB11ConsensusValidator()
 	receipt, err := rgb11wallet.ValidateWith(
-		ctx, validator, raw, p.rgbManager.evidence,
+		ctx, validator, raw, evidence,
 	)
 	if err != nil {
 		return nil, err
@@ -1938,10 +1963,15 @@ func (p *rgb11Manager) importRGB11Contract(ctx context.Context, raw []byte,
 	if err != nil {
 		return nil, err
 	}
-	if err := p.accountManagementOwner().checkRGB11ImportName(ctx, info); err != nil {
-		return nil, fmt.Errorf("check RGB11 import name %s: %w", info.AssetName, err)
+	if issuing {
+		err = p.accountManagementOwner().checkRGB11RegisteredIssueTicker(ctx, info)
+	} else {
+		err = p.accountManagementOwner().checkRGB11ImportName(ctx, info)
 	}
-	history, err := validator.ValidateHistoricalConsignmentReport(ctx, raw, p.rgbManager.evidence)
+	if err != nil {
+		return nil, fmt.Errorf("check RGB11 contract name %s: %w", info.AssetName, err)
+	}
+	history, err := validator.ValidateHistoricalConsignmentReport(ctx, raw, evidence)
 	if err != nil || history == nil || history.MaterialReceipt == nil {
 		return nil, fmt.Errorf("validate imported RGB11 contract history: %w", errRGB11ProjectionEvidence(err))
 	}
@@ -1956,6 +1986,11 @@ func (p *rgb11Manager) importRGB11Contract(ctx context.Context, raw []byte,
 	current, err := p.readRGB11Local(walletID)
 	if err != nil {
 		return nil, err
+	}
+	if issuing {
+		if err := issue.evidence.confirmOutputs(ctx, p); err != nil {
+			return nil, err
+		}
 	}
 	projectionRecords := current.ProjectionRecords
 	receipts, err := rgb11wallet.ValidationReceiptsFromProjectionSnapshot(current.ProjectionRecords)
@@ -1974,7 +2009,7 @@ func (p *rgb11Manager) importRGB11Contract(ctx context.Context, raw []byte,
 	owned := make([]importAllocation, 0, len(receipt.Allocations))
 	needed := make([]rgb11wallet.ValidatedAllocation, 0, len(receipt.Allocations))
 	for _, allocation := range receipt.Allocations {
-		utxo, err := p.rgbManager.evidence.GetUTXO(allocation.OutPoint)
+		utxo, err := evidence.GetUTXO(allocation.OutPoint)
 		if err != nil {
 			return nil, err
 		}
@@ -2013,6 +2048,9 @@ func (p *rgb11Manager) importRGB11Contract(ctx context.Context, raw []byte,
 			}
 		}
 	}
+	if issuing && len(owned) != len(issue.evidence.outputs) {
+		return nil, ErrRGB11Inconsistent
+	}
 	receiptHash, err := projectionReceipt.Hash()
 	if err != nil {
 		return nil, err
@@ -2034,6 +2072,12 @@ func (p *rgb11Manager) importRGB11Contract(ctx context.Context, raw []byte,
 			ConsignmentHash: receipt.ConsignmentHash, ValidationHash: receiptHash,
 			WitnessTxID: allocationOutpointTxID(allocation.OutPoint), Status: "valid",
 			CarrierBinding: candidate.binding,
+		}
+		if issuing {
+			proof.Confirmations = candidate.utxo.Confirmations
+			if proof.Confirmations > 0 {
+				proof.Status = "settled"
+			}
 		}
 		output := indexer.NewTxOutput(candidate.utxo.Value)
 		output.OutPointStr = allocation.OutPoint
@@ -2060,7 +2104,12 @@ func (p *rgb11Manager) importRGB11Contract(ctx context.Context, raw []byte,
 	}
 	candidate := *current
 	candidate.ProjectionRecords = projectionRecords
-	if _, err := p.applyRGB11CandidateSnapshot(ctx, current, &candidate); err != nil {
+	if issuing {
+		err = p.commitRGB11Issue(ctx, current, &candidate, info, raw, issue.evidence)
+	} else {
+		_, err = p.applyRGB11CandidateSnapshot(ctx, current, &candidate)
+	}
+	if err != nil {
 		return nil, err
 	}
 	result := &RGB11ImportResult{
@@ -2230,6 +2279,14 @@ func (p *rgb11Manager) withRGB11NamingOrigin(info *indexer.TickerInfo) (*indexer
 // object already in a recovery candidate. It avoids requiring the object to be
 // written to the live projection store before the candidate commit.
 func (p *rgb11Manager) withRGB11NamingOriginFromRaw(info *indexer.TickerInfo, raw []byte) (*indexer.TickerInfo, error) {
+	if p == nil {
+		return nil, ErrRGB11Inconsistent
+	}
+	return p.withRGB11NamingOriginWithEvidence(info, raw, p.evidence)
+}
+
+func (p *rgb11Manager) withRGB11NamingOriginWithEvidence(info *indexer.TickerInfo, raw []byte,
+	evidence rgb11wallet.BitcoinEvidenceProvider) (*indexer.TickerInfo, error) {
 	if p == nil || p.Manager == nil || info == nil {
 		return nil, ErrRGB11Inconsistent
 	}
@@ -2241,12 +2298,12 @@ func (p *rgb11Manager) withRGB11NamingOriginFromRaw(info *indexer.TickerInfo, ra
 	ext.GenesisOutpoint = ""
 	ext.DisplayTicker = info.AssetName.Ticker
 	ext.NamingStatus = "origin-unavailable"
-	if len(raw) != 0 && p.evidence != nil && ext.ContractHash != "" {
+	if len(raw) != 0 && evidence != nil && ext.ContractHash != "" {
 		if container, err := coreconsignment.Decode(raw); err == nil &&
 			container.ContractID == ext.ContractID && rgb11wallet.ContractAssetKeyMatches(info.AssetName, container.ContractID, ext.Ticker) {
 			if genesis, ok := container.Value.Field("genesis"); ok {
 				outpoints, outpointErr := rgb11wallet.GenesisNamingOutpoints(genesis)
-				address, addressErr := rgb11wallet.ResolveGenesisNamingAddress(context.Background(), genesis, p.evidence, GetChainParam())
+				address, addressErr := rgb11wallet.ResolveGenesisNamingAddress(context.Background(), genesis, evidence, GetChainParam())
 				if outpointErr == nil && len(outpoints) > 0 && addressErr == nil {
 					if local, err := rgb11wallet.BuildLocalDisplayName(ext.Ticker, address, ""); err == nil {
 						ext.GenesisAddress = address
@@ -3239,11 +3296,12 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 	}
 
 	targetAssignment := uint32(4000)
+	reads := newRGB11PrepareReads(p.rgbManager.evidence, request.MinConfirmations, inflation)
 	if inflation {
 		targetAssignment = 4010
 	}
 	selected, _, targetAsset, targetClass, targetType, targetTotal, err :=
-		p.selectRGB11AllocationsForAssignment(contractID.String(), totalAmount, request.MinConfirmations, targetAssignment)
+		p.selectRGB11AllocationsForAssignment(contractID.String(), totalAmount, request.MinConfirmations, targetAssignment, reads)
 	if err != nil {
 		return nil, err
 	}
@@ -3363,7 +3421,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 		changeScript = p.channelSend.pkScript
 	}
 	tx, prevFetcher, inputOutpoints, _, _, err := p.buildRGB11WitnessTx(
-		selected, recipientScripts, changeScript, anchors.OpretScript(tree.Commitment()), request.FeeRate,
+		selected, recipientScripts, changeScript, anchors.OpretScript(tree.Commitment()), request.FeeRate, reads,
 	)
 	if err != nil {
 		return nil, err
@@ -3410,7 +3468,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 		return nil, err
 	}
 	if len(bundles) > 1 && len(local.Seals) != 0 {
-		if err := p.checkRGB11PreparedChange(ctx, tx.TxID(), local); err != nil {
+		if err := p.checkRGB11PreparedChange(ctx, tx.TxID(), local, reads); err != nil {
 			return nil, fmt.Errorf("%w: validate RGB11 change for %s: %w", ErrRGB11AssetPreservation, contractID, err)
 		}
 	}
@@ -3424,7 +3482,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		if err := p.checkRGB11PreparedChange(ctx, tx.TxID(), change); err != nil {
+		if err := p.checkRGB11PreparedChange(ctx, tx.TxID(), change, reads); err != nil {
 			return nil, fmt.Errorf("%w: validate returned RGB11 contract %s: %w", ErrRGB11AssetPreservation, bundle.contractID, err)
 		}
 		preservedChanges = append(preservedChanges, change)
@@ -3634,11 +3692,11 @@ func rgb11InvoiceTransportMode(invoice *invoicing.Invoice) (string, error) {
 func (p *rgb11Manager) selectRGB11Allocations(contractID string, amount uint64, minConfirmations uint8) (
 	[]rgb11SpendAllocation, string, indexer.AssetName, string, uint32, uint64, error,
 ) {
-	return p.selectRGB11AllocationsForAssignment(contractID, amount, minConfirmations, 4000)
+	return p.selectRGB11AllocationsForAssignment(contractID, amount, minConfirmations, 4000, nil)
 }
 
 func (p *rgb11Manager) selectRGB11AllocationsForAssignment(contractID string, amount uint64,
-	minConfirmations uint8, assignmentType uint32) (
+	minConfirmations uint8, assignmentType uint32, reads *rgb11PrepareReads) (
 	[]rgb11SpendAllocation, string, indexer.AssetName, string, uint32, uint64, error,
 ) {
 	targetContract, err := consensus.ParseContractID(contractID)
@@ -3648,7 +3706,7 @@ func (p *rgb11Manager) selectRGB11AllocationsForAssignment(contractID string, am
 	excluded := make(map[string]struct{})
 	for {
 		selected, baseHash, targetAsset, targetClass, targetType, total, err :=
-			p.selectRGB11AllocationsOnceForAssignment(contractID, amount, minConfirmations, excluded, assignmentType)
+			p.selectRGB11AllocationsOnceForAssignment(contractID, amount, minConfirmations, excluded, assignmentType, reads)
 		if err != nil {
 			return nil, "", indexer.AssetName{}, "", 0, total, err
 		}
@@ -3717,11 +3775,11 @@ func (p *rgb11Manager) selectRGB11AllocationsOnce(contractID string, amount uint
 	excluded map[string]struct{}) (
 	[]rgb11SpendAllocation, string, indexer.AssetName, string, uint32, uint64, error,
 ) {
-	return p.selectRGB11AllocationsOnceForAssignment(contractID, amount, minConfirmations, excluded, 4000)
+	return p.selectRGB11AllocationsOnceForAssignment(contractID, amount, minConfirmations, excluded, 4000, nil)
 }
 
 func (p *rgb11Manager) selectRGB11AllocationsOnceForAssignment(contractID string, amount uint64, minConfirmations uint8,
-	excluded map[string]struct{}, assignmentType uint32) (
+	excluded map[string]struct{}, assignmentType uint32, reads *rgb11PrepareReads) (
 	[]rgb11SpendAllocation, string, indexer.AssetName, string, uint32, uint64, error,
 ) {
 	proofs, blocked, err := p.readRGB11ProofView()
@@ -3762,7 +3820,7 @@ func (p *rgb11Manager) selectRGB11AllocationsOnceForAssignment(contractID string
 		if selectedOutpoints[target.OutPoint] {
 			continue
 		}
-		utxo, err := p.rgbManager.evidence.GetUTXO(target.OutPoint)
+		utxo, err := p.prepareInputUTXO(target.OutPoint, reads)
 		if err != nil || utxo == nil || utxo.Confirmations < int64(minConfirmations) {
 			continue
 		}
@@ -3894,7 +3952,7 @@ func decimalUint64(value *indexer.Decimal) (uint64, error) {
 	return value.Value.Uint64(), nil
 }
 
-func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, recipientScripts [][]byte, changeScript, opretScript []byte, feeRate int64) (
+func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, recipientScripts [][]byte, changeScript, opretScript []byte, feeRate int64, reads *rgb11PrepareReads) (
 	*wire.MsgTx, *txscript.MultiPrevOutFetcher, []string, map[int]RGB11InputSigningKey, int64, error,
 ) {
 	if len(recipientScripts) > 32 {
@@ -3947,7 +4005,7 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 		selectedAssets[outpoint][allocation.proof.AssetName] = true
 	}
 	for _, allocation := range selected {
-		view, err := p.getL1TxOutput(allocation.proof.OutPoint)
+		view, err := p.prepareTxOutput(allocation.proof.OutPoint, reads)
 		if err != nil {
 			return nil, nil, nil, nil, 0, fmt.Errorf("resolve complete asset view for %s: %w", allocation.proof.OutPoint, err)
 		}
@@ -3962,9 +4020,13 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 			return nil, nil, nil, nil, 0, fmt.Errorf("%w: %s carries %s", ErrRGB11AssetPreservation,
 				allocation.proof.OutPoint, assetName.String())
 		}
-		utxo, err := p.rgbManager.evidence.GetUTXO(allocation.proof.OutPoint)
+		utxo, err := p.prepareInputUTXO(allocation.proof.OutPoint, reads)
 		if err != nil || utxo == nil {
 			return nil, nil, nil, nil, 0, fmt.Errorf("resolve RGB11 carrier %s: %w", allocation.proof.OutPoint, err)
+		}
+		if utxo.OutPoint != view.OutPointStr || utxo.Value != view.Value() ||
+			!bytes.Equal(utxo.PkScript, view.OutValue.PkScript) {
+			return nil, nil, nil, nil, 0, fmt.Errorf("inconsistent RGB11 carrier %s: %w", allocation.proof.OutPoint, ErrRGB11Inconsistent)
 		}
 		signingKey := RGB11InputSigningKey{Change: 0, Index: p.wallet.GetSubAccount()}
 		if p.channelSend != nil && bytes.Equal(utxo.PkScript, p.channelSend.pkScript) {
@@ -4023,9 +4085,16 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 	if p.channelSend != nil && !p.channelSend.data.PayFeeByLocal {
 		feeAddress, feeScript = p.channelSend.data.ChannelID, p.channelSend.pkScript
 	}
-	plain := p.l1IndexerClient.GetUtxoListWithTicker(feeAddress, &indexer.ASSET_PLAIN_SAT)
+	var plain []*indexerwire.TxOutputInfo
+	var plainIndex int
+	plainLoaded := false
+	// Keep the lock view refreshed, even when the chosen RGB inputs cover the fee.
 	p.utxoLockerL1.Reload(feeAddress)
-	plainIndex := len(plain) - 1
+	loadPlain := func() {
+		plain = p.l1IndexerClient.GetUtxoListWithTicker(feeAddress, &indexer.ASSET_PLAIN_SAT)
+		p.utxoLockerL1.Reload(feeAddress)
+		plainIndex, plainLoaded = len(plain)-1, true
+	}
 	for {
 		var estimate utils.TxWeightEstimator
 		for _, input := range tx.TxIn {
@@ -4048,6 +4117,9 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 			tx.TxOut[changeIndex].Value = inputValue - recipientValue - fee
 			return tx, prevFetcher, inputOutpoints, signingKeys, fee, nil
 		}
+		if !plainLoaded {
+			loadPlain()
+		}
 		var candidateFound bool
 		for plainIndex >= 0 {
 			candidate := plain[plainIndex]
@@ -4062,7 +4134,7 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 			// Fee inputs must remain plain in the complete asset view, too.
 			// In particular, a stale plain-UTXO response cannot burn an RGB
 			// carrier or an asset newly visible in the detailed indexer view.
-			view, err := p.getL1TxOutput(candidate.OutPoint)
+			view, err := p.prepareTxOutput(candidate.OutPoint, reads)
 			if err != nil {
 				return nil, nil, nil, nil, 0, err
 			}
@@ -4114,25 +4186,59 @@ func parseOutpointVout(outpoint string) (uint32, error) {
 
 func (p *rgb11Manager) expectedRGB11TransactionStatus(
 	pending *rgb11wallet.PendingTransfer) (*rgb11wallet.BitcoinTxStatus, bool) {
-	status, _ := p.rgbManager.evidence.GetTxStatus(pending.State.WitnessTxID)
+	evidence := p.rgbManager.evidence
+	txid := pending.State.WitnessTxID
+	status, _ := evidence.GetTxStatus(txid)
 	if status != nil && (status.InMempool || status.Confirmed) {
 		return status, true
 	}
-	for _, outpoint := range pending.State.OutputOutPoints {
-		utxo, err := p.rgbManager.evidence.GetUTXO(outpoint)
-		if err != nil || utxo == nil {
-			continue
-		}
-		status = &rgb11wallet.BitcoinTxStatus{
-			TxID: pending.State.WitnessTxID, InMempool: utxo.Confirmations == 0,
-			Confirmed: utxo.Confirmations > 0, Confirmations: utxo.Confirmations,
-		}
-		return status, true
-	}
 	if status == nil {
-		status = &rgb11wallet.BitcoinTxStatus{TxID: pending.State.WitnessTxID}
+		status = &rgb11wallet.BitcoinTxStatus{TxID: txid}
+	}
+
+	outputs := pending.State.OutputOutPoints
+	if batch, ok := evidence.(interface {
+		GetUTXOs([]string) (map[string]*rgb11wallet.BitcoinUTXO, error)
+	}); ok && len(outputs) > 1 {
+		found, err := batch.GetUTXOs(outputs)
+		if !errors.Is(err, errRGB11BulkUnsupported) {
+			// The transport refuses malformed batches; a per-item failure does
+			// not hide independently observed outputs. Compare a positive row
+			// with the same frozen transaction, never with another batch item.
+			tx, decodeErr := decodeRGB11BroadcastTx(pending.SignedTx)
+			if decodeErr == nil && tx.TxID() == txid {
+				for _, outpoint := range outputs {
+					utxo := found[outpoint]
+					if utxo == nil || utxo.OutPoint != outpoint || utxo.Confirmations < 0 {
+						continue
+					}
+					point, parseErr := wire.NewOutPointFromString(outpoint)
+					if parseErr != nil || point.Hash.String() != txid || uint64(point.Index) >= uint64(len(tx.TxOut)) {
+						continue
+					}
+					output := tx.TxOut[point.Index]
+					if utxo.Value == output.Value && bytes.Equal(utxo.PkScript, output.PkScript) {
+						return rgb11StatusFromVisibleOutput(txid, utxo), true
+					}
+				}
+			}
+			return status, false
+		}
+	}
+	for _, outpoint := range outputs {
+		utxo, err := evidence.GetUTXO(outpoint)
+		if err == nil && utxo != nil {
+			return rgb11StatusFromVisibleOutput(txid, utxo), true
+		}
 	}
 	return status, false
+}
+
+func rgb11StatusFromVisibleOutput(txid string, utxo *rgb11wallet.BitcoinUTXO) *rgb11wallet.BitcoinTxStatus {
+	return &rgb11wallet.BitcoinTxStatus{
+		TxID: txid, InMempool: utxo.Confirmations == 0, Confirmed: utxo.Confirmations > 0,
+		Confirmations: utxo.Confirmations,
+	}
 }
 
 func (p *rgb11Manager) rgb11RecoveryStateHash() ([32]byte, error) {

@@ -119,6 +119,12 @@ func (p *Manager) PrepareRGB11ContractDeposit(ctx context.Context, contractURL, 
 
 func (p *Manager) prepareRGB11ContractDeposit(ctx context.Context, contract ContractRuntime, recipient,
 	assetName, amount string, feeRate int64, owner common.Wallet, directPeer bool) (*RGB11ContractDeposit, error) {
+	return p.prepareRGB11DepositWithBinding(ctx, contract, recipient, assetName, amount, feeRate, owner, directPeer, nil)
+}
+
+func (p *Manager) prepareRGB11DepositWithBinding(ctx context.Context, contract ContractRuntime, recipient,
+	assetName, amount string, feeRate int64, owner common.Wallet, directPeer bool,
+	binding *rgb11VerifiedChainAsset) (*RGB11ContractDeposit, error) {
 	if p.l2IndexerClient == nil {
 		return nil, fmt.Errorf("RGB11 deposit requires a SatsNet indexer")
 	}
@@ -139,13 +145,28 @@ func (p *Manager) prepareRGB11ContractDeposit(ctx context.Context, contract Cont
 	if name == nil || name.Protocol != rgb11wallet.Protocol {
 		return nil, rgb11wallet.ErrInvalidRGB11Asset
 	}
-	local, err := p.RGB11LocalAsset(name)
+	var registeredID string
+	if binding == nil {
+		registeredID, err = p.RGB11ContractID(name)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if binding.name != *name || binding.contractID == "" {
+			return nil, ErrRGB11PublicIdentityMismatch
+		}
+		registeredID = binding.contractID
+	}
+	local, err := p.rgb11LocalAssetForContractID(name, registeredID)
 	if err != nil {
 		return nil, err
 	}
 	info := p.GetTickerInfo(local)
 	if info == nil {
 		return nil, fmt.Errorf("RGB11 deposit requires validated genesis metadata")
+	}
+	if info.ContractID != registeredID {
+		return nil, ErrRGB11PublicIdentityMismatch
 	}
 	value, err := indexer.NewDecimalFromString(amount, info.Divisibility)
 	if err != nil || value.Sign() <= 0 || !value.Value.IsUint64() {
@@ -169,6 +190,9 @@ func (p *Manager) prepareRGB11ContractDeposit(ctx context.Context, contract Cont
 			contractID, err := consensus.ParseContractID(id)
 			if err != nil {
 				return nil, err
+			}
+			if hex.EncodeToString(contractID[:]) != registeredID {
+				return nil, ErrRGB11PublicIdentityMismatch
 			}
 			script, err := utils.WitnessScriptHash(witness)
 			if err != nil {
@@ -303,12 +327,9 @@ func (p *Manager) ResumeRGB11ContractDeposit(ctx context.Context, transferID str
 			if err != nil || !sameRGB11UnsignedTx(fixed, current) {
 				return "", fmt.Errorf("RGB11 deposit pending transaction changed")
 			}
-			if status, statusErr := rgb.evidence.GetTxStatus(point.Hash.String()); statusErr == nil && status != nil && (status.Confirmed || status.InMempool) {
-				if err := validateObservedRGB11Deposit(rgb.evidence, &journal.Deposit, false); err != nil {
-					return "", err
-				}
-			}
-			return rgb.BroadcastRGB11OutOfBand([]string{transferID})
+			return rgb.broadcastRGB11OutOfBand([]string{transferID}, func(status *rgb11wallet.BitcoinTxStatus) ([]byte, error) {
+				return validateRGB11DepositWitness(rgb.evidence, fixed, status, false)
+			})
 		})
 	if err != nil {
 		return txid, err
@@ -458,35 +479,45 @@ func validateObservedRGB11Deposit(evidence rgb11wallet.BitcoinEvidenceProvider,
 	if err != nil {
 		return err
 	}
+	_, err = validateRGB11DepositWitness(evidence, fixed, status, requireConfirmed)
+	return err
+}
+
+// Validate the exact witness against the same fresh status already used to
+// observe this deposit. The broadcaster can then recover those verified bytes
+// without resolving the transaction again.
+func validateRGB11DepositWitness(evidence rgb11wallet.BitcoinEvidenceProvider, fixed *wire.MsgTx,
+	status *rgb11wallet.BitcoinTxStatus, requireConfirmed bool) ([]byte, error) {
+	txid := fixed.TxID()
 	if status == nil || status.TxID != txid || (!status.Confirmed && (requireConfirmed || !status.InMempool)) {
-		return fmt.Errorf("RGB11 deposit Bitcoin transaction is not observed at the required confirmation state")
+		return nil, fmt.Errorf("RGB11 deposit Bitcoin transaction is not observed at the required confirmation state")
 	}
 	raw, err := evidence.GetRawTx(txid)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tx, err := decodeRGB11BroadcastTx(raw)
 	if err != nil || !sameRGB11UnsignedTx(fixed, tx) {
-		return fmt.Errorf("observed RGB11 deposit differs from the acknowledged transaction")
+		return nil, fmt.Errorf("observed RGB11 deposit differs from the acknowledged transaction")
 	}
 	var canonical bytes.Buffer
 	if err := tx.Serialize(&canonical); err != nil || !bytes.Equal(canonical.Bytes(), raw) {
-		return fmt.Errorf("invalid observed RGB11 deposit transaction encoding")
+		return nil, fmt.Errorf("invalid observed RGB11 deposit transaction encoding")
 	}
 	fetcher := txscript.NewMultiPrevOutFetcher(nil)
 	for _, input := range tx.TxIn {
 		parentRaw, err := evidence.GetRawTx(input.PreviousOutPoint.Hash.String())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		parent, err := decodeRGB11BroadcastTx(parentRaw)
 		if err != nil || parent.TxHash() != input.PreviousOutPoint.Hash || int(input.PreviousOutPoint.Index) >= len(parent.TxOut) {
-			return fmt.Errorf("RGB11 deposit input transaction evidence mismatch")
+			return nil, fmt.Errorf("RGB11 deposit input transaction evidence mismatch")
 		}
 		prev := parent.TxOut[input.PreviousOutPoint.Index]
 		if !txscript.IsPayToTaproot(prev.PkScript) || len(input.SignatureScript) != 0 || len(input.Witness) != 1 ||
 			(len(input.Witness[0]) != 64 && !(len(input.Witness[0]) == 65 && input.Witness[0][64] == byte(txscript.SigHashAll))) {
-			return fmt.Errorf("RGB11 deposit input does not commit all outputs")
+			return nil, fmt.Errorf("RGB11 deposit input does not commit all outputs")
 		}
 		fetcher.AddPrevOut(input.PreviousOutPoint, prev)
 	}
@@ -495,13 +526,13 @@ func validateObservedRGB11Deposit(evidence rgb11wallet.BitcoinEvidenceProvider,
 		prev := fetcher.FetchPrevOutput(input.PreviousOutPoint)
 		engine, err := txscript.NewEngine(prev.PkScript, tx, i, txscript.StandardVerifyFlags, nil, hashes, prev.Value, fetcher)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := engine.Execute(); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return raw, nil
 }
 
 // HasRGB11DepositMaterial identifies a replay candidate only. The

@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"strings"
 
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/rgb11/consensus"
@@ -14,9 +16,24 @@ import (
 	swire "github.com/sat20-labs/satoshinet/wire"
 )
 
+// rgb11VerifiedChainAsset is a verified, activated name binding for the
+// configured network, not a locally derived display name.
+type rgb11VerifiedChainAsset struct {
+	name       swire.AssetName
+	contractID string
+}
+
 // RGB11ChainAsset verifies the registered name, or registers it using the
 // independently validated local genesis. The name is never itself a ContractID.
 func (p *Manager) RGB11ChainAsset(asset *swire.AssetName, register bool) (*swire.AssetName, error) {
+	binding, err := p.resolveRGB11ChainAsset(asset, register)
+	if err != nil {
+		return nil, err
+	}
+	return &binding.name, nil
+}
+
+func (p *Manager) resolveRGB11ChainAsset(asset *swire.AssetName, register bool) (*rgb11VerifiedChainAsset, error) {
 	if asset == nil || asset.Protocol != rgb11wallet.Protocol || asset.Type != indexer.ASSET_TYPE_FT {
 		return nil, ErrRGB11PublicIdentityMismatch
 	}
@@ -29,9 +46,9 @@ func (p *Manager) RGB11ChainAsset(asset *swire.AssetName, register bool) (*swire
 	} else if !errors.Is(err, indexer.ErrKeyNotFound) {
 		return nil, err
 	}
-	name, err := p.verifyRGB11ChainAsset(asset.Ticker, expected)
+	binding, err := p.verifyRGB11ChainAssetBinding(asset.Ticker, expected)
 	if err == nil || !register || !errors.Is(err, dkvs.ErrRecordNotFound) {
-		return name, err
+		return binding, err
 	}
 	id, err := consensus.IDFromHex(expected)
 	if err != nil {
@@ -64,17 +81,20 @@ func (p *Manager) RGB11ChainAsset(asset *swire.AssetName, register bool) (*swire
 		return nil, ErrRGB11PublicDataUnavailable
 	}
 	submitErr := registrar.RegisterRGB11Name(public)
-	name, err = p.verifyRGB11ChainAsset(ticker, registration.ContractID)
+	binding, err = p.verifyRGB11ChainAssetBinding(ticker, registration.ContractID)
 	if err != nil {
 		return nil, errors.Join(submitErr, err)
 	}
-	return name, nil
+	return binding, nil
 }
 
 func (p *Manager) checkRGB11ImportName(ctx context.Context, info *indexer.TickerInfo) error {
 	binding, err := p.db.Read(rgb11TickerBindingKey(info.AssetName))
-	if err == nil && string(binding) != info.ContractID {
-		return dkvs.ErrWriteConflict
+	if err == nil {
+		if string(binding) != info.ContractID {
+			return dkvs.ErrWriteConflict
+		}
+		return nil // A repeat import of the exact same locally known contract.
 	}
 	if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 		return err
@@ -101,24 +121,80 @@ func (p *Manager) checkRGB11ImportName(ctx context.Context, info *indexer.Ticker
 	return nil
 }
 
+// ErrRGB11TickerAlreadyExists is specific to issuing a new contract.
+// Looking up or importing an existing asset still uses its full short name.
+var ErrRGB11TickerAlreadyExists = errors.New("RGB11 ticker already exists")
+
+func (p *Manager) checkRGB11LocalIssueTicker(base string) error {
+	prefix := rgb11TickerBindingKey(indexer.AssetName{Protocol: rgb11wallet.Protocol, Ticker: base + "@"})
+	return p.db.BatchRead(prefix, false, func(_, _ []byte) error {
+		return fmt.Errorf("%w: %s is already in the local wallet", ErrRGB11TickerAlreadyExists, base)
+	})
+}
+
+func (p *Manager) checkRGB11RegisteredIssueTicker(ctx context.Context, info *indexer.TickerInfo) error {
+	key, err := dkvs.RGB11NameKey(info.AssetName.Ticker)
+	if err != nil {
+		return err
+	}
+	prefix := key[:strings.LastIndexByte(key, '/')]
+	client, err := p.accountDKVSClient()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, dkvsUnmanagedReadTimeout)
+	defer cancel()
+	result, err := client.ReadPrefixContext(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	for _, record := range result.Records {
+		if record.Seq != dkvs.RGB11NameProofSeq {
+			continue // A claim alone is not a registered chain asset.
+		}
+		name, ok := dkvs.RGB11NameFromKey(record.Key)
+		if !ok {
+			return dkvs.ErrInvalidRecord
+		}
+		if _, err := dkvs.VerifyRGB11Name(record, name); err != nil {
+			return err
+		}
+		base, _, _ := strings.Cut(name, "@")
+		return fmt.Errorf("%w: %s is already registered on SatoshiNet", ErrRGB11TickerAlreadyExists, base)
+	}
+	return nil
+}
+
 func (p *Manager) verifyRGB11ChainAsset(ticker, expectedID string) (*swire.AssetName, error) {
-	record, id, err := p.readRGB11Name(ticker)
+	binding, err := p.verifyRGB11ChainAssetBinding(ticker, expectedID)
+	if err != nil {
+		return nil, err
+	}
+	return &binding.name, nil
+}
+
+func (p *Manager) verifyRGB11ChainAssetBinding(ticker, expectedID string) (*rgb11VerifiedChainAsset, error) {
+	_, id, err := p.readRGB11Name(ticker)
 	if err != nil {
 		return nil, err
 	}
 	if expectedID != "" && id != expectedID {
 		return nil, dkvs.ErrWriteConflict
 	}
-	if err := p.saveRGB11Name(record); err != nil {
-		return nil, err
-	}
-	return &swire.AssetName{Protocol: rgb11wallet.Protocol, Type: indexer.ASSET_TYPE_FT, Ticker: ticker}, nil
+	return &rgb11VerifiedChainAsset{
+		name:       swire.AssetName{Protocol: rgb11wallet.Protocol, Type: indexer.ASSET_TYPE_FT, Ticker: ticker},
+		contractID: id,
+	}, nil
 }
 
 // The signed record is the single reverse lookup for wallet operations. Chain
 // admission and Anchor construction still read the authoritative registry.
+func rgb11NameDBPrefix() string {
+	return dbNetworkKeyPrefix(_env, _chain) + "rgb11-name/"
+}
+
 func rgb11NameDBKey(key string) []byte {
-	return []byte(dbNetworkKeyPrefix(_env, _chain) + "rgb11-name" + key)
+	return []byte(rgb11NameDBPrefix() + strings.TrimPrefix(key, "/"))
 }
 
 func (p *Manager) saveRGB11Name(record *swire.DKVSRecord) error {
@@ -138,22 +214,28 @@ func (p *Manager) saveRGB11Name(record *swire.DKVSRecord) error {
 }
 
 func (p *Manager) loadRGB11Name(ticker string) (string, error) {
+	_, id, err := p.loadRGB11NameRecord(ticker)
+	return id, err
+}
+
+func (p *Manager) loadRGB11NameRecord(ticker string) (*swire.DKVSRecord, string, error) {
 	key, err := dkvs.RGB11NameKey(ticker)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	if p.db == nil {
-		return "", indexer.ErrKeyNotFound
+		return nil, "", indexer.ErrKeyNotFound
 	}
 	raw, err := p.db.Read(rgb11NameDBKey(key))
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	record, err := swire.DeserializeDKVSRecord(raw)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
-	return dkvs.VerifyRGB11Name(record, ticker)
+	id, err := dkvs.VerifyRGB11Name(record, ticker)
+	return record, id, err
 }
 
 // Wallet-native use does not need a registered SatoshiNet name, but requires
@@ -179,10 +261,26 @@ func (p *Manager) RGB11ContractID(asset *swire.AssetName) (string, error) {
 }
 
 func (p *Manager) RGB11LocalAsset(asset *swire.AssetName) (*swire.AssetName, error) {
+	if asset == nil || asset.Protocol != rgb11wallet.Protocol || asset.Type != indexer.ASSET_TYPE_FT ||
+		!rgb11wallet.IsCanonicalAssetName(*asset) {
+		return nil, ErrRGB11PublicIdentityMismatch
+	}
+	// Existing ticker info is rebuilt from validated contract material on
+	// a local miss. This lookup does not claim SatoshiNet registration.
+	if _, err := p.localRGB11TickerInfo(asset); err == nil {
+		copy := *asset
+		return &copy, nil
+	} else if !errors.Is(err, indexer.ErrKeyNotFound) {
+		return nil, err
+	}
 	id, err := p.RGB11ContractID(asset)
 	if err != nil {
 		return nil, err
 	}
+	return p.rgb11LocalAssetForContractID(asset, id)
+}
+
+func (p *Manager) rgb11LocalAssetForContractID(asset *swire.AssetName, id string) (*swire.AssetName, error) {
 	if info, err := p.localRGB11TickerInfo(asset); err == nil {
 		if info.ContractID != id {
 			return nil, dkvs.ErrWriteConflict

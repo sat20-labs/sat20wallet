@@ -29,7 +29,17 @@ func (e *namingObservationEvidence) GetUTXO(string) (*rgb11wallet.BitcoinUTXO, e
 	return nil, errors.New("UI observation must not read the network")
 }
 
-func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
+type rgb11NamingIssueFixture struct {
+	manager           *Manager
+	evidence          *rgb11FlowEvidence
+	address, outpoint string
+	rpc               *rgb11FlowIndexer
+	remote            *rgb11MemoryDKVSHTTP
+	client            *rgb11MessageNodeClient
+}
+
+func newRGB11NamingIssueFixture(t *testing.T) rgb11NamingIssueFixture {
+	t.Helper()
 	previous := _chain
 	_chain = "testnet4"
 	t.Cleanup(func() { _chain = previous })
@@ -70,6 +80,12 @@ func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
 	if manager.wallet.GetAddress() != address {
 		t.Fatal("activated issuer changed fixture wallet")
 	}
+	return rgb11NamingIssueFixture{manager: manager, evidence: evidence, address: address, outpoint: origin, rpc: rpc, remote: remote, client: client}
+}
+
+func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
+	f := newRGB11NamingIssueFixture(t)
+	manager, evidence, address := f.manager, f.evidence, f.address
 	issued, err := manager.IssueRGB11Asset(context.Background(), RGB11IssueRequest{
 		Schema: "NIA", Ticker: "NAMING", Name: "Naming test", Precision: 0, Amounts: []uint64{1000}, MinConfirmations: 1,
 	})
@@ -152,7 +168,7 @@ func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
 	if recipientWallet == nil {
 		t.Fatal("create recipient fixture")
 	}
-	recipient := newRGB11ActivatedFlowAccount(t, "comfort very add tuition senior run eight snap burst appear exile dutch", remote, client, evidence, rpc)
+	recipient := newRGB11ActivatedFlowAccount(t, "comfort very add tuition senior run eight snap burst appear exile dutch", f.remote, f.client, evidence, f.rpc)
 	if recipient.wallet.GetAddress() != recipientWallet.GetAddress() {
 		t.Fatal("activated recipient changed fixture wallet")
 	}

@@ -304,6 +304,32 @@ func (p *rgb11Manager) reloadRGB11BroadcastIntentWithSigning(
 	return current, allComplete, nil
 }
 
+// Only contract Deposit supplies this extra validation of an observed witness.
+type rgb11BroadcastObservedValidator func(*rgb11wallet.BitcoinTxStatus) ([]byte, error)
+
+func (p *rgb11Manager) observeCompletedRGB11Witness(first *rgb11wallet.PendingTransfer,
+	validate rgb11BroadcastObservedValidator) ([]byte, error) {
+	if validate == nil {
+		return nil, nil
+	}
+	// Recovery may find the transfer already complete. Observe the exact
+	// transaction, or the output fallback, before trusting chain evidence.
+	status, visible := p.expectedRGB11TransactionStatus(first)
+	if !visible {
+		return nil, nil
+	}
+	return validate(status)
+}
+
+func (p *rgb11Manager) recoverCompletedRGB11Witness(batch []*rgb11wallet.PendingTransfer,
+	validate rgb11BroadcastObservedValidator) error {
+	raw, err := p.observeCompletedRGB11Witness(batch[0], validate)
+	if err != nil || rgb11PendingHasWitness(batch[0]) {
+		return err
+	}
+	return p.recoverRGB11BroadcastWitness(batch, raw)
+}
+
 // broadcastRGB11PendingBatch persists an irreversible broadcast intent before
 // calling the backend. All outcomes are keyed to the locally computed witness
 // txid; a backend error or mismatched returned txid can never roll the state
@@ -311,6 +337,14 @@ func (p *rgb11Manager) reloadRGB11BroadcastIntentWithSigning(
 func (p *rgb11Manager) broadcastRGB11PendingBatch(
 	pendingList []*rgb11wallet.PendingTransfer,
 	onBroadcast func(*rgb11wallet.PendingTransfer),
+) (string, error) {
+	return p.broadcastRGB11WithObservation(pendingList, onBroadcast, nil)
+}
+
+func (p *rgb11Manager) broadcastRGB11WithObservation(
+	pendingList []*rgb11wallet.PendingTransfer,
+	onBroadcast func(*rgb11wallet.PendingTransfer),
+	validate rgb11BroadcastObservedValidator,
 ) (string, error) {
 	if p == nil || p.projectionStore == nil || p.evidence == nil || len(pendingList) == 0 {
 		return "", ErrRGB11Inconsistent
@@ -343,12 +377,28 @@ func (p *rgb11Manager) broadcastRGB11PendingBatch(
 		}
 	}
 	if allComplete {
-		if !rgb11PendingHasWitness(first) {
-			if err := p.recoverRGB11BroadcastWitness(pendingList); err != nil {
-				return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: err}
-			}
+		if err := p.recoverCompletedRGB11Witness(pendingList, validate); err != nil {
+			return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: err}
 		}
 		return expectedTxID, nil
+	}
+	var status *rgb11wallet.BitcoinTxStatus
+	var visible bool
+	var observedWitness []byte
+	// Deposit's peer ACK is already durable. If this operation is about to
+	// mark its first attempt, reject an invalid positive chain observation
+	// before saving that irreversible state. The observation belongs only to
+	// this exact intent, and a miss does not prove absence on chain.
+	observedBeforeIntent := validate != nil && intentChanged
+	if observedBeforeIntent {
+		status, visible = p.expectedRGB11TransactionStatus(first)
+		if visible {
+			var err error
+			observedWitness, err = validate(status)
+			if err != nil {
+				return "", err
+			}
+		}
 	}
 	if intentChanged {
 		if err := p.projectionStore.CompareAndSavePendingTransferStates(intentBaseline, pendingList); err != nil {
@@ -373,11 +423,8 @@ func (p *rgb11Manager) broadcastRGB11PendingBatch(
 	}
 	pendingList = currentPending
 	if allComplete {
-		first = pendingList[0]
-		if !rgb11PendingHasWitness(first) {
-			if err := p.recoverRGB11BroadcastWitness(pendingList); err != nil {
-				return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: err}
-			}
+		if err := p.recoverCompletedRGB11Witness(pendingList, validate); err != nil {
+			return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: err}
 		}
 		return expectedTxID, nil
 	}
@@ -389,7 +436,17 @@ func (p *rgb11Manager) broadcastRGB11PendingBatch(
 	// A retry after an ambiguous response first resolves the locally computed
 	// witness txid. This avoids treating an already accepted transaction as a
 	// fresh operation merely because the previous response was lost.
-	_, visible := p.expectedRGB11TransactionStatus(first)
+	if !observedBeforeIntent || !bytes.Equal(first.SignedTx, intentBaseline[0].SignedTx) {
+		observedWitness = nil
+		status, visible = p.expectedRGB11TransactionStatus(first)
+		if visible && validate != nil {
+			var err error
+			observedWitness, err = validate(status)
+			if err != nil {
+				return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: err}
+			}
+		}
+	}
 	var backendTxID string
 	var broadcastErr error
 	unsignedTx, decodeErr := decodeRGB11BroadcastTx(first.SignedTx)
@@ -420,13 +477,18 @@ func (p *rgb11Manager) broadcastRGB11PendingBatch(
 				pendingList, allCompleteAfterSign, broadcastErr =
 					p.reloadRGB11BroadcastIntentWithSigning(signBaseline, true)
 				p.traceRGB11Broadcast("signed-intent-reloaded", expectedTxID, broadcastErr)
-				if broadcastErr == nil && allCompleteAfterSign {
-					// A peer or another device may already have completed this exact
-					// witness while joint signing was in flight.
-					visible = true
-				}
 				if broadcastErr == nil {
 					first = pendingList[0]
+					if allCompleteAfterSign {
+						// A peer or another device may already have completed
+						// this exact witness while signing was in flight.
+						var validationErr error
+						observedWitness, validationErr = p.observeCompletedRGB11Witness(first, validate)
+						if validationErr != nil {
+							return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: validationErr}
+						}
+						visible = true
+					}
 				}
 			}
 		}
@@ -448,7 +510,15 @@ func (p *rgb11Manager) broadcastRGB11PendingBatch(
 		// The response may have been lost after the backend accepted the raw
 		// transaction. Resolve immediately when evidence already sees it;
 		// otherwise retain the durable ambiguous state for reconciliation.
-		if _, visible = p.expectedRGB11TransactionStatus(first); !visible {
+		status, visible = p.expectedRGB11TransactionStatus(first)
+		var validationErr error
+		if visible && validate != nil {
+			observedWitness, validationErr = validate(status)
+		}
+		if !visible || validationErr != nil {
+			if validationErr != nil {
+				broadcastErr = errors.Join(broadcastErr, validationErr)
+			}
 			p.accountManagementOwner().NotifyAccountChanged()
 			p.scheduleRGB11ChainReconciliation(false)
 			return expectedTxID, &RGB11BroadcastResultUnknownError{
@@ -465,7 +535,7 @@ func (p *rgb11Manager) broadcastRGB11PendingBatch(
 		})
 	}
 	if !rgb11PendingHasWitness(first) {
-		if err := p.recoverRGB11BroadcastWitness(pendingList); err != nil {
+		if err := p.recoverRGB11BroadcastWitness(pendingList, observedWitness); err != nil {
 			return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: err}
 		}
 	}

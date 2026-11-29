@@ -1463,6 +1463,14 @@ func (p *IndexerClient) postBitcoinEvidence(path string, request, response any) 
 		return err
 	}
 	switch value := response.(type) {
+	case *indexerwire.BitcoinTxEvidenceResp:
+		if value.Code != 0 {
+			return fmt.Errorf("%s", value.Msg)
+		}
+	case *indexerwire.BitcoinOutpointEvidenceResp:
+		if value.Code != 0 {
+			return fmt.Errorf("%s", value.Msg)
+		}
 	case *indexerwire.BitcoinUTXOStatusResp:
 		if value.Code != 0 {
 			return fmt.Errorf("%s", value.Msg)

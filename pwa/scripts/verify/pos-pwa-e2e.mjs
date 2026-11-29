@@ -208,8 +208,15 @@ export async function runPwaPosCases(t, fixture) {
     const asset = matches[0]
     assert.equal(asset.key, expectedKey)
     assert.equal(asset.ticker, expectedKey.split(':').at(-1))
-    assert.equal(asset.label, expectedKey)
-    const label = tab === 'Channel' ? channelLabel : asset.label
+    let label = tab === 'Channel' ? channelLabel : expectedKey
+    if (tab === 'Bitcoin') {
+      const state = await rgbState()
+      const owned = state.assets.filter(item =>
+        item.asset === expectedKey && item.contract_id === fixture.asset.contractId)
+      assert.equal(owned.length, 1, 'wallet RGB view must identify the exact issued contract and asset key')
+      label = owned[0].display_ticker
+    }
+    assert.equal(asset.label, label, 'asset row must present its source layer display label')
     assert.ok(typeof label === 'string' && label.trim(), 'the selected RGB asset must have a display label')
     const visibleLabel = tab === 'SatoshiNet' ? label.split(':').at(-1) : label
     const row = tab === 'Bitcoin'
@@ -1359,6 +1366,16 @@ export async function runPwaPosCases(t, fixture) {
       assert.deepEqual([...activationBlock.l1.confirmed_txids].sort(), confirmedBeforeActivationBlock,
         'activation block must not confirm a transaction')
       const activatedRuntime = await waitForPublicRGBTranscendActivation(deployed.url, false)
+      // Wait for the actual second signing node, not just the PWA's serving core.
+      await expect.poll(async () => {
+        const peers = await control('rgb-contract-readiness', { contract: deployed.url })
+        return Object.fromEntries(Object.entries(peers).map(([role, state]) => [
+          role, [state.active, state.enable_l1, state.enable_txid],
+        ]))
+      }, { ...pollOptions, message: 'both RGB deposit owners must observe the same active L1 contract' }).toEqual({
+        core: [true, activatedRuntime.enableBlockL1, activatedRuntime.enableTxId],
+        bootstrap: [true, activatedRuntime.enableBlockL1, activatedRuntime.enableTxId],
+      })
       await expect((await assetRow()).row.getByRole('button', { name: 'Deposit', exact: true })).toBeEnabled({ timeout: 90000 })
       console.log(JSON.stringify({ rgbPublicTranscend: {
         contract_url: deployed.url,

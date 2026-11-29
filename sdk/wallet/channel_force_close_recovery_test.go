@@ -9,6 +9,7 @@ import (
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
+	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 )
 
 // This transport records real signed Bitcoin bytes, but deliberately withholds
@@ -22,6 +23,7 @@ type recoveryRPC struct {
 	broadcastError  error
 	broadcasts      []*wire.MsgTx
 	beforeBroadcast func(*wire.MsgTx)
+	statusReads     int
 }
 
 func (c *recoveryRPC) GetRawTx(id string) (string, error) {
@@ -30,6 +32,15 @@ func (c *recoveryRPC) GetRawTx(id string) (string, error) {
 	}
 	return "", fmt.Errorf("transaction unavailable")
 }
+func (c *recoveryRPC) GetTxInfo(id string) (*indexerwire.TxSimpleInfo, error) {
+	c.statusReads++
+	info := &indexerwire.TxSimpleInfo{TxID: id}
+	if c.confirmed[id] {
+		info.Confirmations, info.BlockHeight = 1, int64(c.height)
+	}
+	return info, nil
+}
+
 func (c *recoveryRPC) IsTxConfirmed(id string) bool    { return c.confirmed[id] }
 func (c *recoveryRPC) GetSyncHeight() int              { return c.height }
 func (c *recoveryRPC) GetTxHeight(string) (int, error) { return c.height, nil }
@@ -190,6 +201,22 @@ func TestCloseSavedBeforeBroadcast(t *testing.T) {
 	}
 	if len(f.rpc.broadcasts) != 2 || !equalSTPBitcoinChain([]*wire.MsgTx{original}, []*wire.MsgTx{f.rpc.broadcasts[1]}) {
 		t.Fatal("restart rebuilt the close transaction instead of replaying the frozen bytes")
+	}
+	// A mined transaction supplies both confirmations and the CSV base height
+	// in one status read. Keep the actual transaction and persistence checks.
+	txid := f.resv.CloseTx.TxID()
+	raw, err := EncodeMsgTx(f.resv.CloseTx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.rpc.raw[txid], f.rpc.confirmed[txid] = raw, true
+	f.resv.AssetProofs = nil
+	f.rpc.statusReads = 0
+	if handled, err := f.manager.RetryForceClose(f.resv); !handled || err != nil {
+		t.Fatalf("confirmed channel close: handled=%v err=%v", handled, err)
+	}
+	if f.rpc.statusReads != 1 || f.resv.CloseHeight != f.rpc.height || f.resv.Channel.Status != CS_CLOSE_FORCELY_CONFIRMED {
+		t.Fatalf("confirmation status reads=%d, height=%d, state=%d", f.rpc.statusReads, f.resv.CloseHeight, f.resv.Channel.Status)
 	}
 }
 

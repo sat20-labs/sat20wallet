@@ -268,12 +268,25 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context) error {
 	if !configured {
 		return nil
 	}
-	height := int64(p.l1IndexerClient.GetSyncHeight())
+	source := p.l1IndexerClient.getActiveIndexer()
+	if source == nil {
+		return nil
+	}
+	height := int64(source.GetSyncHeight())
 	if height < 0 {
 		return nil
 	}
+	genesis := GetChainParam().GenesisHash.String()
 	hashAt := func(height int64) (string, error) {
-		return p.l1IndexerClient.GetBlockHash(int(height))
+		if height == 0 {
+			return genesis, nil
+		}
+		hash, err := source.GetBlockHash(int(height))
+		if shouldSwitchIndexer(err) && p.l1IndexerClient.getActiveIndexer() == source {
+			// Select a new source for the next round, not for this window.
+			p.l1IndexerClient.selector()
+		}
+		return hash, err
 	}
 	tipHash, err := hashAt(height)
 	if err != nil {
@@ -305,6 +318,11 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context) error {
 		return p.saveRGB11L1MonitorCheckpoint(checkpoint)
 	}
 
+	if previous.Tip == current {
+		// The block hashes are unchanged. Mempool state can still change.
+		return p.refreshRGB11OnHealthyTip(ctx)
+	}
+
 	event, err := detectRGB11L1Reorg(previous, current, hashAt)
 	if err != nil {
 		return err
@@ -321,7 +339,20 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context) error {
 		return err
 	}
 
-	checkpoint, err := buildRGB11L1MonitorCheckpoint(current, hashAt)
+	checkpointHashAt := hashAt
+	if event == nil {
+		// detectRGB11L1Reorg matched the previous tip on the current
+		// chain; the hashes below it are already known. Keep the builder's
+		// independent check of the new tip after reading new blocks.
+		first := previous.Blocks[0].Height
+		checkpointHashAt = func(height int64) (string, error) {
+			if height >= first && height <= previous.Tip.Height {
+				return previous.Blocks[height-first].Hash, nil
+			}
+			return hashAt(height)
+		}
+	}
+	checkpoint, err := buildRGB11L1MonitorCheckpoint(current, checkpointHashAt)
 	if err != nil {
 		return err
 	}
@@ -347,6 +378,9 @@ func (p *rgb11Manager) refreshRGB11OnHealthyTip(ctx context.Context) error {
 			p.notifyRGB11ChainUpdate()
 			return err
 		}
+	} else if p.rgb11ScopeState().ReconciliationState == "idle" {
+		// Nothing changed; a global wallet update would rebuild the PWA view.
+		return nil
 	}
 	p.setRGB11ReconciliationState("idle")
 	p.notifyRGB11ChainUpdate()

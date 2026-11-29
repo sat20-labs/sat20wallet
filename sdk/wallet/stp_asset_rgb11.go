@@ -576,7 +576,7 @@ func sameSTPRGB11AccountKeys(left, right []localRGB11Account) bool {
 }
 
 func (protocol rgb11STPProtocol) TickerFromFunding(p *Manager, name *indexer.AssetName, raw []byte) (*indexer.TickerInfo, error) {
-	local, err := p.RGB11LocalAsset(name)
+	local, err := protocol.view.localFundingAsset(p, name)
 	if err != nil {
 		return nil, err
 	}
@@ -621,6 +621,9 @@ func (protocol rgb11STPProtocol) TickerFromFunding(p *Manager, name *indexer.Ass
 		}
 		if info.AssetName != validated.Asset.Name || info.Divisibility != validated.Asset.Amount.Precision {
 			return nil, rgb11wallet.ErrValidationReceipt
+		}
+		if protocol.view != nil && info.ContractID != protocol.view.facts.fundingName.contractID {
+			return nil, ErrRGB11PublicIdentityMismatch
 		}
 		info.AssetName = *name
 		return info, nil

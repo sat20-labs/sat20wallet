@@ -1067,6 +1067,7 @@ func TestRGB11ProxyBlindReceiveAcknowledgesBeforeBroadcast(t *testing.T) {
 		{receiveOutpoint, 100_000, recipientScript},
 	} {
 		output := indexer.NewTxOutput(item.value)
+		output.UtxoId = indexer.ToUtxoId(1, len(rpc.outputs)+1, 0)
 		output.OutPointStr = item.outpoint
 		output.OutValue.PkScript = append([]byte(nil), item.script...)
 		rpc.outputs[item.outpoint] = output

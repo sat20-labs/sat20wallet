@@ -42,6 +42,10 @@ func (p *Manager) requireRGB11PublicRegistration(asset *swire.AssetName) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrRGB11PublicDataUnavailable, err)
 	}
+	return p.requireRGB11PublicRegistrationForID(asset, contractID)
+}
+
+func (p *Manager) requireRGB11PublicRegistrationForID(asset *swire.AssetName, contractID string) error {
 	registration, value, err := p.readAccountRGBContract(contractID)
 	if errors.Is(err, ErrRGB11PublicRegistrationRequired) {
 		return fmt.Errorf("%w: %s", ErrRGB11PublicRegistrationRequired, contractID)

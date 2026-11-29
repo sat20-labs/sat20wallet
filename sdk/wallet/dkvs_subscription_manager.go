@@ -166,6 +166,13 @@ func (m *dkvsManager) readEndpointHeight(client *SatsNetDKVSClient, expected str
 	if err != nil {
 		return 0, err
 	}
+	if previous, known := m.endpointVerificationHeight(); known && height < previous && m.owner != nil && m.owner.db != nil {
+		// A confirmed L2 rollback makes previously observed registry
+		// membership stale. Keep local contract identities intact.
+		if _, err := DeleteAllKeysWithPrefix(m.owner.db, []byte(rgb11NameDBPrefix())); err != nil {
+			return 0, fmt.Errorf("clear RGB11 registered name cache after L2 rollback: %w", err)
+		}
+	}
 	m.setEndpointVerificationHeight(height, true)
 	return height, nil
 }

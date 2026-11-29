@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"strings"
 
 	indexercommon "github.com/sat20-labs/indexer/common"
@@ -106,12 +107,24 @@ func (p *Manager) readRGB11Name(ticker string) (*swire.DKVSRecord, string, error
 }
 
 func (p *Manager) readRGB11NameCtx(ctx context.Context, ticker string) (*swire.DKVSRecord, string, error) {
-	record, id, err := p.readRGB11RegistryName(ctx, ticker)
+	record, id, err := p.loadRGB11NameRecord(ticker)
+	if err == nil {
+		return record, id, nil
+	}
+	if !errors.Is(err, indexercommon.ErrKeyNotFound) {
+		return nil, "", err
+	}
+	record, id, err = p.readRGB11RegistryName(ctx, ticker)
 	if err != nil {
 		return nil, "", err
 	}
 	if record.Seq != dkvsindexer.RGB11NameProofSeq {
 		return nil, "", dkvsindexer.ErrRecordNotFound
+	}
+	if p.db != nil {
+		if err := p.saveRGB11Name(record); err != nil {
+			return nil, "", err
+		}
 	}
 	return record, id, nil
 }
