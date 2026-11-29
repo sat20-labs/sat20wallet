@@ -21,6 +21,7 @@ import {
 	beginWalletIdentityTransition,
 	completeWalletIdentityTransition,
 	getWalletIdentityState,
+	assertWalletIdentityReady,
 	setWalletIdentityPhase,
 } from '@/lib/identity-boundary'
 import { clearSessionDappGrants } from '@/lib/authorized-origins'
@@ -242,6 +243,38 @@ export const useWalletStore = defineStore('wallet', () => {
     return (await withWalletPassword(password => changeNetwork(value, password))) ?? false
   }
 
+  const prepareNetworkReload = async (value: Network) => {
+    if (value === network.value || isSwitchingNetwork.value) return false
+    if (isRegtestBuild || (value !== Network.MAINNET && value !== Network.TESTNET)) {
+      throw new Error('Unsupported network for this wallet build')
+    }
+    const generation = assertWalletIdentityReady()
+    walletRequestSessionGuard('prepareNetworkReload')()
+    isSwitchingNetwork.value = true
+    setWalletSessionUnlocked(false)
+    try {
+      await walletStorage.persistNetworkForReload(value)
+    } catch (error) {
+      if (getWalletIdentityState().generation === generation && !locked.value) {
+        setWalletSessionUnlocked(true)
+      }
+      isSwitchingNetwork.value = false
+      throw error
+    }
+    // Publish the transition after the preference is durable so other tabs
+    // also start on the target network. The next page authenticates normally.
+    lockWallet()
+    channelStore.invalidateCurrentChannel()
+    try {
+      const [error] = await walletManager.release()
+      if (error) console.warn('Wallet shutdown before network reload failed:', error)
+    } catch (error) {
+      console.warn('Wallet shutdown before network reload failed:', error)
+    }
+    setWalletRuntimeUnlocked(false)
+    return true
+  }
+
   const recoverTargetNetworkAccount = async (password: string, expectedRootAccountId: string) => {
 	const initialCatalog = await readWalletCatalog()
 	const rootWallet = walletByRootAccountId(initialCatalog, expectedRootAccountId)
@@ -397,20 +430,18 @@ export const useWalletStore = defineStore('wallet', () => {
     chain.value = value
   }
 
-  const setLocked = async (value: boolean) => {
+  const setLocked = (value: boolean) => {
     if (value) setWalletSessionUnlocked(false)
-    await walletStorage.setValue('locked', value)
+    walletStorage.setRuntimeLocked(value)
     locked.value = value
   }
 
-  const lockWallet = async () => {
-	// Invalidate pending UI/DApp work synchronously, before persisting the lock.
-	// The SDK wallet and its channel/mining workers continue running.
-	beginWalletIdentityTransition()
-	setWalletSessionUnlocked(false)
-	clearSessionDappGrants()
-    locked.value = true
-    await setLocked(true)
+  const lockWallet = () => {
+    // Lock the current session without writing to browser storage.
+    // The SDK wallet and its channel/mining workers continue running.
+    beginWalletIdentityTransition()
+    clearSessionDappGrants()
+    setLocked(true)
   }
 
   const setHasWallet = async (value: boolean) => {
@@ -568,6 +599,7 @@ export const useWalletStore = defineStore('wallet', () => {
     onProgress?: (stage: 'validating' | 'recovering' | 'importing' | 'catalog') => void,
     signal?: AbortSignal,
   ): Promise<[Error | undefined, MnemonicValidation | undefined]> => {
+    signal?.throwIfAborted()
     const firstImportSignal = !hasWallet.value ? signal : undefined
     const shouldDiscoverRoot = !rootAccountId.value || !hasWallet.value || accountRecovery.value?.status === 'pending'
 		// The password protects local wallet storage; it is not a BIP39
@@ -939,6 +971,7 @@ export const useWalletStore = defineStore('wallet', () => {
     setRootAccountId,
     network,
     setNetwork,
+    prepareNetworkReload,
     chain,
     setChain,
     locked,

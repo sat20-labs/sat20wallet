@@ -48,6 +48,22 @@
       :operation-type="operationType" :max-amount="operationMaxAmount" :amount-precision="sendPrecision" :asset-type="selectedAsset?.type"
       :asset-ticker="selectedAsset?.label" :asset-key="selectedAsset?.key" @update:amount="operationAmount = $event"
       @update:address="operationAddress = $event" @confirm="handleOperationConfirm" />
+    <Dialog :open="!!transcendDeployment" @update:open="open => { if (!open && !loading) transcendDeployment = null }">
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{{ t('rgb11Transfer.deployTranscendTitle') }}</DialogTitle>
+          <DialogDescription>{{ t(transcendDeployment?.fee === undefined
+            ? 'rgb11Transfer.deployTranscendPrompt' : 'rgb11Transfer.deployTranscendFee', {
+            asset: transcendDeployment?.asset, fee: transcendDeployment?.fee, networkFee: transcendDeployment?.networkFee,
+          }) }}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button variant="outline" :disabled="loading" @click="transcendDeployment = null">{{ t('common.cancel') }}</Button>
+          <Button :disabled="loading" @click="confirmTranscendDeployment">{{ t(transcendDeployment?.fee === undefined
+            ? 'rgb11Transfer.deployTranscendReviewFee' : 'rgb11Transfer.deployTranscendConfirm') }}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
     <LockWithExpandConfirmDialog v-if="pendingLockExpand" v-model:open="showLockExpandDialog"
       :asset-key="pendingLockExpand.assetName" :asset-ticker="pendingLockExpand.assetTicker"
       :requested-amount="pendingLockExpand.amount" :available-amount="pendingLockExpand.availableAmount"
@@ -64,6 +80,7 @@ import { ref, computed, watch } from 'vue'
 import { Icon } from '@iconify/vue'
 import { Label } from '@/components/ui/label'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import L1Card from '@/components/wallet/L1Card.vue'
 import L2Card from '@/components/wallet/L2Card.vue'
@@ -339,39 +356,81 @@ const handleRGB11Receive = (asset: any) => {
   showRGB11Invoice.value = true
 }
 
-// The market owns RGB registration and deployment. These read-only checks
-// reuse its existing wallet APIs; no registration or deployment is started here.
-const requireRGB11PublicContract = async (asset: any, operation: OperationType, check: () => void) => {
+const TRANSCEND_TEMPLATE = 'transcend.tc'
+const transcendDeployment = ref<{
+  asset: string
+  content: string
+  scope: string
+  feeRate: string
+  fee?: number
+  networkFee?: number
+} | null>(null)
+
+const findRGB11CrossLayerContract = async (chainKey: string, check: () => void) => {
+  const [listError, deployed] = await walletManager.getDeployedContractsInServer()
+  check()
+  if (listError) throw listError
+  const urls = deployed?.contractURLs
+  if (!Array.isArray(urls)) throw new Error(t('rgb11Transfer.crossLayerContractLookupFailed'))
+  return urls.find((value: unknown) => typeof value === 'string' && value.endsWith(`_${chainKey}_amm.tc`)) ||
+    urls.find((value: unknown) => typeof value === 'string' && value.endsWith(`_${chainKey}_${TRANSCEND_TEMPLATE}`))
+}
+
+const confirmTranscendDeployment = async () => {
+  const pending = transcendDeployment.value
+  if (!pending || loading.value) return
+  const checkSession = walletRequestSessionGuard('getDeployedContractStatus')
+  const check = () => {
+    checkSession()
+    if (sendScope() !== pending.scope || transcendDeployment.value !== pending ||
+        selectedAsset.value?.key !== pending.asset || operationType.value !== 'deposit') {
+      throw new Error(t('rgb11Transfer.scopeChanged'))
+    }
+  }
+  loading.value = true
+  try {
+    check()
+    if (pending.fee === undefined) {
+      const [error, quote] = await walletManager.getFeeForDeployContract(TRANSCEND_TEMPLATE, pending.content, pending.feeRate)
+      check()
+      if (error) throw error
+      const networkFee = quote?.networkFeeSatsNet
+      if (!quote || !Number.isSafeInteger(quote.fee) || quote.fee <= 0 ||
+          typeof networkFee !== 'number' || !Number.isSafeInteger(networkFee) || networkFee < 0 ||
+          !Number.isSafeInteger(quote.fee + networkFee)) throw new Error(t('deployContractRemote.feeError'))
+      pending.networkFee = networkFee
+      pending.fee = quote.fee + networkFee
+      return
+    }
+    if (await findRGB11CrossLayerContract(pending.asset, check)) {
+      transcendDeployment.value = null
+      throw new Error(t('rgb11Transfer.deployTranscendAlreadyExists'))
+    }
+    // Only this second confirmation can submit the paid SatoshiNet action.
+    const [error, deployment] = await walletManager.deployContract_Remote(TRANSCEND_TEMPLATE, pending.content, pending.feeRate, false)
+    check()
+    if (error) throw error
+    if (!deployment?.txId) throw new Error(t('approvalUi.deployInvalidResult'))
+    transcendDeployment.value = null
+    toast({
+      title: t('common.success'),
+      description: t('rgb11Transfer.deployTranscendSubmitted', { txid: deployment.txId }),
+      variant: 'success',
+    })
+  } catch (error) {
+    if (sendScope() === pending.scope) handleError(error instanceof Error ? error.message : String(error))
+  } finally {
+    loading.value = false
+  }
+}
+
+const getRGB11CrossLayerContract = async (asset: any, operation: OperationType, check: () => void) => {
   const chainKey = asset.key
   if (parseRGB11AssetName(chainKey)?.type !== 'f') {
     throw new Error(t('rgb11Transfer.crossLayerFungibleOnly'))
   }
-  if (operation === 'deposit') {
-    const contractId = typeof asset.contract_id === 'string' ? asset.contract_id.trim() : ''
-    if (!contractId) throw new Error(t('rgb11Transfer.crossLayerContractIdMissing'))
-    const [exportError, exported] = await walletManager.exportPublicRGB11Contract(contractId)
-    check()
-    if (exportError) throw exportError
-    const publicContract = JSON.parse(exported?.result || '{}')
-    if (!/^[0-9a-f]{64}$/.test(publicContract.contract_id ?? '') || !publicContract.contract_consignment_base64) {
-      throw new Error(t('rgb11Transfer.crossLayerMarketRequired'))
-    }
-    const [verifyError, verified] = await walletManager.verifyRGB11PublicContract(contractId, publicContract.contract_consignment_base64)
-    check()
-    if (verifyError) throw verifyError
-    const registration = JSON.parse(verified?.result || '{}')
-    if (registration.asset_name !== chainKey || registration.contract_id !== publicContract.contract_id ||
-      registration.schema_id !== publicContract.schema_id) {
-      throw new Error(t('rgb11Transfer.crossLayerMarketRequired'))
-    }
-  }
-  const [listError, deployed] = await walletManager.getDeployedContractsInServer()
-  check()
-  if (listError) throw listError
-  const urls = deployed?.contractURLs || []
-  const url = urls.find((value: unknown) => typeof value === 'string' && value.endsWith(`_${chainKey}_amm.tc`)) ||
-    urls.find((value: unknown) => typeof value === 'string' && value.endsWith(`_${chainKey}_transcend.tc`))
-  if (!url) throw new Error(t('rgb11Transfer.crossLayerMarketRequired'))
+  const url = await findRGB11CrossLayerContract(chainKey, check)
+  if (!url) return null
   const [statusError, result] = await walletManager.getDeployedContractStatus(url)
   check()
   if (statusError) throw statusError
@@ -423,10 +482,24 @@ const openAssetOperation = async (type: OperationType, asset: any) => {
     const destination = type === 'splicing_in' || type === 'lock' ? channel.value?.address : address.value
     if (!destination) throw new Error(t('approvalUi.addressEmpty'))
     if (type === 'deposit' || type === 'withdraw') {
-      const { precision } = await requireRGB11PublicContract(asset, type, check)
-      // Before its first deposit, a Transcend runtime may still have provisional
-      // precision. Deposit must use the validated local genesis ticker instead.
-      sendPrecision.value = type === 'withdraw' ? precision : undefined
+      const contract = await getRGB11CrossLayerContract(asset, type, check)
+      if (!contract) {
+        if (type !== 'deposit') throw new Error(t('rgb11Transfer.withdrawContractMissing'))
+        const name = parseRGB11AssetName(asset.key)
+        if (!name || name.type !== 'f') throw new Error(t('rgb11Transfer.crossLayerFungibleOnly'))
+        transcendDeployment.value = {
+          asset: asset.key,
+          scope,
+          feeRate: String(btcFeeRate.value),
+          content: JSON.stringify({
+            contractType: TRANSCEND_TEMPLATE,
+            assetName: { Protocol: 'rgb11', Type: 'f', Ticker: name.ticker },
+          }),
+        }
+        return
+      }
+      // A new Transcend contract may still have provisional precision.
+      sendPrecision.value = type === 'withdraw' ? contract.precision : undefined
     } else {
       if (!channel.value || channel.value.status !== 16 || channel.value.pendingSplicing) {
         throw new Error(t('pwaUi.assetActions.channelUnconfirmed'))
@@ -605,11 +678,12 @@ const handleOperationConfirm = async () => {
       loading.value = true
       try {
         const checkSession = walletRequestSessionGuard('getDeployedContractStatus')
-        const { chainKey } = await requireRGB11PublicContract(asset, type, () => {
+        const contract = await getRGB11CrossLayerContract(asset, type, () => {
           checkSession()
           if (scope !== sendScope() || operationType.value !== type || selectedAsset.value?.key !== asset.key) throw new Error(t('rgb11Transfer.scopeChanged'))
         })
-        operationAsset = chainKey
+        if (!contract) throw new Error(t(type === 'withdraw' ? 'rgb11Transfer.withdrawContractMissing' : 'rgb11Transfer.crossLayerMarketRequired'))
+        operationAsset = contract.chainKey
       } finally { loading.value = false }
     }
     switch (type) {

@@ -37,7 +37,6 @@ interface RefreshOptions {
 
 interface UseAssetQueryOptions {
   enabled?: boolean | { value: boolean }
-  beforeSummaryFetch?: () => Promise<void>
 }
 
 type AssetQueryContext = AssetContext & { chain: 'btc' }
@@ -119,13 +118,6 @@ export const useL1Assets = (options: UseAssetQueryOptions = {}) => {
     queryFn: async (): Promise<SummaryQueryResult | null> => {
       const context = currentContext()
       if (!context) return null
-      if (options.beforeSummaryFetch) {
-        try {
-          await options.beforeSummaryFetch()
-        } catch (error) {
-          console.warn('RGB11 background sync failed; using validated local state:', error)
-        }
-      }
       const [error, result] = await walletManager.getAssetSummary(context.address)
       if (error) throw error
       return { context, response: { data: result?.assets || [] } }
@@ -234,14 +226,15 @@ export const useL1Assets = (options: UseAssetQueryOptions = {}) => {
     const snapshot = cached || await loadAssetSnapshot(context)
     if (!isCurrentContext(context) || generation !== successfulResponseGeneration) return
     if (!snapshot) return
-    applyAssetSnapshot(assetsStore, snapshot)
+    const rgb11List = decorateRGB11AssetItems(snapshot.rgb11List)
+    applyAssetSnapshot(assetsStore, { ...snapshot, rgb11List })
     allAssetList.value = [
       ...(snapshot.plainList || []),
       ...(snapshot.sat20List || []),
       ...(snapshot.runesList || []),
       ...(snapshot.brc20List || []),
       ...(snapshot.ordList || []),
-      ...(snapshot.rgb11List || []),
+      ...rgb11List,
     ]
   }
 

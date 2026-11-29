@@ -709,8 +709,11 @@ func (p *Manager) DepositWithContract(destAddr string, assetName string, amt str
 	}
 	var binding *rgb11VerifiedChainAsset
 	if asset := ParseAssetString(assetName); asset != nil && asset.Protocol == "rgb11" {
-		registered, err := p.resolveRGB11ChainAsset(asset, false)
+		registered, err := p.resolveRGB11ChainAsset(asset, true)
 		if err != nil {
+			return "", err
+		}
+		if err := p.requireRGB11PublicRegistrationForID(&registered.name, registered.contractID); err != nil {
 			return "", err
 		}
 		binding = registered

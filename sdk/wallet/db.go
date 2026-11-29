@@ -40,6 +40,12 @@ const (
 
 const legacySTPStatusKey = "status"
 
+var (
+	ErrWalletRecordMissing = errors.New("local wallet record is missing")
+	ErrWalletRecordRead    = errors.New("could not read local wallet data")
+	ErrWalletPassword      = snacl.ErrInvalidPassword
+)
+
 const (
 	bitcoinTestnet4InitialBlockHashWindow = 144
 	defaultInitialBlockHashWindow         = 7
@@ -238,14 +244,17 @@ func loadWallet(db db.KVDB, id int64) (*WalletInDB, error) {
 	buf, err := db.Read([]byte(getWalletDBKey(id)))
 	if err != nil {
 		Log.Infof("Read %s failed. %v", getWalletDBKey(id), err)
-		return nil, err
+		if errors.Is(err, indexer.ErrKeyNotFound) {
+			return nil, fmt.Errorf("%w: %w", ErrWalletRecordMissing, err)
+		}
+		return nil, fmt.Errorf("%w: %w", ErrWalletRecordRead, err)
 	}
 
 	var result WalletInDB
 	err = DecodeFromBytes(buf, &result)
 	if err != nil {
 		Log.Errorf("DecodeFromBytes failed. %v", err)
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrWalletRecordRead, err)
 	}
 
 	return &result, nil
@@ -835,28 +844,36 @@ func (p *Manager) loadWalletSecret(w *WalletInfo, password string) (string, erro
 }
 
 func (p *Manager) loadWalletSecretBytes(w *WalletInfo, password string) ([]byte, error) {
+	stored, err := p.readWalletRecord(w)
+	if err != nil {
+		return nil, err
+	}
+	return p.decryptWalletSecretBytes(stored, password)
+}
+
+func (p *Manager) readWalletRecord(w *WalletInfo) (*WalletInDB, error) {
 	if w == nil {
-		return nil, fmt.Errorf("wallet is unavailable")
+		return nil, ErrWalletRecordMissing
 	}
 	stored, err := loadWallet(p.db, w.Id)
 	if err != nil {
 		return nil, err
 	}
 	if stored.Id != w.Id || stored.Type != w.Type {
-		return nil, fmt.Errorf("persisted wallet identity changed")
+		return nil, fmt.Errorf("%w: persisted wallet identity changed", ErrWalletRecordRead)
 	}
-	return p.decryptWalletSecretBytes(stored, password)
+	return stored, nil
 }
 
 func (p *Manager) refreshWalletCredentialCacheLocked(password string) error {
 	stored := make(map[int64]*WalletInDB, len(p.walletInfoMap))
 	for id, info := range p.walletInfoMap {
-		value, err := loadWallet(p.db, id)
+		value, err := p.readWalletRecord(info)
 		if err != nil {
 			return err
 		}
-		if info == nil || value.Id != id || value.Type != info.Type {
-			return fmt.Errorf("persisted wallet identity changed")
+		if value.Id != id {
+			return fmt.Errorf("%w: persisted wallet identity changed", ErrWalletRecordRead)
 		}
 		secret, err := p.decryptWalletSecretBytes(value, password)
 		zeroBytes(secret)
@@ -877,14 +894,17 @@ func (p *Manager) refreshWalletCredentialCacheLocked(password string) error {
 func (p *Manager) decryptWalletSecretBytes(w *WalletInDB, password string) ([]byte, error) {
 	key, err := p.restoreSnaclKey(w.Salt, password)
 	if err != nil {
+		if errors.Is(err, ErrWalletPassword) {
+			return nil, err
+		}
 		Log.Errorf("restoreSnaclKey failed. %v", err)
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrWalletRecordRead, err)
 	}
 
 	mnemonic, err := key.Decrypt(w.Mnemonic)
 	if err != nil {
 		Log.Errorf("Decrypt failed. %v", err)
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrWalletRecordRead, err)
 	}
 
 	return mnemonic, nil

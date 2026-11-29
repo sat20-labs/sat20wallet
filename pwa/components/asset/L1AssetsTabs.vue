@@ -84,7 +84,7 @@
               <button v-if="asset.protocol === 'rgb11' && asset.contract_id" type="button" aria-haspopup="dialog"
                 class="rounded-sm py-1 text-left font-mono text-[11px] leading-4 text-primary underline underline-offset-2 break-all focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
                 :title="asset.contract_id" @click="detailAsset = rgbAsset(asset) || null">
-                {{ $t('rgb11Transfer.contractId') }}: {{ asset.contract_id }}
+                {{ asset.contract_id }}
               </button>
             </div>
             <div class="shrink-0 text-right text-sm font-semibold text-zinc-300">

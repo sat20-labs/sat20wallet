@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -538,13 +539,15 @@ func (p *Manager) SplicingOut(channelId string, destAddr string,
 
 func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 	utxos, fees, preTxInputs []string, revealKey []byte, feeRate int64, reason string) (string, int64, error) {
+	start := time.Now()
+	mark := spliceInTimer(strings.HasPrefix(assetName, "rgb11:"))
 	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	mark("account_write_gate")
 	if gateErr != nil {
 		return "", 0, gateErr
 	}
 	defer release()
 
-	start := time.Now()
 	Log.Infof("SplicingIn %s %s", assetName, amt)
 	if p.wallet == nil {
 		return "", 0, fmt.Errorf("wallet is not created/unlocked")
@@ -563,6 +566,7 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 	if !p.IsPeerOnline(channel.PeerNodeId) {
 		return "", 0, fmt.Errorf("peer is offline")
 	}
+	mark("channel_checks")
 
 	// RGB11 validation must observe the chain before the original
 	// synchronous operation takes its channel lock. Existing lock/RPC order
@@ -571,7 +575,8 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 	var rgbRequest []byte
 	preAsset := ParseAssetString(assetName)
 	if preAsset != nil && preAsset.Protocol == "rgb11" {
-		registered, err := p.RGB11ChainAsset(preAsset, false)
+		// Register a missing public name before selecting or locking inputs.
+		registered, err := p.RGB11ChainAsset(preAsset, true)
 		if err != nil {
 			return "", 0, err
 		}
@@ -580,6 +585,7 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 	if err := p.requireRGB11PublicRegistration(preAsset); err != nil {
 		return "", 0, err
 	}
+	mark("rgb_registration")
 	if preAsset == nil {
 		return "", 0, fmt.Errorf("invalid asset name %s", assetName)
 	}
@@ -615,6 +621,7 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 			}
 		}
 	}
+	mark("select_rgb_inputs")
 	rgbRequest, err := json.Marshal(struct {
 		Channel, Asset, Amount, Reason string
 		Inputs, Fees, Previous         []string
@@ -625,6 +632,7 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 		return "", 0, err
 	}
 	rgbEvidence, err = p.PrepareSTPRGBSplicingEvidence(channel, preAsset, utxos, nil, rgbRequest, nil)
+	mark("prepare_rgb_proofs")
 	if err != nil {
 		if preAsset != nil && preAsset.Protocol == "rgb11" {
 			Log.Debugf("RGB STP evidence rejected: manager=%d phase=splice-input inconsistent=%t account_unsynced=%t",
@@ -635,6 +643,7 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 
 	channel.Mutex.Lock()
 	defer channel.Mutex.Unlock()
+	mark("wait_channel_lock")
 	if err := rgbEvidence.ValidateForChannel(channel, rgbRequest); err != nil {
 		return "", 0, err
 	}
@@ -735,6 +744,7 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 		}
 	}
 
+	mark("load_inputs_and_fees")
 	txid, id, err := p.funderInitSplicingInProcessWithRGBEvidence(channel, asset, dAmt, feeRate,
 		assetInputs, feeInputs, inscribe, revealKey, reason, rgbEvidence, tickerInfo)
 	Log.Infof("SplicingIn finished, %v", time.Since(start))

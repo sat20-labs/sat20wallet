@@ -121,6 +121,15 @@ const seedReleaseCache = async (cacheStorage, name, release = releaseId, assetBo
   }))
 }
 
+test('cross-origin wallet queries do not extend the service worker lifetime', async () => {
+  const worker = await loadWorker()
+  const response = await worker.dispatch('fetch', {
+    request: new Request('https://indexer.example.test/btc/bestheight'),
+  })
+  assert.equal(response, undefined)
+  assert.equal(worker.networkFetchCalls(), 0)
+})
+
 test('upgrade keeps the old page and cache until the new page reports READY', async () => {
   const worker = await loadWorker()
   await seedReleaseCache(worker.cacheStorage, oldCacheName, '0.1.37-old-build', 'old asset')
@@ -425,7 +434,9 @@ const loadUpdater = async (registration, { remote, signal } = {}) => {
   const en = JSON.parse(await readFile(new URL('../../locales/en.json', import.meta.url), 'utf8'))
   const i18n = createI18n({ legacy: false, locale: 'en', messages: { en } })
   const source = await readFile(new URL('../../composables/usePwaUpdate.ts', import.meta.url), 'utf8')
-  const { outputText } = ts.transpileModule(source, {
+  const viteSource = source.replaceAll('import.meta.env.DEV', 'false')
+    .replaceAll('import.meta.env.BASE_URL', "'/pwa/'")
+  const { outputText } = ts.transpileModule(viteSource, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
   const exports = {}
@@ -463,8 +474,13 @@ test('update waits for the selected installing worker to activate before showing
   const selected = updateWorker('installing')
   const registration = { installing: selected.worker, waiting: null, update: async () => {} }
   const ui = await loadUpdater(registration)
+  const finishWrite = ui.versionPolicy.begin(false)
+  const finishRead = ui.versionPolicy.begin(true)
   const updating = ui.updater.reloadApp()
+  assert.equal(ui.updater.isWaitingForOperations.value, true)
+  finishWrite()
   await selected.observed.promise
+  assert.equal(ui.updater.isWaitingForOperations.value, false)
   // Do not silently switch to a different worker while awaiting installation.
   registration.waiting = updateWorker('activated').worker
   selected.change('installed')
@@ -477,6 +493,7 @@ test('update waits for the selected installing worker to activate before showing
   assert.equal(ui.updater.isUpdating.value, true)
   selected.change('activated')
   await updating
+  finishRead()
   assert.match(ui.document.body.innerHTML, /Update ready/)
   assert.equal(ui.closeCalls(), 1)
   assert.equal(selected.listeners.size, 0)
@@ -558,9 +575,9 @@ test('update timeout releases the write gate while a dispatched operation can st
   controller.abort()
   await failed
   assert.equal(updater.isUpdating.value, false)
-  assert.equal(versionPolicy.active, 1)
+  assert.equal(versionPolicy.activeWrites, 1)
   versionPolicy.begin(false)()
   finish()
-  assert.equal(versionPolicy.active, 0)
+  assert.equal(versionPolicy.activeWrites, 0)
   assert.equal(closeCalls(), 0)
 })

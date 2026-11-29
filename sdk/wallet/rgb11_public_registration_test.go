@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/chaincfg"
 	indexer "github.com/sat20-labs/indexer/common"
@@ -262,6 +263,70 @@ type rgb11RegistrationNode struct {
 
 func (n *rgb11RegistrationNode) RegisterPublicRGB11(content []byte) (*rgb11wallet.RGB11Registration, error) {
 	return n.raw.RegisterPublicRGB11(content)
+}
+
+type rgb11SpliceRegistrationNode struct {
+	NodeRPCClient
+	register func([]byte) error
+}
+
+func (n *rgb11SpliceRegistrationNode) RegisterRGB11Name(content []byte) error {
+	return n.register(content)
+}
+
+func TestRGB11SplicingInRegistersMissingNameBeforeFunding(t *testing.T) {
+	manager, _, issued, _, _ := newRGB11GenericSendFixture(t)
+	manager.rgbManager.scopeStates.stopReconciliations()
+	previousChain := indexer.CHAIN
+	indexer.CHAIN = "testnet"
+	t.Cleanup(func() { indexer.CHAIN = previousChain })
+
+	const channelID = "splice-registration-preflight"
+	manager.bInited = true
+	manager.actionMonitorRunning = true
+	manager.serverOnline = true
+	manager.refreshTimeServerNode = time.Now().Unix()
+	// Stop after registration and public-contract verification, before any
+	// funding work. No usable channel commitments or live RPCs are needed.
+	channel := &Channel{}
+	channel.Status = CS_READY
+	manager.channelMap = map[string]*Channel{channelID: channel}
+
+	id, err := rgb11wallet.RGB11ContractIDHex(issued.ContractID)
+	require.NoError(t, err)
+	asset := issued.AssetName
+	public := mustRGBPublicRaw(t, manager, issued.ContractID)
+	transportErr := errors.New("registration unavailable")
+	returnErr := true
+	calls := 0
+	node := &rgb11SpliceRegistrationNode{
+		NodeRPCClient: manager.getAccountServiceNode().RPCClient(),
+		register: func(content []byte) error {
+			calls++
+			require.Equal(t, public, content)
+			if returnErr {
+				return transportErr
+			}
+			seedRGB11RegistryName(t, manager, asset, "SEND", id)
+			return nil
+		},
+	}
+	manager.accountServiceNode = NewNode(node, "", SERVER_NODE, nil, nil)
+	splice := func() error {
+		txid, reservationID, err := manager.SplicingIn(channelID, asset.String(), "1",
+			[]string{"unused-funding-input"}, nil, nil, nil, 1, SPLICING_REASON_LOCAL)
+		require.Empty(t, txid)
+		require.Zero(t, reservationID)
+		return err
+	}
+	require.ErrorIs(t, splice(), transportErr)
+	require.Equal(t, 1, calls)
+
+	returnErr = false
+	require.ErrorContains(t, splice(), "missing RGB capture owner or commitments")
+	require.Equal(t, 2, calls)
+	require.ErrorContains(t, splice(), "missing RGB capture owner or commitments")
+	require.Equal(t, 2, calls, "a registered asset must not be resubmitted")
 }
 
 func TestRGBPublicBackupRegisters(t *testing.T) {

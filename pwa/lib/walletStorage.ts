@@ -34,7 +34,7 @@ type BatchUpdateData = Partial<WalletState>
 
 // SDK owns the durable wallet catalog, selection and public identity. These
 // fields are a reactive view for this page, never a second wallet database.
-const preferenceKeys = ['env', 'language', 'network', 'chain', 'autoLockTime', 'hideBalance'] as const
+const preferenceKeys = ['language', 'network', 'chain', 'autoLockTime', 'hideBalance'] as const
 const preferences = (state: Partial<WalletState>): Partial<WalletState> =>
   Object.fromEntries(preferenceKeys.filter(key => key in state).map(key => [key, state[key]]))
 
@@ -118,23 +118,21 @@ class WalletStorage {
   }
 
   private parseSnapshot(value: string | null): WalletStateSnapshot {
-    if (value === null) return { version: 1, revision: 0, state: this.cloneState(defaultState) }
+    if (value === null) return { version: 1, revision: 0, state: { ...this.cloneState(defaultState), network: Network.MAINNET } }
     const snapshot = JSON.parse(value) as WalletStateSnapshot
     if (snapshot?.version !== 1 || !snapshot.state || typeof snapshot.state !== 'object' || Array.isArray(snapshot.state) ||
       !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0 || snapshot.revision >= Number.MAX_SAFE_INTEGER) {
       throw new Error('Invalid wallet state snapshot')
     }
     const state = { ...this.cloneState(defaultState), ...preferences(snapshot.state) }
-    if (isRegtestBuild) {
-      state.env = 'dev'
-      state.network = Network.REGTEST
-    }
+    if (state.network === Network.REGTEST) state.network = Network.MAINNET
     return { ...snapshot, state }
   }
 
   private applySnapshot(snapshot: WalletStateSnapshot): void {
     const oldState = this.state
     this.state = { ...this.state, ...preferences(snapshot.state) }
+    if (isRegtestBuild) this.state.network = Network.REGTEST
     for (const key of Object.keys(defaultState) as StateKey[]) {
       if (JSON.stringify(oldState[key]) !== JSON.stringify(this.state[key])) {
         this.notifyListeners(key, this.state[key], oldState[key])
@@ -170,15 +168,30 @@ class WalletStorage {
   }
 
   public async batchUpdate(updates: BatchUpdateData): Promise<void> {
-    const safeUpdates = isRegtestBuild
-      ? { ...updates, env: 'dev', network: Network.REGTEST } as BatchUpdateData
-      : updates
+    const safeUpdates = { ...updates }
+    // The isolated build gets its environment and network from its build mode,
+    // not from a persisted preference or a preference write on every update.
+    delete safeUpdates.env
+    if (isRegtestBuild) delete safeUpdates.network
     const durable = preferences(safeUpdates)
     if (!Object.keys(durable).length) {
       this.applyRuntimeUpdates(safeUpdates)
       return
     }
-    const committed = await Storage.update({
+    const committed = await this.commitPreferences(durable)
+    this.applySnapshot(this.parseSnapshot(committed))
+    this.applyRuntimeUpdates(safeUpdates)
+  }
+
+  // The old page must retain its network until it has invalidated its old
+  // identity. Only the next page should read this preference as its network.
+  public async persistNetworkForReload(network: Network.MAINNET | Network.TESTNET): Promise<void> {
+    if (isRegtestBuild) throw new Error('The isolated build cannot switch to a public network')
+    await this.commitPreferences({ network })
+  }
+
+  private commitPreferences(durable: Partial<WalletState>): Promise<string> {
+    return Storage.update({
       key: this.getSnapshotKey(),
       update: value => {
         const previous = this.parseSnapshot(value)
@@ -192,8 +205,10 @@ class WalletStorage {
         return JSON.stringify({ version: 1, revision: previous.revision + 1, state: nextPreferences })
       },
     })
-    this.applySnapshot(this.parseSnapshot(committed))
-    this.applyRuntimeUpdates(safeUpdates)
+  }
+
+  public setRuntimeLocked(locked: boolean): void {
+    this.applyRuntimeUpdates({ locked })
   }
 
   private applyRuntimeUpdates(updates: BatchUpdateData): void {

@@ -53,6 +53,10 @@ export function usePwaUpdate() {
   const { t } = useI18n()
   const { toast } = useToast()
   const isUpdating = computed(() => { void policyRevision.value; return versionPolicy.updating })
+  const isWaitingForOperations = computed(() => {
+    void policyRevision.value
+    return versionPolicy.updating && versionPolicy.activeWrites > 0
+  })
 
   const clearAppShellCache = async () => {
     if (!('caches' in window)) {
@@ -117,12 +121,15 @@ export function usePwaUpdate() {
         throw new Error(t('pwaUi.update.unavailable'))
       }
 
-      const registration = await untilAbort(navigator.serviceWorker.getRegistration(), signal)
-      if (!registration) {
+      const existing = await untilAbort(navigator.serviceWorker.getRegistration(), signal)
+      if (!existing && import.meta.env.DEV) {
         throw new Error(t('pwaUi.update.unregistered'))
       }
-
-      await untilAbort(registration.update(), signal)
+      const base = import.meta.env.BASE_URL
+      const registration = existing ?? await untilAbort(navigator.serviceWorker.register(
+        `${base}service-worker.js`, { scope: base },
+      ), signal)
+      if (existing) await untilAbort(registration.update(), signal)
       await prepareUpdateForRestart(registration, signal)
       showRestartRequiredScreen(t('pwaUi.update.ready'), t('pwaUi.update.restartHint'))
     } catch (error) {
@@ -152,6 +159,7 @@ export function usePwaUpdate() {
 
   return {
     isUpdating,
+    isWaitingForOperations,
     clearAppShellCache,
     reloadApp,
     notifyUpdateAvailable,

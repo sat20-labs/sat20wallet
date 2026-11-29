@@ -95,7 +95,7 @@ const selectNetwork = async (item: NetworkItem) => {
   await nextTick()
   switching.value = true
   try {
-    const changed = await walletStore.setNetwork(item.value)
+    const changed = await walletStore.prepareNetworkReload(item.value)
     if (changed) restartApp()
   } catch (error) {
     console.error('Network switch failed:', error)

@@ -67,7 +67,7 @@ func rgbDisplayAmount(a indexer.AssetInfo) AssetAmount {
 	return AssetAmount{Asset: a.Name.String(), Amount: a.Amount.String(), Precision: uint8(a.Amount.Precision)}
 }
 func (p *Manager) rgbAssetView(t *RGB11TickerInfo, state *RGB11State) RGBAssetView {
-	v := RGBAssetView{Asset: t.AssetName.String(), ContractID: t.ContractID, Ticker: t.Ticker, DisplayTicker: t.DisplayTicker, Name: t.DisplayName, Precision: uint8(t.Divisibility), Available: "0", Pending: "0", CanExport: true, CanInvoice: true, CanonicalName: t.CanonicalName, GenesisAddress: t.GenesisAddress, NamingStatus: t.NamingStatus, Verified: t.Verified}
+	v := RGBAssetView{Asset: t.AssetName.String(), ContractID: t.ContractID, Ticker: t.Ticker, DisplayTicker: t.Ticker, Name: t.DisplayName, Precision: uint8(t.Divisibility), Available: "0", Pending: "0", CanExport: true, CanInvoice: true, CanonicalName: t.CanonicalName, GenesisAddress: t.GenesisAddress, NamingStatus: t.NamingStatus, Verified: t.Verified}
 	if name := ParseAssetString(t.CanonicalName); name != nil && name.Type == indexer.ASSET_TYPE_FT {
 		if id, err := p.loadRGB11Name(name.Ticker); err == nil && t.TickerInfo != nil && id == t.TickerInfo.ContractID {
 			v.ChainAsset = name.String()

@@ -496,7 +496,10 @@
     "passwordPlaceholder": "密码",
     "unlockButton": "解锁",
     "invalidPassword": "密码错误，请重试。",
-    "unlockFailed": "解锁钱包失败，请检查您的密码并重试。",
+    "unlockFailed": "无法解锁钱包，请重试。",
+    "storageRequired": "浏览器未授予持久存储权限。请在常规浏览器窗口中打开钱包，或安装 PWA 后重新打开，再试一次。",
+    "recordMissing": "缺少本地钱包记录。请重新加载钱包，若记录仍缺失，请用助记词恢复。",
+    "recordReadFailed": "无法读取本地钱包数据。请重新加载钱包后重试。",
     "biometricPrompt": "点击下方按钮使用生物识别快速解锁",
     "usePasswordInstead": "使用密码解锁",
     "useBiometricUnlock": "使用生物识别解锁",
@@ -548,7 +551,8 @@
   },
   "setting": {
     "versionWriteBlocked": "需要升级：已暂停新的钱包写操作，仍可读取和解锁。",
-    "updateWaitingOperations": "准备升级，正在等待已派发操作完成。",
+    "updateWaitingOperations": "正在等待已发出的钱包操作完成。",
+    "updateActivating": "正在激活新版钱包…",
     "title": "系统设置",
     "version": "版本",
     "checkUpdate": "检查更新",
@@ -952,6 +956,15 @@
     "preview": "发送预览（尚未保存）",
     "confirmUnverified": "确认结果待核实",
     "crossLayerSubmittedRefreshFailed": "已提交，但通道状态刷新失败。请先刷新余额，再开始下一次操作。",
+    "crossLayerContractLookupFailed": "无法确认已部署合约列表，未发起部署。",
+    "withdrawContractMissing": "此资产没有对应的 AMM 或 Transcend 合约，无法提现。",
+    "deployTranscendTitle": "部署 Transcend 合约",
+    "deployTranscendPrompt": "{asset} 尚无 AMM 或 Transcend 合约。要查看在聪网上部署 Transcend 合约的费用吗？",
+    "deployTranscendFee": "{asset} 的预计部署费用为聪网上的 {fee} 聪（含预计 {networkFee} 聪的付款交易矿工费），不含后续充值费用。",
+    "deployTranscendReviewFee": "查看费用",
+    "deployTranscendConfirm": "确认部署",
+    "deployTranscendAlreadyExists": "已查到对应合约，请重新打开充值，确认合约是否已生效。",
+    "deployTranscendSubmitted": "已提交部署（{txid}）。合约生效后，请重新发起充值。",
     "crossLayerMarketRequired": "请先在聪网市场完成此 RGB 资产的注册和 Transcend 合约部署。",
     "crossLayerContractIdMissing": "此资产缺少 RGB 原生合约 ID，请刷新钱包状态后再充值。",
     "crossLayerContractInactive": "公共合约在本次操作所需链上尚未生效，请到聪网市场查看状态。",
@@ -1858,7 +1871,9 @@
     "onboarding": {
       "restoreAccount": "恢复自托管账户",
       "continueAccount": "继续账户恢复",
-      "continuePhrase": "继续助记词恢复"
+      "continuePhrase": "继续助记词恢复",
+      "storageUnsupported": "当前浏览器不支持持久存储。请用支持此功能的浏览器打开钱包。",
+      "storageDeniedInstalled": "当前环境未授予持久存储权限。请在允许持久存储的浏览器中打开钱包。"
     },
     "agentSign": {
       "title": "Agent 数据签名",
@@ -2111,6 +2126,8 @@
     },
     "assetActions": {
       "spliceIn": "通道扩容成功",
+      "submittingSpliceIn": "正在提交 Splicing in…",
+      "spliceInSubmitted": "请求已经受理，后续自动跟进。",
       "spliceOut": "通道缩容成功",
       "deposit": "充值成功",
       "preparingWithdrawal": "正在准备提现…",

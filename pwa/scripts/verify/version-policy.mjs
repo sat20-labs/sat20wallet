@@ -54,7 +54,7 @@ for(const name of ['sat20','stp','accountManagement']){
 const mutations=[()=>facades[0].sendAssets('a','::','330',1),()=>facades[1].openChannel('a','1','1'),
  ()=>facades[0].prepareRGB11Transfer({}),()=>facades[0].confirmRGB11Transfer('transfer'),
  ()=>facades[0].cancelRGB11Transfer('transfer'),()=>facades[0].importRGB11Contract('fixture'),
- ()=>facades[2].fundAutopay({})]
+ ()=>facades[2].fundAutopay({}),()=>facades[0].switchWallet('1'),()=>facades[0].switchAccount(1)]
 globalThis.sat20wallet_wasm=new Proxy({}, {get:()=>async()=>{calls++;return {code:0,data:{ok:true}}}})
 globalThis.sat20account_wasm=globalThis.sat20wallet_wasm
 globalThis.sat20stp_wasm=globalThis.sat20wallet_wasm
@@ -78,12 +78,49 @@ for(const mutate of mutations){
 // Once dispatched, an update waits for the original result and preserves it.
 singleton.acceptVersionPolicy(release)
 let resolveWasm
-globalThis.sat20wallet_wasm={sendAssets:async()=>{calls++;return new Promise(r=>resolveWasm=r)}}
+let resolveQueries
+const pendingQuery=new Promise(r=>resolveQueries=r)
+globalThis.sat20wallet_wasm={
+ sendAssets:async()=>{calls++;return new Promise(r=>resolveWasm=r)},
+ getAssetSummary:()=>pendingQuery,
+ getRGB11View:()=>pendingQuery,
+}
+globalThis.sat20account_wasm={getAccountView:()=>pendingQuery}
+const reads=[facades[0].getAssetSummary('a'),facades[0].getRGB11View(),facades[2].getAccountView()]
 const inFlight=mutations[0]();await new Promise(r=>setTimeout(r,0))
+assert.equal(singleton.versionPolicy.activeWrites,1)
 singleton.acceptVersionPolicy({...release,minVersion:'2.0.0'})
 let drained=false;const drain=singleton.versionPolicy.waitForUpdate().then(()=>drained=true)
 assert.equal(drained,false)
+reads.push(facades[2].getAccountView())
 resolveWasm({code:0,data:{txId:'preserved'}})
 const [error,result]=await inFlight;await drain
 assert.equal(error,undefined);assert.equal(result.txId,'preserved');assert.equal(drained,true)
+assert.equal(singleton.versionPolicy.activeWrites,0,'pending reads must not delay activation')
+resolveQueries({code:0,data:{ok:true}})
+const results=await Promise.all(reads)
+assert.deepEqual(results,[[undefined,{ok:true}],[undefined,{ok:true}],{ok:true},{ok:true}])
+// Unlock can run before an enforced update starts, but it can write durable
+// recovery state, so activation must wait for the original WASM call.
+let finishUnlock
+let unlockCalls = 0
+globalThis.sat20wallet_wasm.unlockWallet = () => {
+ unlockCalls++
+ return new Promise(resolve => { finishUnlock = resolve })
+}
+singleton.versionPolicy.updateFailed()
+const unlocking = facades[0].unlockWallet('fixture')
+await Promise.resolve()
+assert.equal(unlockCalls, 1, 'a known required update must not prevent unlock before activation')
+let unlockDrained = false
+const unlockDrain = singleton.versionPolicy.waitForUpdate().then(() => { unlockDrained = true })
+await Promise.resolve()
+assert.equal(unlockDrained, false, 'update must wait for the in-flight wallet unlock')
+const [duplicateUnlock] = await facades[0].unlockWallet('fixture')
+assert.match(duplicateUnlock?.message ?? '', /update required/)
+assert.equal(unlockCalls, 1, 'no new unlock may start during update')
+finishUnlock({code: 0, data: {walletId: '1'}})
+assert.deepEqual(await unlocking, [undefined, {walletId: '1'}])
+await unlockDrain
+assert.equal(singleton.versionPolicy.activeWrites, 0)
 console.log('Version policy, cache and current facade boundary checks passed')

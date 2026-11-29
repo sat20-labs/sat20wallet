@@ -130,10 +130,10 @@
             <p v-for="warning in option.warning_codes" :key="warning" class="text-xs text-amber-500">{{ storageWarning(warning) }}</p>
             <p v-if="option.unavailable_code">{{ option.unavailable_code }}</p>
             <Button v-if="setupMode === 'paid'" :disabled="busy || !option.available || storage?.status === 'ready'" @click="selectStorage(option)">{{ t('common.confirm') }}</Button>
-            <Button v-else :disabled="busy || !option.available" @click="activate(option)">{{ t('accountManagement.ui.enableBackup') }}</Button>
+            <Button v-else :disabled="busy || !option.available" @click="enableBackup(option)">{{ t('accountManagement.ui.enableBackup') }}</Button>
           </div>
           <p v-if="storage">{{ storage.status }} <span class="break-all">{{ storage.tx_id }}</span></p>
-          <Button v-if="setupMode === 'paid' && storage?.status === 'ready'" :disabled="busy" @click="activate()">{{ t('accountManagement.ui.upgradeStorage') }}</Button>
+          <Button v-if="setupMode === 'paid' && storage?.status === 'ready'" :disabled="busy" @click="upgradeStorage">{{ t('accountManagement.ui.upgradeStorage') }}</Button>
           <Button variant="outline" :disabled="busy" @click="cancelStorage">{{ t('common.cancel') }}</Button>
         </template>
       </section>
@@ -173,6 +173,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { useWalletStore } from '@/store/wallet'
 import { useAccountManagementStore } from '@/store/accountManagement'
 import { withWalletPassword } from '@/lib/walletPasswordPrompt'
+import { walletRequestSessionGuard } from '@/lib/walletSession'
 import accountSDK, { accountDisplayMessage } from '@/utils/accountManagement'
 import type { PaymentQuote, StorageOption, StorageView, RecoverySummary } from '@/utils/walletViews'
 const { t } = useI18n()
@@ -202,6 +203,12 @@ const visibleFundingTx = computed(() => accountState.sessionReady && visibility.
   ? pendingFundingTx.value : '')
 const busy = ref(false); const error = ref(''); let disposed = false
 const summary = ref<RecoverySummary | null>(null); const storage = ref<StorageView | null>(null)
+let activateTemporary: ((option: StorageOption) => Promise<void>) | undefined
+const clearSetup = () => {
+  activateTemporary = undefined
+  summary.value = null
+  storage.value = null
+}
 const options = ref<StorageOption[]>([]); const recordCount = ref(100)
 const setupMode = ref<'temporary' | 'paid'>('temporary')
 const startSetup = computed(() => accountState.canActivate && !summary.value)
@@ -228,11 +235,27 @@ const readOptions = async () => {
   }
 }
 const preflight = (selected: 'temporary' | 'paid') => withPassword(async password => {
+  const identity = accountState.identityKey
+  const checkSession = walletRequestSessionGuard('account.activateRootAccount')
+  const ids = walletIDs()
   setupMode.value = selected
-  const backup = await accountSDK.preflightRecovery(password, walletIDs())
+  const backup = await accountSDK.preflightRecovery(password, ids)
   await readOptions()
   const existing = (await accountSDK.getAccountView()).storage
+  if (disposed || identity !== accountState.identityKey) return
+  checkSession()
   storage.value = existing?.can_cancel && existing.option.id === selected ? existing : null
+  // Reuse the confirmed password only for this temporary backup setup.
+  if (selected === 'temporary') {
+    activateTemporary = async option => {
+      checkSession()
+      await confirmStorage(option)
+      if (disposed || identity !== accountState.identityKey || storage.value?.status !== 'ready') return
+      checkSession()
+      await accountSDK.activateRootAccount(password, ids)
+      clearSetup()
+    }
+  }
   summary.value = backup
   await nextTick()
   recoveryHeading.value?.focus()
@@ -259,9 +282,8 @@ const selectStorage = (option: StorageOption) => requestPayment(option.payment, 
   await accountState.refresh()
 })
 const cancelStorage = () => run(async () => {
+  clearSetup()
   await accountSDK.cancelStorageSetup()
-  storage.value = null
-  summary.value = null
   await accountState.refresh()
 })
 const askFunding = () => {
@@ -276,6 +298,7 @@ const askFunding = () => {
 watch(() => accountState.identityKey, () => {
   pendingFundingTx.value = ''
   cancelPayment()
+  clearSetup()
 }, { flush: 'sync' })
 watch(autopay, view => {
   if (view?.status === 'pending') pendingFundingTx.value = view.tx_id
@@ -314,18 +337,23 @@ watch(visibleFundingTx, (txID, _previous, onCleanup) => {
   timer = window.setTimeout(poll, 3000)
 }, { immediate: true })
 
-const activate = (option?: StorageOption) => withPassword(async password => {
+const enableBackup = (option: StorageOption) => run(async () => {
   try {
-    if (option) await confirmStorage(option)
+    await activateTemporary?.(option)
+  } finally {
+    await accountState.refresh()
+  }
+})
+const upgradeStorage = () => withPassword(async password => {
+  try {
     if (storage.value?.status !== 'ready') return
     await accountSDK.activateRootAccount(password, walletIDs())
-    summary.value = null
-    storage.value = null
+    clearSetup()
   } finally {
     await accountState.refresh()
   }
 })
 onMounted(() => { void run(() => accountState.refresh()) })
 watch(() => accountState.storagePhase, () => { void accountState.refreshStorageOffers() }, {immediate: true})
-onBeforeUnmount(() => { disposed = true; cancelPayment() })
+onBeforeUnmount(() => { disposed = true; cancelPayment(); clearSetup() })
 </script>

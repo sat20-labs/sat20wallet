@@ -758,18 +758,19 @@ func unlockWallet(this js.Value, p []js.Value) any {
 	}
 	password := p[0].String()
 
-	// id, err := _mgr.UnlockWallet(password)
-	// if err != nil {
-	// 	return createJsRet(nil, -1, err.Error())
-	// }
-	// data := map[string]any{
-	// 	"walletId": id,
-	// }
-	// return createJsRet(data, 0, "ok")
-
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
 		id, err := _mgr.UnlockWallet(password)
 		if err != nil {
+			switch {
+			case errors.Is(err, wallet.ErrWalletRecordMissing):
+				wallet.Log.Infof("Wallet unlock failed: %v", err)
+				return accountErrorData{code: "WALLET_RECORD_MISSING"}, -1, wallet.ErrWalletRecordMissing.Error()
+			case errors.Is(err, wallet.ErrWalletRecordRead):
+				wallet.Log.Infof("Wallet unlock failed: %v", err)
+				return accountErrorData{code: "WALLET_RECORD_READ_FAILED"}, -1, wallet.ErrWalletRecordRead.Error()
+			case errors.Is(err, wallet.ErrWalletPassword):
+				return accountErrorData{code: "WALLET_PASSWORD_INCORRECT"}, -1, "password is incorrect"
+			}
 			return nil, -1, err.Error()
 		}
 		return map[string]any{
@@ -3170,7 +3171,7 @@ func getTickerInfo(this js.Value, p []js.Value) any {
 
 		detail := *tickerInfo
 		if name.Protocol == "rgb11" {
-			detail.DisplayName = name.String()
+			detail.DisplayName = detail.AssetName.Ticker
 		}
 		jsonStr, err := json.Marshal(&detail)
 		if err != nil {
@@ -4143,7 +4144,8 @@ func getFeeForDeployContract(this js.Value, p []js.Value) any {
 		}
 
 		return map[string]any{
-			"fee": fee,
+			"fee":               fee,
+			"networkFeeSatsNet": wallet.DEFAULT_FEE_SATSNET,
 		}, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)

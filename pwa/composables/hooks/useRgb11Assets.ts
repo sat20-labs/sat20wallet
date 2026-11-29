@@ -13,7 +13,7 @@ export const decorateRGB11AssetItems = (items: RGBAssetView[]) => items.flatMap(
   const name = parseRGB11AssetName(item.asset)
   if (!name) return []
   return [{ ...item, ...name, id: item.asset, key: item.asset, asset_key: item.asset,
-    label: item.display_ticker || item.canonical_name || item.name || 'RGB', symbol: item.canonical_name || item.name || 'RGB', display_name: item.name,
+    label: name.ticker, symbol: item.canonical_name || item.name || 'RGB', display_name: item.name,
     amount: item.available, balance: item.available, utxos: [], available_amount: item.available, pending_amount: item.pending }]
 })
 

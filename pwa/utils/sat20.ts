@@ -678,7 +678,7 @@ class WalletManager {
     templateName: string,
     content: string,
     feeRate: string
-  ): Promise<[Error | undefined, { fee: any } | undefined]> {
+  ): Promise<[Error | undefined, { fee: number; networkFeeSatsNet?: number } | undefined]> {
     return this._handleRequest('getFeeForDeployContract', templateName, content, String(feeRate))
   }
 

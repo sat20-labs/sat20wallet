@@ -266,12 +266,13 @@ func TestRGB11LocalOperationsWithRegistryNameConflict(t *testing.T) {
 }
 
 func TestRGB11DepositLog(t *testing.T) {
-	t.Run("accepted", func(t *testing.T) { testRGB11DepositLog(t, false, false) })
-	t.Run("lost-response", func(t *testing.T) { testRGB11DepositLog(t, true, false) })
-	t.Run("observed-without-witness", func(t *testing.T) { testRGB11DepositLog(t, false, true) })
+	t.Run("first-deposit-registers", func(t *testing.T) { testRGB11DepositLog(t, false, false, true) })
+	t.Run("accepted", func(t *testing.T) { testRGB11DepositLog(t, false, false, false) })
+	t.Run("lost-response", func(t *testing.T) { testRGB11DepositLog(t, true, false, false) })
+	t.Run("observed-without-witness", func(t *testing.T) { testRGB11DepositLog(t, false, true, false) })
 }
 
-func testRGB11DepositLog(t *testing.T, lostResponse, missingWitness bool) {
+func testRGB11DepositLog(t *testing.T, lostResponse, missingWitness, unregistered bool) {
 	t.Helper()
 	mgr, recipient, issued, evidence, rpc := newRGB11GenericSendFixture(t)
 	previousChain := indexer.CHAIN
@@ -389,7 +390,22 @@ func testRGB11DepositLog(t *testing.T, lostResponse, missingWitness bool) {
 	require.NoError(t, mgr.db.Delete(rgb11NameDBKey(key)))
 	remote.mu.Lock()
 	remote.recordGets = make(map[string]int)
+	if unregistered {
+		delete(remote.records, key)
+	}
 	remote.mu.Unlock()
+	registrationCalls := 0
+	if unregistered {
+		mgr.accountServiceNode = NewNode(&rgb11SpliceRegistrationNode{
+			NodeRPCClient: node,
+			register: func(content []byte) error {
+				registrationCalls++
+				require.Equal(t, file, content)
+				seedRGB11RegistryName(t, mgr, chainAsset, "SEND", reg.ContractID)
+				return nil
+			},
+		}, "", SERVER_NODE, nil, nil)
+	}
 	node.queries.Store(0)
 	node.probes.Store(0)
 	txID, err := mgr.DepositWithContract(dest, asset, "100", 2)
@@ -398,7 +414,12 @@ func testRGB11DepositLog(t *testing.T, lostResponse, missingWitness bool) {
 	remote.mu.Lock()
 	nameReads := remote.recordGets[key]
 	remote.mu.Unlock()
-	require.Equal(t, 1, nameReads)
+	if unregistered {
+		require.Equal(t, 1, registrationCalls)
+		require.Equal(t, 2, nameReads, "lookup miss followed by authenticated readback")
+	} else {
+		require.Equal(t, 1, nameReads)
+	}
 	require.EqualValues(t, 2, node.queries.Load()) // AMM miss, Transcend hit.
 	require.EqualValues(t, 1, node.probes.Load())
 	require.EqualValues(t, 1, node.acks.Load())

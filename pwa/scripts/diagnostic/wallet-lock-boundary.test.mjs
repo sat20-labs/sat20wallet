@@ -111,11 +111,17 @@ function walletSessionFixture() {
   const walletStorage = {
     getValue: (key) => state[key], getState: () => state,
     initializeState: async () => {}, subscribe: (fn) => listeners.push(fn),
-    async setValue(key, value) {
-      if (key === 'locked' && handlers.persistLocked) await handlers.persistLocked(value)
+    apply(key, value) {
       const old = state[key]
       state[key] = value
       for (const listener of listeners) listener(key, value, old)
+    },
+    setRuntimeLocked(value) { this.apply('locked', value) },
+    async persistNetworkForReload(value) { await handlers.writePreference?.('network', value) },
+    async setValue(key, value) {
+      assert.notEqual(key, 'locked', 'lock state must not use the storage write API')
+      await handlers.writePreference?.(key, value)
+      this.apply(key, value)
     },
     async batchUpdate(values) {
       for (const [key, value] of Object.entries(values)) await this.setValue(key, value)
@@ -133,6 +139,10 @@ function walletSessionFixture() {
     './walletStorage': { walletStorage }, './identity-boundary': identity,
     './dapp-grant-model': grantModel,
   })
+  const dappEvents = loadModule('../../lib/dapp-identity-events.ts', {
+    './dapp-grant-model': grantModel, './authorized-origins': grants, './identity-boundary': identity,
+  })
+  dappEvents.installDappIdentityEventCoordinator()
   const wasm = new Proxy({}, { get: (_target, name) => async (...args) => {
     calls.push([name, ...args])
     if (handlers[name]) return handlers[name](...args)
@@ -169,7 +179,8 @@ function walletSessionFixture() {
   }).useApproveStore()
   const store = loadModule('../../store/wallet.ts', {
     pinia: { defineStore: (_name, factory) => factory }, vue,
-    '@/lib/walletStorage': { walletStorage }, '@/types': { Chain: { BTC: 'btc', SATNET: 'satnet' } },
+    '@/lib/walletStorage': { walletStorage }, '@/types': typeEnums,
+    '@/lib/wallet-upgrade-038': { finishWallet038: async () => {}, upgradeWallet038Password: async () => false },
     '@/utils/sat20': walletManager, '@/utils/stp': stp,
     './channel': { useChannelStore: () => ({ invalidateCurrentChannel() {}, getCurrentChannel: async () => {} }) },
     '@/lib/utils': { sendNetworkChangedEvent() {}, sendAccountsChangedEvent() {} },
@@ -181,7 +192,7 @@ function walletSessionFixture() {
       status: async () => ({ active: true, account_id: 'root-account' }),
     } },
   }).useWalletStore()
-  return { store, session, identity, grants, approve, calls, handlers, state, passwordPrompt,
+  return { store, session, identity, grants, dappEvents, approve, calls, handlers, state, passwordPrompt,
     wallet: walletManager.default, stp: stp.default }
 }
 
@@ -308,16 +319,17 @@ test('cold unlock reconciles SDK identity and already-unlocked errors are not au
   assert.doesNotMatch(wrapperSource, /_isAlreadyUnlocked|async lockWallet/)
 })
 
-test('lock during an unlock storage write cannot reopen the UI', async () => {
+test('lock while an unlock is reading the SDK catalog cannot reopen the UI', async () => {
   const h = walletSessionFixture()
   await h.store.lockWallet()
   let resume
-  h.handlers.persistLocked = (locked) => locked ? undefined : new Promise(resolve => { resume = resolve })
+  h.handlers.getWalletCatalog = () => new Promise(resolve => { resume = resolve })
   const pending = h.store.unlockWallet('correct-password')
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(typeof resume, 'function')
   await h.store.lockWallet()
-  resume()
+  resume({ code: 0, data: { wallets: h.state.wallets, current_wallet_id: '1',
+    current_account_index: 0, root_account_id: 'root-account' } })
   const [error, result] = await pending
   assert.match(error.message, /session changed/)
   assert.equal(result, undefined)
@@ -556,4 +568,184 @@ test('ordinary wallet/account switching and signing do not request a password', 
   await h.store.switchToAccount(0)
   assert.equal((await h.wallet.signMessage('message'))[0], undefined)
   assert.ok(h.calls.filter(([name]) => name === 'switchWallet').every(call => call[2] === ''))
+})
+
+
+test('network reload persists only the target, notifies the old DApp, and preserves the session on write failure', async () => {
+  for (const fail of [true, false]) {
+    const h = walletSessionFixture()
+    const writes = []
+    h.handlers.writePreference = async (key, value) => {
+      writes.push([key, value])
+      if (fail) throw new Error('storage write failed')
+    }
+    const scope = await h.grants.getCurrentDappScope()
+    const origin = 'https://app.example'
+    await h.grants.createDappGrant({ ...scope, origin, createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000, capabilities: ['accounts:read'], sessionOnly: true })
+    const disconnects = []
+    const notified = new Promise(resolve => {
+      h.dappEvents.registerReadyDappIdentitySink(origin, event => { disconnects.push(event.reason); resolve() })
+    })
+    const result = h.store.prepareNetworkReload('mainnet')
+    if (fail) {
+      await assert.rejects(result, /storage write failed/)
+      assert.equal(h.state.network, 'testnet')
+      assert.equal(h.session.isWalletSessionUnlocked(), true)
+      assert.equal(h.store.isSwitchingNetwork.value, false)
+      assert.equal(h.calls.length, 0)
+      assert.deepEqual(disconnects, [])
+    } else {
+      assert.equal(await result, true)
+      await notified
+      assert.deepEqual(disconnects, ['wallet_scope_changed'])
+      assert.equal(h.state.network, 'testnet', 'the outgoing page retains its old identity')
+      assert.equal(h.state.locked, true)
+      assert.equal(h.session.isWalletSessionUnlocked(), false)
+      assert.deepEqual(h.calls.map(([name]) => name), ['release'])
+    }
+    assert.deepEqual(writes, [['network', 'mainnet']])
+  }
+})
+
+test('regtest runtime fields never open a preferences transaction', async () => {
+  const types = loadModule('../../types/index.ts')
+  let value = JSON.stringify({ version: 1, revision: 1, state: { network: types.Network.TESTNET } })
+  let transactions = 0
+  const { walletStorage } = loadModule('../../lib/walletStorage.ts', {
+    '@/types': types,
+    '@/utils/networkMode': { isRegtestBuild: true, defaultWalletEnv: 'dev', defaultWalletNetwork: types.Network.REGTEST },
+    './storage-adapter': { Storage: {
+      get: async () => ({ value }),
+      update: async ({ update }) => { transactions++; return value = update(value) },
+    } },
+  })
+  await walletStorage.initializeState()
+  walletStorage.setRuntimeLocked(false)
+  await walletStorage.batchUpdate({ hasWallet: true, walletId: '1' })
+  assert.equal(transactions, 0)
+  assert.equal(walletStorage.getValue('locked'), false)
+  assert.equal(walletStorage.getValue('network'), types.Network.REGTEST)
+  await walletStorage.setValue('language', 'zh')
+  assert.equal(transactions, 1)
+  assert.equal(JSON.parse(value).state.network, types.Network.TESTNET)
+  assert.equal(walletStorage.getValue('network'), types.Network.REGTEST)
+})
+
+test('persistent storage is requested once, never rechecked after admission, and denial is not remembered', async () => {
+  const values = new Map()
+  let requests = 0, checks = 0
+  const globals = {
+    localStorage: { getItem: k => values.get(k), setItem: (k, v) => values.set(k, v) },
+    navigator: { storage: { persisted: async () => { checks++; return false },
+      persist: async () => ++requests > 1 } },
+  }
+  const openWallet = () => loadModule('../../lib/walletPersistence.ts', {}, globals).checkWalletPersistence
+  const first = openWallet()
+  assert.equal(await first(), 'denied')
+  assert.equal(await first(), 'denied')
+  const retry = openWallet()
+  assert.equal(await retry(), 'granted')
+  assert.equal(await openWallet()(), 'granted')
+  assert.equal(requests, 2)
+  assert.equal(checks, 2)
+})
+
+test('asset cache stores only statistics and skips an unchanged summary', async () => {
+  const assetContext = loadModule('../../lib/assetContext.ts')
+  let stored, writes = 0
+  const cache = loadModule('../../lib/assetSnapshotStorage.ts', {
+    './assetContext': assetContext,
+    './storage-adapter': { Storage: {
+      get: async () => ({ value: stored }),
+      set: async ({ value }) => { stored = value; writes++ },
+    } },
+  })
+  const context = { env: 'dev', network: 'regtest', chain: 'btc', address: 'address', walletId: '1', accountIndex: 0 }
+  const snapshot = cache.buildAssetSnapshotFromAssets([{ Utxos: ['point'], Amount: 5 }], [{ protocol: '', utxos: ['point'], amount: 5 }], 5)
+  await cache.saveAssetSnapshot(context, snapshot)
+  await cache.saveAssetSnapshot(context, { ...snapshot, updatedAt: snapshot.updatedAt + 1 })
+  assert.equal(writes, 1)
+  assert.doesNotMatch(stored, /utxos|point/i)
+  assert.equal((await cache.loadAssetSnapshot(context)).plainList[0].amount, 5)
+})
+
+
+test('network preference for reload is durable without publishing an in-page identity change', async () => {
+  const types = loadModule('../../types/index.ts')
+  let value = JSON.stringify({ version: 1, revision: 1, state: { network: types.Network.TESTNET, language: 'zh' } })
+  const open = () => loadModule('../../lib/walletStorage.ts', {
+    '@/types': types,
+    '@/utils/networkMode': { isRegtestBuild: false, defaultWalletEnv: 'prd', defaultWalletNetwork: types.Network.MAINNET },
+    './storage-adapter': { Storage: {
+      get: async () => ({ value }),
+      update: async ({ update }) => { value = update(value); return value },
+    } },
+  }).walletStorage
+  const oldPage = open()
+  await oldPage.initializeState()
+  const changes = []
+  oldPage.subscribe(key => changes.push(key))
+  await oldPage.persistNetworkForReload(types.Network.MAINNET)
+  assert.equal(oldPage.getValue('network'), types.Network.TESTNET)
+  assert.deepEqual(changes, [])
+  assert.equal(JSON.parse(value).state.locked, undefined)
+  const nextPage = open()
+  await nextPage.initializeState()
+  assert.equal(nextPage.getValue('network'), types.Network.MAINNET)
+  assert.equal(nextPage.getValue('language'), 'zh')
+})
+
+
+test('asset snapshots skip superseded writes per key and continue after a failure', async () => {
+  const assetContext = loadModule('../../lib/assetContext.ts')
+  const stored = new Map()
+  const attempts = []
+  let releaseWrite, startWrite, failWrite, startFailure
+  const started = new Promise(resolve => { startWrite = resolve })
+  const failureStarted = new Promise(resolve => { startFailure = resolve })
+  const cache = loadModule('../../lib/assetSnapshotStorage.ts', {
+    './assetContext': assetContext,
+    './storage-adapter': { Storage: {
+      get: async ({ key }) => ({ value: stored.get(key) }),
+      set: async ({ key, value }) => {
+        const amount = JSON.parse(value).totalSats
+        attempts.push(amount)
+        if (amount === 20) {
+          await new Promise(resolve => { releaseWrite = resolve; startWrite() })
+        }
+        if (amount === 30) {
+          await new Promise(resolve => { failWrite = resolve; startFailure() })
+          throw new Error('snapshot write failed')
+        }
+        stored.set(key, value)
+      },
+    } },
+  })
+  const context = { env: 'dev', network: 'regtest', chain: 'btc', address: 'address', walletId: '1', accountIndex: 0 }
+  const otherAccount = { ...context, accountIndex: 1 }
+  const save = (amount, scope = context) =>
+    cache.saveAssetSnapshot(scope, cache.buildAssetSnapshotFromAssets([], [], amount))
+
+  await save(10)
+  const delayed = save(20)
+  await started
+  const superseded = save(25)
+  const latest = save(10)
+  const duplicate = save(10)
+  await save(7, otherAccount)
+  assert.deepEqual(attempts, [10, 20, 7])
+  releaseWrite()
+  await Promise.all([delayed, superseded, latest, duplicate])
+  assert.deepEqual(attempts, [10, 20, 7, 10])
+  assert.equal(cache.peekAssetSnapshot(context).totalSats, 10)
+  assert.equal((await cache.loadAssetSnapshot(context)).totalSats, 10)
+
+  const failed = save(30)
+  await failureStarted
+  const queued = save(40)
+  failWrite()
+  await Promise.all([failed, queued])
+  assert.deepEqual(attempts, [10, 20, 7, 10, 30, 40])
+  assert.equal((await cache.loadAssetSnapshot(context)).totalSats, 40)
 })

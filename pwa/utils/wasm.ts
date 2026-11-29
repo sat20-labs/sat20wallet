@@ -103,14 +103,7 @@ const loadVerifiedGoRuntime = async () => {
 
 const getRuntimeConfig = async () => {
   await walletStorage.initializeState()
-  if (isRegtestBuild) {
-    if (walletStorage.getValue('env') !== 'dev') await walletStorage.setValue('env', 'dev')
-    if (walletStorage.getValue('network') !== Network.REGTEST) await walletStorage.setValue('network', Network.REGTEST)
-    return getConfig('dev', Network.REGTEST)
-  }
-  if (walletStorage.getValue('env') !== 'prd') {
-    await walletStorage.setValue('env', 'prd')
-  }
+  if (isRegtestBuild) return getConfig('dev', Network.REGTEST)
   const network = walletStorage.getValue('network') || Network.MAINNET
   return getConfig('prd', network)
 }

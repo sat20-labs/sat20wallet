@@ -134,6 +134,7 @@ import { Eye, EyeOff, Copy, AlertTriangle, Loader2Icon } from 'lucide-vue-next'
 import walletManager from '@/utils/sat20'
 import { useWalletStore } from '@/store'
 import { createPasswordSchema } from '@/utils/validation'
+import { localWalletError } from '@/lib/walletPersistence'
 
 const { t } = useI18n()
 
@@ -176,10 +177,10 @@ const onSubmit = form.handleSubmit(async (values) => {
   toast({
     variant: 'destructive',
     title: t('common.error'),
-    description: err instanceof Error ? err.message : t('pwaUi.create.failed'),
+    description: localWalletError(t, err) || t('pwaUi.create.failed'),
   })
   } catch (error: any) {
-    toast({ variant: 'destructive', title: t('common.error'), description: error?.message || t('pwaUi.create.failed') })
+    toast({ variant: 'destructive', title: t('common.error'), description: localWalletError(t, error) || t('pwaUi.create.failed') })
   } finally {
     loading.value = false
   }

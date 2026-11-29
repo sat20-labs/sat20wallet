@@ -1,6 +1,6 @@
 import satsnetStp from '@/utils/stp'
 import walletManager from '@/utils/sat20'
-import { assetNameLabel } from '@/utils/walletViews'
+import { parseRGB11AssetName } from '@/utils/walletViews'
 import { defineStore } from 'pinia'
 import { computed, nextTick, ref, watch } from 'vue'
 import { parallel } from 'radash'
@@ -234,7 +234,7 @@ export const useChannelStore = defineStore('channel', () => {
           type: item.Name.Type,
           ticker: item.Name.Ticker,
           label:
-            protocol === 'rgb11' ? assetNameLabel(key) : item.Name.Type === 'e'
+            protocol === 'rgb11' ? (parseRGB11AssetName(key)?.ticker ?? 'RGB') : item.Name.Type === 'e'
               ? `${item.Name.Ticker}（raresats）`
               : item.Name.Ticker,
           utxos: [],
@@ -253,7 +253,9 @@ export const useChannelStore = defineStore('channel', () => {
           const result = JSON.parse(ticker)
           const findItem = allAssetList.value?.find((a: any) => a.key === key)
           if (findItem) {
-            findItem.label = (findItem.protocol === 'rgb11' ? result?.displayname : result?.name.Ticker) || findItem.label
+            if (findItem.protocol !== 'rgb11') {
+              findItem.label = result?.name.Ticker || findItem.label
+            }
             findItem.precision = result?.divisibility ?? 0
             console.log('更新资产标签:', findItem)
           }

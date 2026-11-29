@@ -496,7 +496,10 @@
     "passwordPlaceholder": "Password",
     "unlockButton": "Unlock",
     "invalidPassword": "Invalid password. Please try again.",
-    "unlockFailed": "Failed to unlock wallet. Please check your password and try again.",
+    "unlockFailed": "Could not unlock the wallet. Please try again.",
+    "storageRequired": "This browser did not grant persistent storage. Open the wallet in a regular browser window, or install the PWA and reopen it, then try again.",
+    "recordMissing": "A local wallet record is missing. Reload the wallet and use your recovery phrase if the record is still missing.",
+    "recordReadFailed": "Could not read local wallet data. Reload the wallet and try again.",
     "biometricPrompt": "Click the button below to use biometric authentication for quick unlock",
     "usePasswordInstead": "Use Password Instead",
     "useBiometricUnlock": "Use Biometric Unlock",
@@ -548,7 +551,8 @@
   },
   "setting": {
     "versionWriteBlocked": "Update required. New wallet operations are paused; reading and unlocking remain available.",
-    "updateWaitingOperations": "Preparing update; waiting for dispatched operations to finish.",
+    "updateWaitingOperations": "Waiting for wallet operations already in progress to finish.",
+    "updateActivating": "Activating the new wallet version…",
     "title": "System Settings",
     "version": "Version",
     "checkUpdate": "Check for Updates",
@@ -952,6 +956,15 @@
     "preview": "Send preview (not saved)",
     "confirmUnverified": "Confirmation result not yet verified",
     "crossLayerSubmittedRefreshFailed": "Submitted, but the channel refresh failed. Refresh the balances before starting another operation.",
+    "crossLayerContractLookupFailed": "Could not verify the deployed contract list. No deployment was started.",
+    "withdrawContractMissing": "No AMM or Transcend contract exists for this asset. Withdrawal is unavailable.",
+    "deployTranscendTitle": "Deploy a Transcend contract",
+    "deployTranscendPrompt": "No AMM or Transcend contract exists for {asset}. Do you want to review the cost of deploying a Transcend contract on SatoshiNet?",
+    "deployTranscendFee": "Estimated deployment cost for {asset}: {fee} sats on SatoshiNet, including an estimated {networkFee} sats for the payment transaction. This does not include a later deposit.",
+    "deployTranscendReviewFee": "Review fee",
+    "deployTranscendConfirm": "Confirm deployment",
+    "deployTranscendAlreadyExists": "A contract now exists. Reopen Deposit to check whether it is active.",
+    "deployTranscendSubmitted": "Deployment submitted ({txid}). Retry Deposit after the contract is active.",
     "crossLayerMarketRequired": "Register this RGB asset and deploy its Transcend contract in SatoshiNet Market first.",
     "crossLayerContractIdMissing": "This asset is missing its RGB contract ID. Refresh the wallet state before depositing.",
     "crossLayerContractInactive": "The public contract is not active on the required chain yet. Check it in SatoshiNet Market.",
@@ -1858,7 +1871,9 @@
     "onboarding": {
       "restoreAccount": "Restore self-custodial account",
       "continueAccount": "Continue account recovery",
-      "continuePhrase": "Continue recovery with a recovery phrase"
+      "continuePhrase": "Continue recovery with a recovery phrase",
+      "storageUnsupported": "This browser does not provide persistent storage. Open the wallet in a browser that supports it.",
+      "storageDeniedInstalled": "Persistent storage was not granted. Open the wallet in a browser that allows persistent storage."
     },
     "agentSign": {
       "title": "Agent Sign Data",
@@ -2111,6 +2126,8 @@
     },
     "assetActions": {
       "spliceIn": "Splicing In successful",
+      "submittingSpliceIn": "Submitting splice-in…",
+      "spliceInSubmitted": "Request accepted. The wallet will follow up automatically.",
       "spliceOut": "Splicing Out successful",
       "deposit": "Deposit successful",
       "preparingWithdrawal": "Preparing withdrawal…",

@@ -1186,7 +1186,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		}
 		if feature == "rgb-cross-layer" {
 			cases = []string{
-				"RGB PWA: register and deploy the public Transcend, then deposit and withdraw the same amount",
+				"RGB PWA: first Deposit registers and deploys Transcend after fee approval, then round trips",
 				"RGB PWA: splice the fungible RGB asset into and out of the READY private channel",
 			}
 		}

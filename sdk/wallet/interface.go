@@ -700,15 +700,11 @@ func (p *Manager) UnlockWallet(password string) (opValue0 int64, opErr error) {
 	if p.wallet != nil {
 		id := p.status.CurrentWallet
 		info := p.walletInfoMap[id]
-		if info == nil {
-			p.mutex.Unlock()
-			return -1, fmt.Errorf("wallet %d is unavailable", id)
-		}
 		secret, err := p.loadWalletSecretBytes(info, password)
 		zeroBytes(secret)
 		if err != nil {
 			p.mutex.Unlock()
-			return -1, fmt.Errorf("password is incorrect")
+			return -1, err
 		}
 		if err := p.unlockAccountManagementLocked(password); err != nil {
 			p.mutex.Unlock()
@@ -777,18 +773,18 @@ func (p *Manager) unlockWallet(password string) (int64, error) {
 		return -1, fmt.Errorf("wallet has been unlocked")
 	}
 	if len(p.walletInfoMap) == 0 {
-		return -1, fmt.Errorf("no wallet")
+		return -1, ErrWalletRecordMissing
 	}
 	// Another Manager may have committed a different selection after this
 	// instance initialized. Authentication adopts that selection without writing
 	// a stale status snapshot back to the shared database.
 	encodedStatus, err := p.db.Read([]byte(DB_KEY_STATUS))
 	if err != nil {
-		return -1, fmt.Errorf("read current wallet selection: %w", err)
+		return -1, fmt.Errorf("%w: read current wallet selection: %w", ErrWalletRecordRead, err)
 	}
 	var selectedStatus Status
 	if err := decodeStatusFromBytes(encodedStatus, &selectedStatus); err != nil {
-		return -1, fmt.Errorf("decode current wallet selection: %w", err)
+		return -1, fmt.Errorf("%w: decode current wallet selection: %w", ErrWalletRecordRead, err)
 	}
 	targetChain := _chain
 	if p.cfg != nil && p.cfg.Chain != "" {
@@ -810,12 +806,9 @@ func (p *Manager) unlockWallet(password string) (int64, error) {
 		}
 	}()
 	for id, walletInfo := range p.walletInfoMap {
-		if walletInfo == nil {
-			return -1, fmt.Errorf("wallet %d is unavailable", id)
-		}
 		secret, err := p.loadWalletSecretBytes(walletInfo, password)
 		if err != nil {
-			return -1, fmt.Errorf("password is incorrect")
+			return -1, err
 		}
 		decryptedSecrets[id] = secret
 	}

@@ -26,26 +26,28 @@ const keyB = 'rgb11:f:usdt@0202'
 const item = (asset, ticker = '', name = '', metadata = {}) => ({asset, ticker, name, available:'42', pending:'3', precision:0, ...metadata})
 // The SDK owns verification/canonical naming policy. This adapter only decorates
 // its RGBAssetView for display and must never change selection/transfer identity.
-test('the canonical asset name is also the transfer key', () => {
+test('the canonical ticker replaces old display aliases while the full asset name remains the transfer key', () => {
   const metadata = {canonical_name:'rgb11:f:usdt@0101'}
-  const first = decorate([item(keyA, 'usdt@alice', '', metadata)])[0]
-  const renamed = decorate([item(keyA, 'usdt@bob', '', metadata)])[0]
-  assert.equal(first.label, metadata.canonical_name)
-  assert.equal(renamed.label, metadata.canonical_name)
+  const first = decorate([item(keyA, 'usdt@0101', '', { ...metadata, display_ticker: 'usdt@x3n6aq6qv65g' })])[0]
+  const renamed = decorate([item(keyA, 'usdt@0101', '', { ...metadata, display_ticker: 'usdt@bob' })])[0]
+  assert.equal(first.label, 'usdt@0101')
+  assert.equal(renamed.label, 'usdt@0101')
   for (const field of ['id','key','asset_key','asset']) assert.equal(renamed[field], keyA)
   assert.equal(first.id, renamed.id)
   assert.equal(renamed.amount,'42'); assert.equal(renamed.pending_amount,'3')
 })
-test('identical labels do not merge distinct assets', () => {
+test('the suffix distinguishes assets with the same genesis ticker', () => {
   const result = decorate([item(keyA,'USDT','',{contract_id:'rgb:contract-a'}), item(keyB,'USDT','',{contract_id:'rgb:contract-b'})])
-  assert.equal(result.length,2); assert.equal(result[0].label,result[1].label)
+  assert.equal(result.length,2)
+  assert.equal(result[0].label,'usdt@0101')
+  assert.equal(result[1].label,'usdt@0202')
   assert.notEqual(result[0].key,result[1].key)
   assert.notEqual(result[0].contract_id,result[1].contract_id)
 })
-test('missing canonical name displays a description or the protocol label', () => {
-  assert.equal(decorate([item(keyA,'','Asset name')])[0].label,'Asset name')
+test('the validated asset key supplies the label when naming metadata is absent', () => {
+  assert.equal(decorate([item(keyA,'','Asset name')])[0].display_name,'Asset name')
   const result = decorate([item(keyA)])[0]
-  assert.equal(result.label,'RGB')
+  assert.equal(result.label,'usdt@0101')
   assert.equal(result.ticker,'usdt@0101')
   assert.equal(result.protocol,'rgb11'); assert.equal(result.type,'f')
   assert.equal(decorate([item(`rgb11:f:${'01'.repeat(32)}`)]).length, 0)

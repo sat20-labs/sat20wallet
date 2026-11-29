@@ -58,26 +58,24 @@ export function useAssetActions() {
     asset_name,
   }: any): Promise<void> => {
     loading.value = true
-    const [err] = await satsnetStp.splicingIn(chanid?.toString(), asset_name, utxos, feeUtxos, feeRate, amt)
-    if (err) {
-      handleError(err.message)
-      loading.value = false
+    const id = sonner.loading(t('pwaUi.assetActions.submittingSpliceIn'))
+    try {
+      const [err, result] = await satsnetStp.splicingIn(chanid?.toString(), asset_name, utxos, feeUtxos, feeRate, amt)
+      if (err) throw err
+      if (!result?.txId) throw new Error(t('walletComponents.operationFailed'))
+
+    } catch (error) {
+      sonner.error(error instanceof Error ? error.message : t('walletComponents.operationFailed'), { id })
       return
+    } finally {
+      loading.value = false
     }
+
+    sonner.success(t('pwaUi.assetActions.spliceInSubmitted'), { id, duration: 5000 })
     refreshL1Assets()
-    let refreshFailed = false
-    try { await channelStore.getCurrentChannel() } catch (error) {
-      if (!asset_name.startsWith('rgb11:')) throw error
-      // A successful submission must not become a retryable transaction error.
-      refreshFailed = true
-    }
-    toast({
-      title: t('common.success'),
-      description: t(refreshFailed ? 'rgb11Transfer.crossLayerSubmittedRefreshFailed'
-        : asset_name.startsWith('rgb11:') ? 'rgb11Transfer.crossLayerSubmitted' : 'pwaUi.assetActions.spliceIn'),
-      duration: 1500,
+    void channelStore.getCurrentChannel().catch(() => {
+      console.warn('Channel refresh after splice-in submission failed')
     })
-    loading.value = false
   }
 
   const splicingOut = async ({

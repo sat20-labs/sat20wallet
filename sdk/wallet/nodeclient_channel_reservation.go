@@ -456,6 +456,7 @@ func (p *NodeClient) SendSplicingInReq(info *SplicingReservation) error {
 }
 
 func (p *NodeClient) SendSplicingInCommitSigReq(info *SplicingReservation) error {
+	mark := spliceInTimer(info.AssetName != nil && info.AssetName.Protocol == "rgb11")
 	if err := p.prepareCommitRecovery(&info.RevocationInfo, func(prepared *wwire.CommitSigInfo) (*wwire.CommitSigInfo, error) {
 		req := &wwire.SplicingInCommitSigReq{ChannelId: info.Channel.ChannelId, Id: info.Id,
 			CommitSigInfo: *prepared, RevKey: info.LocalRevKey, NextRevKey: info.LocalNextRevKey}
@@ -464,7 +465,9 @@ func (p *NodeClient) SendSplicingInCommitSigReq(info *SplicingReservation) error
 		if err != nil {
 			return nil, err
 		}
+		mark("prepare_recovery_request")
 		resp, err := p.SendChannelSplicingInCommitSigReq(req)
+		mark("peer_recovery_sig")
 		if err != nil {
 			return nil, err
 		}
@@ -475,6 +478,7 @@ func (p *NodeClient) SendSplicingInCommitSigReq(info *SplicingReservation) error
 	}); err != nil {
 		return err
 	}
+	mark("verify_save_recovery")
 	req := &wwire.SplicingInCommitSigReq{
 		ChannelId:       info.Channel.ChannelId,
 		Id:              info.Id,
@@ -490,6 +494,7 @@ func (p *NodeClient) SendSplicingInCommitSigReq(info *SplicingReservation) error
 	req.Sig = sig
 
 	resp, err := p.SendChannelSplicingInCommitSigReq(req)
+	mark("peer_commit_sig")
 	if err != nil {
 		return err
 	}

@@ -38,14 +38,9 @@ async function primeTestnetEnvironment(page) {
 
 async function main() {
   const browser = await chromium.connectOverCDP(CDP);
-  const context = browser.contexts()[0] || await browser.newContext();
-  const page = context.pages()[0] || await context.newPage();
-  await page.goto('about:blank', { waitUntil: 'domcontentloaded' });
-  const session = await context.newCDPSession(page);
-  await session.send('Storage.clearDataForOrigin', {
-    origin: new URL(PWA_URL).origin,
-    storageTypes: 'all',
-  });
+  // Test imports use a fresh profile that cannot clear an existing wallet.
+  const context = await browser.newContext();
+  const page = await context.newPage();
   await primeTestnetEnvironment(page);
   await page.waitForTimeout(3000);
 
@@ -143,6 +138,7 @@ async function main() {
   });
 
   console.log(JSON.stringify(result, null, 2));
+  await context.close();
   await browser.close();
 }
 

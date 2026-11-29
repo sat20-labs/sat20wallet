@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/txscript"
@@ -14,6 +15,17 @@ import (
 	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 	swire "github.com/sat20-labs/satoshinet/wire"
 )
+
+func spliceInTimer(enabled bool) func(string) {
+	start := time.Now()
+	return func(phase string) {
+		if enabled {
+			now := time.Now()
+			Log.Infof("splice-in timing phase=%s elapsed_ms=%d", phase, now.Sub(start).Milliseconds())
+			start = now
+		}
+	}
+}
 
 func convertOutputsToUtxos(outputs []*TxOutput) []string {
 	result := make([]string, len(outputs))
@@ -44,6 +56,7 @@ func (p *Manager) FunderInitSplicingInProcess(channel *Channel, assetName *swire
 func (p *Manager) funderInitSplicingInProcessWithRGBEvidence(channel *Channel, assetName *swire.AssetName,
 	amt *Decimal, feeRate int64, utxos, fees []*TxOutput, inscribe *InscribeResv,
 	revealPrivKey []byte, reason string, evidence *STPRGBReservationEvidence, tickerInfo *indexer.TickerInfo) (string, int64, error) {
+	mark := spliceInTimer(assetName != nil && assetName.Protocol == "rgb11")
 	if err := ValidateSTPAssetForChannel(channel, assetName, STPOpSpliceIn); err != nil {
 		return "", 0, err
 	}
@@ -154,6 +167,7 @@ func (p *Manager) funderInitSplicingInProcessWithRGBEvidence(channel *Channel, a
 	}
 
 	logID := p.beginOperationLogBestEffort(splicingInOperationLogCreate(&resv))
+	mark("prepare_peer_request")
 
 	for {
 		channelID := resv.Channel.ChannelId
@@ -162,6 +176,7 @@ func (p *Manager) funderInitSplicingInProcessWithRGBEvidence(channel *Channel, a
 			break
 		}
 		err = channel.PeerRPC.SendSplicingInReq(&resv)
+		mark("peer_require")
 		if err != nil {
 			Log.Errorf("SendSplicingInReq failed. %v", err)
 			break
@@ -175,12 +190,14 @@ func (p *Manager) funderInitSplicingInProcessWithRGBEvidence(channel *Channel, a
 		})
 
 		err = p.FunderProcessAcceptSplicingIn(&resv)
+		mark("build_commitment")
 		if err != nil {
 			Log.Errorf("funderProcessAcceptSplicingIn failed. %v", err)
 			break
 		}
 
 		err = channel.PeerRPC.SendSplicingInCommitSigReq(&resv)
+		mark("commitment_exchange")
 		if err != nil {
 			Log.Errorf("SendSplicingInCommitSigReq failed. %v", err)
 			break
@@ -210,18 +227,21 @@ func (p *Manager) funderInitSplicingInProcessWithRGBEvidence(channel *Channel, a
 		}
 
 		err = p.ReceiveNewCommitment(&resv.RevocationInfo, &resv.LocalCommitInfo.CommitSigInfo, append(resv.PreTxs, resv.SplicingTx))
+		mark("verify_and_save_commitment")
 		if err != nil {
 			Log.Errorf("ReceiveNewCommitment %s failed. %v", channelID, err)
 			break
 		}
 
 		resv.LocalRev, err = p.RevokeCurrentCommitment(&resv.RevocationInfo)
+		mark("prepare_revocation")
 		if err != nil {
 			Log.Errorf("RevokeCurrentCommitment %s failed. %v", channelID, err)
 			break
 		}
 
 		err = channel.PeerRPC.SendSplicingInRevokeAndAckReq(&resv)
+		mark("peer_revoke_and_ack")
 		if err != nil {
 			if !isBroadcastResultUnknown(err) {
 				Log.Errorf("SendSplicingRevokeAndAckReq %s failed. %v", channelID, err)
@@ -246,7 +266,9 @@ func (p *Manager) funderInitSplicingInProcessWithRGBEvidence(channel *Channel, a
 		}
 
 		p.addResv(&resv)
+		mark("save_reservation")
 		err = p.HandleSplicingInStarted(&resv)
+		mark("broadcast_and_save")
 		break
 	}
 

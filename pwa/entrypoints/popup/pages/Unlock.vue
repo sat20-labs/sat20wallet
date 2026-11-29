@@ -163,6 +163,7 @@ import { unlockPasswordSchema } from '@/utils/validation'
 import { useI18n } from 'vue-i18n'
 import { biometricService } from '@/utils/biometric'
 import { biometricCredentialManager } from '@/utils/biometricCredentials'
+import { localWalletError } from '@/lib/walletPersistence'
 
 const formSchema = toTypedSchema(unlockPasswordSchema)
 
@@ -255,22 +256,8 @@ const performBiometricUnlock = async () => {
 
       const redirectPath = route.query.redirect as string
       router.replace(redirectPath || '/wallet')
-    } else if (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err)
-      let localizedMessage = t('unlock.unlockFailed')
-
-      if (errorMessage.includes('invalid password') || errorMessage.includes('密码错误')) {
-        localizedMessage = t('unlock.invalidPassword')
-        showToast('destructive', t('common.error'), localizedMessage)
-        // 密码错误，显示密码输入界面
-        showPasswordInput.value = true
-      } else {
-        localizedMessage = errorMessage
-        showToast('destructive', t('common.error'), localizedMessage)
-        showPasswordInput.value = true
-      }
     } else {
-      showToast('destructive', t('common.error'), t('unlock.unlockFailed'))
+      showToast('destructive', t('common.error'), localWalletError(t, err) || t('unlock.unlockFailed'))
       showPasswordInput.value = true
     }
   } catch (error) {
@@ -283,38 +270,21 @@ const performBiometricUnlock = async () => {
 }
 
 
-const testToast = () => {
-  showToast('destructive', t('common.error'), t('unlock.invalidPassword'))
-}
-
-
 const onSubmit = form.handleSubmit(async (values) => {
+  if (loading.value) return
   loading.value = true
 
-	const [err, result] = await walletStore.unlockWallet(values.password)
-
-  if (!err && result) {
-    const redirectPath = route.query.redirect as string
-    router.replace(redirectPath || '/wallet')
-  } else if (err) {
-    // 使用本地化的错误消息
-    const errorMessage = err instanceof Error ? err.message : String(err)
-    let localizedMessage = t('unlock.unlockFailed')
-
-    // 检查是否是密码错误
-    if (errorMessage.includes('invalid password') || errorMessage.includes('密码错误')) {
-      localizedMessage = t('unlock.invalidPassword')
-    } else if (errorMessage.includes('failed') || errorMessage.includes('失败')) {
-      localizedMessage = t('unlock.unlockFailed')
-    } else {
-      // 如果是其他错误，显示原始错误消息
-      localizedMessage = errorMessage
+  try {
+    const [err, result] = await walletStore.unlockWallet(values.password)
+    if (!err && result) {
+      const redirectPath = route.query.redirect as string
+      await router.replace(redirectPath || '/wallet')
+      return
     }
-
-    showToast('destructive', t('common.error'), localizedMessage)
-    loading.value = false
-  } else {
-    showToast('destructive', t('common.error'), t('unlock.unlockFailed'))
+    showToast('destructive', t('common.error'), localWalletError(t, err) || t('unlock.unlockFailed'))
+  } catch (error) {
+    showToast('destructive', t('common.error'), localWalletError(t, error) || t('unlock.unlockFailed'))
+  } finally {
     loading.value = false
   }
 })

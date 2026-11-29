@@ -46,7 +46,7 @@ export const optionalPwaEscapeCases = [
 ]
 
 export const requiredPwaRgbCrossLayerCases = [
-  'RGB PWA: register and deploy the public Transcend, then deposit and withdraw the same amount',
+  'RGB PWA: first Deposit registers and deploys Transcend after fee approval, then round trips',
   'RGB PWA: splice the fungible RGB asset into and out of the READY private channel',
 ]
 
@@ -184,18 +184,15 @@ export async function runPwaPosCases(t, fixture) {
     const tab = (await page.getByRole('tab', { selected: true }).innerText()).trim()
     assert.ok(['Bitcoin', 'SatoshiNet', 'Channel'].includes(tab), 'RGB asset selection requires a known source layer')
     const expectedKey = tab === 'Bitcoin' ? fixture.asset.key : (publicRGBKey || fixture.asset.chainKey)
-    let channelLabel
+    const expectedTicker = expectedKey.split(':').at(-1)
     if (tab === 'Channel') {
-      // Channel rows start with the canonical ticker, then metadata updates
-      // their label. Wait for that known final label before fixing a locator.
       const ticker = JSON.parse((await walletCall(page, 'getTickerInfo', expectedKey)).ticker)
       assert.equal(assetKey(ticker.name), expectedKey)
-      channelLabel = ticker.displayname || ticker.name.Ticker
-      assert.ok(typeof channelLabel === 'string' && channelLabel.trim())
+      assert.equal(ticker.displayname, expectedTicker)
       await expect.poll(() => page.evaluate(async key => {
         const store = (await import('/store/channel.ts')).useChannelStore()
         return store.rgb11List.filter(asset => asset.key === key).map(asset => asset.label)
-      }, expectedKey), pollOptions).toEqual([channelLabel])
+      }, expectedKey), pollOptions).toEqual([expectedTicker])
     }
     const matches = await page.evaluate(async ({ key, tab }) => {
       const store = tab === 'Bitcoin' ? (await import('/store/l1.ts')).useL1Store()
@@ -207,18 +204,18 @@ export async function runPwaPosCases(t, fixture) {
     assert.equal(matches.length, 1, 'the source layer must contain exactly the issued RGB asset key')
     const asset = matches[0]
     assert.equal(asset.key, expectedKey)
-    assert.equal(asset.ticker, expectedKey.split(':').at(-1))
-    let label = tab === 'Channel' ? channelLabel : expectedKey
+    assert.equal(asset.ticker, expectedTicker)
+    const label = tab === 'SatoshiNet' ? expectedKey : expectedTicker
     if (tab === 'Bitcoin') {
       const state = await rgbState()
       const owned = state.assets.filter(item =>
         item.asset === expectedKey && item.contract_id === fixture.asset.contractId)
       assert.equal(owned.length, 1, 'wallet RGB view must identify the exact issued contract and asset key')
-      label = owned[0].display_ticker
+      assert.equal(owned[0].display_ticker, expectedTicker)
     }
     assert.equal(asset.label, label, 'asset row must present its source layer display label')
     assert.ok(typeof label === 'string' && label.trim(), 'the selected RGB asset must have a display label')
-    const visibleLabel = tab === 'SatoshiNet' ? label.split(':').at(-1) : label
+    const visibleLabel = expectedTicker
     const row = tab === 'Bitcoin'
       ? rows.and(page.locator(`[data-asset-key=${JSON.stringify(asset.key)}]`))
       : rows.filter({ has: page.getByText(visibleLabel, { exact: true }) })
@@ -1196,122 +1193,68 @@ export async function runPwaPosCases(t, fixture) {
   }
 
   const deployPublicRGBTranscend = async key => {
-    assert.ok(fixture.marketURL && fixture.marketOrigin, 'RGB public route requires the isolated real Market fixture')
-    const registrations = []
-    let marketFrame
-    const onResponse = async response => {
-      const request = response.request()
-      if (!marketFrame || request.method() !== 'POST') return
-      let requestFrame
-      try { requestFrame = request.frame() } catch { return }
-      if (requestFrame !== marketFrame) return
-      const url = new URL(response.url())
-      if (!url.pathname.endsWith('/v3/rgb11/contracts/register')) return
-      let body
-      try { body = await response.json() } catch { body = null }
-      let requestBody
-      try { requestBody = request.postDataJSON() } catch { requestBody = null }
-      registrations.push({ status: response.status(), code: body?.code, contract_id: body?.registration?.contract_id,
-        schema_id: body?.registration?.schema_id,
-        hasConsignment: typeof requestBody?.contract_consignment_base64 === 'string' &&
-          requestBody.contract_consignment_base64.length > 0 })
-    }
+    assert.equal(key, fixture.asset.key)
+    const publicContract = JSON.parse((await walletCall(page, 'exportPublicRGB11Contract', fixture.asset.contractId)).result)
+    assert.equal(publicContract.contract_id, fixture.asset.contractHex)
+    let initialRegistration
     try {
-      await page.evaluate(() => { location.hash = '#/wallet/dapp' })
-      const embedded = page.frameLocator('iframe[title="SAT20 Market"]')
-      await expect(embedded.locator('body')).toBeVisible({ timeout: 90000 })
-      await expect.poll(() => page.frames().some(frame => frame.url().startsWith(fixture.marketOrigin)), pollOptions).toBe(true)
-      marketFrame = page.frames().find(frame => frame.url().startsWith(fixture.marketOrigin))
-      assert.ok(marketFrame, 'PWA must embed the configured local SatoshiNet Market')
-      page.context().on('response', onResponse)
-      await marketFrame.goto(`${fixture.marketOrigin}/transcend?network=regtest`)
-      await marketFrame.waitForLoadState('load', { timeout: 90000 })
-      await expect(marketFrame.getByRole('button', { name: /创建BTC穿越合约/ })).toBeVisible({ timeout: 90000 })
-      const createPageLoaded = marketFrame.waitForURL(url =>
-        url.origin === new URL(fixture.marketOrigin).origin && url.pathname === '/transcend/create/',
-      { waitUntil: 'load', timeout: 90000 })
-      await marketFrame.getByRole('button', { name: /创建BTC穿越合约/ }).click()
-      await createPageLoaded
-      await marketFrame.waitForLoadState('load', { timeout: 90000 })
-      const form = marketFrame.locator('form')
-      await expect(marketFrame.getByRole('heading', { name: /创建BTC穿越合约/ })).toBeVisible()
-      await expect(form).toBeVisible()
-      const connectedWallet = marketFrame.getByRole('button').filter({ hasText: fixture.address.slice(-4) })
-      await expect(connectedWallet).toHaveCount(1, { timeout: 90000 })
-      await expect(connectedWallet).toBeVisible()
-
-      const protocol = form.locator('button[data-slot="select-trigger"]').first()
-      await expect(protocol).toHaveAttribute('aria-expanded', 'false')
-      await protocol.click()
-      await expect(protocol).toHaveAttribute('aria-expanded', 'true')
-      const protocolList = marketFrame.getByRole('listbox')
-      const rgb11Protocol = protocolList.getByRole('option', { name: 'RGB11', exact: true })
-      await expect(rgb11Protocol).toBeVisible()
-      await rgb11Protocol.click()
-      await expect(protocol).toContainText('RGB11')
-      await expect(protocol).toHaveAttribute('aria-expanded', 'false')
-
-      assert.match(fixture.asset.key, rgbNamePattern, 'RGB11 selection must use the canonical short ticker')
-      assert.equal(key, fixture.asset.key, 'Market form must select the exact issued RGB asset')
-      const tickerInfo = JSON.parse((await walletCall(page, 'getTickerInfo', key)).ticker)
-      assert.equal(tickerInfo.name.Protocol, 'rgb11')
-      assert.equal(tickerInfo.name.Type, 'f')
-      assert.equal(tickerInfo.name.Ticker, fixture.asset.ticker)
-      const tickerExt = JSON.parse(Buffer.from(tickerInfo.content, 'base64').toString('utf8'))
-      assert.equal(tickerExt.asset_name.Protocol, 'rgb11')
-      assert.equal(tickerExt.asset_name.Type, 'f')
-      assert.equal(tickerExt.asset_name.Ticker, fixture.asset.ticker)
-      const publicContract = JSON.parse((await walletCall(page, 'exportPublicRGB11Contract', fixture.asset.contractId)).result)
-      assert.match(publicContract.contract_id, /^[0-9a-f]{64}$/)
-      assert.equal(publicContract.contract_id, fixture.asset.contractHex,
-        'public RGB11 contract identity must match the independently selected ContractID')
-      assert.equal(tickerInfo.contract_id, fixture.asset.contractHex)
-      assert.equal(publicContract.schema_id, tickerExt.schema_id,
-        'canonical RGB11 contract schema must match its ticker metadata')
-      const tickerPickers = form.locator('button[role="combobox"]:not([data-slot="select-trigger"])')
-      await expect(tickerPickers).toHaveCount(1)
-      const tickerPicker = tickerPickers.first()
-      await expect(tickerPicker).toBeVisible()
-      await tickerPicker.click()
-      const tickerSearch = marketFrame.getByPlaceholder('Search or type ticker...')
-      await expect(tickerSearch).toBeVisible()
-      await tickerSearch.fill(fixture.asset.ticker)
-      const exactTickerOption = marketFrame.locator(`[role="option"][data-value="${fixture.asset.ticker}"]`)
-      await expect(exactTickerOption).toBeVisible()
-      await expect(exactTickerOption).toHaveText(publicRGBKey)
-      assert.equal(await exactTickerOption.getAttribute('data-value'), fixture.asset.ticker,
-        'ticker option value must match the canonical short ticker')
-      await exactTickerOption.click()
-      await expect(form.getByRole('button').last()).toBeEnabled()
-      await form.getByRole('button').last().click()
-      await expect.poll(() => registrations.length, pollOptions).toBe(1)
-      assert.equal(registrations[0].status, 200)
-      assert.equal(registrations[0].code, 0)
-      assert.equal(registrations[0].contract_id, publicContract.contract_id,
-        'Market frame POST must register the exact selected RGB11 contract')
-      assert.equal(registrations[0].schema_id, publicContract.schema_id,
-        'Market frame POST must register the exact selected RGB11 schema')
-      assert.equal(registrations[0].hasConsignment, true,
-        'Market frame must POST the RGB11 public contract consignment')
-
+      initialRegistration = JSON.parse((await walletCall(page, 'verifyRGB11PublicContract',
+        fixture.asset.contractId, publicContract.contract_consignment_base64)).result)
+    } catch (error) {
+      assert.match(String(error), /registration required|record not found/i)
+    }
+    // Account backup can publish the technical record after issuance. It
+    // cannot activate the short name needed to move assets into SatoshiNet.
+    assert.ok(!initialRegistration?.asset_name, 'fixture must start without a registered SatoshiNet name')
+    const deployment = await observeAssetCall('deployContract_Remote')
+    const feeQuery = await observeAssetCall('getFeeForDeployContract')
+    try {
+      await selectMode('poolswap')
+      await showTab('Bitcoin')
+      await page.getByRole('button', { name: 'RGB', exact: true }).click()
+      const { row } = await assetRow()
+      const open = () => row.getByRole('button', { name: 'Deposit', exact: true }).click()
       const deployDialog = page.getByRole('dialog').filter({
-        has: page.getByRole('heading', { name: 'Deploy Contract', exact: true }),
+        has: page.getByRole('heading', { name: 'Deploy a Transcend contract', exact: true }),
       })
-      await expect(deployDialog).toBeVisible({ timeout: 90000 })
-      await expect(deployDialog.getByRole('heading', { name: 'Confirm remote contract deployment', exact: true }))
-        .toBeVisible()
-      const templateRow = deployDialog.locator('div').filter({ hasText: /^Contract template：/ }).last()
-      await expect(templateRow).toContainText('transcend.tc')
-      await deployDialog.getByRole('button', { name: 'View raw contract parameters', exact: true }).click()
-      const deploymentParameters = JSON.parse(await deployDialog.getByRole('alert').innerText())
-      assert.equal(deploymentParameters.contractType, 'transcend.tc',
-        'PWA deployment approval must target the Transcend template')
-      assert.deepEqual(deploymentParameters.assetName, {
-        Protocol: 'rgb11', Type: 'f', Ticker: fixture.asset.chainKey.split(':').at(-1),
-      }, 'PWA deployment approval must use the verified SatoshiNet asset name')
-      const deployLogsBefore = await operationLogs()
-      await deployDialog.getByRole('button', { name: 'Confirm', exact: true }).click()
-      const serviceFeeTxid = await newOperationTx('deploy_contract', deployLogsBefore)
+      const review = deployDialog.getByRole('button', { name: 'Review fee', exact: true })
+      const confirm = deployDialog.getByRole('button', { name: 'Confirm deployment', exact: true })
+      const cancel = deployDialog.getByRole('button', { name: 'Cancel', exact: true })
+      await open()
+      await expect(review).toBeVisible()
+      assert.equal(await feeQuery.evaluate(state => state.called), false)
+      await cancel.click()
+      await expect(deployDialog).toBeHidden()
+      assert.equal(await deployment.evaluate(state => state.called), false)
+
+      const feeRate = String(await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().btcFeeRate))
+      const content = JSON.stringify({
+        contractType: 'transcend.tc',
+        assetName: { Protocol: 'rgb11', Type: 'f', Ticker: fixture.asset.ticker },
+      })
+      const quote = await walletCall(page, 'getFeeForDeployContract', 'transcend.tc', content, feeRate)
+      const total = asInteger(quote.fee) + asInteger(quote.networkFeeSatsNet)
+      const showQuote = async () => {
+        await open()
+        await review.click()
+        await expect(confirm).toBeVisible()
+        await expect(deployDialog.getByText(
+          `Estimated deployment cost for ${publicRGBKey}: ${total} sats on SatoshiNet`,
+          { exact: false }
+        )).toBeVisible()
+        assert.equal(await deployment.evaluate(state => state.called), false)
+      }
+      await showQuote()
+      await cancel.click()
+      await expect(deployDialog).toBeHidden()
+      assert.equal(await deployment.evaluate(state => state.called), false)
+
+      await showQuote()
+      await confirm.click()
+      await expect.poll(() => deployment.evaluate(state => state.settled), pollOptions).toBe(true)
+      const payment = await deployment.evaluate(({ error, txid }) => ({ error, txid }))
+      assert.equal(payment.error, '')
+      const serviceFeeTxid = payment.txid
       await expect(deployDialog).toBeHidden({ timeout: 180000 })
 
       const findDeployed = async () => {
@@ -1395,11 +1338,12 @@ export async function runPwaPosCases(t, fixture) {
         },
         pre_block_runtime_status: deployedRuntime.status,
         activation_block: { height: activationBlock.l1.height, hash: activationBlock.l1.hash },
-        registration: registrations[0],
+        registration,
       } }))
       return deployed.url
     } finally {
-      page.context().off('response', onResponse)
+      await deployment.evaluate(state => state.restore())
+      await feeQuery.evaluate(state => state.restore())
     }
   }
 
@@ -1492,7 +1436,7 @@ export async function runPwaPosCases(t, fixture) {
     assert.equal(await readL2Amount(publicRGBKey), l2Before + depositAmount)
     const tickerInfo = JSON.parse((await walletCall(page, 'getTickerInfo', publicRGBKey)).ticker)
     assert.equal(assetKey(tickerInfo.name), publicRGBKey)
-    assert.equal(tickerInfo.displayname, publicRGBKey)
+    assert.equal(tickerInfo.displayname, tickerInfo.name.Ticker)
     assert.equal(tickerInfo.contract_id, fixture.asset.contractHex)
     assert.equal(channelAmount(await readChannel(), publicRGBKey), channelBefore)
     assert.equal(await addressAmount('Bitcoin', fixture.address, key) + await readL2Amount(publicRGBKey) + channelAmount(await readChannel(), publicRGBKey), 1000n)
@@ -1511,6 +1455,33 @@ export async function runPwaPosCases(t, fixture) {
       current_block_l2: activatedAfterDeposit.currentBlock,
       deposit_anchor: { txid: deposited.anchor.txid, height: deposited.anchor.height },
     } }))
+
+    // Simulate an authoritative list with no bridge while keeping an actual L2
+    // RGB balance in the UI. Withdrawal must reject rather than offer deployment.
+    await showTab('SatoshiNet')
+    await activePanel().getByRole('button', { name: fixture.asset.type, exact: true }).click()
+    const withdrawal = await observeAssetCall('withdraw')
+    const hideBridge = await page.evaluateHandle(async asset => {
+      const manager = (await import('/utils/sat20.ts')).default
+      const original = manager.getDeployedContractsInServer
+      manager.getDeployedContractsInServer = async function (...args) {
+        const [err, result] = await original.apply(this, args)
+        if (err || !Array.isArray(result?.contractURLs)) return [err, result]
+        return [undefined, { ...result, contractURLs: result.contractURLs.filter(url =>
+          !url.endsWith(`_${asset}_amm.tc`) && !url.endsWith(`_${asset}_transcend.tc`)) }]
+      }
+      return { restore: () => { manager.getDeployedContractsInServer = original } }
+    }, publicRGBKey)
+    try {
+      await (await assetRow()).row.getByRole('button', { name: 'Withdraw', exact: true }).click()
+      await expect(page.getByText('No AMM or Transcend contract exists for this asset. Withdrawal is unavailable.',
+        { exact: true })).toBeVisible()
+      await expect(page.getByRole('heading', { name: 'Deploy a Transcend contract', exact: true })).toBeHidden()
+      assert.equal(await withdrawal.evaluate(state => state.called), false)
+    } finally {
+      await hideBridge.evaluate(state => state.restore())
+      await withdrawal.evaluate(state => state.restore())
+    }
 
     await withdraw(true)
     assert.equal(await addressAmount('Bitcoin', fixture.address, key), l1Before)

@@ -14,13 +14,16 @@ export const useUnifiedAssets = (options: UseAssetQueryOptions = {}) => {
   })
 
   const rgb11 = useRgb11Assets({ enabled: requestedEnabled })
-  const l1 = useL1Assets({
-    enabled: requestedEnabled,
-    beforeSummaryFetch: rgb11.refreshRGB11Assets,
-  })
+  const l1 = useL1Assets({ enabled: requestedEnabled })
 
   const refreshUnifiedAssets = async (refreshOptions: any = {}) => {
-    await l1.refreshL1Assets(refreshOptions)
+    // RGB's detail view is independent of the indexer's balance summary.
+    await Promise.all([
+      l1.refreshL1Assets(refreshOptions),
+      rgb11.refreshRGB11Assets().catch(error => {
+        console.warn('Could not refresh the local RGB11 view:', error)
+      }),
+    ])
   }
 
   return {

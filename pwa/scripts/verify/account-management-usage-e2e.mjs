@@ -44,7 +44,7 @@ export async function waitForAccountWrite(page, accountCall) {
   }
 }
 
-export const runtimeAccountCases = ["usage: background catalog refresh cannot invalidate a subaccount switch", "usage: independent address DID entry persists changes and clearing through recovery", "usage: address DID persistence failure leaves catalog and recovery value unchanged", "usage: committed creation and import pages recover from a catalog read failure without replay", "usage: SDK creation page delivers mnemonic without redundant PWA persistence", "usage: cold discovery failure warns once and recovers on reconnect", "usage: import page and cold selection use SDK without redundant PWA persistence", "usage: IndexedDB open failure recovers on explicit retry", "usage: PWA snapshot read failure preserves durable and displayed account state", "usage: cold startup SDK status read failure preserves selection and retries from page", "usage: browser password transaction failure preserves every wallet and original password", "usage: same-context PWA pages serialize Manager lifetime", "usage: refresh serializes PWA Manager startup", "usage: active Manager rejects a pending account write after same-page lock", "usage: same-page subaccount switch discards a stale account response", "usage: committed wallet selection survives single Manager handoff", "usage: password changes apply on single Manager handoff", 'usage: maintenance rehearsal locks after inactivity and discards its session', 'usage: committed recovery response loss does not duplicate wallets', 'usage: background backup failure and recovery remain visible on the account page']
+export const runtimeAccountCases = ["usage: background catalog refresh cannot invalidate a subaccount switch", "usage: independent address DID entry persists changes and clearing through recovery", "usage: address DID persistence failure leaves catalog and recovery value unchanged", "usage: committed creation and import pages recover from a catalog read failure without replay", "usage: SDK creation page delivers mnemonic without redundant PWA persistence", "usage: cold discovery failure stays in the header and recovers on reconnect", "usage: import page and cold selection use SDK without redundant PWA persistence", "usage: IndexedDB open failure recovers on explicit retry", "usage: PWA snapshot read failure preserves durable and displayed account state", "usage: cold startup SDK status read failure preserves selection and retries from page", "usage: browser password transaction failure preserves every wallet and original password", "usage: same-context PWA pages serialize Manager lifetime", "usage: refresh serializes PWA Manager startup", "usage: active Manager rejects a pending account write after same-page lock", "usage: same-page subaccount switch discards a stale account response", "usage: committed wallet selection survives single Manager handoff", "usage: password changes apply on single Manager handoff", 'usage: maintenance rehearsal locks after inactivity and discards its session', 'usage: committed recovery response loss does not duplicate wallets', 'usage: background backup failure and recovery remain visible on the account page']
 
 export const fixedRegtestUsageCases = [
   'usage: fixed regtest ordinary-1 adds selects renames subaccount and preserves root identity',
@@ -770,7 +770,7 @@ export async function runPwaUsageCases(t) {
     }
   })
 
-  await scenario('usage: cold discovery failure warns once and recovers on reconnect', async () => {
+  await scenario('usage: cold discovery failure stays in the header and recovers on reconnect', async () => {
     const page = await fresh()
     await page.evaluate(() => { location.hash = '#/wallet' })
     const localCatalog = await catalog(page)
@@ -796,14 +796,12 @@ export async function runPwaUsageCases(t) {
       await ready(page)
       await page.locator('input[type=password]').fill(password)
       const message = accountMessages.readiness.discoveryUnverified
-      const notice = page.locator('[data-sonner-toast]').filter({hasText: message})
       await page.evaluate(message => {
-        const timing = window.__noticeTiming = { shownAt: null, removedAt: null }
+        window.__sawDiscoveryToast = false
         new MutationObserver(() => {
-          const shown = [...document.querySelectorAll('[data-sonner-toast]')]
-            .some(item => item.textContent.includes(message))
-          if (shown && timing.shownAt === null) timing.shownAt = performance.now()
-          if (!shown && timing.shownAt !== null && timing.removedAt === null) timing.removedAt = performance.now()
+          if ([...document.querySelectorAll('[data-sonner-toast]')].some(item => item.textContent.includes(message))) {
+            window.__sawDiscoveryToast = true
+          }
         }).observe(document.body, {childList: true, characterData: true, subtree: true})
       }, message)
       const errorLabel = accountMessages.syncBadge.error
@@ -812,29 +810,17 @@ export async function runPwaUsageCases(t) {
       })
       const warning = page.locator('aside[role=alert]').filter({hasText: message})
       try {
-        // Begin observing before unlock: the failed request can return while
-        // the wallet is still switching to the home page.
-        await Promise.all([
-          page.getByRole('button', { name: 'Unlock', exact: true }).click(),
-          expect(notice).toBeVisible({timeout: 15000}),
-          expect(badge).toHaveText(errorLabel, {timeout: 15000}),
-        ])
+        await page.getByRole('button', { name: 'Unlock', exact: true }).click()
         await page.waitForURL('**/#/wallet')
+        await expect(badge).toHaveText(errorLabel, {timeout: 15000})
         await expect(warning).toHaveCount(0)
-        await expect(notice).toBeHidden({timeout: 12000})
-        const duration = await page.evaluate(() => {
-          const { shownAt, removedAt } = window.__noticeTiming
-          return shownAt !== null && removedAt !== null ? removedAt - shownAt : 0
-        })
-        console.log(JSON.stringify({ coldDiscoveryToastMS: Math.round(duration) }))
-        assert.ok(duration >= 4000, 'the 4.5-second account warning must remain readable after unlock')
         await expect.poll(async () => {
           const probe = await page.evaluate(() => ({...window.__dkvsEntryProbe}))
           const view = await accountCall(page, 'getAccountView')
           return faultHits > 0 && probe.rejected > 0 && probe.eventRejected > 0 &&
             view.discovery_status === 'unknown' && Boolean(view.error_code) &&
             view.backup_risk === 'notConfigured' && view.modules.every(module => !module.can_write)
-        },{timeout:90000,message:'SDK must process failed cold discovery before the warning assertion'}).toBe(true)
+        },{timeout:90000,message:'SDK must process failed cold discovery and leave the account recoverable'}).toBe(true)
       } finally {
         const probe = await page.evaluate(() => ({...window.__dkvsEntryProbe}))
         const view = await accountCall(page, 'getAccountView')
@@ -893,6 +879,12 @@ export async function runPwaUsageCases(t) {
       assert.equal(verifiedLocal.error_code || '', '')
       assert.equal(verifiedLocal.discovery_status,'inactive')
       await expect(warning).toHaveCount(0)
+      await page.evaluate(() => { location.hash = '#/wallet' })
+      const localLabel = accountMessages.syncBadge.local
+      await expect(page.getByRole('link', {
+        name: accountMessages.syncLabel.replace('{status}', localLabel), exact: true,
+      })).toHaveText(localLabel)
+      assert.equal(await page.evaluate(() => window.__sawDiscoveryToast), false)
       await page.evaluate(() => { location.hash = '#/wallet/manager' })
       await page.locator('div.font-medium').filter({hasText:localCatalog[0].name}).getByRole('button').click()
       await renameDialog.locator('#walletName').fill('Renamed after reconnect')
@@ -918,7 +910,7 @@ export async function runPwaUsageCases(t) {
         return {route: location.hash.split('?')[0], sessionReady: store.sessionReady,
           readinessKey: store.readinessKey, state: store.status?.state,
           discovery: store.status?.discovery_status, errorCode: store.status?.error_code,
-          probe: window.__dkvsEntryProbe, noticeTiming: window.__noticeTiming}
+          probe: window.__dkvsEntryProbe, sawDiscoveryToast: window.__sawDiscoveryToast}
       }).catch(() => null)
       console.error(JSON.stringify({coldEntryFailure: {faultHits, ...traffic, ui}}))
       throw error
