@@ -129,6 +129,11 @@ func (p *Manager) newRGB11ChannelSendContext(local common.Wallet, channelID, rea
 		excluded = channel.UtxosInControl()
 		channel.Mutex.RUnlock()
 	}
+	if IsBootstrapChannelWitness(witness) && !payFeeByLocal {
+		if err := p.excludeBTCLuckyL1Outputs(channelID, excluded); err != nil {
+			return nil, err
+		}
+	}
 	return &rgb11ChannelSendContext{wallet: local, pkScript: script, excluded: excluded, preserveChannelValue: rgb11Withdrawal,
 		data: rgb11wallet.ChannelSendData{ChannelID: channelID, WitnessScript: witness,
 			PeerPubKey: peer, Reason: reason, MoreData: append([]byte(nil), moreData...), PayFeeByLocal: payFeeByLocal}}, nil

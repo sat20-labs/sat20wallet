@@ -14,7 +14,7 @@ DeployRunes_Remote abortRecovery acceptGuardianSetup acceptRGB11Consignment acti
 addInputsToPsbt_SatsNet addOutputsToPsbt_SatsNet batchSendAssets batchSendAssetsV2_SatsNet batchSendAssets_SatsNet
 batchUnlockFromChannel batchUnlockFromChannelV2 beginOperationLog bindReferrerForServer buildBatchSellOrder_SatsNet
 buildUnifiedContractContent cancelRGB11Transfer cancelStorageSetup changePassword checkDIDName
-claimBTCLuckyReward closeChannel commitRecovery commitmentExport confirmClosedChannelSingleUTXOTopup
+closeChannel commitRecovery commitmentExport confirmClosedChannelSingleUTXOTopup
 confirmGuardianSetup confirmRGB11Transfer confirmStorage createGuardianRequest createGuardianResponse
 createMonitorWallet createRGB11Invoice createRecovery createWallet deleteOperationHistory
 deleteWallet deployContract_Remote deployTickerBrc20 deployTickerOrdx deployUnifiedContract
@@ -87,7 +87,7 @@ func TestProductionWASMExportsMatchAllowlist(t *testing.T) {
 
 func TestProductionWASMExcludesDebugAndChannelPrivateKeyExports(t *testing.T) {
 	forbidden := []string{
-		"dbTest", "batchDbTest", "getCommitRootKey", "getCommitSecret",
+		"dbTest", "batchDbTest", "getCommitRootKey", "getCommitSecret", "claimBTCLuckyReward",
 		"deriveRevocationPrivKey", "getRevocationBaseKey",
 	}
 	for _, name := range forbidden {

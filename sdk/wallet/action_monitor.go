@@ -108,6 +108,7 @@ func (p *Manager) startActionMonitor() {
 	stop := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	p.actionMonitorStop = stop
+	p.actionMonitorContext = ctx
 	p.actionMonitorCancel = cancel
 	p.actionMonitorRunning = true
 
@@ -136,6 +137,7 @@ func (p *Manager) stopActionMonitor() {
 	cancel := p.actionMonitorCancel
 	p.actionMonitorRunning = false
 	p.actionMonitorStop = nil
+	p.actionMonitorContext = nil
 	p.actionMonitorCancel = nil
 	cancel()
 	close(stop)
@@ -160,10 +162,8 @@ func (p *Manager) actionMonitorThread(ctx context.Context, stop <-chan struct{},
 		}
 		defer unlock()
 
-		var tip *bitcoinMonitorTip
 		if sendTxInL1 {
-			var err error
-			tip, err = p.readBitcoinMonitorTip()
+			tip, err := p.readBitcoinMonitorTip()
 			if err != nil && ctx.Err() == nil {
 				Log.Warningf("Bitcoin monitor tip unavailable: %v", err)
 			}
@@ -187,7 +187,6 @@ func (p *Manager) actionMonitorThread(ctx context.Context, stop <-chan struct{},
 			return
 		}
 		p.HandleLocalActionStatus(sendTxInL1)
-		p.handleBTCLuckyMonitorTick(tip)
 		p.notifyMonitorTick(sendTxInL1)
 	}
 	if sendTxInL1 {

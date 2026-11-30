@@ -98,6 +98,7 @@ type satoshinetArtifacts struct {
 
 type fakeL1Asset struct {
 	Utxo     string
+	UtxoID   uint64
 	Value    int64
 	Assets   map[string]string
 	Metadata map[string]fakeL1AssetMeta
@@ -188,6 +189,28 @@ func jsonRPCError(err error) *testJSONRPCError {
 	return nil
 }
 
+// These synthetic channel funding transactions are already indexed as
+// ordinary Bitcoin transactions. Give each a position after the coinbase,
+// keeping every output's original vout. Unknown or coinbase fixtures must use
+// newFakeL1Indexer directly with their own evidence.
+func newFakeL1IndexerWithOrdinaryFunding(t *testing.T, indexerPubKey string, lockedPkScript []byte, assets []fakeL1Asset) *fakeL1Indexer {
+	t.Helper()
+	const fundingBlockHeight = 100
+	confirmed := slices.Clone(assets)
+	positions := make(map[string]int, len(confirmed))
+	for i := range confirmed {
+		asset := &confirmed[i]
+		require.Zero(t, asset.UtxoID, "use newFakeL1Indexer directly for an explicit position")
+		txid, vout, err := indexercommon.ParseUtxo(asset.Utxo)
+		require.NoError(t, err)
+		if positions[txid] == 0 {
+			positions[txid] = len(positions) + 1
+		}
+		asset.UtxoID = indexercommon.ToUtxoId(fundingBlockHeight, positions[txid], vout)
+	}
+	return newFakeL1Indexer(t, indexerPubKey, lockedPkScript, confirmed)
+}
+
 func newFakeL1Indexer(t *testing.T, indexerPubKey string, lockedPkScript []byte, assets []fakeL1Asset) *fakeL1Indexer {
 	t.Helper()
 
@@ -209,6 +232,7 @@ func newFakeL1Indexer(t *testing.T, indexerPubKey string, lockedPkScript []byte,
 		}
 		utxos[asset.Utxo] = &indexercommon.AssetsInUtxo{
 			OutPoint: asset.Utxo,
+			UtxoId:   asset.UtxoID,
 			Value:    asset.Value,
 			PkScript: lockedPkScript,
 			Assets:   displayAssets,

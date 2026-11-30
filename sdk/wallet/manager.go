@@ -212,6 +212,7 @@ type Manager struct {
 	actionMonitorL1Lock       sync.Mutex
 	actionMonitorL2Lock       sync.Mutex
 	actionMonitorStop         chan struct{}
+	actionMonitorContext      context.Context
 	actionMonitorCancel       context.CancelFunc
 	actionMonitorWG           sync.WaitGroup
 	actionMonitorRunning      bool
@@ -225,9 +226,11 @@ type Manager struct {
 	statusBootstrapMu         sync.Mutex
 	statusBootstrapGeneration uint64
 
-	btcLuckyMiner  *btclucky.Miner
-	luckyScanOwner string
-	luckyScanHash  string
+	btcLuckyMiner          *btclucky.Miner
+	btcLuckyHistory        btcLuckyHistoryCache
+	btcLuckySettlement     btcLuckySettlement
+	btcLuckySettlementRun  <-chan struct{}
+	btcLuckySettlementBusy atomic.Bool
 }
 
 // captureWalletIdentity freezes the currently selected signing identity.  A

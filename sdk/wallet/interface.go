@@ -198,7 +198,6 @@ func (p *Manager) Stop() {
 	p.signalAccountBackupChange()
 	p.channelIdentityMu.Lock()
 	p.clearLuckyMiner()
-	p.luckyScanOwner, p.luckyScanHash = "", ""
 	p.channelIdentityMu.Unlock()
 	if p.l1IndexerClient != nil {
 		p.l1IndexerClient.Stop()

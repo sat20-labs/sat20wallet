@@ -3,11 +3,14 @@ package e2e
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	btcblockchain "github.com/btcsuite/btcd/blockchain"
@@ -18,6 +21,7 @@ import (
 	btctxscript "github.com/btcsuite/btcd/txscript"
 	btcwire "github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/indexer/share/btclucky"
+	"github.com/stretchr/testify/require"
 )
 
 // The fake L1 Indexer supplies a valid Testnet4-difficulty Bitcoin template.
@@ -26,17 +30,50 @@ import (
 const posPWALuckyTestnet4Bits = uint32(0x1d00ffff)
 
 type posPWALuckyL1 struct {
-	mu            sync.Mutex
-	sequence      uint64
-	template      *btclucky.BlockTemplate
-	templateBytes []byte
-	etag          string
-	found         []btclucky.FoundBlockRecord
-	submitted     map[string]struct{}
+	mu                   sync.Mutex
+	publicChannelAddress string
+	serviceCorePubKey    string
+	sequence             uint64
+	template             *btclucky.BlockTemplate
+	templateBytes        []byte
+	etag                 string
+	found                []btclucky.FoundBlockRecord
+	submitted            map[string]struct{}
 }
 
-func newPOSPWALuckyL1() *posPWALuckyL1 {
-	return &posPWALuckyL1{found: []btclucky.FoundBlockRecord{}, submitted: make(map[string]struct{})}
+func newPOSPWALuckyL1(t *testing.T, bootstrap string, parents map[string]string) *posPWALuckyL1 {
+	t.Helper()
+	f := &posPWALuckyL1{found: []btclucky.FoundBlockRecord{}, submitted: make(map[string]struct{})}
+	if bootstrap == "" {
+		return f
+	}
+	// The browser fixture uses its configured Core and Bootstrap pair as the
+	// template owner. Derive it independently of the SDK miner.
+	var cores []string
+	for candidate, parent := range parents {
+		if parent == bootstrap && candidate != bootstrap {
+			cores = append(cores, candidate)
+		}
+	}
+	if len(cores) == 0 {
+		return f
+	}
+	sort.Strings(cores)
+	f.serviceCorePubKey = cores[0]
+	keys := []string{bootstrap, f.serviceCorePubKey}
+	sort.Strings(keys)
+	first, err := hex.DecodeString(keys[0])
+	require.NoError(t, err)
+	second, err := hex.DecodeString(keys[1])
+	require.NoError(t, err)
+	redeem, err := btctxscript.NewScriptBuilder().AddOp(btctxscript.OP_2).
+		AddData(first).AddData(second).AddOp(btctxscript.OP_2).AddOp(btctxscript.OP_CHECKMULTISIG).Script()
+	require.NoError(t, err)
+	program := sha256.Sum256(redeem)
+	address, err := btcutil.NewAddressWitnessScriptHash(program[:], &btcchaincfg.TestNet4Params)
+	require.NoError(t, err)
+	f.publicChannelAddress = address.EncodeAddress()
+	return f
 }
 
 func (f *posPWALuckyL1) serveHTTP(w http.ResponseWriter, r *http.Request, path string, height int64, tipHash string) bool {
@@ -52,6 +89,7 @@ func (f *posPWALuckyL1) serveHTTP(w http.ResponseWriter, r *http.Request, path s
 		defer f.mu.Unlock()
 		posPWAL1JSON(w, btclucky.APIResponse[map[string]any]{Code: 0, Msg: "ok", Data: map[string]any{
 			"foundBlocks":   append([]btclucky.FoundBlockRecord{}, f.found...),
+			"service":       map[string]any{"publicChannelAddress": f.publicChannelAddress, "serviceCorePubKey": f.serviceCorePubKey, "coinbaseMaturity": 100, "btcHeight": height},
 			"templateCount": f.sequence, "evidence": "independently verified proof of work on fake L1",
 		}})
 		return true
@@ -59,6 +97,10 @@ func (f *posPWALuckyL1) serveHTTP(w http.ResponseWriter, r *http.Request, path s
 	if path == "/btc/lucky/template" {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return true
+		}
+		if f.publicChannelAddress == "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return true
 		}
 		f.mu.Lock()
@@ -118,7 +160,7 @@ func (f *posPWALuckyL1) refreshTemplateLocked(height int64, tipHash string) {
 			MaxTime: now + 2*60*60, MinTime: now, Mutable: []string{"time"},
 			NonceRange: "00000000ffffffff", Capabilities: []string{"proposal"},
 		},
-		Network: "testnet4", MerkleBranch: []string{},
+		Network: "testnet4", MerkleBranch: []string{}, PublicChannelAddress: f.publicChannelAddress,
 	}
 	body, _ := json.Marshal(btclucky.APIResponse[*btclucky.BlockTemplate]{Code: 0, Msg: "ok", Data: template})
 	hash := sha256.Sum256(body)
@@ -169,8 +211,12 @@ func (f *posPWALuckyL1) submitBlock(raw []byte) (string, *testJSONRPCError) {
 		return "submitted coinbase reward does not match the template subsidy", nil
 	}
 	_, addresses, _, err := btctxscript.ExtractPkScriptAddrs(coinbase.TxOut[0].PkScript, &btcchaincfg.TestNet4Params)
-	if err != nil || len(addresses) != 1 {
-		return "submitted coinbase has no single testnet reward address", nil
+	if err != nil || len(addresses) != 1 || addresses[0].EncodeAddress() != f.publicChannelAddress {
+		return "submitted coinbase payout is not the configured public channel", nil
+	}
+	payout, err := btclucky.ParseCoinbaseRewardScript(coinbase.TxIn[0].SignatureScript)
+	if err != nil || len(payout) == 0 {
+		return "submitted coinbase has no canonical SatoshiNet payout commitment", nil
 	}
 	hash := block.Header.BlockHash()
 	if btcblockchain.HashToBig(&hash).Cmp(btcblockchain.CompactToBig(block.Header.Bits)) > 0 {
@@ -181,7 +227,7 @@ func (f *posPWALuckyL1) submitBlock(raw []byte) (string, *testJSONRPCError) {
 	}
 	record := btclucky.FoundBlockRecord{
 		BlockHash: hash.String(), BlockHeight: template.Height, CoinbaseTxID: coinbase.TxHash().String(), Vout: 0,
-		Amount: coinbase.TxOut[0].Value, RewardAddress: addresses[0].EncodeAddress(),
+		Amount: coinbase.TxOut[0].Value, PublicChannelAddress: f.publicChannelAddress, RewardScript: payout,
 		Submitted: true, SubmitResult: "pwa-fake-l1-pow-verified", CreatedAt: time.Now(),
 	}
 	f.found = append(f.found, record)

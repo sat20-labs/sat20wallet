@@ -347,6 +347,9 @@ func startBTCLuckyMining(this js.Value, p []js.Value) any {
 		LowPrioritySleep: "1s",
 	}
 	if len(p) > 0 && p[0].Type() == js.TypeObject {
+		if address := p[0].Get("rewardAddress"); address.Type() == js.TypeString {
+			req.RewardAddress = address.String()
+		}
 		if jobs := p[0].Get("jobs"); jobs.Type() == js.TypeString {
 			req.Jobs = jobs.String()
 		}
@@ -382,17 +385,30 @@ func getBTCLuckyMiningStatus(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "Manager not initialized")
 	}
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		return jsSafeData(_mgr.GetBTCLuckyMiningStatus()), 0, "ok"
+		data := jsSafeData(_mgr.GetBTCLuckyMiningStatus())
+		data["walletRewardAddress"] = _mgr.GetBTCLuckyWalletAddress()
+		return data, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(handler)
 }
 
 func getBTCLuckyRewards(this js.Value, p []js.Value) any {
-	if _mgr == nil {
+	manager := _mgr
+	if manager == nil {
 		return createJsRet(nil, -1, "Manager not initialized")
 	}
+	address := ""
+	if len(p) > 0 {
+		if p[0].Type() != js.TypeString {
+			return createJsRet(nil, -1, "SatoshiNet reward address must be a string")
+		}
+		address = p[0].String()
+	}
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		rewards, err := _mgr.GetBTCLuckyRewards()
+		rewards, err := manager.GetBTCLuckyRewardsForAddress(address)
+		if manager != _mgr {
+			return nil, -1, "Wallet changed during BTC lucky history refresh"
+		}
 		if err != nil {
 			return nil, -1, err.Error()
 		}
@@ -405,24 +421,6 @@ func getBTCLuckyRewards(this js.Value, p []js.Value) any {
 			return nil, -1, err.Error()
 		}
 		return data, 0, "ok"
-	})
-	return js.Global().Get("Promise").New(handler)
-}
-
-func claimBTCLuckyReward(this js.Value, p []js.Value) any {
-	if _mgr == nil {
-		return createJsRet(nil, -1, "Manager not initialized")
-	}
-	if len(p) != 1 || p[0].Type() != js.TypeString {
-		return createJsRet(nil, -1, "reward outpoint required")
-	}
-	utxo := p[0].String()
-	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		txid, err := _mgr.ClaimBTCLuckyReward(utxo)
-		if err != nil {
-			return nil, -1, err.Error()
-		}
-		return txid, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(handler)
 }
@@ -5461,7 +5459,6 @@ func main() {
 	obj.Set("stopBTCLuckyMining", js.FuncOf(stopBTCLuckyMining))
 	obj.Set("getBTCLuckyMiningStatus", js.FuncOf(getBTCLuckyMiningStatus))
 	obj.Set("getBTCLuckyRewards", js.FuncOf(getBTCLuckyRewards))
-	obj.Set("claimBTCLuckyReward", js.FuncOf(claimBTCLuckyReward))
 	obj.Set("getChannelAddrByPeerPubkey", js.FuncOf(getChannelAddrByPeerPubkey))
 	obj.Set("previewOpenChannel", js.FuncOf(previewOpenChannel))
 	obj.Set("quoteClosedChannelSingleUTXOTopup", js.FuncOf(quoteClosedChannelSingleUTXOTopup))

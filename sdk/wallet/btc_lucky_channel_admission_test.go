@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
@@ -72,80 +71,12 @@ func luckyChannelFixture(t *testing.T, lucky, marked bool) (*Manager, *Channel, 
 	return p, channel, l1, l2, anchor
 }
 
-func TestBTCLuckyChannelAdmission(t *testing.T) {
-	for _, marked := range []bool{true, false} {
-		for _, confirmations := range []uint64{1, 100} {
-			t.Run(fmt.Sprintf("marked=%t/confirmations=%d", marked, confirmations), func(t *testing.T) {
-				p, channel, l1, l2, anchor := luckyChannelFixture(t, true, marked)
-				l1.confirmations = confirmations
-				point := l1.output.OutPointStr
-				newSplicing := func() *SplicingReservation {
-					return &SplicingReservation{SplicingDataInDB: SplicingDataInDB{AssetName: &PLAIN_ASSET}, RevocationInfo: RevocationInfo{Channel: channel}}
-				}
-				t.Run("L1 expansion", func(t *testing.T) {
-					resv := newSplicing()
-					require.ErrorContains(t, p.AllowExpand(resv, point), "btc-lucky-claim")
-					require.False(t, resv.RecoverAscended)
-					require.Empty(t, resv.SplicingInputs)
-				})
-				if marked {
-					t.Run("L1 unascended expansion", func(t *testing.T) {
-						ascend := l2.ascend
-						l2.ascend = nil
-						defer func() { l2.ascend = ascend }()
-						resv := newSplicing()
-						require.ErrorContains(t, p.AllowExpand(resv, point), "btc-lucky-claim")
-						require.Empty(t, resv.SplicingInputs)
-					})
-				}
-				t.Run("L2 direct and mixed admission", func(t *testing.T) {
-					ordinary := swire.NewMsgTx(2)
-					ordinary.AddTxIn(swire.NewTxIn(&swire.OutPoint{Hash: sch.Hash{7}}, nil, nil))
-					ordinary.AddTxOut(swire.NewTxOut(1000, nil, channel.GetChannelPkScript()))
-					raw, err := EncodeMsgTx_SatsNet(ordinary)
-					require.NoError(t, err)
-					ordinaryPoint := ordinary.TxID() + ":0"
-					l2.rawByID[ordinary.TxID()] = raw
-					output := indexer.NewTxOutput(1000)
-					output.OutPointStr, output.OutValue.PkScript = ordinaryPoint, channel.GetChannelPkScript()
-					l2.outputs[ordinaryPoint] = output
-					for _, points := range [][]string{{anchor.TxID() + ":0"}, {ordinaryPoint, anchor.TxID() + ":0"}} {
-						payment := &PaymentReservation{PaymentDataInDB: PaymentDataInDB{AssetName: &PLAIN_ASSET}, RevocationInfo: RevocationInfo{Channel: channel}}
-						require.ErrorContains(t, p.AllowExpandSatsNet(payment, points), "btc-lucky-claim")
-						require.Empty(t, payment.Utxos)
-						require.Nil(t, payment.Amt)
-					}
-				})
-				if marked {
-					t.Run("recovery invoice signer", func(t *testing.T) {
-						candidate := anchor.Copy()
-						candidate.TxOut = candidate.TxOut[:1] // Ordinary recovery constructs a new, unmarked invoice.
-						called := false
-						_, err := p.SignRecoveredChannelAnchorTx(candidate, func([]byte) ([]byte, error) {
-							called = true
-							return nil, fmt.Errorf("signature escaped validation")
-						})
-						require.ErrorContains(t, err, "btc-lucky-claim")
-						require.False(t, called)
-					})
-				}
-				t.Run("restored splicing output", func(t *testing.T) {
-					resv := newSplicing()
-					resv.RecoverAscended, resv.RecoveredAnchorTxId = true, anchor.TxID()
-					require.ErrorContains(t, p.AddRecoveredAscendedOutput(resv), "btc-lucky-claim")
-					require.Empty(t, channel.UtxosL2)
-				})
-				t.Run("restored opening output", func(t *testing.T) {
-					require.ErrorContains(t, p.AddExistingOpeningAnchorOutput(&FundingReservation{Channel: channel}), "can't find existing L2 opening anchor output")
-					require.Empty(t, channel.UtxosL2)
-				})
-			})
-		}
-	}
-}
-
-func TestBTCLuckyChannelAdmissionOrdinaryOutputs(t *testing.T) {
+func TestPrivateChannelAdmissionOrdinaryOutputsWithoutRawLookups(t *testing.T) {
 	p, channel, l1, l2, anchor := luckyChannelFixture(t, false, false)
+	// Funding and recovery use the indexer's current outputs and ledger,
+	// not raw transaction provenance for an unrelated public reward protocol.
+	l1.rawErr = fmt.Errorf("unexpected raw Bitcoin transaction read")
+	l2.rawErr = fmt.Errorf("unexpected raw SatoshiNet transaction read")
 	ascend := l2.ascend
 	l2.ascend = nil
 	resv := &SplicingReservation{SplicingDataInDB: SplicingDataInDB{AssetName: &PLAIN_ASSET}, RevocationInfo: RevocationInfo{Channel: channel}}
@@ -165,22 +96,19 @@ func TestBTCLuckyChannelAdmissionOrdinaryOutputs(t *testing.T) {
 	require.Contains(t, channel.UtxosL2, anchor.TxID()+":0")
 }
 
-func TestOpeningAnchorRebuildSkipsLuckyCandidateForOrdinaryCandidate(t *testing.T) {
+func TestOpeningAnchorRebuildSkipsPayoutToDifferentScript(t *testing.T) {
 	p, channel, _, l2, _ := luckyChannelFixture(t, true, true)
 	target := expectedOpeningAnchorOutputValue(channel)
 
 	lucky := swire.NewMsgTx(2)
 	lucky.AddTxIn(&swire.TxIn{PreviousOutPoint: swire.OutPoint{Index: swire.AnchorTxOutIndex}})
-	lucky.AddTxOut(swire.NewTxOut(target, nil, channel.GetChannelPkScript()))
-	marker, err := (sindexer.BTCLuckyMetadata{Version: 1, BlockHeight: 1, BlockHash: sch.Hash{1}}).Script()
-	require.NoError(t, err)
-	lucky.AddTxOut(swire.NewTxOut(0, nil, marker))
-	luckyRaw, err := EncodeMsgTx_SatsNet(lucky)
-	require.NoError(t, err)
-	l2.rawByID[lucky.TxID()] = luckyRaw
+	// Same amount is not enough: a payout to a different script is never
+	// the private channel's opening output.
+	payoutScript := []byte{0x51}
+	lucky.AddTxOut(swire.NewTxOut(target, nil, payoutScript))
 	luckyPoint := lucky.TxID() + ":0"
 	luckyOutput := indexer.NewTxOutput(target)
-	luckyOutput.OutPointStr, luckyOutput.OutValue.PkScript = luckyPoint, channel.GetChannelPkScript()
+	luckyOutput.OutPointStr, luckyOutput.OutValue.PkScript = luckyPoint, payoutScript
 	l2.outputs[luckyPoint] = luckyOutput
 
 	ordinary := swire.NewMsgTx(2)
@@ -203,7 +131,7 @@ func TestOpeningAnchorRebuildSkipsLuckyCandidateForOrdinaryCandidate(t *testing.
 	require.NotContains(t, channel.UtxosL2, luckyPoint)
 }
 
-func TestBTCLuckyChannelAdmissionOrdinaryAscendedRecovery(t *testing.T) {
+func TestPrivateChannelOrdinaryAscendedRecovery(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		err  string
@@ -251,47 +179,30 @@ func TestBTCLuckyChannelAdmissionOrdinaryAscendedRecovery(t *testing.T) {
 	}
 }
 
-func TestBTCLuckyChannelAdmissionRejectsUnreadableSources(t *testing.T) {
-	p, channel, l1, l2, anchor := luckyChannelFixture(t, false, false)
-	l1.rawErr = fmt.Errorf("L1 source unavailable")
-	resv := &SplicingReservation{SplicingDataInDB: SplicingDataInDB{AssetName: &PLAIN_ASSET}, RevocationInfo: RevocationInfo{Channel: channel}}
-	require.ErrorContains(t, p.AllowExpand(resv, l1.output.OutPointStr), "L1 source unavailable")
-	l2.rawErr = fmt.Errorf("L2 source unavailable")
-	payment := &PaymentReservation{PaymentDataInDB: PaymentDataInDB{AssetName: &PLAIN_ASSET}, RevocationInfo: RevocationInfo{Channel: channel}}
-	require.ErrorContains(t, p.AllowExpandSatsNet(payment, []string{anchor.TxID() + ":0"}), "L2 source unavailable")
-	require.Empty(t, payment.Utxos)
-}
-
-func TestBTCLuckyChannelAdmissionRejectsMarkedRecovery(t *testing.T) {
-	p, channel, l1, l2, _ := luckyChannelFixture(t, true, true)
-	resv := &SplicingReservation{SplicingDataInDB: SplicingDataInDB{AssetName: &PLAIN_ASSET}, RevocationInfo: RevocationInfo{Channel: channel}}
-	require.ErrorContains(t, p.markRecoverAscended(resv, l2.ascend, l1.output.OutPointStr), "btc-lucky-claim")
-	require.False(t, resv.RecoverAscended)
-	require.Empty(t, resv.RecoveredAnchorTxId)
-}
-
-func TestBTCLuckyMissingMarkerValidationDoesNotRelockChannel(t *testing.T) {
-	p, channel, _, _, anchor := luckyChannelFixture(t, true, false)
-	channel.Mutex.Lock()
-	result := make(chan error, 1)
-	go func() {
-		_, err := p.SignChannelAnchorTxWithFunding(anchor, nil, nil, func([]byte) ([]byte, error) {
-			return nil, fmt.Errorf("signer must not be called")
-		})
-		result <- err
-	}()
-	select {
-	case err := <-result:
-		channel.Mutex.Unlock()
-		require.ErrorContains(t, err, "missing its marker")
-	case <-time.After(time.Second):
-		// Release the lock so the failing implementation can exit cleanly.
-		channel.Mutex.Unlock()
-		select {
-		case <-result:
-		case <-time.After(time.Second):
-			t.Fatal("source validation did not finish after releasing the channel lock")
-		}
-		t.Fatal("source validation attempted to reacquire the held channel lock")
+func TestPrivateFundingAnchorDoesNotReadAncestors(t *testing.T) {
+	p, channel, _, _, _ := luckyChannelFixture(t, false, false)
+	p.l1IndexerClient = nil // This is an authenticated, unbroadcast funding transaction.
+	funding := btcwire.NewMsgTx(2)
+	funding.AddTxIn(btcwire.NewTxIn(&btcwire.OutPoint{Hash: chainhash.Hash{3}}, nil, nil))
+	funding.AddTxOut(btcwire.NewTxOut(50_000, channel.GetChannelPkScript()))
+	invoice, err := sindexer.StandardAnchorScriptWithSig(funding.TxID()+":0",
+		channel.RedeemScript, 50_000, nil, nil)
+	require.NoError(t, err)
+	tx := swire.NewMsgTx(2)
+	tx.AddTxIn(&swire.TxIn{PreviousOutPoint: swire.OutPoint{Index: swire.AnchorTxOutIndex}, SignatureScript: invoice})
+	tx.AddTxOut(swire.NewTxOut(50_000, nil, channel.GetChannelPkScript()))
+	signCalls := 0
+	sign := func(invoice []byte) ([]byte, error) {
+		signCalls++
+		key, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{41}, 32))
+		return ecdsa.Sign(key, chainhash.HashB(invoice)).Serialize(), nil
 	}
+	mismatched := funding.Copy()
+	mismatched.TxOut[0].Value--
+	_, err = p.SignChannelAnchorTxWithFunding(tx.Copy(), mismatched, nil, sign)
+	require.ErrorContains(t, err, "funding transaction")
+	require.Zero(t, signCalls)
+	_, err = p.SignChannelAnchorTxWithFunding(tx, funding, nil, sign)
+	require.NoError(t, err)
+	require.Equal(t, 1, signCalls)
 }

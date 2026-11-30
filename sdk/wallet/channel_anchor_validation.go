@@ -46,59 +46,63 @@ func (a ChannelAssetAmounts) addOutput(value int64, assets swire.TxAssets) error
 	return nil
 }
 
-// SignChannelAnchorTx validates the source before releasing an anchor signature.
+// SignChannelAnchorTx preserves the public collateral gate for indexed
+// ordinary anchors. Its callers validate the channel funding and assets.
 func (p *Manager) SignChannelAnchorTx(tx *swire.MsgTx, sign func([]byte) ([]byte, error)) ([]byte, error) {
-	return p.SignChannelAnchorTxWithFunding(tx, nil, nil, sign)
-}
-
-// Managed funding may be unbroadcast. Authenticate its source and exclude Lucky
-// backing; ordinary channel accounting remains owned by the channel commitment.
-func (p *Manager) SignChannelAnchorTxWithFunding(tx *swire.MsgTx, funding *wire.MsgTx, parents map[string]*wire.MsgTx, sign func([]byte) ([]byte, error)) ([]byte, error) {
-	if tx == nil || len(tx.TxIn) != 1 {
+	if tx == nil || len(tx.TxIn) != 1 || tx.TxIn[0] == nil {
 		return nil, fmt.Errorf("invalid channel anchor")
 	}
 	data, err := ParseStandardAnchorScript(tx.TxIn[0].SignatureScript)
 	if err != nil {
 		return nil, err
 	}
+	if _, err := p.ValidateBTCLuckyAnchorSource(tx, data.WitnessScript); err != nil {
+		return nil, err
+	}
+	return p.SignAnchorTx(tx, sign)
+}
+
+// A private channel's managed funding may be unbroadcast. Authenticate the
+// exact output; the channel flow already validates its inputs (including any
+// BRC-20 commit/reveal), assets, and commitment before it releases a signature.
+func (p *Manager) SignChannelAnchorTxWithFunding(tx *swire.MsgTx, funding *wire.MsgTx, _ map[string]*wire.MsgTx, sign func([]byte) ([]byte, error)) ([]byte, error) {
 	if funding == nil {
-		if _, err := p.ValidateBTCLuckyAnchorSource(tx, data.WitnessScript); err != nil {
-			return nil, err
-		}
-	} else {
-		txid, vout, err := indexer.ParseUtxo(data.Utxo)
-		if err != nil || txid != funding.TxID() || vout < 0 || vout >= len(funding.TxOut) {
-			return nil, fmt.Errorf("anchor source does not match funding transaction")
-		}
-		script, err := utils.WitnessScriptHash(data.WitnessScript)
-		if err != nil {
-			return nil, err
-		}
-		if !bytes.Equal(script, funding.TxOut[vout].PkScript) || funding.TxOut[vout].Value < data.Value {
-			return nil, fmt.Errorf("anchor source does not match channel funding output")
-		}
-		for _, parent := range parents {
-			if err := p.RejectBTCLuckyL1Inputs(parent, parents); err != nil {
-				return nil, err
-			}
-		}
-		if err := p.RejectBTCLuckyL1Inputs(funding, parents); err != nil {
-			return nil, err
-		}
+		return p.SignChannelAnchorTx(tx, sign)
+	}
+	if tx == nil || len(tx.TxIn) != 1 || tx.TxIn[0] == nil {
+		return nil, fmt.Errorf("invalid channel anchor")
+	}
+	data, err := ParseStandardAnchorScript(tx.TxIn[0].SignatureScript)
+	if err != nil {
+		return nil, err
+	}
+	if IsBootstrapChannelWitness(data.WitnessScript) {
+		return nil, fmt.Errorf("public channel funding must use the public anchor path")
+	}
+	txid, vout, err := indexer.ParseUtxo(data.Utxo)
+	if err != nil || txid != funding.TxID() || vout < 0 || vout >= len(funding.TxOut) || funding.TxOut[vout] == nil {
+		return nil, fmt.Errorf("anchor source does not match funding transaction")
+	}
+	script, err := utils.WitnessScriptHash(data.WitnessScript)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(script, funding.TxOut[vout].PkScript) || funding.TxOut[vout].Value < data.Value {
+		return nil, fmt.Errorf("anchor source does not match channel funding output")
 	}
 	return p.SignAnchorTx(tx, sign)
 }
 
 func (p *Manager) SignRecoveredChannelAnchorTx(tx *swire.MsgTx, sign func([]byte) ([]byte, error)) ([]byte, error) {
-	if tx == nil || len(tx.TxIn) != 1 {
+	if tx == nil || len(tx.TxIn) != 1 || tx.TxIn[0] == nil {
 		return nil, fmt.Errorf("invalid recovery anchor")
 	}
 	data, err := ParseStandardAnchorScript(tx.TxIn[0].SignatureScript)
 	if err != nil {
 		return nil, err
 	}
-	if err := p.rejectBTCLuckyChannelFunding(data.Utxo, data.WitnessScript); err != nil {
-		return nil, err
+	if IsBootstrapChannelWitness(data.WitnessScript) {
+		return nil, fmt.Errorf("public channel funding must use the public anchor path")
 	}
 	script, err := utils.WitnessScriptHash(data.WitnessScript)
 	if err != nil {

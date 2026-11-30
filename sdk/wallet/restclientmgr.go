@@ -116,16 +116,20 @@ func (p *IndexerRPCClientMgr) ping() {
 }
 
 func (p *IndexerRPCClientMgr) selector() IndexerRPCClient {
+	return p.selectIndexer(func(client IndexerRPCClient) error { return client.Ping() })
+}
+
+func (p *IndexerRPCClientMgr) selectIndexer(ping func(IndexerRPCClient) error) IndexerRPCClient {
 	p.mutex.RLock()
 	indexers := utils.CloneSlice(p.indexers)
 	p.mutex.RUnlock()
 
 	for _, client := range indexers {
-		if client.Ping() == nil {
+		if ping(client) == nil {
 			p.mutex.Lock()
 			p.active = client
 			p.mutex.Unlock()
-			Log.Infof("switch to indexer %s", p.active.Host())
+			Log.Infof("switch to indexer %s", client.Host())
 			return client
 		}
 	}

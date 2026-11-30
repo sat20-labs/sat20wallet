@@ -1260,15 +1260,7 @@ func (p *Manager) prepareClosedReopenFunding(w common.Wallet, address string, st
 	sort.Slice(utxos, func(i, j int) bool { return utxos[i].Value > utxos[j].Value })
 	var readErr error
 	output := selectReopenFundingOutput(utxos, feeCfg.MinCapacity(), func(outpoint string) bool {
-		lucky, err := p.isBTCLuckyL1Output(outpoint, nil)
-		if err != nil {
-			readErr = err
-			return true
-		}
-		if lucky {
-			return true
-		}
-		_, err = p.l2IndexerClient.GetAscendData(outpoint)
+		_, err := p.l2IndexerClient.GetAscendData(outpoint)
 		if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 			readErr = err
 			return true
@@ -1491,14 +1483,6 @@ func (p *Manager) selectRebuildOutput(address string, ledger []*sindexer.Channel
 	})
 
 	for _, utxo := range utxos {
-		lucky, err := p.isBTCLuckyL1Output(utxo.OutPoint, nil)
-		if err != nil {
-			return nil, err
-		}
-		if lucky {
-			continue
-		}
-
 		reason, ok := classifyRebuildFundingUtxo(ledger, utxo.OutPoint)
 		if !ok {
 			Log.Warnf("skip rebuild candidate %s: %s", utxo.OutPoint, reason)

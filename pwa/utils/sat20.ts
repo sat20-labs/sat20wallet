@@ -405,6 +405,7 @@ class WalletManager {
 
 
   async startBTCLuckyMining(config: {
+    rewardAddress?: string
     jobs: string
     lowPriority: boolean
     lowPrioritySleep: string
@@ -420,12 +421,8 @@ class WalletManager {
     return this._handleRequest('getBTCLuckyMiningStatus')
   }
 
-  async getBTCLuckyRewards(): Promise<[Error | undefined, any | undefined]> {
-    return this._handleRequest('getBTCLuckyRewards')
-  }
-
-  async claimBTCLuckyReward(utxo: string): Promise<[Error | undefined, any | undefined]> {
-    return this._handleRequest('claimBTCLuckyReward', utxo)
+  async getBTCLuckyRewards(address = ''): Promise<[Error | undefined, any | undefined]> {
+    return this._handleRequest('getBTCLuckyRewards', address)
   }
 
   async registerCallback(

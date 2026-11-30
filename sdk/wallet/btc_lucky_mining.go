@@ -1,18 +1,17 @@
 package wallet
 
 import (
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/indexer/share/btclucky"
-	"github.com/sat20-labs/sat20wallet/sdk/common"
+	"github.com/sat20-labs/satoshinet/chaincfg"
+	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 )
 
 type BTCLuckyMiningConfig struct {
+	RewardAddress    string `json:"rewardAddress"`
 	Jobs             string `json:"jobs"`
 	LowPriority      bool   `json:"lowPriority"`
 	LowPrioritySleep string `json:"lowPrioritySleep"`
@@ -31,15 +30,14 @@ func (p *Manager) StartBTCLuckyMining(req BTCLuckyMiningConfig) (opValue0 *btclu
 		return nil, fmt.Errorf("btc lucky mining is already running")
 	}
 
-	owner, err := p.luckyWallet()
+	if p.cfg == nil || p.l1IndexerBaseURL() == "" {
+		return nil, fmt.Errorf("BTC lucky template service is not configured")
+	}
+	walletAddress, err := p.btcLuckyWalletAddress()
 	if err != nil {
 		return nil, err
 	}
-	walletPubKey := owner.GetPubKey().SerializeCompressed()
-	if hex.EncodeToString(walletPubKey) == indexer.GetBootstrapPubKey() {
-		return nil, fmt.Errorf("bootstrap does not participate in BTC lucky mining")
-	}
-	rewardAddr, err := p.btcLuckyRewardAddress(walletPubKey)
+	rewardAddr, rewardScript, err := btcLuckyMiningPayout(req.RewardAddress, walletAddress, GetChainParam_SatsNet())
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +70,7 @@ func (p *Manager) StartBTCLuckyMining(req BTCLuckyMiningConfig) (opValue0 *btclu
 		Enabled:          true,
 		Backend:          btclucky.BTCLuckyBackendHTTPTemplate,
 		RewardAddr:       rewardAddr,
-		MinerID:          hex.EncodeToString(walletPubKey),
+		RewardScript:     rewardScript,
 		Jobs:             jobs,
 		LowPriority:      req.LowPriority,
 		LowPrioritySleep: lowPrioritySleep,
@@ -126,12 +124,7 @@ func (p *Manager) luckyStatus() *btclucky.MinerStatus {
 		return &st
 	}
 	st := btclucky.MinerStatus{}
-	owner, err := p.luckyWallet()
-	if err != nil {
-		st.LastError = err.Error()
-		return &st
-	}
-	addr, err := p.btcLuckyRewardAddress(owner.GetPubKey().SerializeCompressed())
+	addr, err := p.btcLuckyWalletAddress()
 	if err != nil {
 		st.LastError = err.Error()
 	} else {
@@ -140,113 +133,48 @@ func (p *Manager) luckyStatus() *btclucky.MinerStatus {
 	return &st
 }
 
-// Mining and reward signing use the root wallet's first account.
-func (p *Manager) luckyWallet() (common.Wallet, error) {
+// GetBTCLuckyWalletAddress returns the selected wallet's SatoshiNet payout
+// address, independent of the address pinned by an active mining session.
+func (p *Manager) GetBTCLuckyWalletAddress() string {
 	if p == nil {
-		return nil, fmt.Errorf("wallet is not initialized")
-	}
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-	if p.wallet == nil {
-		return nil, fmt.Errorf("wallet is not initialized")
-	}
-	owner, err := p.accountDiscoveryRootLocked()
-	if err != nil {
-		return nil, err
-	}
-	if owner == nil || owner.GetPubKey() == nil {
-		return nil, fmt.Errorf("wallet has no mining key")
-	}
-	return owner, nil
-}
-
-func (p *Manager) btcLuckyRewardAddress(walletPubKey []byte) (string, error) {
-	indexerKey, err := p.l1IndexerClient.primaryIndexer().GetIndexerPubKey()
-	if err != nil {
-		return "", err
-	}
-	core, err := p.GetIndexerClient_SatsNet().IsCoreNode(walletPubKey)
-	if err != nil {
-		return "", err
-	}
-	bootstrap, err := hex.DecodeString(indexer.GetBootstrapPubKey())
-	if err != nil {
-		return "", err
-	}
-	signer, err := btclucky.RewardSigner(walletPubKey, indexerKey, bootstrap, core)
-	if err != nil {
-		return "", err
-	}
-	if _, err := p.configuredSigningPeer(signer); err != nil {
-		return "", err
-	}
-	return GetP2WSHaddress(walletPubKey, signer)
-}
-
-func (p *Manager) handleBTCLuckyMonitorTick(tip *bitcoinMonitorTip) {
-	if p == nil || tip == nil {
-		return
+		return ""
 	}
 	p.channelIdentityMu.RLock()
 	defer p.channelIdentityMu.RUnlock()
-	wallet, err := p.luckyWallet()
-	if err != nil {
-		return
-	}
-	owner := hex.EncodeToString(wallet.GetPubKey().SerializeCompressed())
-	if owner == indexer.GetBootstrapPubKey() {
-		return
-	}
-	hash := tip.point.Hash
-	if owner == p.luckyScanOwner && hash == p.luckyScanHash {
-		return
-	}
-	if err = p.scanLuckyCoinbases(wallet); err != nil {
-		Log.Warningf("BTC lucky reward scan failed: %v", err)
-		return
-	}
-	p.luckyScanOwner, p.luckyScanHash = owner, hash
+	addr, _ := p.btcLuckyWalletAddress()
+	return addr
 }
 
-func (p *Manager) scanLuckyCoinbases(owner common.Wallet) error {
-	witness, _, address, err := p.btcLuckyWitness(owner)
+func (p *Manager) btcLuckyWalletAddress() (string, error) {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	if p.wallet == nil {
+		return "", fmt.Errorf("wallet is not initialized")
+	}
+	if pubKey := p.wallet.GetPubKey(); pubKey != nil {
+		if address := PublicKeyToP2TRAddress_SatsNet(pubKey); address != "" {
+			return address, nil
+		}
+	}
+	return "", fmt.Errorf("wallet has no SatoshiNet receiving address")
+}
+
+// The L1 template controls the coinbase's Bitcoin payout. The miner's
+// receiving address is only committed as a standard SatoshiNet payment script.
+func btcLuckyMiningPayout(request, walletAddress string, network *chaincfg.Params) (string, []byte, error) {
+	addr := strings.TrimSpace(request)
+	if addr == "" {
+		addr = walletAddress
+	}
+	script, err := sindexer.BTCLuckyPaymentScript(addr, network)
 	if err != nil {
-		return err
+		return "", nil, fmt.Errorf("invalid SatoshiNet reward address for the current network: %w", err)
 	}
-	coins, err := p.l1IndexerClient.getCoinbaseCandidates(address)
+	canonical, err := sindexer.BTCLuckyPaymentAddress(script, network)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
-	var maturity uint64
-	var scanErr error
-	for _, utxo := range coins {
-		reward, err := p.InspectBTCLuckyReward(utxo, witness)
-		if errors.Is(err, errNotBTCLuckyReward) {
-			continue
-		}
-		if err != nil {
-			scanErr = err
-			continue
-		}
-		if maturity == 0 {
-			info, err := p.BTCLuckyInfo()
-			if err != nil {
-				return err
-			}
-			maturity = info.Service.CoinbaseMaturity
-		}
-		if reward.Confirmations < maturity {
-			continue
-		}
-		anchor, err := p.btcLuckyAscendData(utxo)
-		if err == nil && anchor == nil {
-			_, err = p.ascendLuckyReward(owner, utxo)
-		}
-		if err != nil {
-			scanErr = err
-		}
-	}
-	return scanErr
+	return canonical, script, nil
 }
 
 func (p *Manager) l1IndexerBaseURL() string {
@@ -258,6 +186,9 @@ func (p *Manager) l1IndexerBaseURL() string {
 		scheme = "https"
 	}
 	host := strings.TrimRight(strings.TrimSpace(p.cfg.IndexerL1.Host), "/")
+	if host == "" {
+		return ""
+	}
 	proxy := strings.Trim(strings.TrimSpace(p.cfg.IndexerL1.Proxy), "/")
 	if proxy == "" {
 		return fmt.Sprintf("%s://%s", scheme, host)

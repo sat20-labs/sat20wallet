@@ -853,7 +853,7 @@ func newTemplateFixtureWithProfilesAndArgsAndLockedValueAndGasSupply(t *testing.
 			},
 		})
 	}
-	fakeL1 := newFakeL1Indexer(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()), lockedPkScript, l1Assets)
+	fakeL1 := newFakeL1IndexerWithOrdinaryFunding(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()), lockedPkScript, l1Assets)
 	network := newRealSatoshiNetWithArgs(t, fakeL1, bootstrapArgs, coreArgs, minerArgs)
 
 	gasAnchor := buildAnchorTx(t, templateLockedOutPoint("gas", 0), lockedValue,

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
@@ -26,9 +25,6 @@ func isIndexerNotFoundErr(err error) bool {
 func (p *Manager) markRecoverAscended(resv *SplicingReservation, ascendData *sindexer.AscendData, utxo string) error {
 	if ascendData == nil {
 		return nil
-	}
-	if ascendData.BTCLucky != nil {
-		return fmt.Errorf("BTC lucky reward requires btc-lucky-claim before channel admission")
 	}
 	if ascendData.FundingUtxo != "" && ascendData.FundingUtxo != utxo {
 		return fmt.Errorf("ascend funding utxo mismatch %s != %s", ascendData.FundingUtxo, utxo)
@@ -77,9 +73,6 @@ func (p *Manager) AllowExpand(resv *SplicingReservation, utxo string) error {
 
 	ascendData, err := p.GetIndexerRPCClient_SatsNet().GetAscendData(utxo)
 	if err != nil && !isIndexerNotFoundErr(err) {
-		return err
-	}
-	if err := p.rejectBTCLuckyChannelFunding(utxo, channel.RedeemScript); err != nil {
 		return err
 	}
 
@@ -150,9 +143,6 @@ func (p *Manager) AllowExpandSatsNet(payment *PaymentReservation, utxos []string
 		if !bytes.Equal(channel.ChanPoint.OutValue.PkScript, info.OutValue.PkScript) {
 			return fmt.Errorf("utxo %s is not in channel address", utxo)
 		}
-		if err := p.rejectBTCLuckyOutput(utxo, nil); err != nil {
-			return err
-		}
 		result = append(result, OutputToSatsNet(info))
 		amt = indexer.DecimalAdd(amt, v)
 	}
@@ -175,7 +165,6 @@ func isPeerChannelPendingError(err error) bool {
 
 type expandReads struct {
 	outputs map[string]*TxOutput
-	parents map[string]*wire.MsgTx
 }
 
 func (p *Manager) loadExpansionOutputs(address string, controlled map[string]bool) (map[string]*TxOutput, error) {
@@ -213,9 +202,6 @@ func (p *Manager) expansionInputs(channel *Channel, assetName *swire.AssetName, 
 			return nil, err
 		}
 	}
-	if reads.parents == nil {
-		reads.parents = make(map[string]*wire.MsgTx)
-	}
 	rgbSources, err := expansionRGBSources(rawFunding)
 	if err != nil {
 		return nil, err
@@ -240,13 +226,6 @@ func (p *Manager) expansionInputs(channel *Channel, assetName *swire.AssetName, 
 			}
 		} else if (invalid && !STPPolicyFor(&AssetName{AssetName: *assetName}).AccountBased) || amount == nil || amount.Sign() <= 0 ||
 			(indexer.IsPlainAsset(assetName) && (carriesRGB || len(output.Assets) != 0)) {
-			continue
-		}
-		lucky, err := p.isBTCLuckyL1Output(point, reads.parents)
-		if err != nil {
-			return nil, err
-		}
-		if lucky {
 			continue
 		}
 		result = append(result, point)
@@ -311,12 +290,6 @@ func (p *Manager) getAllUnmanagedUtxosSatsNet(channel *Channel, assetName *swire
 		if amount == nil || amount.Sign() <= 0 {
 			continue
 		}
-		if err := p.rejectBTCLuckyOutput(k, nil); err != nil {
-			if errors.Is(err, errBTCLuckyChannelInput) {
-				continue
-			}
-			return nil, err
-		}
 		utxos = append(utxos, k)
 	}
 	sort.Strings(utxos)
@@ -339,7 +312,6 @@ func (p *Manager) getUtxosWithChannelAddress(channel *Channel, value int64, num 
 	p.GetUtxoLocker().Reload(address)
 
 	result := make([]string, 0, num)
-	parents := make(map[string]*wire.MsgTx)
 	for _, u := range utxos {
 		utxo := u.OutPoint
 		_, carriesRGB := rgbSources[utxo]
@@ -347,13 +319,6 @@ func (p *Manager) getUtxosWithChannelAddress(channel *Channel, value int64, num 
 			continue
 		}
 		if p.GetUtxoLocker().IsLocked(utxo) {
-			continue
-		}
-		lucky, err := p.isBTCLuckyL1Output(utxo, parents)
-		if err != nil {
-			return nil, err
-		}
-		if lucky {
 			continue
 		}
 		result = append(result, utxo)

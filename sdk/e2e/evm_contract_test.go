@@ -51,7 +51,7 @@ func TestRealSatoshiNetHarnessAscendAndEVMContract(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	fakeL1 := newFakeL1Indexer(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()), lockedPkScript,
+	fakeL1 := newFakeL1IndexerWithOrdinaryFunding(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()), lockedPkScript,
 		[]fakeL1Asset{{
 			Utxo:  lockedUtxo,
 			Value: lockedValue,

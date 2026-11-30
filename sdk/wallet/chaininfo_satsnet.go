@@ -251,6 +251,10 @@ func (p *Manager) SignAnchorTx(tx *wire.MsgTx, sign func([]byte) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
+	return signAnchorTx(tx, bindOutputs, sign)
+}
+
+func signAnchorTx(tx *wire.MsgTx, bindOutputs bool, sign func([]byte) ([]byte, error)) ([]byte, error) {
 	invoice, err := sindexer.AnchorInvoice(tx, bindOutputs)
 	if err != nil {
 		return nil, err

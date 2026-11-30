@@ -7,7 +7,6 @@ import (
 	btcchainhash "github.com/btcsuite/btcd/chaincfg/chainhash"
 	btcwire "github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
-	dbcodec "github.com/sat20-labs/indexer/indexer/db"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	sch "github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
@@ -69,35 +68,6 @@ func TestChannelL2DrainNoCloseEvidence(t *testing.T) {
 	require.Error(t, err, "must not burn an address balance without closing evidence")
 }
 
-func TestChannelL2FirstOpeningIgnoresLuckyStandaloneAscend(t *testing.T) {
-	p, channel, _, l2, luckyAnchor := luckyChannelFixture(t, true, true)
-	database := dbcodec.NewKVDB(t.TempDir())
-	t.Cleanup(func() { require.NoError(t, database.Close()) })
-	p.db = database
-	l2.ledger = []*sindexer.ChannelLedgerEntry{{ChannelId: channel.ChannelId, Direction: "ascending", L2TxId: luckyAnchor.TxID(), L1Outpoints: []string{l2.ascend.FundingUtxo}, L2Height: 1, Value: 50_000}}
-
-	first, err := p.channelL2FirstOpening(channel.ChannelId)
-	require.NoError(t, err)
-	require.True(t, first)
-	require.NoError(t, p.EnsureChannelL2DrainedBeforeOpen(channel.ChannelId, ""))
-	txid, err := p.DrainChannelL2BeforeOpenIfNeeded(channel.ChannelId)
-	require.NoError(t, err)
-	require.Empty(t, txid)
-	require.Contains(t, l2.outputs, luckyAnchor.TxID()+":0", "first opening must leave the independently ascended reward untouched")
-
-	// Lucky history alone may be ignored; an ordinary unowned anchor still
-	// blocks opening without local recovery material.
-	ordinary := swire.NewMsgTx(2)
-	ordinary.AddTxIn(swire.NewTxIn(&swire.OutPoint{Hash: sch.Hash{8}}, nil, nil))
-	ordinary.AddTxOut(swire.NewTxOut(1_000, nil, channel.GetChannelPkScript()))
-	raw, err := EncodeMsgTx_SatsNet(ordinary)
-	require.NoError(t, err)
-	l2.rawByID[ordinary.TxID()] = raw
-	l2.ledger = append(l2.ledger, &sindexer.ChannelLedgerEntry{ChannelId: channel.ChannelId, Direction: "ascending", L2TxId: ordinary.TxID(), L2Height: 2, Value: 1_000})
-	first, err = p.channelL2FirstOpening(channel.ChannelId)
-	require.ErrorContains(t, err, "channel history exists without local recovery material")
-	require.False(t, first)
-}
 func TestChannelL2DrainFirstOpenReadFailure(t *testing.T) {
 	p, rpc, channel := drainFixture(t)
 	rpc.eventsErr = fmt.Errorf("event service unavailable")

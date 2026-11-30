@@ -1,12 +1,36 @@
 package wallet
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 
+	"github.com/btcsuite/btcd/txscript"
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
+	"github.com/sat20-labs/sat20wallet/sdk/wallet/utils"
 )
+
+// IsBootstrapChannelWitness identifies the canonical channel script that can
+// carry public Lucky collateral. An ordinary private channel never pairs with
+// Bootstrap. Callers authenticate the witness against their actual channel;
+// this cheap check is not a substitute for authorizing the other Core key.
+func IsBootstrapChannelWitness(witness []byte) bool {
+	bootstrap, err := hex.DecodeString(indexer.GetBootstrapPubKey())
+	if err != nil || len(bootstrap) != 33 || !bytes.Contains(witness, bootstrap) {
+		return false
+	}
+	class, keys, required, err := txscript.ExtractPkScriptAddrs(witness, GetChainParam())
+	if err != nil || class != txscript.MultiSigTy || len(keys) != 2 || required != 2 {
+		return false
+	}
+	a, b := keys[0].ScriptAddress(), keys[1].ScriptAddress()
+	if bytes.Equal(a, b) || (!bytes.Equal(a, bootstrap) && !bytes.Equal(b, bootstrap)) {
+		return false
+	}
+	canonical, err := utils.GenMultiSigScript(a, b)
+	return err == nil && bytes.Equal(canonical, witness)
+}
 
 // A Core–Bootstrap pair identifies the public channel from either side.
 // Use the node identity that authenticates contract deployment, not the

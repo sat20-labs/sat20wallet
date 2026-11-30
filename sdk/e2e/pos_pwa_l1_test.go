@@ -83,7 +83,7 @@ func newPOSPWAL1Indexer(t *testing.T, bootstrapPub string, parentByPub map[strin
 		transactions: make(map[string]*posPWAL1Transaction), spent: make(map[string]posPWAL1Spend),
 		assets:           fakeindexer.NewClient(fakeindexer.NewNetwork("bitcoin", 100_001)),
 		checkpointHeight: 99_000, blocks: make(map[int64]*btcwire.MsgBlock), blocksByHash: make(map[string]*btcwire.MsgBlock),
-		lucky: newPOSPWALuckyL1(),
+		lucky: newPOSPWALuckyL1(t, bootstrapPub, parentByPub),
 	}
 	for pub, parent := range parentByPub {
 		f.parentByPub[pub] = parent
