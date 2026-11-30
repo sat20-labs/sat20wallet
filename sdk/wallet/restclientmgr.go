@@ -208,6 +208,41 @@ func (p *IndexerRPCClientMgr) Ping() error {
 	return err
 }
 
+// getTxOutputs uses the batch API for Bitcoin REST clients and preserves the
+// single-output behavior for injected indexers without that API.
+func (p *IndexerRPCClientMgr) getTxOutputs(points []string) (map[string]*TxOutput, error) {
+	if len(points) == 0 {
+		return make(map[string]*TxOutput), nil
+	}
+	read := func(client IndexerRPCClient) (map[string]*TxOutput, error) {
+		if batch, ok := client.(interface {
+			getTxOutputs([]string) (map[string]*TxOutput, error)
+		}); ok {
+			return batch.getTxOutputs(points)
+		}
+		outputs := make(map[string]*TxOutput, len(points))
+		for _, point := range points {
+			output, err := client.GetTxOutput(point)
+			if err != nil {
+				return nil, err
+			}
+			if output == nil {
+				return nil, fmt.Errorf("missing expansion output %s", point)
+			}
+			outputs[point] = output
+		}
+		return outputs, nil
+	}
+
+	result, err := read(p.getActiveIndexer())
+	if shouldSwitchIndexer(err) {
+		if client := p.selector(); client != nil {
+			return read(client)
+		}
+	}
+	return result, err
+}
+
 func (p *IndexerRPCClientMgr) GetTxOutput(utxo string) (*TxOutput, error) {
 	result, err := p.getActiveIndexer().GetTxOutput(utxo)
 	if shouldSwitchIndexer(err) {

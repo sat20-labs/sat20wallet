@@ -32,6 +32,10 @@ func dkvsOutboxEntryDependencies(entry *DKVSBatchOutboxEntry) (map[string]struct
 	if err != nil {
 		return nil, err
 	}
+	return dkvsOutboxMutationDependencies(mutations)
+}
+
+func dkvsOutboxMutationDependencies(mutations []dkvsindexer.CASMutation) (map[string]struct{}, error) {
 	dependencies := make(map[string]struct{}, len(mutations))
 	for _, mutation := range mutations {
 		if mutation.Record == nil {
@@ -86,6 +90,10 @@ func dkvsOutboxEntryError(entry *DKVSBatchOutboxEntry) error {
 // Replay the exact signed operation context. Reconnecting is not consent to
 // obtain a new prefix generation and reauthorize a historical operation.
 func (p *Manager) flushDKVSBatchOutbox(client *SatsNetDKVSClient, store *dkvsReplicaStore) (bool, error) {
+	return p.flushDKVSOutbox(client, store, false)
+}
+
+func (p *Manager) flushDKVSOutbox(client *SatsNetDKVSClient, store *dkvsReplicaStore, received bool) (bool, error) {
 	if p == nil || client == nil || store == nil || client.replicaNamespace == "" {
 		return false, ErrDKVSPathNotSynced
 	}
@@ -119,11 +127,8 @@ func (p *Manager) flushDKVSBatchOutbox(client *SatsNetDKVSClient, store *dkvsRep
 		filtered = append(filtered, entry)
 	}
 	entries = filtered
+	// LoadOutbox already validated every persisted mutation before any effects.
 	for _, entry := range entries {
-		_, err := dkvsOutboxEntryDependencies(entry)
-		if err != nil {
-			panic(permanentDKVSOutboxError(entry, err))
-		}
 		switch entry.State {
 		case DKVSOutboxTerminal:
 			panic(&dkvsTerminalOutboxError{RequestID: entry.RequestID, Code: entry.LastErrorCode, Message: entry.LastError})
@@ -158,7 +163,11 @@ func (p *Manager) flushDKVSBatchOutbox(client *SatsNetDKVSClient, store *dkvsRep
 	submitted := false
 	var cleanupErr error
 	for _, entry := range entries {
-		dependencies, err := dkvsOutboxEntryDependencies(entry)
+		mutations, err := entry.DecodeMutations()
+		if err != nil {
+			panic(permanentDKVSOutboxError(entry, err))
+		}
+		dependencies, err := dkvsOutboxMutationDependencies(mutations)
 		if err != nil {
 			panic(permanentDKVSOutboxError(entry, err))
 		}
@@ -168,12 +177,12 @@ func (p *Manager) flushDKVSBatchOutbox(client *SatsNetDKVSClient, store *dkvsRep
 			dkvsOutboxBlockDependencies(blocked, dependencies)
 			continue
 		}
-		mutations, err := entry.DecodeMutations()
-		if err != nil {
-			panic(permanentDKVSOutboxError(entry, err))
-		}
 		if entry.LastError != "" || entry.LastErrorCode != "" {
 		}
+		// Use the just-installed receive only for the first eligible entry.
+		// A later replay cannot assume no earlier write in this pass changed it.
+		useReceive := received
+		received = false
 		if entry.State == DKVSOutboxAcknowledged {
 			if err := p.dkvs.finishAcknowledgedWrite(client, store, entry); err != nil {
 				if !accountACKCleanupOnly(err) {
@@ -254,7 +263,10 @@ func (p *Manager) flushDKVSBatchOutbox(client *SatsNetDKVSClient, store *dkvsRep
 			}
 			return submitted, err
 		}
-		if err := p.dkvs.finishAcknowledgedWrite(client, store, entry); err != nil {
+		if !useReceive {
+			result = nil
+		}
+		if err := p.dkvs.finishAcknowledgedWriteAfterReceive(client, store, entry, result); err != nil {
 			if !accountACKCleanupOnly(err) {
 				return submitted, err
 			}

@@ -152,7 +152,7 @@ export async function runPwaUsageCases(t) {
       assert.equal(before.state, 'ready')
       assert.equal(before.storage?.option.id, 'paid')
       assert.ok(before.locator)
-      const initial = before.autopay
+      const initial = await accountCall(page, 'refreshAccountAutopay')
       assert.equal(initial?.status, 'ready')
       assert.equal(initial.can_fund, true)
       assert.ok(initial.expiry_height > 0)
@@ -185,7 +185,7 @@ export async function runPwaUsageCases(t) {
       const [expiryPrefix, expirySuffix] = accountMessages.dkvsExpiryEstimate.split('{height}')
       const expiryLine = panel.locator('p:visible').filter({ hasText: expiryPrefix })
       let displayedHeight = 0
-      // Reading the SDK can reconcile the receipt itself. Wait for the page first.
+      // Let the page reconcile the original payment receipt before reading cached state.
       await expect.poll(async () => {
         const [label] = await expiryLine.allTextContents()
         displayedHeight = label ? Number(label.slice(expiryPrefix.length, label.length - expirySuffix.length)) : 0

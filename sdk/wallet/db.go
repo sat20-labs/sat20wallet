@@ -866,8 +866,17 @@ func (p *Manager) readWalletRecord(w *WalletInfo) (*WalletInDB, error) {
 }
 
 func (p *Manager) refreshWalletCredentialCacheLocked(password string) error {
+	return p.refreshWalletCredentialCacheExceptLocked(password, nil)
+}
+
+// alreadyRead was authenticated by this unlock under the same wallet lock.
+func (p *Manager) refreshWalletCredentialCacheExceptLocked(password string, alreadyRead *WalletInDB) error {
 	stored := make(map[int64]*WalletInDB, len(p.walletInfoMap))
 	for id, info := range p.walletInfoMap {
+		if alreadyRead != nil && id == alreadyRead.Id {
+			stored[id] = alreadyRead
+			continue
+		}
 		value, err := p.readWalletRecord(info)
 		if err != nil {
 			return err
@@ -882,11 +891,15 @@ func (p *Manager) refreshWalletCredentialCacheLocked(password string) error {
 		}
 		stored[id] = value
 	}
+	p.applyWalletCredentialCacheLocked(stored)
+	return nil
+}
+
+func (p *Manager) applyWalletCredentialCacheLocked(stored map[int64]*WalletInDB) {
 	for id, value := range stored {
 		p.walletInfoMap[id].Mnemonic = append([]byte(nil), value.Mnemonic...)
 		p.walletInfoMap[id].Salt = append([]byte(nil), value.Salt...)
 	}
-	return nil
 }
 
 // Prepared catalog entries have not been committed yet. Only those snapshot

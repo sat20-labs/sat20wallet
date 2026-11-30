@@ -67,7 +67,7 @@ const fixture = async (chain = 'bitcoin') => {
     data.value = { contextKey: query.queryKey[1].value, balance: { availableAmt: value, lockedAmt: '0' } }
     await Vue.nextTick()
   }
-  const open = async () => { await buttons[1].onClick(); await Vue.nextTick() }
+  const open = async () => { await buttons[0].onClick(); await Vue.nextTick() }
   const enter = async text => {
     dialog['onUpdate:amount'](text); dialog['onUpdate:address']('recipient'); await Vue.nextTick()
   }

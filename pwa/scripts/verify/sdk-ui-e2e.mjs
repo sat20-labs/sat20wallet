@@ -290,8 +290,9 @@ export async function runSDKUICases(helpers, fixture) {
     assert.notEqual(paidModule.FeeProof, temporaryModule.FeeProof)
     writeFileSync(join(process.env.SAT20_REAL_REGTEST_RUNTIME, 'paid-policy.json'),
       JSON.stringify({ account_id: accountID, module_value: temporaryModule.Value }), { mode: 0o600 })
-    assert.equal(status.autopay.can_fund, true)
-    const quote = status.autopay.quote
+    const paymentView = await account(owner, 'refreshAccountAutopay')
+    assert.equal(paymentView.can_fund, true)
+    const quote = paymentView.quote
     const badQuote = structuredClone(quote); badQuote.amount.amount = '1'
     await account(owner, 'fundAutopay', badQuote, true)
     const renewal = await account(owner, 'fundAutopay', quote)
@@ -299,7 +300,7 @@ export async function runSDKUICases(helpers, fixture) {
     await reload(owner, ownerActor.password)
     await expect.poll(async () => {
       status = await account(owner, 'refreshAccount')
-      return status.autopay.status
+      return (await account(owner, 'refreshAccountAutopay')).status
     }, poll).toBe('ready')
     const rehearsal = await account(owner, 'loadRecovery', { recovery_file: recoveryFile(created), rehearsal: true })
     const preview = await account(owner, 'previewRecovery', { session_id: rehearsal.session_id, factors })
@@ -599,7 +600,7 @@ export async function runSDKUICases(helpers, fixture) {
     await account(owner, 'preflightRecovery', { password: 'wrong-password', wallet_ids: walletIDs }, true)
     const exports = await owner.evaluate(() => Object.keys(window.sat20account_wasm).sort())
     assert.deepEqual(exports, ['getAccountView', 'refreshAccount', 'preflightRecovery',
-      'getStorageOptions', 'confirmStorage', 'activateRootAccount', 'cancelStorageSetup', 'fundAutopay',
+      'getStorageOptions', 'confirmStorage', 'activateRootAccount', 'cancelStorageSetup', 'fundAutopay', 'refreshAccountAutopay',
       'getGuardianContact', 'createRecovery', 'acceptGuardianSetup', 'confirmGuardianSetup',
       'activateRecovery', 'loadRecovery', 'previewRecovery', 'createGuardianRequest',
       'createGuardianResponse', 'commitRecovery', 'abortRecovery'].sort())

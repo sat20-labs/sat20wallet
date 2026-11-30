@@ -13,7 +13,7 @@
       <section class="mt-3 space-y-2" aria-labelledby="settings-security">
         <h2 id="settings-security" class="text-sm font-semibold text-muted-foreground">{{ $t('pwaUi.design.security') }}</h2>
         <SecuritySetting />
-        <EscapeHatch v-if="transcendingModeStore.selectedTranscendingMode !== 'poolswap'" />
+        <EscapeHatch />
       </section>
       <section class="mt-3 space-y-2" aria-labelledby="settings-network">
         <h2 id="settings-network" class="text-sm font-semibold text-muted-foreground">{{ $t('pwaUi.design.network') }}</h2>
@@ -79,11 +79,9 @@ import { Button } from '@/components/ui/button'
 import { ChevronRight } from 'lucide-vue-next'
 import { Icon } from '@iconify/vue'
 import { computed, onMounted, ref } from 'vue'
-import { useTranscendingModeStore } from '@/store'
 import { useAppVersion } from '@/composables/useAppVersion'
 import sat20 from '@/utils/sat20'
 
-const transcendingModeStore = useTranscendingModeStore()
 const { isChecking, isUpdating, isForceUpdate, checkAndUpdate, localVersion, localBuildId } = useAppVersion()
 const versionDisplay = computed(() => localBuildId.value ? `${localVersion.value}+${localBuildId.value}` : localVersion.value)
 const sat20WasmVersion = ref('-')

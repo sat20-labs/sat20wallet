@@ -261,18 +261,14 @@ export const useL2Assets = (options: UseAssetQueryOptions = {}) => {
       } = options
 
       if (clearCache && refreshSummary) {
-        queryClient.invalidateQueries({ queryKey: ['summary-l2'] })
+        await queryClient.invalidateQueries({ queryKey: ['summary-l2'], refetchType: 'none' })
       }
       if (resetState) {
         await hydrateSnapshot(context)
       }
-      const refreshPromises = []
-
-      if (queryEnabled.value && refreshSummary) {
-        refreshPromises.push(summaryQuery.refetch())
+      if (queryEnabled.value && refreshSummary && isCurrentContext(context)) {
+        await summaryQuery.refetch()
       }
-
-      await Promise.all(refreshPromises)
     })().finally(() => {
       l2RefreshPromises.delete(refreshKey)
     })

@@ -128,6 +128,7 @@ func registerWalletDataUpdateCallback() {
 		}
 	}
 	_mgr.SetDKVSUpdateCallback(func() { dispatch("sat20:wallet-data-updated") })
+	_mgr.SetWalletCatalogUpdateCallback(func() { dispatch("sat20:wallet-catalog-updated") })
 	_mgr.SetDKVSStatusUpdateCallback(func() { dispatch("sat20:account-status-updated") })
 }
 
@@ -628,12 +629,7 @@ func recoverAccountManagementFromRootMnemonic(this js.Value, p []js.Value) any {
 	}
 	mnemonic, password := p[0].String(), p[1].String()
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		// password is the local recovery/storage credential, not a BIP39
-		// passphrase. Account identity must match the wallet restored below.
-		identity, identityErr := _mgr.ValidateMnemonic(mnemonic, "")
-		if identityErr != nil {
-			return nil, -1, identityErr.Error()
-		}
+		var accountID string
 		var err error
 		if len(p) == 3 {
 			ctx, done, ctxErr := importRequestContext(p[2])
@@ -641,10 +637,9 @@ func recoverAccountManagementFromRootMnemonic(this js.Value, p []js.Value) any {
 				return nil, -1, ctxErr.Error()
 			}
 			defer done()
-			_, err = _mgr.WaitForImportRoot(ctx, mnemonic, password)
+			accountID, err = _mgr.DiscoverAccountRootForImport(ctx, mnemonic, password, true)
 		} else {
-			_, err = _mgr.RecoverAccountManagementFromRootMnemonic(
-				context.Background(), mnemonic, password)
+			accountID, err = _mgr.DiscoverAccountRootForImport(context.Background(), mnemonic, password, false)
 		}
 		switch {
 		case err == nil:
@@ -654,17 +649,17 @@ func recoverAccountManagementFromRootMnemonic(this js.Value, p []js.Value) any {
 			}
 			return map[string]any{
 				"status": "found", "code": wallet.RootAccountRecoveryCodeRecovered,
-				"walletId": walletID, "accountId": identity.AccountID,
+				"walletId": walletID, "accountId": accountID,
 			}, 0, "ok"
 		case errors.Is(err, wallet.ErrRootAccountNotFound):
 			return map[string]any{
 				"status": "not_found", "code": wallet.RootAccountRecoveryCodeNotFound,
-				"accountId": identity.AccountID,
+				"accountId": accountID,
 			}, 0, "ok"
 		case errors.Is(err, wallet.ErrRootAccountDiscoveryPending):
 			return map[string]any{
 				"status": "pending", "code": wallet.RootAccountRecoveryCodePending,
-				"accountId": identity.AccountID,
+				"accountId": accountID,
 			}, 0, "ok"
 		default:
 			return nil, -1, err.Error()
@@ -1931,14 +1926,34 @@ func expandAsset(this js.Value, p []js.Value) any {
 	}
 	channel := p[0].String()
 	assetName := p[1].String()
+	var progress func(string, int, int)
+	if len(p) > 2 {
+		callback := p[2]
+		if callback.Type() != js.TypeFunction {
+			return createJsRet(nil, -1, "expansion progress callback must be a function")
+		}
+		progress = func(asset string, index, total int) {
+			defer func() {
+				if r := recover(); r != nil {
+					wallet.Log.Warnf("Expansion progress callback failed: %v", r)
+				}
+			}()
+			callback.Invoke(asset, index, total)
+		}
+	}
 
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		txIds, amt, err := _mgr.ExpandAsset(channel, assetName)
+		txIds, amt, err := _mgr.ExpandAssetWithProgress(channel, assetName, progress)
+		ids := make([]any, len(txIds))
+		for i, id := range txIds {
+			ids[i] = id
+		}
+		data := map[string]any{"txIds": ids, "amount": amt}
 		if err != nil {
 			wallet.Log.Errorf("ExpandAsset error: %v", err)
-			return map[string]interface{}{"txIds": txIds, "amount": amt}, -1, err.Error()
+			return data, -1, err.Error()
 		}
-		return map[string]interface{}{"txIds": txIds, "amount": amt}, 0, "ok"
+		return data, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(handler)
 }
@@ -1951,14 +1966,66 @@ func reopenChannel(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "expandAll parameter should be a boolean")
 	}
 	expandAll := p[0].Bool()
+	var channelID, parentID string
+	if len(p) != 1 {
+		if len(p) != 3 || p[1].Type() != js.TypeString || p[2].Type() != js.TypeString {
+			return createJsRet(nil, -1, "Expected the reviewed channel and parent transaction IDs")
+		}
+		channelID, parentID = p[1].String(), p[2].String()
+		if channelID == "" || parentID == "" || expandAll {
+			return createJsRet(nil, -1, "Invalid reviewed channel reopen request")
+		}
+	}
 
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		txId, err := _mgr.ReopenChannel(expandAll)
+		var txId string
+		var err error
+		if channelID != "" {
+			txId, err = _mgr.ReopenChannelWithFunds(channelID, parentID)
+		} else {
+			txId, err = _mgr.ReopenChannel(expandAll)
+		}
 		if err != nil {
 			wallet.Log.Errorf("ReopenChannel error: %v", err)
 			return nil, -1, err.Error()
 		}
 		return map[string]interface{}{"txId": txId}, 0, "ok"
+	})
+	return js.Global().Get("Promise").New(handler)
+}
+
+func getChannelOverview(this js.Value, p []js.Value) any {
+	if _mgr == nil {
+		return createJsRet(nil, -1, "Manager not initialized")
+	}
+	handler := createAsyncJsHandler(func() (interface{}, int, string) {
+		view, err := _mgr.GetChannelOverview()
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		data, err := jsonObject(view)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return data, 0, "ok"
+	})
+	return js.Global().Get("Promise").New(handler)
+}
+
+func previewChannelFunding(this js.Value, p []js.Value) any {
+	if _mgr == nil {
+		return createJsRet(nil, -1, "Manager not initialized")
+	}
+	handler := createAsyncJsHandler(func() (interface{}, int, string) {
+		view, err := _mgr.PreviewChannelFunding()
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		data, err := jsonObject(view)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return data, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(handler)
 }
@@ -4052,6 +4119,24 @@ func getDeployedContractsInServer(this js.Value, p []js.Value) any {
 	return js.Global().Get("Promise").New(jsHandler)
 }
 
+func getCrossLayerContractURL(this js.Value, p []js.Value) any {
+	if _mgr == nil {
+		return createJsRet(nil, -1, "Manager not initialized")
+	}
+	if len(p) != 1 || p[0].Type() != js.TypeString {
+		return createJsRet(nil, -1, "Expected an asset name")
+	}
+	assetName := p[0].String()
+	handler := createAsyncJsHandler(func() (interface{}, int, string) {
+		url, err := _mgr.GetCrossLayerContractURL(assetName)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return map[string]any{"url": url}, 0, "ok"
+	})
+	return js.Global().Get("Promise").New(handler)
+}
+
 func getDeployedContractStatus(this js.Value, p []js.Value) any {
 	if _mgr == nil {
 		return createJsRet(nil, -1, "Manager not initialized")
@@ -5382,6 +5467,8 @@ func main() {
 	obj.Set("quoteClosedChannelSingleUTXOTopup", js.FuncOf(quoteClosedChannelSingleUTXOTopup))
 	obj.Set("confirmClosedChannelSingleUTXOTopup", js.FuncOf(confirmClosedChannelSingleUTXOTopup))
 	obj.Set("previewClosedChannelRecovery", js.FuncOf(previewClosedChannelRecovery))
+	obj.Set("previewChannelFunding", js.FuncOf(previewChannelFunding))
+	obj.Set("getChannelOverview", js.FuncOf(getChannelOverview))
 	obj.Set("withdrawClosedChannelExact", js.FuncOf(withdrawClosedChannelExact))
 	obj.Set("openChannel", js.FuncOf(openChannel))
 	obj.Set("closeChannel", js.FuncOf(closeChannel))
@@ -5483,6 +5570,7 @@ func main() {
 	obj.Set("getFeeForInvokeUnifiedContract", js.FuncOf(getFeeForInvokeUnifiedContract))
 	obj.Set("getSupportedContracts", js.FuncOf(getSupportedContracts))
 	obj.Set("getDeployedContractsInServer", js.FuncOf(getDeployedContractsInServer))
+	obj.Set("getCrossLayerContractURL", js.FuncOf(getCrossLayerContractURL))
 	obj.Set("getDeployedContractStatus", js.FuncOf(getDeployedContractStatus))
 	obj.Set("getDeployedContractAnalytics", js.FuncOf(getDeployedContractAnalytics))
 	obj.Set("getFeeForDeployContract", js.FuncOf(getFeeForDeployContract))

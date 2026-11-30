@@ -3,7 +3,6 @@
     <L1AssetsTabs
       :model-value="selectedType"
       :assets="assets"
-      :mode="mode"
       @update:model-value="$emit('update:selectedType', $event)"
       @splicing_in="$emit('splicing_in', $event)"
       @send="$emit('send', $event)"
@@ -29,8 +28,6 @@ interface Asset {
   type?: string
 }
 
-type TranscendingMode = 'poolswap' | 'lightning'
-
 const props = defineProps({
   selectedType: {
     type: String,
@@ -40,11 +37,6 @@ const props = defineProps({
     type: Array as PropType<Asset[]>,
     required: true,
     default: () => []
-  },
-  mode: {
-    type: String as PropType<TranscendingMode>,
-    required: false,
-    default: 'poolswap'
   }
 })
 

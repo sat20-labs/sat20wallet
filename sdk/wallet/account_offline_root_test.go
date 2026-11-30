@@ -201,7 +201,13 @@ func TestRootOfflineAbsentIsPending(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("stale discovery did not finish")
 			}
-			require.Equal(t, before+1, rootPages(), "do not retry a stale request")
+			expectedPages := before + 1
+			if change == "same_url_new_client" {
+				// Replacing the client invalidates the blocked config fetch
+				// before the obsolete client can send a root query.
+				expectedPages = before
+			}
+			require.Equal(t, expectedPages, rootPages(), "do not retry a stale request")
 		})
 	}
 

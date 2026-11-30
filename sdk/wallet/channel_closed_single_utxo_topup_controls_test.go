@@ -81,6 +81,12 @@ func (r *singleUTXOExecutionRPC) GetExistingUtxos(points []string) ([]string, er
 	}
 	return out, nil
 }
+func (r *singleUTXOExecutionRPC) GetChannelLedger(channelID string) ([]*sindexer.ChannelLedgerEntry, error) {
+	if channelID != r.channelID {
+		return nil, fmt.Errorf("unexpected channel ledger read: %s", channelID)
+	}
+	return nil, nil // This fixture has no recorded L2 channel history.
+}
 func (r *singleUTXOExecutionRPC) GetAscendData(string) (*sindexer.AscendData, error) {
 	return nil, indexer.ErrKeyNotFound
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
@@ -172,58 +173,76 @@ func isPeerChannelPendingError(err error) bool {
 	return strings.Contains(msg, "can't find channel") || strings.Contains(msg, "is not ready")
 }
 
-// Read current UTXOs, not an address total: channel commitments already own
-// their funding, pending and stub inputs. Lucky backing is never surplus.
+type expandReads struct {
+	outputs map[string]*TxOutput
+	parents map[string]*wire.MsgTx
+}
+
+func (p *Manager) loadExpansionOutputs(address string, controlled map[string]bool) (map[string]*TxOutput, error) {
+	if p.l1IndexerClient == nil {
+		return nil, fmt.Errorf("Bitcoin indexer is unavailable")
+	}
+	rpc := p.l1IndexerClient
+	points, err := rpc.GetUtxosWithAddress(address)
+	if err != nil {
+		return nil, err
+	}
+	unmanaged := make([]string, 0, len(points))
+	for point := range points {
+		if !controlled[point] && (p.utxoLockerL1 == nil || !p.utxoLockerL1.IsLocked(point)) {
+			unmanaged = append(unmanaged, point)
+		}
+	}
+	sort.Strings(unmanaged)
+	return rpc.getTxOutputs(unmanaged)
+}
+
 func (p *Manager) unmanagedChannelExpansionInputs(channel *Channel, assetName *swire.AssetName) ([]string, error) {
+	return p.expansionInputs(channel, assetName, &expandReads{})
+}
+
+func (p *Manager) expansionInputs(channel *Channel, assetName *swire.AssetName, reads *expandReads) ([]string, error) {
 	channel.Mutex.RLock()
 	address, controlled := channel.Address, channel.UtxosInControl()
 	rawFunding := bytes.Clone(channel.AssetFunding["rgb11"])
 	channel.Mutex.RUnlock()
-	rpc := p.GetIndexerRPCClient()
-	outputs, err := rpc.GetUtxosWithAddress(address)
+	if reads.outputs == nil {
+		var err error
+		reads.outputs, err = p.loadExpansionOutputs(address, controlled)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if reads.parents == nil {
+		reads.parents = make(map[string]*wire.MsgTx)
+	}
+	rgbSources, err := expansionRGBSources(rawFunding)
 	if err != nil {
 		return nil, err
 	}
-	var rgbSources map[string]bool
+	var local *indexer.AssetName
 	if assetName.Protocol == "rgb11" {
-		local, err := p.RGB11LocalAsset(assetName)
+		local, err = p.RGB11LocalAsset(assetName)
 		if err != nil {
 			return nil, err
-		}
-		rgbSources = make(map[string]bool)
-		if len(rawFunding) == 0 {
-			return nil, nil
-		}
-		inventory, err := rgb11wallet.DecodeChannelInventory(rawFunding)
-		if err != nil {
-			return nil, err
-		}
-		for _, source := range inventory.Sources {
-			if source.AssetName == *local {
-				rgbSources[source.OutPoint] = true
-			}
 		}
 	}
 	result := make([]string, 0)
-	for point := range outputs {
+	for point, output := range reads.outputs {
 		if controlled[point] || (p.utxoLockerL1 != nil && p.utxoLockerL1.IsLocked(point)) {
 			continue
 		}
-		output, err := rpc.GetTxOutput(point)
-		if err != nil {
-			return nil, err
-		}
-		if output == nil {
-			return nil, fmt.Errorf("missing expansion output %s", point)
-		}
 		amount, invalid := output.GetAssetV2(assetName)
-		if rgbSources != nil && !rgbSources[point] {
+		rgb, carriesRGB := rgbSources[point]
+		if local != nil {
+			if !carriesRGB || rgb.Name != *local {
+				continue
+			}
+		} else if (invalid && !STPPolicyFor(&AssetName{AssetName: *assetName}).AccountBased) || amount == nil || amount.Sign() <= 0 ||
+			(indexer.IsPlainAsset(assetName) && (carriesRGB || len(output.Assets) != 0)) {
 			continue
 		}
-		if rgbSources == nil && ((invalid && !STPPolicyFor(&AssetName{AssetName: *assetName}).AccountBased) || amount == nil || amount.Sign() <= 0 || (indexer.IsPlainAsset(assetName) && len(output.Assets) != 0)) {
-			continue
-		}
-		lucky, err := p.isBTCLuckyL1Output(point, nil)
+		lucky, err := p.isBTCLuckyL1Output(point, reads.parents)
 		if err != nil {
 			return nil, err
 		}
@@ -236,13 +255,31 @@ func (p *Manager) unmanagedChannelExpansionInputs(channel *Channel, assetName *s
 	return result, nil
 }
 
-func (p *Manager) getAllUnmanagedUtxos(channel *Channel, assetName *swire.AssetName) ([]string, error) {
-	utxos, err := p.unmanagedChannelExpansionInputs(channel, assetName)
+func expansionRGBSources(raw []byte) (map[string]indexer.AssetInfo, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	inventory, err := rgb11wallet.DecodeChannelInventory(raw)
+	if err != nil {
+		return nil, err
+	}
+	sources := make(map[string]indexer.AssetInfo, len(inventory.Sources))
+	for _, source := range inventory.Sources {
+		sources[source.OutPoint] = indexer.AssetInfo{Name: source.AssetName, Amount: source.Amount}
+	}
+	return sources, nil
+}
+
+var errNoExpansionInput = errors.New("no new utxo")
+var errExpansionState = errors.New("channel is no longer ready; expansion stopped")
+
+func (p *Manager) getAllUnmanagedUtxos(channel *Channel, assetName *swire.AssetName, reads *expandReads) ([]string, error) {
+	utxos, err := p.expansionInputs(channel, assetName, reads)
 	if err != nil {
 		return nil, err
 	}
 	if len(utxos) == 0 {
-		return nil, fmt.Errorf("no new utxo")
+		return nil, errNoExpansionInput
 	}
 	return utxos, nil
 }
@@ -295,29 +332,33 @@ func (p *Manager) getUtxosWithChannelAddress(channel *Channel, value int64, num 
 	utxos := p.GetIndexerClient().GetUtxoListWithTicker(address, &indexer.ASSET_PLAIN_SAT)
 
 	utxosInControl := channel.UtxosInControl()
+	rgbSources, err := expansionRGBSources(channel.AssetFunding["rgb11"])
+	if err != nil {
+		return nil, err
+	}
 	p.GetUtxoLocker().Reload(address)
 
 	result := make([]string, 0, num)
+	parents := make(map[string]*wire.MsgTx)
 	for _, u := range utxos {
 		utxo := u.OutPoint
-		if _, ok := utxosInControl[utxo]; ok {
+		_, carriesRGB := rgbSources[utxo]
+		if u.Value != value || utxosInControl[utxo] || carriesRGB {
 			continue
 		}
 		if p.GetUtxoLocker().IsLocked(utxo) {
 			continue
 		}
-		lucky, err := p.isBTCLuckyL1Output(utxo, nil)
+		lucky, err := p.isBTCLuckyL1Output(utxo, parents)
 		if err != nil {
 			return nil, err
 		}
 		if lucky {
 			continue
 		}
-		if u.Value == value {
-			result = append(result, utxo)
-			if len(result) == num {
-				break
-			}
+		result = append(result, utxo)
+		if len(result) == num {
+			break
 		}
 	}
 
@@ -339,12 +380,16 @@ func (p *Manager) ExpandAssetInChannel(channel *Channel, assetName *swire.AssetN
 		w = w.Clone()
 	}
 	channel.Mutex.RUnlock()
-	return p.expandAssetInChannelForWallet(channel, assetName, w)
+	return p.expandAssetInChannelForWallet(channel, assetName, w, &expandReads{})
 }
 
-func (p *Manager) expandAssetInChannelForWallet(channel *Channel, assetName *swire.AssetName, w common.Wallet) ([]string, *Decimal, error) {
+func (p *Manager) expandAssetInChannelForWallet(channel *Channel, assetName *swire.AssetName, w common.Wallet,
+	reads *expandReads) ([]string, *Decimal, error) {
 	if channel == nil || w == nil {
 		return nil, nil, fmt.Errorf("missing expansion channel or captured wallet")
+	}
+	if err := ValidateSTPAsset(assetName, STPOpExpand); err != nil {
+		return nil, nil, err
 	}
 	if err := p.requireRGB11PublicRegistration(assetName); err != nil {
 		return nil, nil, err
@@ -353,7 +398,7 @@ func (p *Manager) expandAssetInChannelForWallet(channel *Channel, assetName *swi
 	if tickerInfo == nil {
 		return nil, nil, fmt.Errorf("can't get ticker %s info", assetName.String())
 	}
-	utxos, err := p.getAllUnmanagedUtxos(channel, assetName)
+	utxos, err := p.getAllUnmanagedUtxos(channel, assetName, reads)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -361,6 +406,13 @@ func (p *Manager) expandAssetInChannelForWallet(channel *Channel, assetName *swi
 	var itemErrors []error
 	anchorIDs := make([]string, 0)
 	for _, output := range utxos {
+		channel.Mutex.RLock()
+		ready := p.GetChannel(channel.ChannelId) == channel && channel.Status == CS_READY
+		channel.Mutex.RUnlock()
+		if !ready {
+			itemErrors = append(itemErrors, errExpansionState)
+			break
+		}
 		request, err := json.Marshal(struct{ Channel, Asset, Input string }{channel.ChannelId, assetName.String(), output})
 		if err != nil {
 			itemErrors = append(itemErrors, err)
@@ -373,6 +425,9 @@ func (p *Manager) expandAssetInChannelForWallet(channel *Channel, assetName *swi
 		}
 		channel.Mutex.Lock()
 		err = evidence.ValidateForChannel(channel, request)
+		if err == nil && channel.Status != CS_READY {
+			err = errExpansionState
+		}
 		if err == nil && (p.GetChannel(channel.ChannelId) != channel || channel.LocalWallet() == nil ||
 			channel.LocalWallet().GetWalletId() != w.GetWalletId() || !channel.LocalWallet().GetPaymentPubKey().IsEqual(w.GetPaymentPubKey())) {
 			err = fmt.Errorf("channel signer does not match captured recovery account")
@@ -383,9 +438,14 @@ func (p *Manager) expandAssetInChannelForWallet(channel *Channel, assetName *swi
 		if err == nil {
 			txid, amt, id, err = p.funderInitExpandingProcessWithRGBEvidence(channel, assetName, output, "", nil, evidence, tickerInfo)
 		}
+		ready = p.GetChannel(channel.ChannelId) == channel && channel.Status == CS_READY
 		channel.Mutex.Unlock()
 		if err != nil {
 			itemErrors = append(itemErrors, fmt.Errorf("input %s: %w", output, err))
+			if !ready {
+				itemErrors = append(itemErrors, errExpansionState)
+				break
+			}
 			continue
 		}
 		value = value.Add(amt)

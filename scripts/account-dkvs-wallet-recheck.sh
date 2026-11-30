@@ -1,0 +1,69 @@
+#!/bin/bash
+# Retry only the SDK wallet package after test fixture corrections.
+set -eu
+umask 077
+cd "$(dirname "$0")/../sdk"
+shared_cases=(
+  TestRealSatoshiNetTemplateLimitOrder:TestSDKTemplateContractSharedNetwork/TemplateLimitOrder
+  TestTemplateLimitRefundBuy:TestSDKTemplateContractSharedNetwork/TemplateLimitRefundBuy
+  TestRealSatoshiNetTemplateAMMMultiLiquidity:TestSDKTemplateContractSharedNetwork/TemplateAMMMultiLiquidity
+  TestRealSatoshiNetTemplateExchangeGasForSatoshiAndClose:TestSDKTemplateContractSharedNetwork/TemplateExchangeGasForSatoshiAndClose
+  TestTemplateAutopayPaysAndCloses:TestSDKTemplateContractSharedNetwork/TemplateAutopayPaysAndCloses
+  TestTemplateLimitOrderAssetMatrix:TestSDKTemplateContractSharedNetwork/TemplateLimitOrderAssetMatrix
+  TestTemplateAMMAssetMatrix:TestSDKTemplateContractSharedNetwork/TemplateAMMAssetMatrix
+  TestRealSatoshiNetAgentPredictionTenBettors:TestSDKAgentPredictionSharedNetworkGroup/TenBettors
+  TestRealSatoshiNetAgentPredictionPayoutByShare:TestSDKAgentPredictionSharedNetworkGroup/PayoutByShare
+  TestSDKAccountReviewSharedNetworkPilot:TestSDKAccountNoPluginRecoverySharedNetworkGroup/ReviewLifecycleRestoreAndActivation
+  TestSDKDKVSNoPluginSharedNetworkGroup:TestSDKAccountNoPluginRecoverySharedNetworkGroup/DKVSReplicaAndLocalRecovery
+  TestSDKAccountReviewLifecycle:TestSDKAccountNoPluginRecoverySharedNetworkGroup/ReviewLifecycleRestoreAndActivation/ReviewLifecycle
+  TestSDKAccountReviewRestoreValidation:TestSDKAccountNoPluginRecoverySharedNetworkGroup/ReviewLifecycleRestoreAndActivation/ReviewRestoreValidation
+  TestSDKAccountReviewActivationWithoutPrebinding:TestSDKAccountNoPluginRecoverySharedNetworkGroup/ReviewLifecycleRestoreAndActivation/ReviewActivationWithoutPrebinding
+  TestSDKAccountActivationRetry:TestSDKAccountNoPluginRecoverySharedNetworkGroup/ActivationRetry
+  TestSDKAccountBackupKeyRecreatedFromRoot:TestSDKAccountNoPluginRecoverySharedNetworkGroup/BackupKeyRecreatedFromRoot
+  TestSDKAccountDKVSSyncGate:TestSDKAccountNoPluginRecoverySharedNetworkGroup/DKVSSyncGate
+  TestSDKDKVSModuleLocal:TestSDKAccountNoPluginRecoverySharedNetworkGroup/DKVSReplicaAndLocalRecovery/ModuleLocal
+  TestSDKDKVSActiveMailbox:TestSDKDKVSPaidMailboxReleaseSharedNetworkGroup/ActiveMailbox
+  TestSDKDKVSReleaseReviewNetwork:TestSDKDKVSPaidMailboxReleaseSharedNetworkGroup/ReleaseReviewNetwork
+  TestSDKAccountReview:TestSDKUIFlows/AccountReview
+  TestSDKSmartContractsAdditional:TestSDKSmartContractsReviewSharedNetworkGroup/Additional
+  TestSDKSmartContractsTemplates:TestSDKSmartContractsTemplateReviewSharedNetworkGroup/Templates
+  TestSDKSmartContractTemplateReleaseEscrow:TestSDKSmartContractsTemplateReviewSharedNetworkGroup/TemplateReleaseEscrow
+  TestSDKSmartContractReleaseAssetValidation:TestSDKSmartContractsTemplateReviewSharedNetworkGroup/ReleaseAssetValidation
+  TestRealSatoshiNetEVMSignedAssetVault:TestSDKEVMSharedNetworkGroup/SignedAssetVault
+  TestRealSatoshiNetEVMAssetApps:TestSDKEVMSharedNetworkGroup/AssetApps
+  TestRealSatoshiNetEVMStandardApps:TestSDKEVMSharedNetworkGroup/StandardApps
+  TestRealSatoshiNetEVMAMMDefaultInvoke:TestSDKEVMSharedNetworkGroup/AMMDefaultInvoke
+  TestRealSatoshiNetEVMAMMGasAsset:TestSDKEVMSharedNetworkGroup/AMMGasAsset
+  TestRealSatoshiNetEVMInternalERC20:TestSDKEVMSharedNetworkGroup/InternalERC20
+)
+SKIP_PATTERN='^(TestSDKCoreModulesConnectedE2E|TestSDKCoreModulesValidation'
+for entry in "${shared_cases[@]}"; do
+  SKIP_PATTERN+="|${entry%%:*}"
+done
+SKIP_PATTERN+=')$'
+safe_env=(env
+  -u SAT20WALLET_RUN_LIVE_NETWORK_TESTS -u SAT20WALLET_LEGACY_INTEGRATION -u SAT20WALLET_CONTRACT_TESTNET
+  -u SAT20_LIVE_CHANNEL_HEARTBEAT -u SAT20WALLET_CORE_E2E_CONFIG -u SAT20WALLET_CORE_E2E_CHILD_RUN
+  -u SAT20WALLET_E2E_ARTIFACTS -u SAT20_REAL_L1_INDEXER -u SAT20_REAL_ESPLORA
+  -u SAT20_REAL_SATOSHINET_ATTACH -u SAT20_REAL_SATOSHINET_PORT_BASE -u SAT20_REAL_REGTEST_RUNTIME
+  -u SAT20_REAL_SDK_WALLET_DIR -u SAT20_REAL_TEST_WALLETS -u SAT20_REAL_RECOVERY_FIXTURES
+  -u SAT20_REAL_BITCOIN_CLI -u SAT20_REAL_BITCOIN_DATADIR -u SAT20_REAL_BITCOIN_RPC_PORT
+  -u SAT20_REAL_RGB_CROSS_LAYER -u SAT20_E2E_LOCAL_REAL -u SAT20_ACCOUNT_UI_CONFIG
+  -u SAT20_ACCOUNT_UI_FIXTURE -u GOFLAGS -u GOOS
+  -u GOARCH -u RGB11_HISTORY_ORACLE_DIR -u RGB11_REGTEST_BITCOIN_CLI
+  -u RGB11_REGTEST_COMPOSE_DIR -u RGB11_REGTEST_EVIDENCE_DIR -u RGB11_REGTEST_SCHEMA
+  -u SAT20WALLET_CONTRACT_TESTNET_DB -u SAT20WALLET_CONTRACT_TESTNET_MNEMONIC -u SAT20WALLET_AUTOPAY_DEPLOY_LIVE
+  -u SAT20WALLET_AUTOPAY_DEPLOY_OPERATOR_ONLY -u SAT20WALLET_AUTOPAY_GAS_FUNDING -u SAT20WALLET_AUTOPAY_GAS_FUND_LIVE
+  -u SAT20WALLET_EVM_CLOSE_LIVE -u SAT20WALLET_FAUCET_DEPLOY_LIVE -u SAT20WALLET_FAUCET_URL
+  -u SAT20_TEST_MNEMONIC -u SAT20_REMOTE_RECOVERY_READONLY -u SAT20_ACCOUNT_DIAG_SNAPSHOT
+  -u SAT20_ACCOUNT_DIAG_ACCOUNT_ID -u SAT20_RGB_DIAGNOSTIC_DIR -u SAT20_PWA_ISOLATION_SHARED_FIXTURE
+  -u SAT20_PWA_SKIP_GUARD_CHILD -u SAT20_PWA_DKVS_AB_CHILD -u SAT20_PWA_DKVS_AB_SHARED
+  -u SAT20_PWA_DKVS_AB_ARTIFACT_DIR
+  -u SAT20_PWA_COMPLETE_POS_GROUP -u SAT20_PWA_DIAGNOSTIC -u SAT20_PWA_E2E_CASES
+  -u SAT20_PWA_E2E_PORT -u SAT20_PWA_E2E_WASM -u SAT20_PWA_E2E_WASM_RUNTIME
+  -u SAT20_PWA_RELEASE_CONTINUE -u SAT20_PWA_RGB_CASE -u SAT20_PWA_AUTOPAY_REVIEW
+  -u SAT20_BROWSER_EXECUTABLE -u SAT20_TEST_IGNORE_INTERRUPT -u SAT20_TEST_LATE_OWNER
+  -u SAT20_SP_EVIDENCE_DIR -u SAT20_REAL_PWA_EXISTING_URL -u SAT20_REAL_PWA_SDK_CASES
+  -u SAT20_REAL_PWA_USAGE_CASE -u SATOSHINET_POS_CHECKING_INTERVAL -u SATOSHINET_POS_MINER_INTERVAL
+  -u SATOSHINET_POS_PREWARNING_INTERVAL -u SATOSHINET_RPCTEST_POS_V2_HEIGHT)
+exec "${safe_env[@]}" /usr/local/go/bin/go test -mod=readonly -json -p=1 -parallel=1 -count=1 -timeout=50m -skip "$SKIP_PATTERN" ./wallet

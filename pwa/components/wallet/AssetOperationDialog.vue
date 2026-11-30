@@ -134,9 +134,15 @@
       </DialogDescription>
 
       <dl class="space-y-3 rounded-xl border border-border bg-card p-4 text-sm">
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid gap-3" :class="{ 'grid-cols-2': !channelAction }">
           <div><dt class="text-xs text-muted-foreground">{{ $t('assetOperationDialog.reviewNetwork') }}</dt><dd>{{ review?.network ?? network }}</dd></div>
-          <div><dt class="text-xs text-muted-foreground">{{ $t('assetOperationDialog.reviewChain') }}</dt><dd class="break-words">{{ review?.chain || operationChain }}</dd></div>
+          <div>
+            <dt class="text-xs text-muted-foreground">{{ $t(channelAction ? 'channelAction.fundsPath' : 'assetOperationDialog.reviewChain') }}</dt>
+            <dd class="break-words">{{ review?.chain || operationChain }}</dd>
+            <dd v-if="channelAction" class="mt-1 text-xs leading-relaxed text-muted-foreground">
+              {{ $t(`channelAction.${channelAction.kind}Settlement`) }}
+            </dd>
+          </div>
         </div>
         <div v-if="review?.address || address"><dt class="text-xs text-muted-foreground">{{ $t('assetOperationDialog.address') }}</dt><dd class="break-all font-mono text-xs">{{ review?.address || address }}</dd></div>
         <div><dt class="text-xs text-muted-foreground">{{ $t('assetOperationDialog.amount') }}</dt><dd class="break-words text-base font-semibold tabular-nums">{{ review?.amount ?? amount }} {{ review?.unit ?? (isBTCAsset ? 'sats' : getAssetDisplayName()) }}</dd></div>
@@ -217,6 +223,7 @@ import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Icon } from '@iconify/vue'
 import { validateSendAmount } from '@/utils/sendAmount'
+import { getChannelAction } from '@/utils/channelAction'
 import SplitSend from '@/entrypoints/popup/pages/wallet/split.vue'
 import { useWalletStore } from '@/store'
 import { useGlobalStore } from '@/store/global'
@@ -244,6 +251,7 @@ const props = withDefaults(defineProps<Props>(), {
   chain: 'bitcoin'
 })
 const { maxAmount } = toRefs(props)
+const channelAction = computed(() => getChannelAction(props.operationType))
 const fieldId = useId()
 console.log('assetType: ', props.assetType)
 console.log('props', props);
@@ -467,6 +475,7 @@ const getAssetDisplayName = () => {
 
 // 获取资产类型
 const getAssetType = () => {
+  if (isBTCAsset.value) return 'BTC'
   if (props.assetKey?.startsWith('rgb11:')) return 'RGB'
   if (props.assetType) {
     return props.assetType.toUpperCase()
@@ -490,16 +499,9 @@ const formatAssetAmount = () => {
 
 // 获取操作提示
 const getOperationHint = () => {
-  if (props.operationType === 'deposit') {
-    return 'Bitcoin → SatoshiNet'
-  }
-  if (props.operationType === 'withdraw') {
-    return 'SatoshiNet → Bitcoin'
-  }
-  if (props.operationType === 'splicing_in') return `Bitcoin → ${t('walletComponents.channel')}`
-  if (props.operationType === 'splicing_out') return `${t('walletComponents.channel')} → Bitcoin`
-  if (props.operationType === 'lock') return `SatoshiNet → ${t('walletComponents.channel')}`
-  if (props.operationType === 'unlock') return `${t('walletComponents.channel')} → SatoshiNet`
+  if (channelAction.value) return t(`channelAction.${channelAction.value.path}`)
+  if (props.operationType === 'lock') return t('channelAction.lockPath')
+  if (props.operationType === 'unlock') return t('channelAction.unlockPath')
   return null
 }
 

@@ -1,7 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ref, computed, watch } from 'vue'
 import { storeToRefs } from 'pinia'
-import { ordxApi } from '@/apis'
 import walletManager from '@/utils/sat20'
 import { useGlobalStore, useL1Store, useRGB11Store, useWalletStore } from '@/store'
 import { decorateRGB11AssetItems } from './useRgb11Assets'
@@ -13,6 +12,7 @@ import {
   saveAssetSnapshot,
 } from '@/lib/assetSnapshotStorage'
 import { assetContextKey, isSameAssetContext, type AssetContext } from '@/lib/assetContext'
+import { decimalText } from '@/utils/assetAmount'
 interface AssetItem {
   id: string
   key: string
@@ -30,7 +30,6 @@ interface AssetItem {
 // 定义刷新选项接口
 interface RefreshOptions {
   resetState?: boolean
-  refreshNs?: boolean
   refreshSummary?: boolean
   clearCache?: boolean
 }
@@ -48,21 +47,6 @@ interface SummaryQueryResult {
 
 const l1RefreshPromises = new Map<string, Promise<void>>()
 
-const decimalText = (amount: any, precisionHint = 0): string => {
-  if (typeof amount === 'string' || typeof amount === 'number') {
-    return String(amount)
-  }
-  const value = String(amount?.Value ?? amount?.value ?? '0')
-  const precision = Number(amount?.Precision ?? amount?.precision ?? precisionHint)
-  if (!precision) return value
-  const negative = value.startsWith('-')
-  const digits = negative ? value.slice(1) : value
-  const padded = digits.padStart(precision + 1, '0')
-  const split = padded.length - precision
-  const text = `${padded.slice(0, split)}.${padded.slice(split)}`.replace(/\.?0+$/, '')
-  return negative ? `-${text}` : text
-}
-
 export const useL1Assets = (options: UseAssetQueryOptions = {}) => {
   const assetsStore = useL1Store()
   const rgb11Store = useRGB11Store()
@@ -74,10 +58,6 @@ export const useL1Assets = (options: UseAssetQueryOptions = {}) => {
 
   const allAssetList = ref<AssetItem[]>([])
   let successfulResponseGeneration = 0
-
-  const clientApi = computed(() => {
-    return ordxApi
-  })
 
   const queryEnabled = computed(() => {
     const enabled = options.enabled
@@ -98,20 +78,6 @@ export const useL1Assets = (options: UseAssetQueryOptions = {}) => {
   }
 
   const isCurrentContext = (context: AssetQueryContext) => isSameAssetContext(context, currentContext())
-
-  const nsQuery = useQuery({
-    queryKey: ['ns-l1', address, network, env],
-    queryFn: () => {
-      const context = currentContext()
-      if (!context) return null
-      return clientApi.value.getNsListByAddress({
-        address: context.address,
-        network: context.network,
-      })
-    },
-    refetchInterval: computed(() => queryEnabled.value ? 10 * 60 * 1000 : false),
-    enabled: computed(() => queryEnabled.value && !!address.value && !!network.value),
-  })
 
   const summaryQuery = useQuery({
     queryKey: ['summary-l1', env, network, computed(() => 'btc'), walletId, accountIndex, address],
@@ -274,7 +240,6 @@ export const useL1Assets = (options: UseAssetQueryOptions = {}) => {
    * 刷新所有资产数据
    * @param {RefreshOptions} options - 刷新选项
    * @param {boolean} options.resetState - 是否重置状态，默认为 true
-   * @param {boolean} options.refreshNs - 是否刷新命名空间数据，默认为 true
    * @param {boolean} options.refreshSummary - 是否刷新摘要数据，默认为 true
    * @param {boolean} options.clearCache - 是否清除缓存，默认为 true
    * @returns {Promise<void>}
@@ -289,35 +254,21 @@ export const useL1Assets = (options: UseAssetQueryOptions = {}) => {
     const refreshPromise = (async () => {
       const {
         resetState = true,
-        refreshNs = true,
         refreshSummary = true,
         clearCache = true,
       } = options
 
-      if (clearCache) {
-        if (refreshNs) {
-          queryClient.invalidateQueries({ queryKey: ['ns-l1'] })
-        }
-        if (refreshSummary) {
-          queryClient.invalidateQueries({ queryKey: ['summary-l1'] })
-        }
+      if (clearCache && refreshSummary) {
+        await queryClient.invalidateQueries({ queryKey: ['summary-l1'], refetchType: 'none' })
       }
 
       if (resetState) {
         await hydrateSnapshot(context)
       }
 
-      const refreshPromises = []
-
-      if (queryEnabled.value && refreshNs) {
-        refreshPromises.push(nsQuery.refetch())
+      if (queryEnabled.value && refreshSummary && isCurrentContext(context)) {
+        await summaryQuery.refetch()
       }
-
-      if (queryEnabled.value && refreshSummary) {
-        refreshPromises.push(summaryQuery.refetch())
-      }
-
-      await Promise.all(refreshPromises)
     })().finally(() => {
       l1RefreshPromises.delete(refreshKey)
     })
@@ -327,9 +278,7 @@ export const useL1Assets = (options: UseAssetQueryOptions = {}) => {
   }
 
   return {
-    loading: computed(
-      () => summaryQuery.isLoading.value || nsQuery.isLoading.value
-    ),
+    loading: computed(() => summaryQuery.isLoading.value),
     refreshL1Assets,
   }
 }

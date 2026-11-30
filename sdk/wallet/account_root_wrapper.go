@@ -689,7 +689,27 @@ func rootDiscoveryError(err error) error {
 // wrapper, unwraps the original AccountSecret and then reuses the normal
 // state/blob restore path. A non-root mnemonic simply returns not-found.
 func (p *Manager) RecoverAccountManagementFromRootMnemonic(ctx context.Context,
-	mnemonic, password string) (opValue0 []RestoredWalletResult, opErr error) {
+	mnemonic, password string) ([]RestoredWalletResult, error) {
+	return p.recoverRootMnemonic(ctx, mnemonic, password, nil)
+}
+
+// DiscoverAccountRootForImport uses the exact public identity from recovery,
+// rather than deriving the same seed again in the WASM response adapter.
+func (p *Manager) DiscoverAccountRootForImport(ctx context.Context, mnemonic, password string, foreground bool) (string, error) {
+	normalized, err := normalizeEnglishMnemonic(mnemonic)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	if foreground {
+		_, err = p.waitForImportRoot(ctx, normalized, password, &id)
+	} else {
+		_, err = p.recoverRootMnemonic(ctx, normalized, password, &id)
+	}
+	return id, err
+}
+
+func (p *Manager) recoverRootMnemonic(ctx context.Context, mnemonic, password string, identity *string) (opValue0 []RestoredWalletResult, opErr error) {
 	opLogID := p.beginWalletLog("account", "recover_account_root", "Recover managed account")
 	defer func() { p.finishWalletLog(opLogID, opErr, nil) }()
 
@@ -707,8 +727,7 @@ func (p *Manager) RecoverAccountManagementFromRootMnemonic(ctx context.Context,
 			return locationErr
 		}
 		var recoveryErr error
-		results, recoveryErr = p.recoverAccountManagementFromRootMnemonic(
-			ctx, mnemonic, password, store, location)
+		results, recoveryErr = p.recoverManagedRoot(ctx, mnemonic, password, store, location, true, false, identity)
 		return recoveryErr
 	})
 	if err != nil {
@@ -722,6 +741,10 @@ func (p *Manager) RecoverAccountManagementFromRootMnemonic(ctx context.Context,
 // exact root read may repeat. It never owns the account transaction while
 // waiting for the node and never retains the mnemonic beyond this call.
 func (p *Manager) WaitForImportRoot(ctx context.Context, mnemonic, password string) ([]RestoredWalletResult, error) {
+	return p.waitForImportRoot(ctx, mnemonic, password, nil)
+}
+
+func (p *Manager) waitForImportRoot(ctx context.Context, mnemonic, password string, identity *string) ([]RestoredWalletResult, error) {
 	if ctx == nil || p == nil {
 		return nil, ErrRootAccountDiscoveryPending
 	}
@@ -739,7 +762,7 @@ func (p *Manager) WaitForImportRoot(ctx context.Context, mnemonic, password stri
 	ctx, cancel := store.manager.requestScope(ctx)
 	defer cancel()
 	store.readCtx = ctx
-	results, err := p.recoverManagedRoot(ctx, mnemonic, password, store, location, true, true)
+	results, err := p.recoverManagedRoot(ctx, mnemonic, password, store, location, true, true, identity)
 	if ctx.Err() != nil && errors.Is(err, ErrRootAccountDiscoveryPending) {
 		return nil, ctx.Err()
 	}
@@ -801,7 +824,7 @@ func (p *Manager) RecoverAccountManagementFromCurrentWallet(ctx context.Context,
 			return locationErr
 		}
 		var recoveryErr error
-		results, recoveryErr = p.recoverManagedRoot(ctx, mnemonic, password, store, location, false, false)
+		results, recoveryErr = p.recoverManagedRoot(ctx, mnemonic, password, store, location, false, false, nil)
 		return recoveryErr
 	})
 	if err != nil {
@@ -814,7 +837,7 @@ func (p *Manager) RecoverAccountManagementFromCurrentWallet(ctx context.Context,
 func (p *Manager) recoverAccountManagementFromRootMnemonic(ctx context.Context,
 	mnemonic, password string, reader accountRootWrapperStore,
 	location AccountIndexerLocation) ([]RestoredWalletResult, error) {
-	return p.recoverManagedRoot(ctx, mnemonic, password, reader, location, true, false)
+	return p.recoverManagedRoot(ctx, mnemonic, password, reader, location, true, false, nil)
 }
 
 func (p *Manager) firstRootEmptyLocked() bool {
@@ -982,7 +1005,7 @@ func rootReadError(err error) error {
 }
 
 func (p *Manager) recoverManagedRoot(ctx context.Context, mnemonic, password string,
-	reader accountRootWrapperStore, location AccountIndexerLocation, mnemonicImport, waitForFirst bool) ([]RestoredWalletResult, error) {
+	reader accountRootWrapperStore, location AccountIndexerLocation, mnemonicImport, waitForFirst bool, identity *string) ([]RestoredWalletResult, error) {
 	root := NewInternalWalletWithMnemonic(mnemonic, "", GetChainParam())
 	if root == nil {
 		return nil, fmt.Errorf("invalid account root wallet")
@@ -991,6 +1014,9 @@ func (p *Manager) recoverManagedRoot(ctx context.Context, mnemonic, password str
 	accountID, err := dkvsAccountID(root)
 	if err != nil {
 		return nil, err
+	}
+	if identity != nil {
+		*identity = accountID
 	}
 	key, err := accountRootWrapperKey(root)
 	if err != nil {
@@ -1242,6 +1268,7 @@ func (p *Manager) restoreRootRecord(ctx context.Context, root common.Wallet, acc
 	}
 	store.manager.rememberPaths([]string{key})
 	locator := account.Locator{AccountID: accountID}
+	var linked *accountLinkedPackageRead
 	if config.PackageID != "" {
 		packageKey, err := dkvsindexer.AccountPersonalKey(accountID, accountPackagePath(config.PackageID))
 		if err != nil {
@@ -1256,6 +1283,10 @@ func (p *Manager) restoreRootRecord(ctx context.Context, root common.Wallet, acc
 			return nil, ErrRootAccountWrapperInvalid
 		}
 		locator = pkg.Envelope.Locator
+		version, versionErr := store.accountControlVersion(packageKey)
+		if versionErr == nil {
+			linked = &accountLinkedPackageRead{value: packageValue, version: version}
+		}
 	}
 	existing, err := p.authenticateAccountRestore(accountID, walletFingerprint(root), config.Secret, password)
 	if err != nil {
@@ -1273,7 +1304,7 @@ func (p *Manager) restoreRootRecord(ctx context.Context, root common.Wallet, acc
 		}
 		return p.restoredCatalogResults(), nil
 	}
-	recovered, err := p.loadAccountCopies(store, root, locator, config.Secret)
+	recovered, err := p.loadAccountCopies(store, root, locator, config.Secret, linked)
 	if err != nil {
 		return nil, err
 	}

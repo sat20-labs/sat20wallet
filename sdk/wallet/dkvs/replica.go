@@ -263,7 +263,20 @@ func (s *ReplicaStore) LoadLocalKeyState(namespace, key string) (*LocalKeyState,
 	return &state, err
 }
 func (s *ReplicaStore) ListSubscriptionRecords(namespace string) ([]*swire.DKVSRecord, error) {
-	prefix := dkvsNamespacedPrefix(dkvsSubscriptionRecordPrefix, namespace)
+	return s.listSubscriptionRecords(dkvsNamespacedPrefix(dkvsSubscriptionRecordPrefix, namespace))
+}
+
+// ListSubscriptionRecordsUnder scans only descendants of directory. The
+// trailing slash prevents a sibling with the same initial bytes from matching.
+func (s *ReplicaStore) ListSubscriptionRecordsUnder(namespace, directory string) ([]*swire.DKVSRecord, error) {
+	directory = strings.TrimSuffix(strings.TrimSpace(directory), "/")
+	if _, err := dkvsindexer.ParsePrefix(directory); err != nil {
+		return nil, err
+	}
+	return s.listSubscriptionRecords(dkvsSubscriptionRecordKey(namespace, directory+"/"))
+}
+
+func (s *ReplicaStore) listSubscriptionRecords(prefix []byte) ([]*swire.DKVSRecord, error) {
 	var records []*swire.DKVSRecord
 	err := s.db.BatchRead(prefix, false, func(_, value []byte) error {
 		record, err := dkvsindexer.UnmarshalRecord(value)
@@ -354,6 +367,8 @@ func (s *ReplicaStore) writeOutboxEntry(entry *BatchOutboxEntry) error {
 	if err != nil {
 		return err
 	}
+	finish := beginOutboxMutation(entry.Namespace)
+	defer finish()
 	return s.db.Write(dkvsOutboxKey(entry.Namespace, entry.RequestID), encoded)
 }
 func (s *ReplicaStore) QueueOutbox(entry *BatchOutboxEntry) error {
@@ -413,6 +428,8 @@ func (s *ReplicaStore) ReplaceOutbox(entry *BatchOutboxEntry, mutations []dkvsin
 	if err := batch.Delete(dkvsOutboxKey(entry.Namespace, entry.RequestID)); err != nil {
 		return err
 	}
+	finish := beginOutboxMutation(entry.Namespace)
+	defer finish()
 	if err := batch.Flush(); err != nil {
 		return err
 	}
@@ -481,6 +498,8 @@ func (s *ReplicaStore) DiscardOutbox(entry *BatchOutboxEntry) error {
 	if s == nil || s.db == nil || entry == nil || entry.Namespace == "" || entry.RequestID == "" {
 		return dkvsindexer.ErrInvalidRecord
 	}
+	finish := beginOutboxMutation(entry.Namespace)
+	defer finish()
 	err := s.db.Delete(dkvsOutboxKey(entry.Namespace, entry.RequestID))
 	if err == nil {
 		traceAccountOutbox(entry, entry.State, "discarded")
@@ -545,6 +564,7 @@ func (s *ReplicaStore) ApplyWriteResultAndAck(entry *BatchOutboxEntry, result *d
 		}
 		generations[prefix] = item.Generation
 	}
+	var state *SubscriptionState
 	for prefix := range expectedPrefixes {
 		if !KeyCoveredByPrefixes(prefix, registered) {
 			continue
@@ -552,8 +572,15 @@ func (s *ReplicaStore) ApplyWriteResultAndAck(entry *BatchOutboxEntry, result *d
 		if _, exists := generations[prefix]; !exists {
 			return dkvsindexer.ErrInvalidRecord
 		}
-		state, err := s.LoadSubscriptionState(entry.Namespace)
-		if err != nil || state.EndpointID != result.EndpointID || !KeyCoveredByPrefixes(prefix, state.Prefixes) {
+		// Reuse one subscription view for every registered prefix in the ACK.
+		// An entirely unmanaged ACK still does not require a subscription.
+		if state == nil {
+			state, err = s.LoadSubscriptionState(entry.Namespace)
+			if err != nil || state.EndpointID != result.EndpointID {
+				return dkvsindexer.ErrEndpointMismatch
+			}
+		}
+		if !KeyCoveredByPrefixes(prefix, state.Prefixes) {
 			return dkvsindexer.ErrEndpointMismatch
 		}
 	}
@@ -586,6 +613,8 @@ func (s *ReplicaStore) ApplyWriteResultAndAck(entry *BatchOutboxEntry, result *d
 	if err := batch.Put(dkvsOutboxKey(entry.Namespace, entry.RequestID), encoded); err != nil {
 		return err
 	}
+	finish := beginOutboxMutation(entry.Namespace)
+	defer finish()
 	if err := batch.Flush(); err != nil {
 		return err
 	}

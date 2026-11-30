@@ -39,17 +39,21 @@ func (r accountRootCheck) matches(client *SatsNetDKVSClient, key string) bool {
 
 // Online grants authorize service activation. A verified cached wrapper still
 // identifies an activated account whose local backup import is incomplete.
-func (p *Manager) accountDiscoveryRootLocked() (common.Wallet, error) {
+func (p *Manager) accountDiscoveryRootInfoLocked() (*WalletInfo, error) {
 	if p.accountProfile != nil {
-		info, err := p.accountManagementRootWalletLocked()
-		if err != nil {
-			return nil, err
-		}
-		return cloneWalletAtAccountZero(info.Wallet), nil
+		return p.accountManagementRootWalletLocked()
 	}
 	info := p.firstWalletLocked()
 	if info == nil || info.Wallet == nil {
 		return nil, ErrAccountManagementWalletUnavailable
+	}
+	return info, nil
+}
+
+func (p *Manager) accountDiscoveryRootLocked() (common.Wallet, error) {
+	info, err := p.accountDiscoveryRootInfoLocked()
+	if err != nil {
+		return nil, err
 	}
 	return cloneWalletAtAccountZero(info.Wallet), nil
 }
@@ -57,15 +61,22 @@ func (p *Manager) accountDiscoveryRootLocked() (common.Wallet, error) {
 // Caller owns the profile gate. Only the verified dependency-group replica is
 // read here. Network work belongs to the existing background account task.
 func (p *Manager) accountServiceStateLocked() (string, error) {
+	if p.IsServerMode() || p.dkvs == nil {
+		return p.accountServiceStateForRootLocked(nil, nil)
+	}
+	root, rootErr := p.accountDiscoveryRootLocked()
+	return p.accountServiceStateForRootLocked(root, rootErr)
+}
+
+func (p *Manager) accountServiceStateForRootLocked(root common.Wallet, rootErr error) (string, error) {
 	if p.IsServerMode() {
 		return "inactive", nil
 	}
 	if p.dkvs == nil {
 		return "unknown", ErrDKVSPathNotSynced
 	}
-	root, err := p.accountDiscoveryRootLocked()
-	if err != nil {
-		return "unknown", err
+	if rootErr != nil {
+		return "unknown", rootErr
 	}
 	client, err := p.dkvs.primaryClient()
 	if err != nil {
@@ -131,7 +142,15 @@ func (p *Manager) accountServiceStateLocked() (string, error) {
 
 // Only an explicit entry/retry discovers an inactive account. Ordinary
 // replaceable backup jobs never rediscover or resume an unactivated account.
-func (p *Manager) refreshAccountService(ctx context.Context, discover bool) (resultErr error) {
+func (p *Manager) refreshAccountService(ctx context.Context, discover bool) error {
+	return p.refreshAccountServiceWithEvidence(ctx, discover, nil, nil)
+}
+
+func (p *Manager) refreshAccountServiceFromWatch(ctx context.Context, discover bool, view *accountWatchView) error {
+	return p.refreshAccountServiceWithEvidence(ctx, discover, view, nil)
+}
+
+func (p *Manager) refreshAccountServiceWithEvidence(ctx context.Context, discover bool, view *accountWatchView, endpoint *accountRenewalEndpoint) (resultErr error) {
 	finish := p.accountSyncResult("service")
 	defer func() { finish(resultErr) }()
 	p.mutex.RLock()
@@ -169,8 +188,20 @@ func (p *Manager) refreshAccountService(ctx context.Context, discover bool) (res
 	if err != nil {
 		return err
 	}
-	if err := verifyBindingOnNode(ctx, store, root, p.rootMessageNode(root)); err != nil {
+	store.accountWatch = view
+	store.readCtx = ctx
+	ep := ""
+	if endpoint != nil && endpoint.matches(store) {
+		ep = endpoint.config.EndpointID
+	}
+	if err := verifyAccountBinding(ctx, store, root, p.rootMessageNode(root), ep); err != nil {
 		return err
 	}
-	return p.SyncAccountManagementState(ctx)
+	if !view.current(store) {
+		// A stale or missing view keeps the existing complete receive path.
+		return p.syncAccountManagementState(ctx, false)
+	}
+	return p.runAccountOperation(ctx, func() error {
+		return p.syncAccountModulesFromWatch(ctx, view)
+	})
 }

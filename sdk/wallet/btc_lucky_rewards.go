@@ -164,6 +164,9 @@ func (p *Manager) btcLuckySourceTransaction(utxo string, parents map[string]*btc
 	if tx.TxID() != parts[0] || vout >= uint64(len(tx.TxOut)) {
 		return nil, 0, fmt.Errorf("BTC lucky reward outpoint mismatch")
 	}
+	if parents != nil {
+		parents[parts[0]] = tx
+	}
 	return tx, uint32(vout), nil
 }
 

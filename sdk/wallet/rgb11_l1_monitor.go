@@ -208,6 +208,11 @@ func (p *rgb11Manager) handleL1Reorg(ctx context.Context,
 }
 
 func (p *Manager) handleRGB11L1MonitorTick(ctx context.Context) error {
+	tip, err := p.readBitcoinMonitorTip()
+	return errors.Join(err, p.reconcileRGB11AtTip(ctx, tip))
+}
+
+func (p *Manager) reconcileRGB11AtTip(ctx context.Context, tip *bitcoinMonitorTip) error {
 	if p == nil || p.rgbManager == nil || p.l1IndexerClient == nil {
 		return nil
 	}
@@ -243,7 +248,10 @@ func (p *Manager) handleRGB11L1MonitorTick(ctx context.Context) error {
 		_, err = runRGB11ManagedOperationWithManager(p, ctx, rgb11ManagedOperationRefresh,
 			func() (*rgb11Manager, error) { return scoped, nil },
 			func(manager *rgb11Manager) (struct{}, error) {
-				chainErr := manager.handleL1MonitorTick(ctx)
+				var chainErr error
+				if tip != nil {
+					chainErr = manager.handleL1MonitorTick(ctx, tip.point, tip.hashAt)
+				}
 				proxyErr := manager.followRGB11Proxy(ctx)
 				return struct{}{}, errors.Join(chainErr, proxyErr)
 			})
@@ -255,44 +263,11 @@ func (p *Manager) handleRGB11L1MonitorTick(ctx context.Context) error {
 	return monitorErr
 }
 
-func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context) error {
-	if p == nil || p.Manager == nil || p.projectionStore == nil || p.l1IndexerClient == nil {
+func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, current RGB11L1ChainPoint,
+	hashAt func(int64) (string, error)) error {
+	if p == nil || p.Manager == nil || p.projectionStore == nil {
 		return nil
 	}
-	// Wallet services may start before L1 endpoints have been configured.
-	// The client manager otherwise assumes a default indexer already exists.
-	p.l1IndexerClient.mutex.RLock()
-	configured := p.l1IndexerClient.active != nil ||
-		(len(p.l1IndexerClient.indexers) > 0 && p.l1IndexerClient.indexers[0] != nil)
-	p.l1IndexerClient.mutex.RUnlock()
-	if !configured {
-		return nil
-	}
-	source := p.l1IndexerClient.getActiveIndexer()
-	if source == nil {
-		return nil
-	}
-	height := int64(source.GetSyncHeight())
-	if height < 0 {
-		return nil
-	}
-	genesis := GetChainParam().GenesisHash.String()
-	hashAt := func(height int64) (string, error) {
-		if height == 0 {
-			return genesis, nil
-		}
-		hash, err := source.GetBlockHash(int(height))
-		if shouldSwitchIndexer(err) && p.l1IndexerClient.getActiveIndexer() == source {
-			// Select a new source for the next round, not for this window.
-			p.l1IndexerClient.selector()
-		}
-		return hash, err
-	}
-	tipHash, err := hashAt(height)
-	if err != nil {
-		return fmt.Errorf("get RGB11 L1 tip hash at %d: %w", height, err)
-	}
-	current := RGB11L1ChainPoint{Height: height, Hash: tipHash}
 
 	previous, err := p.loadRGB11L1MonitorCheckpoint()
 	if err != nil {

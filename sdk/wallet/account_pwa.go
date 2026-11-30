@@ -405,12 +405,14 @@ func (p *Manager) buildStorageOptions(read func() (*AccountFreeLocalPolicy, uint
 	if !defaults.Enabled || defaults.AutopayContract == "" {
 		return options, nil
 	}
+	if !quotePaid {
+		// A configured network can offer an upgrade entry point. Only the
+		// explicit quote checks whether AUTOPAY is live and can accept funding.
+		return append(options, AccountStorageOption{ID: AccountStoragePaid, Mode: AccountStoragePaid, Available: true}), nil
+	}
 	state, err := p.accountAutopayState(defaults)
 	if err != nil || !accountAutopayOffer(state, defaults) {
 		return options, nil
-	}
-	if !quotePaid {
-		return append(options, AccountStorageOption{ID: AccountStoragePaid, Mode: AccountStoragePaid, Available: true}), nil
 	}
 	paid, err := p.buildPaidStorageQuote(defaults, state, recordCount)
 	if err != nil {
@@ -459,6 +461,10 @@ func (p *Manager) buildPaidStorageQuote(defaults dkvsindexer.NetworkDefaults, st
 }
 
 func (p *Manager) GetAccountAutopayFundingStatus() (*AccountAutopayFundingStatus, error) {
+	return p.accountAutopayFundingStatus(false, p.reconcileAccountAutopayReceipt)
+}
+
+func (p *Manager) accountAutopayFundingStatus(forView bool, reconcile func(*OperationLogRecord) (bool, error)) (*AccountAutopayFundingStatus, error) {
 	if p == nil {
 		return nil, fmt.Errorf("wallet manager is unavailable")
 	}
@@ -486,7 +492,12 @@ func (p *Manager) GetAccountAutopayFundingStatus() (*AccountAutopayFundingStatus
 	}
 	defaults := dkvsindexer.NetworkDefaultsForParams(GetChainParam_SatsNet())
 	payer := PublicKeyToP2TRAddress_SatsNet(root.GetPubKey())
-	record, err := p.accountAutopayFundingRecord(defaults, payer)
+	var record *OperationLogRecord
+	if forView {
+		record, err = p.findAutopayLogForView(defaults.AutopayContract, payer)
+	} else {
+		record, err = p.accountAutopayFundingRecord(defaults, payer)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -509,7 +520,7 @@ func (p *Manager) GetAccountAutopayFundingStatus() (*AccountAutopayFundingStatus
 		}
 	}
 	state, queryErr := p.accountAutopayState(defaults)
-	if queryErr != nil && record == nil {
+	if queryErr != nil && !pending {
 		return nil, queryErr
 	}
 	requiredBlobs, err := p.accountBlobRequirements()
@@ -529,7 +540,7 @@ func (p *Manager) GetAccountAutopayFundingStatus() (*AccountAutopayFundingStatus
 		if limitErr != nil {
 			return nil, limitErr
 		}
-		waiting, receiptErr := p.reconcileAccountAutopayReceipt(record)
+		waiting, receiptErr := reconcile(record)
 		if receiptErr != nil && waiting {
 			return nil, receiptErr
 		}
@@ -622,7 +633,7 @@ func (p *Manager) confirmAccountStorage(optionID string, recordCount uint64, sel
 	var authorization *AccountStorageAuthorization
 	switch mode {
 	case AccountStorageTemporary:
-		policy, currentHeight, _, err := store.ConfigWithVerificationHeight()
+		policy, currentHeight, _, err := store.configWithVerificationHeight(selectedTTL != nil)
 		if err != nil {
 			return nil, err
 		}

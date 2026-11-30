@@ -5,6 +5,7 @@ import test from 'node:test'
 import { parse, compileScript } from '@vue/compiler-sfc'
 import * as Vue from 'vue'
 import ts from 'typescript'
+import { localWalletError } from '../../lib/walletPersistence.ts'
 
 const messages = JSON.parse(readFileSync(new URL('../../locales/en.json', import.meta.url), 'utf8'))
 const i18n = createI18n({ legacy: false, locale: 'en', messages: { en: messages } })
@@ -27,6 +28,7 @@ function fixture({ readFailure = false, switchFailure = false, importFailure = f
     '@/store': { useWalletStore: () => store, useApproveStore: () => ({ isVisible: Vue.ref(false) }) },
     '@/components/ui/toast-new': { useToast: () => ({ toast: value => calls.toasts.push(value) }) },
     '@/lib/walletPasswordPrompt': { withWalletPassword: async action => cancel ? undefined : action('fixture-password') },
+    '@/lib/walletPersistence': { localWalletError },
     '@/utils/pwaVersionPolicy': { assertWalletWriteAllowed() {} },
     '@/lib/utils': { sendAccountsChangedEvent() {} },
     '@vueuse/core': { useDebounceFn: action => action },

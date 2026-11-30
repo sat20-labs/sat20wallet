@@ -71,6 +71,7 @@ func (p *Manager) accountSyncResult(labels ...string) func(error) {
 	}
 	p.mutex.RUnlock()
 	return func(err error) {
+		defer p.signalAccountBackupChange()
 		outcome := "skip-capture"
 		sameScope, sameClient, sameRun := false, false, false
 		grantBefore, grantAfter := false, false

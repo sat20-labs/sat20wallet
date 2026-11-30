@@ -124,6 +124,15 @@ func accountCancelStorageSetup(_ js.Value, args []js.Value) any {
 	}))
 }
 
+func accountRefreshAutopay(_ js.Value, args []js.Value) any {
+	if _mgr == nil {
+		return createJsRet(nil, -1, "Manager not initialized")
+	}
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		return accountViewResult(_mgr.RefreshAccountAutopay(context.Background()))
+	}))
+}
+
 func accountFundAutopay(_ js.Value, args []js.Value) any {
 	if _mgr == nil {
 		return createJsRet(nil, -1, "Manager not initialized")
@@ -340,6 +349,7 @@ func init() {
 	obj.Set("cancelStorageSetup", js.FuncOf(accountCancelStorageSetup))
 
 	obj.Set("fundAutopay", js.FuncOf(accountFundAutopay))
+	obj.Set("refreshAccountAutopay", js.FuncOf(accountRefreshAutopay))
 
 	obj.Set("getGuardianContact", js.FuncOf(accountGetGuardianContact))
 

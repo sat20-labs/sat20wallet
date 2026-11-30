@@ -79,7 +79,8 @@
       </section>
       <section v-if="state?.autopay && state.backup_risk !== 'notConfigured'" class="space-y-2 rounded-xl border border-border bg-card p-3 sm:p-4">
         <h2>{{ t('accountManagement.dkvsPaymentDetails') }}</h2>
-        <p>{{ state.autopay.status }} · {{ state.autopay.balance }}</p>
+        <p>{{ state.autopay.status === 'unverified' ? t('accountManagement.ui.paymentNotChecked') : state.autopay.status }}<template v-if="state.autopay.balance"> · {{ state.autopay.balance }}</template></p>
+        <Button variant="outline" :disabled="busy" @click="run(refreshAutopay)">{{ t('accountManagement.dkvsPaymentDetails') }}</Button>
         <p v-if="state.autopay.error_code" class="text-sm text-destructive" role="alert">{{ accountDisplayMessage(t, state.autopay.error_code) }}</p>
         <p v-if="state.autopay.expiry_height">{{ t('accountManagement.dkvsExpiryEstimate', {height: state.autopay.expiry_height}) }}</p>
         <p v-if="state.autopay.tx_id" class="break-all font-mono text-xs">{{ state.autopay.tx_id }}</p>
@@ -261,11 +262,19 @@ const preflight = (selected: 'temporary' | 'paid') => withPassword(async passwor
   recoveryHeading.value?.focus()
 })
 const loadOptions = () => run(readOptions)
+const runPaymentAction = async (action: () => Promise<void>) => {
+  await action()
+  await accountState.refresh()
+}
 const requestPayment = (quote: PaymentQuote | null, action: () => Promise<void>) => {
-  if (quote) { payment.value = quote; paymentAction = action } else void run(action)
+  if (quote) { payment.value = quote; paymentAction = action } else void run(() => runPaymentAction(action))
 }
 const cancelPayment = () => { payment.value = null; paymentAction = undefined }
-const confirmPayment = () => run(async () => { const action = paymentAction; cancelPayment(); if (action) await action(); await accountState.refresh() })
+const confirmPayment = () => run(async () => {
+  const action = paymentAction
+  cancelPayment()
+  if (action) await runPaymentAction(action)
+})
 const confirmStorage = async (option: StorageOption) => {
   try {
     storage.value = await accountSDK.confirmStorage(option)
@@ -277,21 +286,32 @@ const confirmStorage = async (option: StorageOption) => {
     throw cause
   }
 }
-const selectStorage = (option: StorageOption) => requestPayment(option.payment, async () => {
-  await confirmStorage(option)
-  await accountState.refresh()
-})
+const selectStorage = (option: StorageOption) => requestPayment(option.payment, () => confirmStorage(option))
 const cancelStorage = () => run(async () => {
   clearSetup()
   await accountSDK.cancelStorageSetup()
   await accountState.refresh()
 })
+let autopayRead: { identity: string; promise: Promise<void> } | undefined
+const refreshAutopay = () => {
+  const identity = accountState.identityKey
+  if (autopayRead?.identity === identity) return autopayRead.promise
+  const promise = (async () => {
+    await accountSDK.refreshAccountAutopay()
+    if (!disposed && identity === accountState.identityKey) await accountState.refresh()
+  })().finally(() => {
+    if (autopayRead?.promise === promise) autopayRead = undefined
+  })
+  autopayRead = { identity, promise }
+  return promise
+}
 const askFunding = () => {
   const quote = autopay.value?.quote
   if (!quote) return
   requestPayment(quote, async () => {
     const result = await accountSDK.fundAutopay(quote)
     if (!disposed && result.status === 'pending') pendingFundingTx.value = result.tx_id
+    else if (!disposed) await refreshAutopay()
   })
 }
 
@@ -315,13 +335,16 @@ watch(visibleFundingTx, (txID, _previous, onCleanup) => {
   const current = () => active && visibleFundingTx.value === txID
   const settledFunding = () => {
     const view = autopay.value
-    if (view?.tx_id === txID && (view.status === 'ready' || view.status === 'needs_funding')) return view
+    if (view?.tx_id === txID && (view.status === 'ready' || view.status === 'needs_funding' || view.status === 'failed')) return view
   }
   const poll = async () => {
     if (!current()) return
     if (!accountState.loading) {
       const settled = settledFunding()
-      if (!settled?.error_code) await accountState.refresh()
+      if (!settled?.error_code) {
+        try { await refreshAutopay() }
+        catch { /* Unknown payment outcome: keep the original transaction and retry. */ }
+      }
       if (!current()) return
       const updated = settledFunding()
       // The SDK reads the balance before checking the receipt. Read again after

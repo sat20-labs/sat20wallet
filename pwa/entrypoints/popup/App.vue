@@ -254,14 +254,30 @@ const onAppInstalled = () => {
   showInstallPanel.value = false;
 };
 
-const refreshManagedWalletCatalog = () => {
-  if (walletStore.hasWallet && !walletStore.locked && !walletStore.isSwitchingWallet &&
-      !walletStore.isSwitchingAccount && !walletStore.isSwitchingNetwork) {
-    void walletStore.syncWalletCatalog().catch((error) => {
-      console.warn("Failed to refresh managed wallet catalog:", error);
-    });
+const catalogRefreshPending = ref(false);
+let catalogRefreshRunning = false;
+const canRefreshManagedWalletCatalog = () =>
+  walletStore.hasWallet && !walletStore.locked && !walletStore.isSwitchingWallet &&
+  !walletStore.isSwitchingAccount && !walletStore.isSwitchingNetwork;
+const markManagedWalletCatalogChanged = () => { catalogRefreshPending.value = true; };
+watch(() => catalogRefreshPending.value && canRefreshManagedWalletCatalog(), async (ready) => {
+  if (!ready || catalogRefreshRunning) return;
+  catalogRefreshRunning = true;
+  try {
+    // A committed catalog may arrive during a read or identity switch. Keep
+    // one pending refresh and apply it once the session can accept it.
+    while (catalogRefreshPending.value && canRefreshManagedWalletCatalog()) {
+      catalogRefreshPending.value = false;
+      try {
+        if (!await walletStore.syncManagedWalletCatalog()) catalogRefreshPending.value = true;
+      } catch (error) {
+        console.warn("Failed to refresh managed wallet catalog:", error);
+      }
+    }
+  } finally {
+    catalogRefreshRunning = false;
   }
-};
+});
 
 const getWalletStatus = async () => {
   const [err, res] = await walletManager.isWalletExist();
@@ -311,7 +327,7 @@ onMounted(() => {
     showInstallPanel.value = true;
   }
   window.addEventListener("appinstalled", onAppInstalled);
-  window.addEventListener("sat20:wallet-data-updated", refreshManagedWalletCatalog);
+  window.addEventListener("sat20:wallet-catalog-updated", markManagedWalletCatalogChanged);
 
   // 静默检查版本更新（有新版本才提醒）
   setTimeout(() => checkForUpdates(true), 2000);
@@ -327,7 +343,7 @@ onBeforeUnmount(() => {
   clearAutoLockTimer();
   window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
   window.removeEventListener("appinstalled", onAppInstalled);
-  window.removeEventListener("sat20:wallet-data-updated", refreshManagedWalletCatalog);
+  window.removeEventListener("sat20:wallet-catalog-updated", markManagedWalletCatalogChanged);
   activityEvents.forEach((eventName) => {
     window.removeEventListener(eventName, resetAutoLockTimer);
   });

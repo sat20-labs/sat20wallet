@@ -690,6 +690,64 @@ func (p *Manager) SendContractEnabledTx(url string, h1, h2 int) (txID string, er
 	return txID, nil
 }
 
+// Both the precheck and submission choose the exact core-channel URL, with AMM
+// taking precedence over Transcend even if the server's list is in a different order.
+func selectCrossLayerContract(coreChannel, asset string, exists func(string) bool) string {
+	if coreChannel == "" {
+		return ""
+	}
+	for _, template := range []string{TEMPLATE_CONTRACT_AMM, TEMPLATE_CONTRACT_TRANSCEND} {
+		url := GenerateContractURl(coreChannel, asset, template)
+		if exists(url) {
+			return url
+		}
+	}
+	return ""
+}
+
+// GetCrossLayerContractURL is a read-only precheck. An empty URL means the
+// connected core node advertised neither contract for its public channel.
+func (p *Manager) GetCrossLayerContractURL(assetName string) (string, error) {
+	asset := ParseAssetString(assetName)
+	if asset == nil || asset.String() != assetName {
+		return "", fmt.Errorf("invalid asset name")
+	}
+
+	p.mutex.RLock()
+	if p.wallet == nil || p.serverNode == nil || p.serverNode.Pubkey == nil ||
+		p.serverNode.RPCClient() == nil || (p.IsServerMode() && p.wallet.GetPaymentPubKey() == nil) {
+		p.mutex.RUnlock()
+		return "", fmt.Errorf("core node channel is unavailable")
+	}
+	coreChannel := p.GetCoreChannelAddr()
+	client := p.serverNode.RPCClient()
+	p.mutex.RUnlock()
+	if coreChannel == "" {
+		return "", fmt.Errorf("core node channel is unavailable")
+	}
+	urls, err := client.GetDeployedContractsReq()
+	if err != nil {
+		return "", err
+	}
+	return selectCrossLayerContract(coreChannel, assetName, func(url string) bool {
+		for _, deployed := range urls {
+			if url == deployed {
+				return true
+			}
+		}
+		return false
+	}), nil
+}
+
+func (p *Manager) getCrossLayerContractRuntime(coreChannel, assetName string) (string, ContractRuntime) {
+	var runtime ContractRuntime
+	url := selectCrossLayerContract(coreChannel, assetName, func(url string) bool {
+		runtime = p.getRemoteDeployedContract(url)
+		return runtime != nil
+	})
+	return url, runtime
+}
+
 // 存款（充值）：在主网将资产转入流动性池子，流动性池子在聪网将对应资产转入destAddr
 // 返回txid, msgId
 func (p *Manager) DepositWithContract(destAddr string, assetName string, amt string,
@@ -721,15 +779,9 @@ func (p *Manager) DepositWithContract(destAddr string, assetName string, amt str
 	}
 
 	// 检查是否有对应的amm合约，如果存在，通过该合约处理资产进出
-	coreChannelId := p.GetCoreChannelAddr()
-	url := GenerateContractURl(coreChannelId, assetName, TEMPLATE_CONTRACT_AMM)
-	r := p.getRemoteDeployedContract(url)
+	url, r := p.getCrossLayerContractRuntime(p.GetCoreChannelAddr(), assetName)
 	if r == nil {
-		url = GenerateContractURl(coreChannelId, assetName, TEMPLATE_CONTRACT_TRANSCEND)
-		r = p.getRemoteDeployedContract(url)
-		if r == nil {
-			return "", fmt.Errorf("can't find a correct contract")
-		}
+		return "", fmt.Errorf("can't find a correct contract")
 	}
 	if !r.GetRuntimeBase().IsActive() {
 		return "", fmt.Errorf("contract not active")
@@ -865,12 +917,7 @@ func (p *Manager) withdrawWithContract(destAddr string, assetName string, amt st
 	if url != "" {
 		r = p.getRemoteDeployedContract(url)
 	} else {
-		url = GenerateContractURl(coreChannelId, assetName, TEMPLATE_CONTRACT_AMM)
-		r = p.getRemoteDeployedContract(url)
-		if r == nil {
-			url = GenerateContractURl(coreChannelId, assetName, TEMPLATE_CONTRACT_TRANSCEND)
-			r = p.getRemoteDeployedContract(url)
-		}
+		url, r = p.getCrossLayerContractRuntime(coreChannelId, assetName)
 	}
 	if r == nil {
 		url = contractURL

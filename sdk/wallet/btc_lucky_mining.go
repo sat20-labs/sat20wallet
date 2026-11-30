@@ -183,8 +183,8 @@ func (p *Manager) btcLuckyRewardAddress(walletPubKey []byte) (string, error) {
 	return GetP2WSHaddress(walletPubKey, signer)
 }
 
-func (p *Manager) handleBTCLuckyMonitorTick(sendTxInL1 bool) {
-	if p == nil || !sendTxInL1 {
+func (p *Manager) handleBTCLuckyMonitorTick(tip *bitcoinMonitorTip) {
+	if p == nil || tip == nil {
 		return
 	}
 	p.channelIdentityMu.RLock()
@@ -197,15 +197,7 @@ func (p *Manager) handleBTCLuckyMonitorTick(sendTxInL1 bool) {
 	if owner == indexer.GetBootstrapPubKey() {
 		return
 	}
-	client := p.l1IndexerClient.getActiveIndexer()
-	height := client.GetSyncHeight()
-	if height < 0 {
-		return
-	}
-	hash, err := client.GetBlockHash(height)
-	if err != nil || hash == "" {
-		return
-	}
+	hash := tip.point.Hash
 	if owner == p.luckyScanOwner && hash == p.luckyScanHash {
 		return
 	}
@@ -221,13 +213,13 @@ func (p *Manager) scanLuckyCoinbases(owner common.Wallet) error {
 	if err != nil {
 		return err
 	}
-	coins, err := p.GetIndexerClient().GetUtxosWithAddress(address)
+	coins, err := p.l1IndexerClient.getCoinbaseCandidates(address)
 	if err != nil {
 		return err
 	}
 	var maturity uint64
 	var scanErr error
-	for utxo := range coins {
+	for _, utxo := range coins {
 		reward, err := p.InspectBTCLuckyReward(utxo, witness)
 		if errors.Is(err, errNotBTCLuckyReward) {
 			continue

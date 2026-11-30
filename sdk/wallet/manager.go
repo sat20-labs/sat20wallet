@@ -70,7 +70,8 @@ func (p *Node) SetRPCClient(client NodeRPCClient) {
 
 type WalletInfo struct {
 	WalletInDB
-	Wallet common.Wallet
+	Wallet          common.Wallet
+	catalogMaterial walletCatalogMaterial
 }
 
 type NotifyCB func(string, interface{})
@@ -154,12 +155,15 @@ type Manager struct {
 	dkvs         *dkvsManager
 
 	accountProfile              *accountManagementProfile
+	walletCatalogUpdateCallback func() // Protected by mutex; called after publication.
 	rootCheck                   accountRootCheck
 	accountSecret               []byte
 	accountPassword             string
 	accountSyncMu               sync.Mutex
 	accountSyncActive           bool
 	accountSyncDone             chan struct{}
+	accountBackupWakeMu         sync.Mutex
+	accountBackupWake           chan struct{}
 	accountDBFault              atomic.Pointer[error]
 	accountGeneration           uint64
 	debugID                     uint64
@@ -169,6 +173,8 @@ type Manager struct {
 	accountStorageAuthorization *accountStorageAuthorizationSession
 	accountStorageStopped       bool
 	accountAutopayFundingActive bool
+	accountAutopayLogIndex      operationAutopayLogIndex
+	accountAutopayView          accountAutopayViewCache // guarded by mutex
 
 	managedDataMu            sync.RWMutex
 	managedDataProviders     map[string]AccountManagedDataProvider
@@ -315,6 +321,9 @@ func (p *Manager) SetDKVSHttpClient(http HttpClient) {
 
 	manager.mu.Lock()
 	manager.clients[dkvsEndpointKey(config.Scheme, config.Host, config.Proxy)] = client
+	manager.configMu.Lock()
+	delete(manager.subscriptionConfigs, subscriptionConfigKey(client))
+	manager.configMu.Unlock()
 	manager.mu.Unlock()
 }
 

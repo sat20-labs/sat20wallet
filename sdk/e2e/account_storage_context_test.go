@@ -35,7 +35,7 @@ func (g *storeReplyGate) open() { g.once.Do(func() { close(g.release) }) }
 
 type storeContextWire struct {
 	*nativeUIHTTP
-	config  atomic.Pointer[storeReplyGate]
+	root    atomic.Pointer[storeReplyGate]
 	height  atomic.Pointer[storeReplyGate]
 	heights atomic.Uint64
 }
@@ -45,8 +45,6 @@ func (w *storeContextWire) SendGetRequestContext(ctx context.Context, u *wallet.
 	height := strings.HasSuffix(u.Path, "/btc/block/bestblockheight")
 	if height {
 		g = w.height.Swap(nil)
-	} else if strings.HasSuffix(u.Path, "/v3/dkvs/config") {
-		g = w.config.Swap(nil)
 	}
 	raw, err := w.nativeUIHTTP.SendGetRequestContext(ctx, u)
 	if g != nil {
@@ -72,6 +70,39 @@ func (w *storeContextWire) SendGetRequestContext(ctx context.Context, u *wallet.
 		}
 	}
 	return raw, nil
+}
+
+func (w *storeContextWire) SendPostRequestContext(ctx context.Context, u *wallet.URL, body []byte) ([]byte, error) {
+	var g *storeReplyGate
+	if strings.HasSuffix(u.Path, "/v3/dkvs/active/sync") {
+		var request struct {
+			Scope struct {
+				Keys []string `json:"keys"`
+			} `json:"scope"`
+		}
+		if json.Unmarshal(body, &request) == nil {
+			for _, key := range request.Scope.Keys {
+				if strings.HasSuffix(key, "/account/root") {
+					g = w.root.Swap(nil)
+					break
+				}
+			}
+		}
+	}
+	raw, err := w.nativeUIHTTP.SendPostRequestContext(ctx, u, body)
+	if g == nil {
+		return raw, err
+	}
+	g.seen <- storeWireReply{ctx, err}
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-g.release:
+		return raw, ctx.Err()
+	}
 }
 
 func awaitStoreEvent[T any](t *testing.T, event <-chan T, stage string) T {
@@ -118,9 +149,10 @@ func TestSDKStorageContext(t *testing.T) {
 			if branch == "CallerCancelsHeight" {
 				seed = 243
 			}
-			_, err := d.mgr.ImportWallet(accountSyncMnemonic(t, seed), d.password)
-			require.NoError(t, err)
 			discovery, foreground := newStoreReplyGate(), newStoreReplyGate()
+			if branch == "DiscoveryFinishes" {
+				w.root.Store(discovery)
+			}
 			caller, cancel := context.WithCancel(context.Background())
 			var query storeQuery
 			t.Cleanup(func() {
@@ -132,26 +164,17 @@ func TestSDKStorageContext(t *testing.T) {
 				}
 			})
 
+			_, err := d.mgr.ImportWallet(accountSyncMnemonic(t, seed), d.password)
+			require.NoError(t, err)
 			if branch == "DiscoveryFinishes" {
-				// Hold discovery until the foreground quote has reached the wire.
-				w.config.Store(discovery)
+				// Hold the actual root reply, not a redundant config read.
 				_, err := d.mgr.RefreshAccount(context.Background())
 				require.NoError(t, err)
-				background := awaitStoreEvent(t, discovery.seen, "background config from real core")
+				background := awaitStoreEvent(t, discovery.seen, "background root reply from real core")
 				require.NoError(t, background.err)
-				// The synchronous policy read uses the manager session. The
-				// discovery's request has a separate, finite lifetime.
-				probe := newStoreReplyGate()
-				probe.open()
-				w.config.Store(probe)
-				_, err = d.mgr.GetAccountStorageOptions()
-				require.NoError(t, err)
-				worker := awaitStoreEvent(t, probe.seen, "worker context from policy read")
-				require.NoError(t, worker.err)
-				require.NoError(t, worker.ctx.Err())
-				w.config.Store(foreground)
+				w.height.Store(foreground)
 				query.start(caller, d.mgr)
-				first := awaitStoreEvent(t, foreground.seen, "foreground config from real core")
+				first := awaitStoreEvent(t, foreground.seen, "foreground height from real core")
 				require.NoError(t, first.err)
 				discovery.open()
 				// Verify that discovery completed while the foreground quote is
@@ -159,7 +182,6 @@ func TestSDKStorageContext(t *testing.T) {
 				require.Eventually(t, func() bool {
 					return d.mgr.GetAccountManagementStatus().DiscoveryStatus == "inactive"
 				}, 10*time.Second, 20*time.Millisecond)
-				require.NoError(t, worker.ctx.Err())
 				require.NoError(t, first.ctx.Err())
 				status := d.mgr.GetAccountManagementStatus()
 				require.Equal(t, "inactive", status.DiscoveryStatus)

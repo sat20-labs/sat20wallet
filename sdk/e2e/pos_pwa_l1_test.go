@@ -991,6 +991,19 @@ func (f *posPWAL1Indexer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		posPWAL1JSON(w, indexerwire.TxOutputRespV3{BaseResp: ok, Data: output.Clone().ToAssetsInUtxo()})
+	case r.Method == http.MethodPost && path == "/v3/utxos/info":
+		var req indexerwire.UtxosReq
+		if err := posPWAL1Decode(r, &req); err != nil {
+			posPWAL1Error(w, err)
+			return
+		}
+		outputs := make([]*indexercommon.AssetsInUtxo, 0, len(req.Utxos))
+		for _, point := range req.Utxos {
+			if output := f.outputs[point]; output != nil && f.spent[point].txid == "" {
+				outputs = append(outputs, output.Clone().ToAssetsInUtxo())
+			}
+		}
+		posPWAL1JSON(w, indexerwire.TxOutputListRespV3{BaseResp: ok, Data: outputs})
 	case path == "/v3/utxos/existing":
 		var req indexerwire.UtxosReq
 		if err := posPWAL1Decode(r, &req); err != nil {
@@ -1296,6 +1309,16 @@ func TestPOSPWAL1IndexerPreservesRealSignedTransactionAndAssetFlow(t *testing.T)
 	spender, err = f.assets.GetUtxoSpentTx(point)
 	require.NoError(t, err)
 	require.Equal(t, tx.TxID(), spender)
+
+	var batch indexerwire.TxOutputListRespV3
+	post("/v3/utxos/info", indexerwire.UtxosReq{Utxos: []string{point, tx.TxID() + ":0"}}, &batch)
+	require.Zero(t, batch.Code)
+	require.Len(t, batch.Data, 1, "the batch must omit the spent input and retain its unspent child")
+	require.Equal(t, tx.TxID()+":0", batch.Data[0].OutPoint)
+	require.EqualValues(t, 1500, batch.Data[0].Value)
+	require.Len(t, batch.Data[0].Assets, 1)
+	require.Equal(t, *assetName, batch.Data[0].Assets[0].AssetName)
+	require.Equal(t, "1500", batch.Data[0].Assets[0].Amount)
 
 	first, exists := f.Output(tx.TxID() + ":0")
 	require.True(t, exists)

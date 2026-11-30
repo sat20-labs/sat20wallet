@@ -190,8 +190,12 @@ func (p *Manager) Stop() {
 	}
 	if p.dkvs != nil {
 		p.dkvs.stopAndWait()
+		p.dkvs.configMu.Lock()
+		p.dkvs.subscriptionConfigs = nil
+		p.dkvs.configMu.Unlock()
 	}
 	p.clearAccountManagementSession()
+	p.signalAccountBackupChange()
 	p.channelIdentityMu.Lock()
 	p.clearLuckyMiner()
 	p.luckyScanOwner, p.luckyScanHash = "", ""
@@ -218,7 +222,7 @@ func (p *Manager) CreateWallet(password string) (opValue0 int64, opValue1 string
 	first := false
 	defer func() {
 		if first && opErr == nil {
-			p.discoverNewRoot(password)
+			p.startCreatedRootDiscovery(password)
 		}
 	}()
 
@@ -338,7 +342,7 @@ func (p *Manager) importWallet(ctx context.Context, mnemonic, password string) (
 	first := false
 	defer func() {
 		if first && opErr == nil {
-			p.discoverNewRoot(password)
+			p.discoverNewRootWithImportEvidence(password, ctx != nil)
 		}
 	}()
 
@@ -508,8 +512,6 @@ func (p *Manager) activateFirstMnemonicWalletLocked(ctx context.Context, wallet 
 	p.accountSecret = append([]byte(nil), secret...)
 	p.accountPassword = password
 	p.bumpAccountGenerationLocked()
-	p.markDKVSStateDirty()
-	p.scheduleAccountManagedStateSync()
 	return nil
 }
 
@@ -700,8 +702,12 @@ func (p *Manager) UnlockWallet(password string) (opValue0 int64, opErr error) {
 	if p.wallet != nil {
 		id := p.status.CurrentWallet
 		info := p.walletInfoMap[id]
-		secret, err := p.loadWalletSecretBytes(info, password)
-		zeroBytes(secret)
+		stored, err := p.readWalletRecord(info)
+		if err == nil {
+			var secret []byte
+			secret, err = p.decryptWalletSecretBytes(stored, password)
+			zeroBytes(secret)
+		}
 		if err != nil {
 			p.mutex.Unlock()
 			return -1, err
@@ -710,14 +716,18 @@ func (p *Manager) UnlockWallet(password string) (opValue0 int64, opErr error) {
 			p.mutex.Unlock()
 			return -1, fmt.Errorf("unlock account management: %w", err)
 		}
-		if err := p.refreshWalletCredentialCacheLocked(password); err != nil {
+		if err := p.refreshWalletCredentialCacheExceptLocked(password, stored); err != nil {
 			p.mutex.Unlock()
 			return -1, err
 		}
-		pendingAccountSync := p.accountProfile != nil
+		profile := p.accountProfile
+		needsSync := profile != nil && (profile.Activation != nil || profile.RecoveryConfigured &&
+			(len(profile.Pending) != 0 || p.dkvs == nil || !p.dkvs.scopeReady(p.accountWriteScopeLocked())))
 		p.mutex.Unlock()
-		if pendingAccountSync {
-			p.scheduleAccountManagedStateSync()
+		if profile != nil {
+			if needsSync {
+				p.scheduleAccountManagedStateSync()
+			}
 			// Stop/Start on this Manager preserves the wallet object, so a
 			// successful re-authentication must resume configured sync here.
 			// Do not rediscover an inactive root on the re-authentication path.
@@ -731,7 +741,8 @@ func (p *Manager) UnlockWallet(password string) (opValue0 int64, opErr error) {
 	p.mutex.Lock()
 	id, err := p.unlockWallet(password)
 	coldStartup = err == nil
-	pendingAccountSync := err == nil && p.accountProfile != nil
+	pendingAccountSync := err == nil && p.accountProfile != nil &&
+		(p.accountProfile.RecoveryConfigured || p.accountProfile.Activation != nil)
 	p.mutex.Unlock()
 	if err == nil {
 		if !p.deferChannelStartupRestore {
@@ -800,26 +811,31 @@ func (p *Manager) unlockWallet(password string) (int64, error) {
 	}
 
 	decryptedSecrets := make(map[int64][]byte, len(p.walletInfoMap))
+	storedCredentials := make(map[int64]*WalletInDB, len(p.walletInfoMap))
 	defer func() {
 		for _, secret := range decryptedSecrets {
 			zeroBytes(secret)
 		}
 	}()
 	for id, walletInfo := range p.walletInfoMap {
-		secret, err := p.loadWalletSecretBytes(walletInfo, password)
+		stored, err := p.readWalletRecord(walletInfo)
 		if err != nil {
 			return -1, err
 		}
-		decryptedSecrets[id] = secret
+		if stored.Id != id {
+			return -1, fmt.Errorf("%w: persisted wallet identity changed", ErrWalletRecordRead)
+		}
+		secret, err := p.decryptWalletSecretBytes(stored, password)
+		if err != nil {
+			return -1, err
+		}
+		decryptedSecrets[id], storedCredentials[id] = secret, stored
 	}
 	accountSecret, err := p.decryptAccountManagementSecretLocked(password)
 	if err != nil {
 		return -1, fmt.Errorf("unlock account management: %w", err)
 	}
 	defer func() { zeroBytes(accountSecret) }()
-	if err := p.refreshWalletCredentialCacheLocked(password); err != nil {
-		return -1, err
-	}
 
 	preparedWallets := make(map[int64]common.Wallet, len(p.walletInfoMap))
 	for id, walletInfo := range p.walletInfoMap {
@@ -853,6 +869,7 @@ func (p *Manager) unlockWallet(password string) (int64, error) {
 		return -1, fmt.Errorf("can't unlock wallet %d", selectedWalletID)
 	}
 	prepared.SetSubAccount(selectedAccount)
+	p.applyWalletCredentialCacheLocked(storedCredentials)
 	for id, walletInfo := range p.walletInfoMap {
 		walletInfo.Wallet = preparedWallets[id]
 	}
@@ -863,6 +880,9 @@ func (p *Manager) unlockWallet(password string) (int64, error) {
 	p.accountSecret = accountSecret
 	accountSecret = nil
 	p.accountPassword = password
+	for id, info := range p.walletInfoMap {
+		p.rememberWalletCatalogMaterialLocked(info, decryptedSecrets[id])
+	}
 	p.bumpAccountGenerationLocked()
 	_ = p.rgbManager.selectRGB11Scope()
 	_ = p.rgbManager.rebuildRGB11Locks()
@@ -882,10 +902,7 @@ func (p *Manager) GetAllWallets() map[int64]int {
 }
 
 // 不再需要密码
-func (p *Manager) SwitchWallet(id int64, password string) (opErr error) {
-	opLogID := p.beginWalletLog("wallet", "switch_wallet", "Switch wallet")
-	defer func() { p.finishWalletLog(opLogID, opErr, nil) }()
-
+func (p *Manager) SwitchWallet(id int64, password string) error {
 	p.channelIdentityMu.Lock()
 	defer p.channelIdentityMu.Unlock()
 	releaseRGB11Scope := p.beginRGB11ScopeChange()
@@ -925,7 +942,6 @@ func (p *Manager) SwitchWallet(id int64, password string) (opErr error) {
 	p.wallet.SetSubAccount(0)
 	_ = p.rgbManager.selectRGB11Scope()
 	_ = p.rgbManager.rebuildRGB11Locks()
-	p.markDKVSStateDirty()
 
 	p.mutex.Unlock()
 	if err := p.refreshDKVSRegistrations(); err != nil {
@@ -1037,10 +1053,7 @@ func (p *Manager) FindWalletByPubKeyWithDepth(pubKey []byte, depth uint32) commo
 	return nil
 }
 
-func (p *Manager) SwitchAccount(id uint32) (opErr error) {
-	opLogID := p.beginWalletLog("wallet", "switch_account", "Switch account")
-	defer func() { p.finishWalletLog(opLogID, opErr, nil) }()
-
+func (p *Manager) SwitchAccount(id uint32) error {
 	if id >= account.MaxManagedStateItems {
 		return fmt.Errorf("account index exceeds recovery limit")
 	}
@@ -1104,7 +1117,6 @@ func (p *Manager) SwitchAccount(id uint32) (opErr error) {
 	p.status.CurrentAccount = id
 	_ = p.rgbManager.selectRGB11Scope()
 	_ = p.rgbManager.rebuildRGB11Locks()
-	p.markDKVSStateDirty()
 	p.mutex.Unlock()
 	if err := p.refreshDKVSRegistrations(); err != nil {
 		Log.Warningf("refresh DKVS registrations after account switch failed: %v", err)

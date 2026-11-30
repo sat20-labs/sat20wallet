@@ -49,6 +49,7 @@ func (m *dkvsManager) desiredPrefixes(store *dkvsReplicaStore, namespace string)
 		if err := store.PersistRegisteredPrefixes(namespace, prefixes); err != nil {
 			return nil, err
 		}
+		m.invalidateJointReceiveForPrefixes(namespace, prefixes)
 	}
 	return prefixes, nil
 }
@@ -57,7 +58,7 @@ func (m *dkvsManager) subscriptionEndpointConfig(ctx context.Context, client *Sa
 	if client == nil {
 		return nil, ErrDKVSPathNotSynced
 	}
-	config, err := client.getDKVSClientConfigContext(ctx)
+	config, err := client.fetchDKVSClientConfigContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +120,9 @@ func (m *dkvsManager) syncPrefixSet(caller context.Context, client *SatsNetDKVSC
 	if ctx == nil {
 		ctx = m.requestContext()
 	}
+	m.mu.Lock()
+	run := m.done
+	m.mu.Unlock()
 	wasWritable := m.scopeReady(m.sessionKey(client, "write"))
 	defer func() {
 		if caller != nil && caller.Err() != nil {
@@ -126,6 +130,15 @@ func (m *dkvsManager) syncPrefixSet(caller context.Context, client *SatsNetDKVSC
 		}
 		if err != nil {
 			m.markNotReady(m.sessionKey(client, "write"))
+		}
+		if errors.Is(err, dkvsindexer.ErrEndpointMismatch) {
+			// Retain the more specific warning for saved node-local data;
+			// the replacement endpoint need not be queried to identify it.
+			if active, lookupErr := store.HasActiveFreeLocal(client.replicaNamespace); lookupErr != nil {
+				err = errors.Join(err, lookupErr)
+			} else if active {
+				err = errors.Join(err, dkvsindexer.ErrLocalOnlyEndpointMismatch)
+			}
 		}
 		if err != nil && isDKVSNetworkFailure(err) {
 			m.mu.Lock()
@@ -143,7 +156,7 @@ func (m *dkvsManager) syncPrefixSet(caller context.Context, client *SatsNetDKVSC
 			}
 		}
 	}()
-	config, err := m.subscriptionEndpointConfig(ctx, client)
+	config, err := m.cachedSubscriptionConfig(ctx, client)
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +182,7 @@ func (m *dkvsManager) syncPrefixSet(caller context.Context, client *SatsNetDKVSC
 		if err := store.PreparePrefixSync(client.replicaNamespace, config.EndpointID, all, state == nil || state.EndpointID == ""); err != nil {
 			return nil, err
 		}
+		m.invalidateJointReceiveForPrefixes(client.replicaNamespace, all)
 	}
 	requested := make(map[string]bool, len(prefixes))
 	for _, prefix := range prefixes {
@@ -178,7 +192,7 @@ func (m *dkvsManager) syncPrefixSet(caller context.Context, client *SatsNetDKVSC
 	if expand {
 		targets = all
 	}
-	installed := false
+	var installed []dkvscore.ActiveInstall
 	for attempt := 0; attempt < 3; attempt++ {
 		watchPage := first
 		first = nil // A retry must use a fresh source view, not a consumed Page.
@@ -255,15 +269,7 @@ func (m *dkvsManager) syncPrefixSet(caller context.Context, client *SatsNetDKVSC
 		if !consistent {
 			continue
 		}
-		// Only local replica publication shares the account commit gate. Fetch
-		// and verification above never hold it across network requests.
-		m.owner.mutex.Lock()
-		if caller != nil && caller.Err() != nil {
-			m.owner.mutex.Unlock()
-			return nil, caller.Err()
-		}
-		changed, err = store.InstallActiveStates(client.replicaNamespace, candidates)
-		m.owner.mutex.Unlock()
+		changed, err = m.installReceivedStates(ctx, store, client.replicaNamespace, candidates)
 		if usedWatchPage && errors.Is(err, dkvsindexer.ErrStaleEndpoint) {
 			// A foreground ACK may have completed after Watch captured its Page.
 			// Discard that response once; fresh reads keep all source/ACK checks.
@@ -282,20 +288,21 @@ func (m *dkvsManager) syncPrefixSet(caller context.Context, client *SatsNetDKVSC
 		for _, candidate := range candidates {
 			m.observeEndpointVerificationHeight(candidate.Meta.ViewHeight)
 		}
-		installed = true
+		installed = candidates
 		break
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !installed {
+	if installed == nil {
 		return nil, dkvsindexer.ErrConcurrentUpdate
 	}
 	if caller != nil && caller.Err() != nil {
 		return changed, caller.Err()
 	}
 
-	if !sameStringList(targets, all) {
+	joint := sameStringList(targets, all)
+	if !joint {
 		// A partial refresh is not a cold-start/reconnect grant for unreceived
 		// subscriptions. The existing background initial sync owns that gate.
 		if !wasWritable {
@@ -321,6 +328,9 @@ func (m *dkvsManager) syncPrefixSet(caller context.Context, client *SatsNetDKVSC
 		m.markReady(m.sessionKey(client, "write"))
 	} else if err := m.grantReconciledWriteSession(client, store); err != nil {
 		return changed, err
+	}
+	if joint {
+		m.rememberJointReceive(run, client, installed)
 	}
 	return changed, nil
 }
@@ -430,10 +440,6 @@ func notificationTargets(changes []string) []string {
 	return result
 }
 
-func (p *Manager) flushDKVSOutbox(client *SatsNetDKVSClient, store *dkvsReplicaStore) (bool, error) {
-	return p.flushDKVSBatchOutbox(client, store)
-}
-
 func (p *Manager) syncDKVSOnce() (bool, error) {
 	didWork, sendErr, receiveErr := p.syncDKVSOnceResult()
 	err := errors.Join(receiveErr, sendErr)
@@ -482,6 +488,7 @@ func (p *Manager) syncDKVSWork(receive bool) (bool, error, error) {
 		if err != nil {
 			return err
 		}
+		received := false
 		if len(prefixes) != 0 {
 			state, stateErr := store.LoadSubscriptionState(client.replicaNamespace)
 			if stateErr != nil && !errors.Is(stateErr, indexercommon.ErrKeyNotFound) {
@@ -493,9 +500,10 @@ func (p *Manager) syncDKVSWork(receive bool) (bool, error, error) {
 				if err != nil {
 					return err
 				}
+				received = true
 			}
 		}
-		submitted, sendErr = p.flushDKVSOutbox(client, store)
+		submitted, sendErr = p.flushDKVSOutbox(client, store, received)
 		if sendErr == nil {
 			sendErr = localErr
 		}
@@ -513,21 +521,17 @@ func (p *Manager) syncDKVSWork(receive bool) (bool, error, error) {
 	if err := p.stopAccountDB(sendErr); errors.Is(err, ErrAccountDBStopped) {
 		return submitted, sendErr, err
 	}
-	p.dkvs.mu.Lock()
-	hasJobs := len(p.dkvs.jobs) != 0
-	p.dkvs.mu.Unlock()
-	if hasJobs {
-		if err := p.dkvs.runPendingJobs(&dkvsStore{manager: p.dkvs, client: client}); err != nil {
-			// Domain tasks retain their own failure/retry state. Their result
-			// must not stop the independently validated managed receiver.
-			sendErr = errors.Join(sendErr, err)
-		}
+	ranJobs, jobErr := p.dkvs.runDueJobs(&dkvsStore{manager: p.dkvs, client: client})
+	// Domain tasks retain their own failure/retry state. Their result must not
+	// stop the independently validated receiver. Not-yet-due jobs are not work.
+	if jobErr != nil {
+		sendErr = errors.Join(sendErr, jobErr)
 	}
 	if err := p.accountDBFailure(); err != nil {
-		return submitted || hasJobs, sendErr, err
+		return submitted || ranJobs, sendErr, err
 	}
 	mailbox, err := p.pollRootAccountMailboxIfDue(client)
-	return submitted || hasJobs || mailbox || len(changed) != 0, errors.Join(sendErr, err), nil
+	return submitted || ranJobs || mailbox || len(changed) != 0, errors.Join(sendErr, err), nil
 }
 
 func (p *Manager) SubscribeDKVSPrefix(prefix string) error {
@@ -549,6 +553,11 @@ func (p *Manager) SubscribeDKVSPrefix(prefix string) error {
 		}
 		manager.mu.Lock()
 		manager.paths[scope.Prefix] = struct{}{}
+		if proof := manager.jointReceive; proof != nil && proof.namespace == client.replicaNamespace {
+			if _, covered := proof.parts[scope.Prefix]; !covered {
+				manager.jointReceive = nil
+			}
+		}
 		manager.mu.Unlock()
 		return nil
 	})
@@ -580,6 +589,7 @@ func (p *Manager) UnsubscribeDKVSPrefix(prefix string) error {
 		if err != nil {
 			return err
 		}
+		manager.invalidateJointReceiveForPrefixes(client.replicaNamespace, remaining)
 		if err := store.PruneToPrefixes(client.replicaNamespace, remaining); err != nil {
 			return err
 		}
@@ -669,19 +679,27 @@ func (m *dkvsManager) watchPrefixes(store *dkvsReplicaStore, namespace string) (
 
 // The long poll never holds the transport coordinator: a foreground write
 // must remain able to commit while the wallet waits for remote changes.
-func (m *dkvsManager) watchManagedActive(stop, wake <-chan struct{}, retryAt time.Time) error {
+func (m *dkvsManager) watchManagedActive(stop, wake <-chan struct{}, retryAt time.Time) (resultErr error) {
+	select {
+	case <-stop:
+		return context.Canceled
+	case <-wake:
+		return context.Canceled // Local work is already queued; do not open another poll.
+	default:
+	}
 	var client *SatsNetDKVSClient
 	var request dkvsindexer.ActiveWatchRequest
 	var prefixes []string
 	var writeScope string
 	var qualification *byte
+	var run chan struct{}
 	err := m.runTransport(func() error {
 		var err error
 		client, err = m.primaryClient()
 		if err != nil {
 			return err
 		}
-		config, err := m.subscriptionEndpointConfig(nil, client)
+		config, err := m.cachedSubscriptionConfig(nil, client)
 		if err != nil {
 			return err
 		}
@@ -699,10 +717,15 @@ func (m *dkvsManager) watchManagedActive(stop, wake <-chan struct{}, retryAt tim
 			if err != nil {
 				return err
 			}
+			if meta.EndpointID != request.EndpointID {
+				return dkvsindexer.ErrEndpointMismatch
+			}
 			request.Scopes = append(request.Scopes, dkvsindexer.ActiveWatchScope{Scope: meta.Scope, Generation: meta.Generation, Root: meta.Root})
 		}
 		writeScope = m.sessionKey(client, "write")
-		qualification = m.readyToken(writeScope)
+		m.mu.Lock()
+		qualification, run = m.ready[writeScope], m.done
+		m.mu.Unlock()
 		return nil
 	})
 	if err != nil {
@@ -710,38 +733,97 @@ func (m *dkvsManager) watchManagedActive(stop, wake <-chan struct{}, retryAt tim
 	}
 	var ctx context.Context
 	var cancel context.CancelFunc
+	session := m.requestContext()
 	if retryAt.IsZero() {
-		ctx, cancel = context.WithCancel(m.requestContext())
+		ctx, cancel = context.WithCancel(session)
 	} else {
-		ctx, cancel = context.WithDeadline(m.requestContext(), retryAt)
+		ctx, cancel = context.WithDeadline(session, retryAt)
 	}
 	finished := make(chan struct{})
+	wakeChecked := make(chan struct{})
+	woken := false
 	go func() {
+		defer close(wakeChecked)
 		select {
 		case <-stop:
 			cancel()
 		case <-wake:
+			woken = true
 			cancel()
 		case <-finished:
 		}
 	}()
 	response, err := client.WatchActive(ctx, request)
+	close(finished)
+	<-wakeChecked
+	pollContextErr := ctx.Err()
+	cancel()
+	if !woken {
+		select {
+		case <-wake:
+			woken = true
+		default:
+		}
+	}
+	select {
+	case <-stop:
+		return context.Canceled
+	default:
+	}
+	if session.Err() != nil {
+		return session.Err()
+	}
+	defer func() {
+		// A valid response may win even after the poll consumed a wake.
+		// Install it first, then return to the local worker before polling again.
+		if woken && resultErr == nil {
+			resultErr = context.Canceled
+		} else if woken && !errors.Is(resultErr, context.Canceled) {
+			m.wakeSync() // Keep the wake while the normal error path handles the failure.
+		}
+	}()
+	matchesRun := func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.done == run && !m.stopping && session.Err() == nil
+	}
 	// Wake/stop and the existing retry deadline cancel our own long poll.
 	// They do not provide evidence that the endpoint has gone offline.
-	ownedCancel := errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && !retryAt.IsZero())
+	ownedCancel := errors.Is(err, context.Canceled) || (errors.Is(err, context.DeadlineExceeded) && !retryAt.IsZero()) ||
+		(woken && pollContextErr != nil)
 	if err != nil && isDKVSNetworkFailure(err) && !ownedCancel {
 		// The long poll belongs to the grant present when it started. A newer
 		// completed sync (or another endpoint) must survive this late error.
-		_ = m.runTransport(func() error {
+		_ = m.runReadTransport(session, func() error {
 			current, sourceErr := m.primaryClient()
-			if sourceErr == nil && m.sessionKey(current, "write") == writeScope && m.readyToken(writeScope) == qualification {
+			if sourceErr == nil && current == client && matchesRun() &&
+				m.sessionKey(current, "write") == writeScope && m.readyToken(writeScope) == qualification {
 				m.invalidateOnlineSession()
 			}
 			return nil
 		})
 	}
-	close(finished)
-	cancel()
+	if errors.Is(err, dkvsindexer.ErrEndpointMismatch) {
+		// Only revoke the session that made this request. A replacement
+		// endpoint or a newer receive must not be invalidated by a late poll.
+		rejected := false
+		if transportErr := m.runReadTransport(session, func() error {
+			current, sourceErr := m.primaryClient()
+			if sourceErr == nil && current == client && matchesRun() &&
+				m.sessionKey(current, "write") == writeScope && m.readyToken(writeScope) == qualification &&
+				m.rejectSubscriptionConfig(client, request.EndpointID) {
+				m.invalidateOnlineSession()
+				rejected = true
+			}
+			return nil
+		}); transportErr != nil {
+			return transportErr
+		}
+		if rejected {
+			return dkvsindexer.ErrEndpointMismatch
+		}
+		return nil // A late response cannot park the subscriber for a newer session.
+	}
 	if err != nil {
 		return err
 	}
@@ -749,7 +831,8 @@ func (m *dkvsManager) watchManagedActive(stop, wake <-chan struct{}, retryAt tim
 		return nil
 	}
 	var changed []string
-	err = m.runTransport(func() error {
+	var view *accountWatchView
+	err = m.runReadTransport(session, func() error {
 		if err := m.owner.accountDBFailure(); err != nil {
 			return err
 		}
@@ -757,8 +840,8 @@ func (m *dkvsManager) watchManagedActive(stop, wake <-chan struct{}, retryAt tim
 		if err != nil {
 			return err
 		}
-		if current.Scheme != client.Scheme || current.Host != client.Host || current.Proxy != client.Proxy || current.replicaNamespace != client.replicaNamespace {
-			return dkvsindexer.ErrEndpointMismatch
+		if current != client || !matchesRun() || m.sessionKey(current, "write") != writeScope {
+			return nil
 		}
 		store := newDKVSReplicaStore(m.owner.db)
 		now, err := m.watchPrefixes(store, client.replicaNamespace)
@@ -775,11 +858,15 @@ func (m *dkvsManager) watchManagedActive(stop, wake <-chan struct{}, retryAt tim
 				break
 			}
 		}
-		changed, err = m.syncPrefixSet(nil, client, store, []string{response.Page.Meta.Scope.Prefix}, false, true, response.Page, after)
+		warm := qualification != nil && m.readyToken(writeScope) == qualification
+		changed, err = m.syncPrefixSet(session, client, store, []string{response.Page.Meta.Scope.Prefix}, false, true, response.Page, after)
+		if err == nil && warm && len(changed) != 0 {
+			view = m.captureAccountWatchView(client, store)
+		}
 		return err
 	})
 	if len(changed) != 0 {
-		m.enqueueNotifications(changed)
+		m.enqueueReceivedNotifications(changed, view)
 	}
 	return err
 }

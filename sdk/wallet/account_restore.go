@@ -29,8 +29,13 @@ func readRootLinkedPackage(store *dkvsStore, key string) (*dkvsValue, error) {
 	return value, err
 }
 
+type accountLinkedPackageRead struct {
+	value   *dkvsValue
+	version accountControlVersion
+}
+
 func (p *Manager) loadAccountCopies(store *dkvsStore, root common.Wallet,
-	locator account.Locator, secret []byte) (*RecoveredAccountManagementState, error) {
+	locator account.Locator, secret []byte, linked *accountLinkedPackageRead) (*RecoveredAccountManagementState, error) {
 	accountID, err := dkvsAccountID(root)
 	if err != nil || locator.AccountID != accountID {
 		return nil, ErrRootAccountWrapperInvalid
@@ -81,9 +86,22 @@ func (p *Manager) loadAccountCopies(store *dkvsStore, root common.Wallet,
 		if err != nil {
 			return nil, err
 		}
-		pkgValue, err := readRootLinkedPackage(store, packageKey)
-		if err != nil {
-			return nil, err
+		var pkgValue *dkvsValue
+		if linked != nil && linked.value.Key == packageKey {
+			// The wrapper and index were just refreshed. An intervening
+			// receive, ACK or height change must not reuse the prior package.
+			current, readErr := store.getConfirmedVerified(packageKey, dkvsindexer.RecordVerificationOptions{})
+			version, versionErr := store.accountControlVersion(packageKey)
+			if readErr == nil && versionErr == nil && current != nil &&
+				current.Hash == linked.value.Hash && linked.version.matches(version) {
+				pkgValue = current
+			}
+		}
+		if pkgValue == nil {
+			pkgValue, err = readRootLinkedPackage(store, packageKey)
+			if err != nil {
+				return nil, err
+			}
 		}
 		pkg, err := account.DecodeRecoveryPackageStorage(pkgValue.Value)
 		if err != nil || pkg.Envelope.Locator != locator {

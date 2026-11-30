@@ -231,10 +231,9 @@ await assertNotContains('store/wallet.ts', [
   'satsnetStp.start()',
 ], 'Obsolete STP start calls removed');
 
-await assertContains('components/wallet/HomeHeader.vue', [
+await assertNotContains('components/wallet/HomeHeader.vue', [
   'TranscendingMode',
-  'showTranscendingMode',
-], 'Mode switch entry');
+], 'Mode switch removed');
 
 await assertContains('components/wallet/AssetList.vue', [
   'ChannelCard',
@@ -244,12 +243,29 @@ await assertContains('components/wallet/AssetList.vue', [
   'unlock',
   'LockWithExpandConfirmDialog',
   'confirmLockWithExpand',
+  'await walletManager.getCrossLayerContractURL(chainKey)',
 ], 'Channel asset operations');
 
 await assertContains('components/asset/BalanceSummary.vue', [
-  'LockWithExpandConfirmDialog',
-  'confirmLockWithExpand',
-], 'Balance channel lock expansion flow');
+  "emit('asset-action',",
+], 'Native balance actions share the asset flow');
+
+await assertContains('components/wallet/ChannelCard.vue', [
+  'channelAddress',
+  'await satsnetStp.previewChannelFunding()',
+  "if (view.state !== 'rebuild')",
+  'addressAssets',
+], 'Channel address and recovery choices');
+
+await assertContains('store/channel.ts', [
+  'await satsnetStp.getChannelOverview()',
+  'await walletManager.getAssetSummary(address)',
+  'view.outsideAssets',
+], 'Channel display uses the SDK expansion inventory for active channels and address summaries otherwise');
+
+await assertNotContains('store/channel.ts', [
+  'satsnetStp.previewChannelFunding()',
+], 'Funding eligibility is checked when requested, after Channel display');
 
 await assertContains('entrypoints/popup/pages/wallet/Setting.vue', [
   'EscapeHatch',

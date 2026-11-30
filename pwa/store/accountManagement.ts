@@ -33,13 +33,17 @@ export const useAccountManagementStore = defineStore('accountManagement', () => 
   let requestGeneration = 0
   let retryGeneration = 0
   let statusEventGeneration = 0
+  let loadedStatusEventGeneration = -1
   let offerGeneration = 0
+  let statusRead: { key: string; promise: Promise<void> } | undefined
   let stopIdentityWatch: (() => void) | undefined
 
   const clear = () => {
     requestGeneration++
     retryGeneration++
     offerGeneration++
+    statusRead = undefined
+    loadedStatusEventGeneration = -1
     status.value = null
     loading.value = false
     statusReadFailed.value = false
@@ -55,33 +59,50 @@ export const useAccountManagementStore = defineStore('accountManagement', () => 
 
   const refresh = async () => {
     if (!sessionReady.value) return
-    const generation = ++requestGeneration
     const key = identityKey.value
+    if (statusRead?.key === key) return statusRead.promise
+    const generation = ++requestGeneration
     loading.value = true
     statusReadFailed.value = false
-    try {
-      const next = await accountSDK.getAccountView()
-      if (!isCurrent(generation, key)) return
-      status.value = next
-      statusReadFailed.value = false
-    } catch {
-      if (!isCurrent(generation, key)) return
-      status.value = null
-      statusReadFailed.value = true
-    } finally {
-      if (generation === requestGeneration) loading.value = false
-    }
+    const read = Promise.resolve().then(async () => {
+      try {
+        while (isCurrent(generation, key)) {
+          const event = statusEventGeneration
+          try {
+            const next = await accountSDK.getAccountView()
+            if (!isCurrent(generation, key)) return
+            if (event !== statusEventGeneration) continue
+            status.value = next
+            loadedStatusEventGeneration = event
+            statusReadFailed.value = false
+          } catch {
+            if (!isCurrent(generation, key)) return
+            if (event !== statusEventGeneration) continue
+            status.value = null
+            statusReadFailed.value = true
+          }
+          return
+        }
+      } finally {
+        if (generation === requestGeneration) loading.value = false
+        if (statusRead?.promise === read) statusRead = undefined
+      }
+    })
+    statusRead = { key, promise: read }
+    return read
   }
 
   const onStatusUpdated = () => {
     statusEventGeneration++
     retryQueued.value = false
     retryFailed.value = false
-    if (sessionReady.value) void refresh()
+    if (sessionReady.value && document.visibilityState === 'visible') void refresh()
   }
 
   const onVisibilityChange = () => {
-    if (document.visibilityState === 'visible') void refresh()
+    // Updates observed while hidden mark the view dirty instead of reading it.
+    if (document.visibilityState === 'visible' &&
+      (!status.value || statusReadFailed.value || loadedStatusEventGeneration !== statusEventGeneration)) void refresh()
   }
 
   const start = () => {
@@ -117,10 +138,16 @@ export const useAccountManagementStore = defineStore('accountManagement', () => 
     try {
       const result = await accountSDK.refreshAccount()
       if (generation !== retryGeneration || key !== identityKey.value || !sessionReady.value) return
-      retryQueued.value = Boolean(result.state === 'syncing' && eventGeneration === statusEventGeneration)
-      await refresh()
-      if (generation === retryGeneration && key === identityKey.value && sessionReady.value) {
-        retryQueued.value = Boolean(result.state === 'syncing' && eventGeneration === statusEventGeneration)
+      if (eventGeneration === statusEventGeneration) {
+        retryQueued.value = result.state === 'syncing'
+        if (!statusRead) {
+          status.value = result
+          loadedStatusEventGeneration = eventGeneration
+          statusReadFailed.value = false
+        } else {
+          // If a read overlapped the retry, let its loop obtain a new view.
+          statusEventGeneration++
+        }
       }
     } catch {
       if (generation === retryGeneration && key === identityKey.value && sessionReady.value) retryFailed.value = true

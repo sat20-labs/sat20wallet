@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+
 	"github.com/sat20-labs/sat20wallet/sdk/account"
+	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
 type accountBaseline struct {
@@ -21,7 +23,11 @@ type accountBaseline struct {
 
 // Establish service/identity readiness separately from module snapshot exports.
 // First local backup may follow in the existing worker; cold imports must finish.
-func (p *Manager) prepareAccountBaseline(ctx context.Context) (base *accountBaseline, result error) {
+func (p *Manager) prepareAccountBaseline(ctx context.Context) (*accountBaseline, error) {
+	return p.prepareAccountBaselineFromWatch(ctx, nil)
+}
+
+func (p *Manager) prepareAccountBaselineFromWatch(ctx context.Context, view *accountWatchView) (base *accountBaseline, result error) {
 	p.mutex.RLock()
 	wasReady := p.dkvs != nil && p.dkvs.scopeReady(p.accountWriteScopeLocked())
 	p.mutex.RUnlock()
@@ -70,13 +76,55 @@ func (p *Manager) prepareAccountBaseline(ctx context.Context) (base *accountBase
 	if err != nil {
 		return nil, err
 	}
-	if err := store.WaitReady(wrapperKey, indexKey); err != nil {
-		return nil, err
+	// A just-installed startup replica can replace duplicate receives, not
+	// the recovery/import checks below. Otherwise require a warm account grant.
+	if view != nil && (wasReady || view.startup) && view.accountID == snapshot.profile.AccountID &&
+		view.generation == snapshot.generation && !snapshot.profile.InitialBackupPending &&
+		snapshot.profile.Activation == nil {
+		store.accountWatch = view
 	}
-	if err := store.SyncCurrent(wrapperKey, indexKey); err != nil {
-		return nil, err
+	var recoveryKey string
+	if snapshot.profile.StorageMode == AccountStorageTemporary && snapshot.profile.PackageID != "" {
+		recoveryKey, _ = dkvsindexer.AccountPersonalKey(snapshot.profile.AccountID, accountPackagePath(snapshot.profile.PackageID))
 	}
-	wrapper, err := store.Get(wrapperKey)
+	keys := []string{wrapperKey, indexKey}
+	if recoveryKey != "" {
+		keys = append(keys, recoveryKey)
+	}
+	watched, reuseWatch := store.watchRecords(keys...)
+	if !reuseWatch {
+		if err := store.WaitReady(wrapperKey, indexKey); err != nil {
+			return nil, err
+		}
+		if err := store.SyncCurrent(wrapperKey, indexKey); err != nil {
+			return nil, err
+		}
+	}
+	// Only reuse an existing package when it was read with the wrapper in
+	// one verified local transaction. New/expired/unmatched packages still
+	// take the original fresh read path.
+	var recovery *dkvsValue
+	var recoveryVersion accountControlVersion
+	wrapper := watched[wrapperKey]
+	if reuseWatch && recoveryKey != "" {
+		prefix, _, _ := dkvsManagedPathForKey(recoveryKey)
+		recovery, recoveryVersion = watched[recoveryKey], view.parts[prefix]
+	} else if snapshot.profile.StorageMode == AccountStorageTemporary && snapshot.profile.PackageID != "" {
+		key, keyErr := dkvsindexer.AccountPersonalKey(snapshot.profile.AccountID, accountPackagePath(snapshot.profile.PackageID))
+		if keyErr == nil {
+			before, versionErr := store.accountControlVersion(wrapperKey)
+			if versionErr == nil {
+				records, readErr := store.readSnapshot(wrapperKey, key)
+				after, afterErr := store.accountControlVersion(wrapperKey)
+				if readErr == nil && afterErr == nil && before.matches(after) && records[wrapperKey] != nil {
+					wrapper, recovery, recoveryVersion = records[wrapperKey], records[key], after
+				}
+			}
+		}
+	}
+	if wrapper == nil {
+		wrapper, err = store.Get(wrapperKey)
+	}
 	if errors.Is(err, ErrDKVSRecordNotFound) {
 		wrapper, err = nil, nil
 	}
@@ -123,15 +171,26 @@ func (p *Manager) prepareAccountBaseline(ctx context.Context) (base *accountBase
 			return nil, err
 		}
 	}
-	if err := p.syncAccountRecovery(store, snapshot, payload); err != nil {
+	if err := p.syncAccountRecoveryFromSnapshot(store, snapshot, payload, recovery, recoveryVersion); err != nil {
 		return nil, err
 	}
-	remoteIndex, err := store.Get(indexKey)
-	if errors.Is(err, ErrDKVSRecordNotFound) {
-		remoteIndex, err = nil, nil
+	remoteIndex := watched[indexKey]
+	if reuseWatch && !store.watchCovers(indexKey) {
+		// The package reconciliation may have received or acknowledged a
+		// newer control generation. Never use our earlier observation then.
+		if err := store.SyncCurrent(indexKey); err != nil {
+			return nil, err
+		}
+		reuseWatch = false
 	}
-	if err != nil {
-		return nil, err
+	if !reuseWatch {
+		remoteIndex, err = store.Get(indexKey)
+		if errors.Is(err, ErrDKVSRecordNotFound) {
+			remoteIndex, err = nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	index := account.ManagedIndex{Version: account.ManagedIndexVersion}
 	if remoteIndex != nil {

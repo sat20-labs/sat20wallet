@@ -97,6 +97,9 @@ func (p *Manager) PreviewOpenChannel(feeRate, amt int64) (*wwire.ChannelOpenFeeI
 	if err != nil {
 		return nil, err
 	}
+	if err := p.rejectPublicChannel(p.wallet); err != nil {
+		return nil, err
+	}
 	if err := p.rejectUnfinishedChannelLifecycle(channelID); err != nil {
 		return nil, err
 	}

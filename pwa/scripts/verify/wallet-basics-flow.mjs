@@ -278,7 +278,8 @@ async function runReceiveUiChecks(client) {
   `);
 
   await evaluate(client, `window.location.hash = '#/wallet'`);
-  await waitForExpression(client, `document.body.innerText.includes('Receive') || document.body.innerText.includes('接收')`, 'wallet home');
+  const receiveSelector = 'button[aria-label="Receive"], button[aria-label="接收"]';
+  await waitForExpression(client, `Boolean(document.querySelector(${q(receiveSelector)}))`, 'wallet home');
 
   const checkReceiveForChain = async ({ tabLabel, chainName, address }) => {
     const raw = await evaluate(client, `(async () => {
@@ -317,8 +318,7 @@ async function runReceiveUiChecks(client) {
       tabButton.click();
       await sleep(300);
 
-      const buttons = Array.from(document.querySelectorAll('button'));
-      const receiveButton = buttons.find((button) => includesAny(button.textContent || '', ['Receive', '接收']));
+      const receiveButton = document.querySelector(${q(receiveSelector)});
       if (!receiveButton) {
         throw new Error('Receive button not found. Body: ' + document.body.innerText.slice(0, 500));
       }

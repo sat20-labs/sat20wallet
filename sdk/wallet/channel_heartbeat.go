@@ -291,11 +291,25 @@ func (p *Manager) runChannelHeartbeatTick(contexts ...context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		// Rebuild is a fresh handshake, never a closed peer snapshot. Keep the
-		// signed Ping's captured account and require existing channel BTC only.
-		if _, err := p.reopenClosedChannelForWalletWithFundingPolicy(ctx, localWallet, client, false, closedReopenExistingFundingOnly, channelID); err != nil {
+		// A peer may report the closure, but only the wallet's existing reopen
+		// intent authorizes a fresh handshake. Leave an unchosen recovery alone.
+		parentID := p.pendingReopenParent(localWallet, channelID)
+		if parentID == "" {
+			return
+		}
+		if _, err := p.reopenClosedChannelForWalletWithFundingPolicy(ctx, localWallet, client, false, closedReopenExistingFundingOnly, channelID, parentID); err != nil {
 			Log.Warningf("channel heartbeat rebuild paused for %s: %v", channelID, err)
 			p.notifyClosedChannelFundingApproval(localWallet, channelID, err)
+			return
+		}
+		channel := p.GetActiveChannelWithId(channelID)
+		if channel == nil {
+			return
+		}
+		channel.Mutex.RLock()
+		ready := channel.Status == CS_READY
+		channel.Mutex.RUnlock()
+		if !ready {
 			return
 		}
 		p.clearClosedChannelFundingNotice(channelID)
@@ -337,6 +351,24 @@ func (p *Manager) runChannelHeartbeatTick(contexts ...context.Context) {
 		return
 	}
 	p.SendMessageToUpper(MSG_CHANNEL_RESTORED, channelID)
+}
+
+func (p *Manager) pendingReopenParent(w common.Wallet, channelID string) string {
+	for _, item := range p.GetLocalActionReservations() {
+		owner, ok := item.(*LocalActionPerformData)
+		if !ok || owner.Action != localActionClosedChannelRecovery || !closedIntentWalletMatches(owner, w) {
+			continue
+		}
+		owner.RLock()
+		intent, err := loadClosedChannelIntent(owner)
+		status := owner.Status
+		owner.RUnlock()
+		if err == nil && intent.Choice == "reopen" && intent.ChannelID == channelID &&
+			status != closedIntentReopened && status != closedIntentWithdrawn {
+			return intent.OldParentID
+		}
+	}
+	return ""
 }
 
 func (p *Manager) runClosedChannelAssetRestoreTick(ctx context.Context, w common.Wallet, client NodeRPCClient, channelID string) {

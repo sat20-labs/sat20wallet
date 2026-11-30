@@ -8,6 +8,7 @@ import (
 
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/account"
+	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
 // The same business batch retains an explicit deletion intent. A missing Export
@@ -158,8 +159,17 @@ func (p *Manager) confirmedAccountEntries() (map[string]account.ManagedEntry, er
 		return nil, err
 	}
 	value, err := p.readAccountLocal(p.accountProfile.AccountID, "account", key)
-	if err != nil || value == nil || value.Baseline == nil {
+	if err != nil {
 		return nil, err
+	}
+	return p.confirmedAccountEntriesFrom(value)
+}
+
+// Caller holds the profile gate. The supplied row is from the same account
+// and is either a direct read or part of one validated local account scan.
+func (p *Manager) confirmedAccountEntriesFrom(value *accountLocalKV) (map[string]account.ManagedEntry, error) {
+	if value == nil || value.Baseline == nil {
+		return nil, nil
 	}
 	index, err := account.OpenManagedIndex(p.accountSecret, p.accountProfile.AccountID, p.cfg.Chain, value.Baseline.Value)
 	if err != nil {
@@ -168,14 +178,81 @@ func (p *Manager) confirmedAccountEntries() (map[string]account.ManagedEntry, er
 	return accountEntryMap(index), nil
 }
 
+// The local account scan has already validated the exact account row keys.
+func (p *Manager) confirmedAccountEntriesFromRows(values []*accountLocalKV) (map[string]account.ManagedEntry, error) {
+	key, err := account.ManagedIndexKey(p.accountProfile.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	for _, value := range values {
+		if value.Provider == "account" && value.Scope == key {
+			return p.confirmedAccountEntriesFrom(value)
+		}
+	}
+	return nil, nil
+}
+
 func accountDeleteConfirmed(value *accountLocalKV, entries map[string]account.ManagedEntry) bool {
 	entry, found := entries[value.Provider+"\x00"+value.Scope]
 	return value.Provider != "account" && value.Deleted && found && entry.Deleted &&
 		entry.Key == value.Key && entry.Codec == value.Codec
 }
 
+func accountLocalDeleteSettled(value *accountLocalKV) bool {
+	return value != nil && value.Deleted && value.Generation != 0 &&
+		value.Generation == value.Captured && value.Generation == value.Confirmed &&
+		!value.Restoring && !value.Conflict && value.LastError == "" &&
+		len(value.Value) == 0 && len(value.ConflictValue) == 0 &&
+		(value.Baseline == nil || value.Baseline.Key == value.Key && dkvsindexer.IsTombstone(value.Baseline.Flags))
+}
+
+// An acknowledged directory tombstone is not proof that its blob was
+// reclaimed. A settled local receipt and absence in the current, verified
+// replica together let maintenance leave the tombstone alone. A stale view,
+// ACK ahead of the installed cursor, or a newly present blob must not skip it.
+// This check never issues a network request or changes stored data.
+func (s *dkvsStore) accountDeletionComplete(value *accountLocalKV, entries map[string]account.ManagedEntry) bool {
+	if !accountLocalDeleteSettled(value) || !accountDeleteConfirmed(value, entries) ||
+		s == nil || s.manager == nil || s.client == nil {
+		return false
+	}
+	keys := []string{value.Key}
+	if s.manager.requireOnlineGroup(s.client, keys) != nil {
+		return false
+	}
+	version, err := s.accountControlVersion(value.Key)
+	if err != nil || version.meta == nil || version.ack > version.meta.Generation {
+		return false
+	}
+	s.client.endpointMu.RLock()
+	endpoint := s.client.endpointID
+	s.client.endpointMu.RUnlock()
+	if version.meta.EndpointID != endpoint {
+		return false
+	}
+	replica := newDKVSReplicaStore(s.manager.owner.db)
+	records, err := replica.ReadSnapshot(s.client.replicaNamespace, keys)
+	if err != nil || records[value.Key] != nil {
+		return false
+	}
+	current, err := s.accountControlVersion(value.Key)
+	return err == nil && version.matches(current) && s.manager.requireOnlineGroup(s.client, keys) == nil
+}
+
+// Caller holds p.mutex and has already pinned the account profile. Most
+// accounts have no deletion receipt and do not need to open the directory.
+func (p *Manager) confirmedAccountDeletions(values []*accountLocalKV) map[string]account.ManagedEntry {
+	for _, value := range values {
+		if accountLocalDeleteSettled(value) {
+			entries, _ := p.confirmedAccountEntries()
+			return entries
+		}
+	}
+	return nil
+}
+
 // Physical reclamation is a separate task in the existing worker. Its durable
-// intent is the directory tombstone; normal sync schedules it again on reopen.
+// intent is the directory tombstone; normal sync retries incomplete cleanup on reopen.
 func (p *Manager) scheduleAccountCleanup() {
 	if p == nil || p.dkvs == nil {
 		return
@@ -228,6 +305,7 @@ func (p *Manager) cleanAccountDeleted(store *dkvsStore, snapshot *accountManagem
 	if err != nil {
 		return err
 	}
+	entries := accountEntryMap(index)
 	for _, entry := range index.Entries {
 		if !entry.Deleted {
 			continue
@@ -241,6 +319,9 @@ func (p *Manager) cleanAccountDeleted(store *dkvsStore, snapshot *accountManagem
 		// Cleanup only reclaims an already adopted local deletion. It must
 		// never recreate that intent from an older directory snapshot.
 		if before == nil || !before.Deleted {
+			continue
+		}
+		if store.accountDeletionComplete(before, entries) {
 			continue
 		}
 		if err := store.rememberAccountModule(snapshot.secret, snapshot.profile.AccountID, entry); err != nil {
@@ -264,7 +345,9 @@ func (p *Manager) cleanAccountDeleted(store *dkvsStore, snapshot *accountManagem
 		}
 		if readErr == nil && remote == nil {
 			value.Deleted, value.Value, value.Baseline = true, nil, nil
+			value.Captured = value.Generation
 			value.Confirmed, value.LastError = value.Generation, ""
+			value.Restoring, value.Conflict, value.ConflictValue = false, false, nil
 			readErr = p.writeAccountLocal(nil, value)
 		}
 		if readErr == nil && remote != nil {

@@ -169,6 +169,13 @@ func (p *SatsNetDKVSClient) GetDKVSClientConfig() (*dkvsindexer.ClientConfig, er
 	return p.getDKVSClientConfigContext(p.requestContext())
 }
 func (p *SatsNetDKVSClient) getDKVSClientConfigContext(ctx context.Context) (*dkvsindexer.ClientConfig, error) {
+	if p != nil && p.manager != nil {
+		return p.manager.cachedSubscriptionConfig(ctx, p)
+	}
+	return p.fetchDKVSClientConfigContext(ctx)
+}
+
+func (p *SatsNetDKVSClient) fetchDKVSClientConfigContext(ctx context.Context) (*dkvsindexer.ClientConfig, error) {
 	if p == nil || p.Http == nil {
 		return nil, ErrDKVSPathNotSynced
 	}

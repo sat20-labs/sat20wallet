@@ -222,7 +222,12 @@ func (p *Manager) GetRGBView() (*RGBView, error) {
 	if err != nil {
 		return nil, err
 	}
-	view := &RGBView{LockScope: lockScope, Locks: locks, Assets: []RGBAssetView{}, Transfers: []RGBTransferView{}, Receives: []RGBReceiveView{}, Syncing: state.SyncStatus == "syncing", CanWrite: state.ConsistencyStatus != "broken" && p.rgbModuleView(p.GetAccountManagementStatus()).CanWrite}
+	canWrite := false
+	if state.ConsistencyStatus != "broken" {
+		_, rgb := p.readAccountStatus(true)
+		canWrite = rgb.CanWrite
+	}
+	view := &RGBView{LockScope: lockScope, Locks: locks, Assets: []RGBAssetView{}, Transfers: []RGBTransferView{}, Receives: []RGBReceiveView{}, Syncing: state.SyncStatus == "syncing", CanWrite: canWrite}
 	for _, t := range state.TickerInfos {
 		view.Assets = append(view.Assets, p.rgbAssetView(t, state))
 	}
@@ -300,7 +305,7 @@ func (p *Manager) GetRGBView() (*RGBView, error) {
 	return view, nil
 }
 func (p *Manager) RefreshRGBState(ctx context.Context) (*RGBView, error) {
-	if _, err := p.SyncConfiguredRGB11AddressMailbox(ctx, dkvsindexer.RecordVerificationOptions{}); err != nil {
+	if _, err := p.syncConfiguredRGB11AddressMailbox(ctx, dkvsindexer.RecordVerificationOptions{}, mailboxPreferReplica); err != nil {
 		return nil, err
 	}
 	if _, err := p.RefreshRGB11State(ctx); err != nil {

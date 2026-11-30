@@ -387,6 +387,7 @@ func (m *OperationLogManager) deleteFinishedLogs(ids map[string]bool) error {
 	}); err != nil {
 		return err
 	}
+	operationAutopayLogEpoch++
 	return batch.Flush()
 }
 

@@ -138,7 +138,7 @@ func (p *rgb11Manager) markRGB11AddressMessageProcessed(kind, messageID string) 
 // Processed cursors are device-local cache and are not included in recovery.
 func (p *rgb11Manager) SyncConfiguredRGB11AddressMailbox(ctx context.Context,
 	verify dkvsindexer.RecordVerificationOptions) (*RGB11AddressMailboxSyncResult, error) {
-	return p.syncRGBMailbox(ctx, verify, true)
+	return p.syncRGBMailbox(ctx, verify, true, mailboxForceReceive)
 }
 
 // The existing device-local message marker also records failed ACK delivery.
@@ -148,7 +148,7 @@ const rgbACKNeedsRetry byte = 2
 var errRGBACKSend = errors.New("RGB Direct ACK delivery failed")
 
 func (p *rgb11Manager) syncRGBMailbox(ctx context.Context,
-	verify dkvsindexer.RecordVerificationOptions, retryACK bool) (*RGB11AddressMailboxSyncResult, error) {
+	verify dkvsindexer.RecordVerificationOptions, retryACK bool, mode accountMailboxReadMode) (*RGB11AddressMailboxSyncResult, error) {
 	if p == nil || p.wallet == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
 		return nil, ErrRGB11Inconsistent
 	}
@@ -162,7 +162,7 @@ func (p *rgb11Manager) syncRGBMailbox(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	messages, err := owner.readAccountMessages(p.wallet, verify)
+	messages, err := owner.readAccountMailbox(p.wallet, verify, mode)
 	if err != nil {
 		return nil, err
 	}

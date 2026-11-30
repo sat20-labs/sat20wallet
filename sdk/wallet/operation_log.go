@@ -88,6 +88,7 @@ type OperationLogManager struct {
 
 var operationLogMu sync.Mutex
 var lastOperationLogTimestamp int64
+var operationAutopayLogEpoch uint64 // guarded by operationLogMu
 
 func NewOperationLogManager(kvdb db.KVDB) *OperationLogManager {
 	return &OperationLogManager{db: kvdb}
@@ -206,6 +207,10 @@ func (m *OperationLogManager) Update(id string, update OperationLogUpdate) (*Ope
 		return nil, fmt.Errorf("operation log %s not found", id)
 	}
 
+	return m.updateRecordLocked(record, update)
+}
+
+func (m *OperationLogManager) updateRecordLocked(record *OperationLogRecord, update OperationLogUpdate) (*OperationLogRecord, error) {
 	status := update.Status
 	if status == "" {
 		status = record.Status
@@ -392,6 +397,7 @@ func (m *OperationLogManager) DeleteIdentity(walletID int64, accountIndex uint32
 			return err
 		}
 	}
+	operationAutopayLogEpoch++
 	return batch.Flush()
 }
 
@@ -413,6 +419,7 @@ func (m *OperationLogManager) DeleteAll() error {
 	}); err != nil {
 		return err
 	}
+	operationAutopayLogEpoch++
 	if _, err := DeleteAllKeysWithPrefix(m.db, operationLogRecordPrefix()); err != nil {
 		return err
 	}

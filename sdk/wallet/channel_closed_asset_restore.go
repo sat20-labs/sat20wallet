@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -77,12 +78,23 @@ func (policy *closedChannelAssetRestorePolicy) validateSource(p *Manager, resv *
 	if len(existing) != 1 || existing[0] != point {
 		return fmt.Errorf("exact asset output is no longer unspent")
 	}
-	actual, err := policy.output(p, point)
+	closedRGB := resv.RGBEvidence != nil && len(resv.RGBEvidence.closedSourceFunding) != 0
+	var actual *TxOutput
+	if closedRGB {
+		actual, err = p.GetIndexerClient().GetTxOutput(point)
+	} else {
+		actual, err = policy.output(p, point)
+	}
 	if err != nil {
 		return err
 	}
 	if actual == nil || actual.OutPointStr != point || actual.Value() != resv.SplicingValue || !bytes.Equal(actual.OutValue.PkScript, resv.Channel.GetChannelPkScript()) {
 		return fmt.Errorf("exact asset output no longer matches its channel")
+	}
+	// AllowExpand verified the closed RGB amount from the captured proof.
+	// The ordinary wallet projection does not own this private carrier.
+	if closedRGB {
+		return policy.ctx.Err()
 	}
 	protocol, err := STPAssetProtocolFor(&resv.AssetName.AssetName, STPOpExpand)
 	if err != nil {
@@ -403,9 +415,8 @@ func (p *Manager) driveClosedChannelAssetRestoreForWallet(ctx context.Context, w
 	return false, nil
 }
 
-// Keep the established account-based (BRC20) first order. All candidates are
-// private outputs at the old/user channel address, never ordinary wallet funds.
-// A missing listing is not an empty inventory or proof of all-assets restored.
+// Recover only outputs at the existing private channel address. An incomplete
+// listing cannot establish that the prior inventory was restored.
 func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w common.Wallet, channelID string) (string, string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", "", err
@@ -417,6 +428,7 @@ func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w com
 	channel.Mutex.RLock()
 	matched := closedChannelAssetWalletMatches(channel, w) && channel.IsReady()
 	address := channel.Address
+	height := channel.CommitHeight
 	controlled := channel.UtxosInControlV2()
 	known := make(map[string]*TxOutput, len(controlled))
 	for point, output := range controlled {
@@ -442,12 +454,16 @@ func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w com
 	// Public summaries may omit already-ascended/invalid BRC20 carriers.
 	// Old metadata only forces ticker discovery and an exact quantity floor;
 	// every actual source still comes from the current invalid-inclusive list.
-	candidates := append([]*indexer.AssetInfo(nil), assets...)
+	candidates := make([]*indexer.AssetInfo, 0, len(assets))
 	seen := make(map[string]bool)
-	for _, asset := range candidates {
-		if asset != nil {
-			seen[asset.Name.String()] = true
+	for _, asset := range assets {
+		// Total sats is an address statistic, not a spendable asset. The
+		// distinct plain-sat row still requires exact UTXO verification.
+		if asset == nil || asset.Name == indexer.ASSET_ALL_SAT {
+			continue
 		}
+		candidates = append(candidates, asset)
+		seen[asset.Name.String()] = true
 	}
 	expected := make(map[string]*Decimal)
 	for _, legacy := range intent.AssetExpectations {
@@ -470,20 +486,22 @@ func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w com
 			seen[name] = true
 		}
 	}
-	// Existing plain outputs are also the only authorized source of stubs.
-	// Recover non-BTC assets before allowing plain expansion to consume them;
-	// retain BRC20 priority, and never classify plain BTC by protocol alone.
+	// Recover RGB from the previous commitment before another expansion
+	// replaces that backup. BRC20 still precedes other indexed assets and BTC.
 	priority := func(asset *indexer.AssetInfo) int {
 		if asset == nil {
-			return 3
+			return 4
 		}
-		if indexer.IsPlainAsset(&asset.Name) {
-			return 2
-		}
-		if STPPolicyFor(&AssetName{AssetName: asset.Name}).AccountBased {
+		if asset.Name.Protocol == "rgb11" {
 			return 0
 		}
-		return 1
+		if indexer.IsPlainAsset(&asset.Name) {
+			return 3
+		}
+		if STPPolicyFor(&AssetName{AssetName: asset.Name}).AccountBased {
+			return 1
+		}
+		return 2
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		left, right := priority(candidates[i]), priority(candidates[j])
@@ -502,7 +520,37 @@ func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w com
 		if err := ctx.Err(); err != nil {
 			return "", "", err
 		}
+		name := asset.Name.String()
+		if expected[name] == nil {
+			channel.Mutex.RLock()
+			err := ValidateSTPAssetForChannel(channel, &asset.Name, STPOpExpand)
+			channel.Mutex.RUnlock()
+			if errors.Is(err, ErrSTPAssetConflict) {
+				// An incompatible deposit was never part of the old
+				// commitment. Leave it unmanaged at the address.
+				continue
+			}
+		}
 		var outputs []*indexerwire.TxOutputInfo
+		if asset.Name.Protocol == "rgb11" {
+			var accounted *Decimal
+			for _, output := range known {
+				amount, _ := output.GetAssetV2(&asset.Name)
+				accounted = accounted.Add(amount)
+			}
+			wanted := expected[name]
+			if accounted.Cmp(wanted) >= 0 {
+				continue
+			}
+			point, err := p.nextClosedRGBCarrier(w, channelID, height, intent.OldParentID, asset.Name, known)
+			if err != nil {
+				return "", "", err
+			}
+			if point == "" {
+				return "", "", fmt.Errorf("prior asset %s expected client quantity %s is not restored", name, wanted)
+			}
+			return name, point, nil
+		}
 		if STPPolicyFor(&AssetName{AssetName: asset.Name}).AccountBased {
 			outputs = p.l1IndexerClient.GetUtxoListWithBRC20Ticker(address, &asset.Name, true)
 		} else {
@@ -542,10 +590,10 @@ func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w com
 			if err := ValidateSTPAsset(&asset.Name, STPOpExpand); err != nil {
 				return "", "", err
 			}
-			if indexer.GetStakeAssetName(p.GetSyncHeightL1()) == asset.Name.String() {
-				return "", "", fmt.Errorf("unrestored channel asset %s is contract controlled", asset.Name.String())
+			if indexer.GetStakeAssetName(p.GetSyncHeightL1()) == name {
+				return "", "", fmt.Errorf("unrestored channel asset %s is contract controlled", name)
 			}
-			return asset.Name.String(), output.OutPoint, nil
+			return name, output.OutPoint, nil
 		}
 		var accounted *Decimal
 		if indexer.IsPlainAsset(&asset.Name) {
@@ -559,10 +607,10 @@ func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w com
 			}
 		}
 		if accounted.Cmp(&asset.Amount) < 0 {
-			return "", "", fmt.Errorf("asset %s still has unmanaged value or its exact listing is unavailable", asset.Name.String())
+			return "", "", fmt.Errorf("asset %s still has unmanaged value or its exact listing is unavailable", name)
 		}
-		if wanted := expected[asset.Name.String()]; wanted != nil && accounted.Cmp(wanted) < 0 {
-			return "", "", fmt.Errorf("prior asset %s expected client quantity %s is not restored", asset.Name.String(), wanted.String())
+		if wanted := expected[name]; wanted != nil && accounted.Cmp(wanted) < 0 {
+			return "", "", fmt.Errorf("prior asset %s expected client quantity %s is not restored", name, wanted.String())
 		}
 	}
 	return "", "", nil

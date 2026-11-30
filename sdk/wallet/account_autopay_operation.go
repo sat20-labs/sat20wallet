@@ -122,6 +122,9 @@ func (p *Manager) accountAutopayFundingRecord(defaults dkvsindexer.NetworkDefaul
 // Query the original receipt and the existing contract history. An absent
 // transaction or an unavailable query is unknown, never proof of failure.
 func (p *Manager) accountAutopayReceiptOutcome(record *OperationLogRecord) (confirmed bool, executed bool, failure string, err error) {
+	if p.l2IndexerClient == nil {
+		return false, false, "", fmt.Errorf("SatoshiNet contract indexer is not configured")
+	}
 	info, err := p.l2IndexerClient.GetTxInfo(record.TxID)
 	if err != nil {
 		return false, false, "", err
@@ -166,12 +169,17 @@ func (p *Manager) accountAutopayReceiptOutcome(record *OperationLogRecord) (conf
 }
 
 func (p *Manager) reconcileAccountAutopayReceipt(record *OperationLogRecord) (bool, error) {
+	return p.reconcileAccountAutopayReceiptWith(record, p.finishAccountAutopayReceipt)
+}
+
+func (p *Manager) reconcileAccountAutopayReceiptWith(record *OperationLogRecord,
+	finish func(*OperationLogRecord, OperationLogUpdate) error) (bool, error) {
 	confirmed, executed, failure, queryErr := p.accountAutopayReceiptOutcome(record)
 	if queryErr != nil || !confirmed {
 		return true, nil
 	}
 	if failure != "" {
-		_, err := p.UpdateOperationLog(record.ID, OperationLogUpdate{Status: OperationLogFailed,
+		err := finish(record, OperationLogUpdate{Status: OperationLogFailed,
 			Message: "合约确认 AUTOPAY 充值失败：" + failure})
 		if err != nil {
 			return true, err
@@ -181,7 +189,34 @@ func (p *Manager) reconcileAccountAutopayReceipt(record *OperationLogRecord) (bo
 	if !executed {
 		return true, nil
 	}
-	_, err := p.UpdateOperationLog(record.ID, OperationLogUpdate{Status: OperationLogSucceeded,
+	err := finish(record, OperationLogUpdate{Status: OperationLogSucceeded,
 		Message: "合约查询确认 AUTOPAY 充值已成功"})
 	return err != nil, err
+}
+
+// Complete exactly the original pending receipt, at most once.
+func (p *Manager) finishAccountAutopayReceipt(record *OperationLogRecord, update OperationLogUpdate) error {
+	log := p.operationLogManager()
+	if log == nil {
+		return fmt.Errorf("operation log manager is unavailable")
+	}
+	operationLogMu.Lock()
+	defer operationLogMu.Unlock()
+	live, err := log.getLocked(record.ID)
+	if err != nil {
+		return err
+	}
+	if live == nil || live.Action != record.Action || live.TxID != record.TxID ||
+		live.Parameters["network"] != record.Parameters["network"] ||
+		live.Parameters["payer"] != record.Parameters["payer"] || live.Parameters["contract"] != record.Parameters["contract"] {
+		return errAccountSnapshotChanged
+	}
+	if !accountAutopayLogPending(live) {
+		if live.Status == update.Status {
+			return nil
+		}
+		return errAccountSnapshotChanged
+	}
+	_, err = log.updateRecordLocked(live, update)
+	return err
 }

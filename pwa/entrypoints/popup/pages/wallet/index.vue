@@ -3,7 +3,6 @@
     <WalletHeader show-sync-status />
 
     <AccountAutopayReminder />
-    <ClosedChannelRecovery />
 
 
     <!-- 没有名字时的提醒区域 -->
@@ -28,7 +27,7 @@
       </span>
 
       <!-- 账户信息区域 -->
-      <div class="flex-1 flex flex-col">
+      <div class="flex min-w-0 flex-1 flex-col">
         <!-- 用户名（如果有） -->
         <div v-if="currentUserName" class="flex items-center space-x-2 mb-1">
           <span class="text-sm font-medium text-foreground truncate max-w-[120px]">{{ currentUserName }}</span>
@@ -39,26 +38,31 @@
         </div>
 
         <!-- 账户地址 -->
-        <a :href="mempoolUrl" target="_blank" :title="$t('wallet.viewTradeHistory')"
-          :class="currentUserName ? 'text-xs' : ''" class="hover:underline text-muted-foreground">
+        <a :href="accountExplorerUrl" target="_blank" rel="noopener noreferrer" :title="$t('wallet.viewTradeHistory')"
+          :class="currentUserName ? 'text-xs' : ''" class="truncate text-muted-foreground hover:underline">
           {{ hideAddress(showAddress) }}
         </a>
       </div>
 
-      <!-- 竖线分隔符 -->
-      <Separator orientation="vertical" class="h-full mx-2" />
-
-      <!-- 复制按钮 -->
-      <CopyButton :text="showAddress" class="text-foreground/50" />
-
-      <!-- 下拉选择 -->
-      <SubWalletSelector @wallet-changed="handleSubWalletChange" @wallet-created="handleSubWalletCreated" />
+      <div class="flex shrink-0 items-center">
+        <Button v-if="!isChannelActive" variant="ghost" size="icon" class="min-h-10 min-w-10 text-foreground/50"
+          :aria-label="$t('balanceSummary.Receive')" :title="$t('balanceSummary.Receive')"
+          :disabled="!showAddress" @click="showReceiveDialog = true">
+          <Icon icon="lucide:qr-code" aria-hidden="true" class="size-4" />
+        </Button>
+        <CopyButton :text="showAddress" class="text-foreground/50" />
+        <SubWalletSelector />
+      </div>
     </div>
+    <ReceiveQRCode v-if="showReceiveDialog && showAddress && !isChannelActive" :key="balanceSummaryKey"
+      :address="showAddress" :account-name="receiveAccountName" :chain="selectedChainLabel"
+      @close="showReceiveDialog = false" />
     <!-- 资产余额 -->
-    <BalanceSummary :key="balanceSummaryKey" :selectedChain="selectedChainLabel" :mempool-url="mempoolUrl" />
+    <BalanceSummary :key="balanceSummaryKey" :selectedChain="selectedChainLabel" :mempool-url="mempoolUrl"
+      @asset-action="(action, asset) => assetList?.openAssetOperation(action, asset)" />
 
     <!-- 资产列表 -->
-    <AssetList class="mt-4" v-model:model-value="selectTab" @update:model-value="tabChange">
+    <AssetList ref="assetList" class="mt-4" v-model:model-value="selectTab" @update:model-value="tabChange">
     </AssetList>
 
   </LayoutHome>
@@ -76,7 +80,6 @@ import { Input } from '@/components/ui/input'
 import LayoutHome from '@/components/layout/LayoutHome.vue'
 import WalletHeader from '@/components/wallet/HomeHeader.vue'
 import AccountAutopayReminder from '@/components/account/AccountAutopayReminder.vue'
-import ClosedChannelRecovery from '@/components/wallet/ClosedChannelRecovery.vue'
 import { assertWalletIdentityReady } from '@/lib/identity-boundary'
 import { wireWalletIdToStoreId } from '@/lib/wire-wallet-id'
 import L1Card from '@/components/wallet/L1Card.vue'
@@ -84,6 +87,7 @@ import L2Card from '@/components/wallet/L2Card.vue'
 
 import SubWalletSelector from '@/components/wallet/SubWalletSelector.vue'
 import CopyButton from '@/components/common/CopyButton.vue'
+import ReceiveQRCode from '@/components/wallet/ReceiveQRCode.vue'
 import { useChannelStore, useWalletStore, useL1Store } from '@/store'
 import { useUnifiedAssets, useL2Assets } from '@/composables'
 import { useAssetOperations } from '@/composables/useAssetOperations'
@@ -93,10 +97,8 @@ import walletManager from '@/utils/sat20'
 import satsnetStp from '@/utils/stp'
 import AssetList from '@/components/wallet/AssetList.vue'
 import BalanceSummary from '@/components/asset/BalanceSummary.vue'
-import { useTranscendingModeStore } from '@/store'
 import { Chain } from '@/types/index'
 import { useGlobalStore } from '@/store/global'
-import { Separator } from '@/components/ui/separator'
 import { generateMempoolUrl } from '@/utils'
 import { useNameManager } from '@/composables/useNameManager'
 
@@ -108,7 +110,6 @@ console.log('Debug: This is index.vue')
 const walletStore = useWalletStore()
 const l1Store = useL1Store()
 const channelStore = useChannelStore()
-const transcendingModeStore = useTranscendingModeStore()
 const router = useRouter()
 const route = useRoute()
 
@@ -117,7 +118,6 @@ const {
   currentName,
 } = useNameManager()
 
-const { selectedTranscendingMode } = storeToRefs(transcendingModeStore)
 
 let { address, network } = storeToRefs(walletStore)
 const { channel } = storeToRefs(channelStore)
@@ -126,9 +126,6 @@ const { plainList, sat20List, brc20List, runesList } = storeToRefs(l1Store)
 
 const normalizeTab = (value: unknown) => {
   const tab = String(value || 'l1')
-  if (tab === 'channel' && selectedTranscendingMode.value !== 'lightning') {
-    return 'l1'
-  }
   return ['l1', 'channel', 'l2'].includes(tab) ? tab : 'l1'
 }
 
@@ -138,11 +135,17 @@ const routeTab = () => {
 
 // 状态管理
 const selectTab = ref(routeTab())
+const assetList = ref<InstanceType<typeof AssetList> | null>(null)
 const isL1AssetsActive = computed(() => selectTab.value === 'l1')
 const isL2AssetsActive = computed(() => selectTab.value === 'l2')
 const isChannelActive = computed(() => selectTab.value === 'channel')
-const { refreshL1Assets } = useUnifiedAssets({ enabled: isL1AssetsActive })
-const { refreshL2Assets } = useL2Assets({ enabled: isL2AssetsActive })
+const assetQueriesReady = ref(false)
+const { refreshL1Assets } = useUnifiedAssets({
+  enabled: computed(() => assetQueriesReady.value && isL1AssetsActive.value),
+})
+const { refreshL2Assets } = useL2Assets({
+  enabled: computed(() => assetQueriesReady.value && isL2AssetsActive.value),
+})
 //const selectedType = ref('BTC')
 const selectedType = ref('ORDX')
 
@@ -168,19 +171,20 @@ const balanceSummaryKey = computed(() => [
   accountIndex.value ?? '',
   address.value || '',
 ].join(':'))
+const showReceiveDialog = ref(false)
+const receiveAccountName = computed(() => {
+  const account = walletStore.accounts?.find(item => item.index === accountIndex.value)
+  return account?.did || account?.name || ''
+})
 console.log('selectTab', selectTab)
 console.log('selectedChainLabel', selectedChainLabel)
 console.log('address', address)
-const showAddress = computed(() => {
-  if (selectedChainLabel.value === 'bitcoin') {
-    return address.value
-  } else if (selectedChainLabel.value === 'channel') {
-    return channel.value?.channelId || address.value
-  } else if (selectedChainLabel.value === 'satoshinet') {
-    return address.value
-  }
-  return address.value // 默认返回空字符串
-})
+const showAddress = address
+const accountExplorerUrl = computed(() => generateMempoolUrl({
+  network: network.value, env: env.value,
+  chain: isL2AssetsActive.value ? Chain.SATNET : Chain.BTC,
+  path: `address/${address.value}`,
+}))
 
 const mempoolUrl = computed(() => {
   if (selectedChainLabel.value === 'bitcoin') {
@@ -190,10 +194,11 @@ const mempoolUrl = computed(() => {
       path: `address/${address.value}`,
     })
   } else if (selectedChainLabel.value === 'channel') {
+    if (!channelStore.channelAddress) return ''
     return generateMempoolUrl({
       network: network.value,
       chain: Chain.BTC,
-      path: `address/${showAddress.value}`,
+      path: `address/${channelStore.channelAddress}`,
       env: env.value,
     })
   } else if (selectedChainLabel.value === 'satoshinet') {
@@ -207,36 +212,20 @@ const mempoolUrl = computed(() => {
   return '' // 默认返回空字符串，防止未匹配的情况
 })
 
-const refreshActiveWalletView = async (options: { resetState?: boolean; clearCache?: boolean } = {}) => {
+const refreshActiveWalletView = async () => {
   if (isL1AssetsActive.value) {
-    await refreshL1Assets(options)
+    await refreshL1Assets()
     return
   }
   if (isL2AssetsActive.value) {
-    await refreshL2Assets(options)
+    await refreshL2Assets()
     return
   }
-  if (isChannelActive.value && selectedTranscendingMode.value === 'lightning') {
+  if (isChannelActive.value) {
     await channelStore.getCurrentChannel()
   }
 }
 
-watch(
-  () => [walletId.value, accountIndex.value, address.value, network.value],
-  async (newVal, oldVal) => {
-    console.log('wallet_summary_context_change', newVal, oldVal)
-    if (!address.value || JSON.stringify(newVal) === JSON.stringify(oldVal)) return
-    await refreshActiveWalletView({ resetState: true, clearCache: true })
-  },
-  { immediate: true }
-)
-
-watch(
-  selectTab,
-  async () => {
-    await refreshActiveWalletView({ resetState: false, clearCache: false })
-  }
-)
 const l1Assets = computed(() => {
   switch (selectedType.value) {
     case 'BTC':
@@ -267,6 +256,7 @@ const items = [
     value: 'l2',
   },
 ]
+watch(balanceSummaryKey, () => { showReceiveDialog.value = false })
 
 
 
@@ -285,24 +275,13 @@ const {
   handleSplicingOut,
 } = useAssetOperations()
 
-// 处理钱包切换
-const handleSubWalletChange = async (wallet: any) => {
-  console.log('SubWallet changed:', wallet)
-  await refreshActiveWalletView()
-}
-
-// 处理新钱包创建
-const handleSubWalletCreated = async (wallet: any) => {
-  console.log('New SubWallet created:', wallet)
-  await refreshActiveWalletView()
-}
-
 // 处理通道回调
 const channelCallback = async (e: any, value?: unknown) => {
   console.log('channel callback')
   let msg = ''
   const channelHandler = async () => {
-    await channelStore.getCurrentChannel()
+    if (isChannelActive.value) await channelStore.refreshChannelFunding()
+    else await channelStore.getCurrentChannel()
   }
   switch (e) {
     case 'channelrebuildfundingrequired': {
@@ -354,6 +333,7 @@ const channelCallback = async (e: any, value?: unknown) => {
       await channelStore.getCurrentChannel()
       await refreshL1Assets()
       break
+    case 'channelclosedforcely':
     case 'channelclosed':
       msg = t('pwaUi.home.closed')
       channelStore.invalidateCurrentChannel()
@@ -393,15 +373,6 @@ const handleRouteChange = () => {
 
 watch(() => route.query.tab, handleRouteChange, { immediate: true })
 
-watch(selectedTranscendingMode, () => {
-  const tab = normalizeTab(selectTab.value)
-  if (selectTab.value === tab) return
-  selectTab.value = tab
-  router.replace({ path: '/wallet', query: { tab } })
-})
-
-console.log('Debug2: This is index.vue')
-
 const tabChange = (value: string) => {
   console.log('tabChange', value)
   const tab = normalizeTab(value)
@@ -412,7 +383,8 @@ const tabChange = (value: string) => {
 
 
 // 生命周期钩子
-onMounted(async () => {
+onMounted(() => {
+  assetQueriesReady.value = true
   walletManager.registerCallback(channelCallback)
   satsnetStp.registerCallback(channelCallback)
 

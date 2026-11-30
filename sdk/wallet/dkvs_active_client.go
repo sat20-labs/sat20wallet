@@ -208,7 +208,15 @@ func (p *SatsNetDKVSClient) syncActiveScope(ctx context.Context, store *dkvscore
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		changed, err := store.InstallActiveState(namespace, baseline, meta, records, request.Full)
+		install := func(full bool) ([]string, error) {
+			if p.manager != nil && p.manager.owner != nil {
+				return p.manager.installReceivedStates(ctx, store, namespace, []dkvscore.ActiveInstall{
+					{Baseline: baseline, Meta: meta, Records: records, Full: full},
+				})
+			}
+			return store.InstallActiveState(namespace, baseline, meta, records, full)
+		}
+		changed, err := install(request.Full)
 		if usingWatchPage && errors.Is(err, dkvs.ErrStaleEndpoint) {
 			// A completed Watch can arrive after a foreground ACK. Reject that
 			// page, then fetch current state through the existing bounded loop.
@@ -222,7 +230,7 @@ func (p *SatsNetDKVSClient) syncActiveScope(ctx context.Context, store *dkvscore
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				changed, err = store.InstallActiveState(namespace, baseline, meta, records, true)
+				changed, err = install(true)
 			}
 		}
 		if errors.Is(err, dkvs.ErrConcurrentUpdate) || errors.Is(err, dkvs.ErrStaleGeneration) {

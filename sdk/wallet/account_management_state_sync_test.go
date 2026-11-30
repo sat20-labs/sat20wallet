@@ -1188,3 +1188,51 @@ func TestAccountTTLCommittedLostACKColdRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "After lost ACK", state.Wallets[0].Name)
 }
+
+func TestAccountFreeRenewalJobDoesNotNeedAWatchChange(t *testing.T) {
+	oldChain := _chain
+	_chain = "testnet"
+	defer func() { _chain = oldChain }()
+	manager, remote, store, _ := accountTTLNoopFixture(t)
+	require.NoError(t, manager.dkvs.ensureCurrentSubscription(store.client))
+	key := accountWalletModuleKey(t, manager)
+	before, err := store.GetAuthoritative(key)
+	require.NoError(t, err)
+	deadline := dkvsindexer.RecordExpiryHeight(before.record) - max(uint64(1), before.record.TTL/4)
+
+	manager.scheduleFreeAccountRenewal(store, manager.accountProfile.AccountID, before.record.IssueHeight, deadline)
+	worker := manager.dkvs
+	runRenewal := func() {
+		t.Helper()
+		worker.mu.Lock()
+		job := worker.jobs[freeAccountRenewalJob]
+		delete(worker.jobs, freeAccountRenewalJob)
+		delete(worker.jobDue, freeAccountRenewalJob)
+		worker.mu.Unlock()
+		require.NotNil(t, job)
+		require.NoError(t, job(store))
+	}
+
+	// Wall time wakes the job, but must not decide whether to renew.
+	runRenewal()
+	early, err := store.GetAuthoritative(key)
+	require.NoError(t, err)
+	require.Equal(t, before.Hash, early.Hash)
+	remote.mu.Lock()
+	remote.bestHeight = int64(deadline)
+	configBefore, receiveBefore := remote.configCalls, remote.snapshotCalls+remote.deltaCalls
+	remote.mu.Unlock()
+
+	// No controlled account value changed on the server, only its height.
+	runRenewal()
+	remote.mu.Lock()
+	configAfter, receiveAfter := remote.configCalls, remote.snapshotCalls+remote.deltaCalls
+	remote.mu.Unlock()
+	require.Equal(t, configBefore, configAfter, "renewal must reuse the wallet runtime configuration")
+	require.Equal(t, receiveBefore+1, receiveAfter, "renewal needs one endpoint-bound height probe, not a re-receive of the account")
+	after, err := store.GetAuthoritative(key)
+	require.NoError(t, err)
+	require.Equal(t, before.Seq+1, after.Seq)
+	require.Equal(t, before.Value, after.Value)
+	require.Greater(t, dkvsindexer.RecordExpiryHeight(after.record), dkvsindexer.RecordExpiryHeight(before.record))
+}

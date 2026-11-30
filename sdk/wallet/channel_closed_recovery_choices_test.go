@@ -56,6 +56,7 @@ func TestSTPClosedRecoveryChoicesPreviewIsReadOnlyAndLocalOnly(t *testing.T) {
 		WalletID               int64
 		AccountIndex           uint32
 		ChannelID, OldParentID string
+		CanReopenExisting      bool
 		CanWithdraw            bool
 		WithdrawFeeSats        int64
 		WithdrawTxCount        int
@@ -63,7 +64,7 @@ func TestSTPClosedRecoveryChoicesPreviewIsReadOnlyAndLocalOnly(t *testing.T) {
 	if err = json.Unmarshal([]byte(raw), &options); err != nil {
 		t.Fatal(err)
 	}
-	if !options.CanWithdraw || options.WalletID != f.manager.wallet.GetId() || options.AccountIndex != f.manager.wallet.GetSubAccount() || options.ChannelID != f.channelID || options.OldParentID != f.rpc.parent.TxID() || options.WithdrawFeeSats != 500 || options.WithdrawTxCount != 1 {
+	if options.CanReopenExisting || !options.CanWithdraw || options.WalletID != f.manager.wallet.GetId() || options.AccountIndex != f.manager.wallet.GetSubAccount() || options.ChannelID != f.channelID || options.OldParentID != f.rpc.parent.TxID() || options.WithdrawFeeSats != 500 || options.WithdrawTxCount != 1 {
 		t.Fatalf("local signed capability is not exact: %s", raw)
 	}
 	if f.gate.calls != 0 || *f.signatures != 0 || len(f.rpc.broadcasts) != 0 || len(f.manager.GetLocalActionReservations()) != 0 || len(f.manager.utxoLockerL1.GetLockedUtxoList()) != 0 {

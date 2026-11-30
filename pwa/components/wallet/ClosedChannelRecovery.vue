@@ -1,11 +1,16 @@
 <template>
-  <section v-if="matchingNotice" data-testid="closed-recovery-card" class="rounded-lg border p-3 my-3 space-y-2 text-sm">
-    <p>{{ matchingNotice.message }}</p>
+  <section v-if="matchingNotice" data-testid="closed-recovery-card" class="space-y-2 rounded-xl border bg-card p-3 text-sm">
+    <h2 class="text-base font-semibold text-foreground">{{ $t('walletComponents.chooseRecovery') }}</h2>
+    <p v-if="closingTxId && !assetRestorationOnly" class="text-muted-foreground">{{ $t('walletChannel.forceClosedHelp') }}</p>
+    <p v-else class="break-words text-muted-foreground">{{ matchingNotice.message }}</p>
+    <a v-if="closingTxId" :href="closingTxUrl(closingTxId)" target="_blank"
+      rel="noopener noreferrer" class="block break-all font-mono text-xs text-primary underline"
+      :aria-label="$t('walletChannel.closingTx')">{{ closingTxId }}</a>
     <p v-if="assetRestorationOnly">{{ $t('walletComponents.restorationHelp') }}</p>
     <template v-else>
       <p v-if="status" class="break-all">{{ status }}</p>
       <p v-if="recoveryError">{{ recoveryError }}</p>
-      <Button :disabled="loading || acting || localReviewUnavailable" @click="requestClosedTopup" data-testid="recovery-choices-open">{{ $t('walletComponents.reviewRecovery') }}</Button>
+      <Button variant="outline" :disabled="loading || acting || localReviewUnavailable" @click="requestClosedTopup" data-testid="recovery-choices-open">{{ $t('walletComponents.reviewRecovery') }}</Button>
     </template>
   </section>
   <p v-if="!matchingNotice && !channel && localCapabilityError" class="text-sm my-3">{{ localCapabilityError }}</p>
@@ -16,7 +21,8 @@
         <DialogDescription>{{ $t('walletComponents.recoveryAccountHelp') }}</DialogDescription>
       </DialogHeader>
       <div v-if="withdrawalReview" data-testid="withdraw-review" class="space-y-2 text-sm">
-        <p class="break-all">{{ $t('walletComponents.reviewedParent', { id: withdrawalReview.options.oldParentId }) }}</p>
+        <a :href="closingTxUrl(withdrawalReview.options.oldParentId)" target="_blank" rel="noopener noreferrer"
+          class="block break-all text-primary underline">{{ $t('walletComponents.reviewedParent', { id: withdrawalReview.options.oldParentId }) }}</a>
         <p>{{ $t('walletComponents.signedTransactions', { count: withdrawalReview.options.withdrawTxCount }) }}</p>
         <p>{{ $t('walletComponents.signedFees', { amount: withdrawalReview.options.withdrawFeeSats }) }}</p>
         <p>{{ $t('walletComponents.withdrawalHelp') }}</p>
@@ -34,8 +40,16 @@
           <p>{{ $t('walletComponents.duplicateFundingWarning') }}</p>
         </div>
         <p v-if="optionsReview && !optionsReview.options.canWithdraw">{{ $t('walletComponents.withdrawalUnavailable', { reason: optionsReview.options.withdrawReason }) }}</p>
-        <Button :disabled="acting || !closedTopupReview" @click="confirmClosedTopup" data-testid="rebuild-confirm">{{ $t('walletComponents.rebuildExact') }}</Button>
-        <Button :disabled="acting || !optionsReview?.options.canWithdraw || !!status" @click="reviewClosedWithdrawal" data-testid="withdraw-choice">{{ $t('walletComponents.reviewWithdrawal') }}</Button>
+        <div class="flex flex-wrap gap-2">
+          <template v-if="!publicChannel">
+            <Button v-if="optionsReview?.options.canReopenExisting" :disabled="acting || !!status" @click="confirmReopen"
+              data-testid="rebuild-confirm">{{ $t('walletChannel.reopen') }}</Button>
+            <Button v-else :disabled="acting || !closedTopupReview" @click="confirmClosedTopup"
+              data-testid="rebuild-confirm">{{ $t('walletChannel.reopenWithTopup') }}</Button>
+          </template>
+          <Button variant="outline" :disabled="acting || !optionsReview?.options.canWithdraw || !!status"
+            @click="reviewClosedWithdrawal" data-testid="withdraw-choice">{{ $t('walletComponents.reviewWithdrawal') }}</Button>
+        </div>
       </div>
       <DialogFooter>
         <Button variant="secondary" @click="cancelClosedTopup" data-testid="recovery-cancel">{{ $t('walletComponents.cancel') }}</Button>
@@ -52,19 +66,23 @@ import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { storeToRefs } from 'pinia'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog'
-import { useWalletStore, useChannelStore } from '@/store'
+import { useWalletStore, useChannelStore, useGlobalStore } from '@/store'
 import { useToast } from '@/components/ui/toast-new'
 import satsnetStp from '@/utils/stp'
 import type { ClosedSingleUTXOTopupQuote, ClosedChannelRecoveryOptions } from '@/utils/stp'
-import { assertWalletIdentityReady, getWalletIdentityState, subscribeWalletIdentity } from '@/lib/identity-boundary'
+import { assertWalletIdentityReady, subscribeWalletIdentity } from '@/lib/identity-boundary'
 import { wireWalletIdToStoreId } from '@/lib/wire-wallet-id'
+import { Chain } from '@/types/index'
+import { generateMempoolUrl } from '@/utils'
 
+const props = defineProps<{ closingTxId?: string, publicChannel?: boolean }>()
 const walletStore = useWalletStore()
 const channelStore = useChannelStore()
 const { walletId, accountIndex, network, btcFeeRate } = storeToRefs(walletStore)
+const { env } = storeToRefs(useGlobalStore())
+const closingTxUrl = (txid: string) => generateMempoolUrl({ path: `tx/${txid}`, network: network.value, chain: Chain.BTC, env: env.value })
 const { channel, closedRebuildFundingNotice } = storeToRefs(channelStore)
 const { toast } = useToast()
-const generation = ref(getWalletIdentityState().generation)
 const localRecovery = ref<Readonly<ClosedChannelRecoveryOptions> | null>(null)
 const localCapabilityError = ref('')
 const accountNotice = computed(() => {
@@ -74,7 +92,7 @@ const accountNotice = computed(() => {
 const matchingNotice = computed(() => {
   if (accountNotice.value) return accountNotice.value
   const local = localRecovery.value
-  if (channel.value || !local?.hasLocalClosedState || wireWalletIdToStoreId(local.walletId) !== walletId.value || local.accountIndex !== accountIndex.value) return null
+  if (channel.value || !local?.hasLocalClosedState || local.withdrawComplete || wireWalletIdToStoreId(local.walletId) !== walletId.value || local.accountIndex !== accountIndex.value) return null
   // A deterministic channel locator exists before a channel is ever opened.
   // Missing local data alone is not evidence of a closed channel; a verified
   // local closed state or the account-bound server notice above is required.
@@ -82,10 +100,6 @@ const matchingNotice = computed(() => {
     message: t('walletComponents.localRecoveryAvailable'), assetRestorationOnly: false }
 })
 const localReviewUnavailable = computed(() => !accountNotice.value && !localRecovery.value?.hasLocalClosedState)
-const currentGenerationNotice = computed(() => {
-  const notice = accountNotice.value
-  return notice && (notice.identityGeneration === undefined || notice.identityGeneration === generation.value) ? notice : null
-})
 const assetRestorationOnly = computed(() => matchingNotice.value?.assetRestorationOnly || channel.value?.status === 16)
 const showDialog = ref(false)
 const loading = ref(false)
@@ -113,7 +127,7 @@ const cancelClosedTopup = () => {
 // keeps running with its exact request, independently of the selected account.
 const invalidate = () => { action++; acting.value = false; cancelClosedTopup(); loading.value = false; statusMessage.value = null; recoveryError.value = ''; localRequest++; localRecovery.value = null; localCapabilityError.value = '' }
 watch([walletId, accountIndex, network, btcFeeRate], () => { invalidate(); void loadLocalRecovery() }, { flush: 'sync' })
-const unsubscribe = subscribeWalletIdentity((state) => { generation.value = state.generation; invalidate(); if (state.phase === 'READY') void loadLocalRecovery() })
+const unsubscribe = subscribeWalletIdentity((state) => { invalidate(); if (state.phase === 'READY') void loadLocalRecovery() })
 onBeforeUnmount(() => { disposed = true; invalidate(); unsubscribe() })
 const current = (review: ReviewContext) => {
   try { assertWalletIdentityReady(review.generation); return !disposed && review.context === contextKey() }
@@ -137,7 +151,11 @@ const requestClosedTopup = async () => {
     if (!options || wireWalletIdToStoreId(options.walletId) !== walletId.value || options.accountIndex !== accountIndex.value || options.channelId !== channelId || typeof options.canWithdraw !== 'boolean') throw new Error(t('walletComponents.invalidRecovery'))
     if (options.canWithdraw && (!options.oldParentId || !Number.isSafeInteger(options.withdrawFeeSats) || options.withdrawFeeSats < 0 || !Number.isSafeInteger(options.withdrawTxCount) || options.withdrawTxCount <= 0)) throw new Error(t('walletComponents.incompleteWithdrawal'))
     optionsReview.value = Object.freeze({ ...reviewContext, options: Object.freeze(options) })
-    if (options.withdrawComplete) { recoveryError.value = options.withdrawReason; showDialog.value = true; return }
+    if (options.withdrawComplete || options.withdrawPending || options.canReopenExisting || props.publicChannel) {
+      if (options.withdrawComplete || options.withdrawPending) recoveryError.value = options.withdrawReason
+      showDialog.value = true
+      return
+    }
     const [quoteError, quote] = await satsnetStp.quoteClosedChannelSingleUTXOTopup(btcFeeRate.value)
     if (token !== request || !current(reviewContext)) return
     if (quoteError || !quote) recoveryError.value = quoteError?.message || t('walletComponents.fundingUnavailable')
@@ -154,9 +172,25 @@ const requestClosedTopup = async () => {
     }
   } finally { if (token === request) loading.value = false }
 }
+const confirmReopen = async () => {
+  const review = optionsReview.value
+  if (props.publicChannel || !review?.options.canReopenExisting || !review.options.oldParentId || acting.value || status.value || !current(review)) return
+  const token = ++action
+  acting.value = true
+  try {
+    const [error, result] = await satsnetStp.reopenWithFunds(review.options.channelId, review.options.oldParentId)
+    if (error || !result?.txId) throw error || new Error(t('walletChannel.fundingChanged'))
+    if (!currentAction(token, review)) return
+    cancelClosedTopup()
+    toast({ title: t('walletChannel.reopenSubmitted') })
+    void channelStore.refreshChannelFunding()
+  } catch (error) {
+    if (currentAction(token, review)) recoveryError.value = error instanceof Error ? error.message : String(error)
+  } finally { if (token === action) acting.value = false }
+}
 const confirmClosedTopup = async () => {
   const review = closedTopupReview.value
-  if (!review || acting.value || !current(review)) return
+  if (props.publicChannel || !review || acting.value || !current(review)) return
   const token = ++action
   acting.value = true
   cancelClosedTopup()
@@ -211,8 +245,5 @@ async function loadLocalRecovery() {
   }
 }
 onMounted(() => { void loadLocalRecovery() })
-
-// One notification opens one read-only choice review. Cancel never changes the
-// notice, so it does not reopen or execute anything until an explicit review.
-watch(currentGenerationNotice, (notice, previous) => { if (notice && notice !== previous && !assetRestorationOnly.value) void requestClosedTopup() }, { immediate: true, flush: 'post' })
+watch(() => channelStore.fundingView?.state, state => { if (state === 'closed') void loadLocalRecovery() })
 </script>

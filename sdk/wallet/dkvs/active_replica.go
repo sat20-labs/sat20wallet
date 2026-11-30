@@ -135,6 +135,11 @@ func (s *ReplicaStore) ActiveBaseline(namespace string, scope dkvsindexer.Active
 	if err != nil {
 		return chainhash.Hash{}, err
 	}
+	return s.activeBaselineForRecords(namespace, scope, records)
+}
+
+func (s *ReplicaStore) activeBaselineForRecords(namespace string, scope dkvsindexer.ActiveScope,
+	records []*swire.DKVSRecord) (chainhash.Hash, error) {
 	root, err := dkvsindexer.ActiveRecordsRoot(records)
 	if err != nil {
 		return root, err
@@ -365,7 +370,13 @@ func (s *ReplicaStore) stageActiveState(batch indexercommon.WriteBatch, namespac
 	if err := validateActiveRecords(meta, records); err != nil {
 		return nil, err
 	}
-	currentBaseline, err := s.ActiveBaseline(namespace, meta.Scope)
+	// The install already holds the replica lock. Read confirmed records once
+	// for both the baseline comparison and the merge.
+	old, err := s.activeScopeRecords(namespace, meta.Scope)
+	if err != nil {
+		return nil, err
+	}
+	currentBaseline, err := s.activeBaselineForRecords(namespace, meta.Scope, old)
 	if err != nil {
 		return nil, err
 	}
@@ -373,10 +384,6 @@ func (s *ReplicaStore) stageActiveState(batch indexercommon.WriteBatch, namespac
 		return nil, dkvsindexer.ErrConcurrentUpdate
 	}
 	if err := s.checkActiveSource(namespace, meta); err != nil {
-		return nil, err
-	}
-	old, err := s.activeScopeRecords(namespace, meta.Scope)
-	if err != nil {
 		return nil, err
 	}
 	candidate := make(map[string]*swire.DKVSRecord, len(old)+len(records))

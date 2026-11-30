@@ -99,6 +99,10 @@ func readStateString(reader *bytes.Reader) (string, error) {
 }
 
 func normalizedManagedState(value ManagedState) (ManagedState, error) {
+	return normalizeManagedState(value, true)
+}
+
+func normalizeManagedState(value ManagedState, verifyMaterial bool) (ManagedState, error) {
 	if value.Version != ManagedStateVersion {
 		return ManagedState{}, ErrInvalidBackup
 	}
@@ -154,10 +158,10 @@ func normalizedManagedState(value ManagedState) (ManagedState, error) {
 		if item.AccountCount > MaxManagedStateItems {
 			return ManagedState{}, ErrInvalidBackup
 		}
-		backup, err := NormalizeBackup(Backup{Version: BackupVersion, Wallets: []WalletBackup{{
+		backup, err := normalizeBackup(Backup{Version: BackupVersion, Wallets: []WalletBackup{{
 			Name: item.Name, Type: item.Type, Secret: item.Secret, AccountCount: item.AccountCount,
 			SubAccounts: item.SubAccounts, SPEnabled: item.SPEnabled,
-		}}})
+		}}}, verifyMaterial)
 		if err != nil {
 			return ManagedState{}, err
 		}
@@ -200,12 +204,11 @@ func BackupFromManagedState(value ManagedState) (Backup, error) {
 	return NormalizeBackup(result)
 }
 
-func encodeManagedState(value ManagedState) ([]byte, error) {
-	state, err := normalizedManagedState(value)
-	if err != nil {
-		return nil, err
-	}
+// marshalManagedState writes the ordinary plaintext. An already verified
+// metadata-only caller supplies exact material sizes rather than secret bytes.
+func marshalManagedState(state ManagedState, materialSizes map[string]int) ([]byte, int, error) {
 	var raw bytes.Buffer
+	var omitted int
 	raw.Write(managedStatePlainMagic)
 	writeStateUvarint(&raw, uint64(state.Version))
 	root, _ := hex.DecodeString(state.RootFingerprint)
@@ -220,20 +223,27 @@ func encodeManagedState(value ManagedState) ([]byte, error) {
 		}
 		raw.WriteByte(0)
 		if err := writeStateString(&raw, wallet.Name); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		raw.WriteByte(byte(wallet.Type))
-		if err := writeStateBytes(&raw, wallet.Secret); err != nil {
-			return nil, err
+		if materialSizes != nil {
+			size := materialSizes[wallet.Fingerprint]
+			if size < 1 || size > MaxManagedStateString {
+				return nil, 0, ErrInvalidBackup
+			}
+			writeStateUvarint(&raw, uint64(size))
+			omitted += size
+		} else if err := writeStateBytes(&raw, wallet.Secret); err != nil {
+			return nil, 0, err
 		}
 		writeStateUvarint(&raw, uint64(wallet.AccountCount))
 		for _, sub := range wallet.SubAccounts {
 			writeStateUvarint(&raw, uint64(sub.Index))
 			if err := writeStateString(&raw, sub.Name); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if err := writeStateString(&raw, sub.DID); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 		writeStateUvarint(&raw, uint64(len(wallet.SPEnabled)))
@@ -241,15 +251,34 @@ func encodeManagedState(value ManagedState) ([]byte, error) {
 			writeStateUvarint(&raw, uint64(index))
 		}
 	}
-	if raw.Len() > MaxRecoveryObjectSize {
-		return nil, fmt.Errorf("managed account state exceeds recovery plaintext limit")
+	size := raw.Len() + omitted
+	if size > MaxRecoveryObjectSize {
+		return nil, 0, fmt.Errorf("managed account state exceeds recovery plaintext limit")
 	}
+	return raw.Bytes(), size, nil
+}
+
+func encodeManagedState(value ManagedState) ([]byte, error) {
+	state, err := normalizedManagedState(value)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		for _, wallet := range state.Wallets {
+			zero(wallet.Secret)
+		}
+	}()
+	raw, _, err := marshalManagedState(state, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer zero(raw)
 	var compressed bytes.Buffer
 	writer, err := flate.NewWriter(&compressed, flate.BestCompression)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := writer.Write(raw.Bytes()); err != nil {
+	if _, err := writer.Write(raw); err != nil {
 		writer.Close()
 		return nil, err
 	}
@@ -257,6 +286,30 @@ func encodeManagedState(value ManagedState) ([]byte, error) {
 		return nil, err
 	}
 	return compressed.Bytes(), nil
+}
+
+// ManagedStateMetadataFits validates the same catalog shape and plaintext
+// limit as ValidateManagedState. materialSizes are the exact canonical sizes
+// of credentials the caller has already decrypted and validated, not guesses
+// from ciphertext length. If the envelope bound is inconclusive, the caller
+// must use ValidateManagedState with actual credentials.
+func ManagedStateMetadataFits(value ManagedState, materialSizes map[string]int) (bool, error) {
+	if materialSizes == nil {
+		return false, ErrInvalidBackup
+	}
+	state, err := normalizeManagedState(value, false)
+	if err != nil {
+		return false, err
+	}
+	_, size, err := marshalManagedState(state, materialSizes)
+	if err != nil {
+		return false, err
+	}
+	// Go's BestCompression uses one data block for this small one-shot input
+	// (fewer than 2^14 tokens) and can fall back to a stored block. Two stored
+	// block headers (data and final empty block) add at most 10 bytes.
+	const flateOverhead = 10
+	return size < 1<<14 && size+flateOverhead+len(managedStateEnvelopeMagic)+12+16 <= MaxRecoveryObjectSize, nil
 }
 
 // ValidateManagedState checks a candidate catalog with the recovery codec.

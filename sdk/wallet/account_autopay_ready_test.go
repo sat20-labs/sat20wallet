@@ -227,9 +227,11 @@ type autopayReceiptTestHTTP struct {
 	bestHeight    int
 	bestHeightErr error
 	postCalls     atomic.Int32
+	getCalls      atomic.Int32
 }
 
 func (h *autopayReceiptTestHTTP) SendGetRequest(url *URL) ([]byte, error) {
+	h.getCalls.Add(1)
 	if strings.HasSuffix(url.Path, "/bestheight") {
 		if h.bestHeightErr != nil {
 			return nil, h.bestHeightErr
@@ -324,13 +326,36 @@ func TestHistoricalSuccessfulAutopayReceiptAllowsRechargeWhenBalanceExhausted(t 
 		Status: "active", ServiceName: defaults.AutopayServiceName, Recipient: defaults.AutopayRecipient, FeeAssetName: defaults.AutopayFeeAssetName, CurrentBlock: 100,
 		Delegates: map[string]dkvsindexer.AutopayDelegateState{payer: {AmountPerBlock: rate, Balance: "0", LastPayHeight: 100, Status: "active"}}}
 	manager.l2IndexerClient = NewIndexerRPCClientMgr()
-	manager.l2IndexerClient.SetMaster(NewIndexerClient("http", "receipt-test", "testnet", &autopayReceiptTestHTTP{height: 90, state: state,
-		history: []contractcommon.ContractHistoryRecord{{Contract: defaults.AutopayContract, Height: 91, TxID: strings.Repeat("b", 64), Kind: "result", Status: "success", Details: map[string]interface{}{"result_for_txid": txid}}}}))
+	transport := &autopayReceiptTestHTTP{height: 90, state: state,
+		history: []contractcommon.ContractHistoryRecord{{Contract: defaults.AutopayContract, Height: 91, TxID: strings.Repeat("b", 64), Kind: "result", Status: "success", Details: map[string]interface{}{"result_for_txid": txid}}}}
+	manager.l2IndexerClient.SetMaster(NewIndexerClient("http", "receipt-test", "testnet", transport))
 	record, err := manager.operationLogManager().Create(OperationLogCreate{Action: "account_autopay_fund", Title: "Fund AUTOPAY",
 		Parameters: map[string]string{"network": _chain, "contract": defaults.AutopayContract, "payer": payer, "amount_per_block": rate, "blob_key_limit": "1"}})
 	require.NoError(t, err)
 	_, err = manager.UpdateOperationLog(record.ID, OperationLogUpdate{Status: OperationLogPending, TxID: txid})
 	require.NoError(t, err)
+	manager.accountProfile.RecoveryConfigured = true
+	for i := 0; i < 2; i++ {
+		view, err := manager.GetAccountView(context.Background())
+		require.NoError(t, err)
+		require.NotNil(t, view.Autopay)
+		require.Equal(t, "pending", view.Autopay.Status)
+		require.Equal(t, txid, view.Autopay.TxID)
+		require.Nil(t, view.Autopay.Quote)
+	}
+	require.Zero(t, transport.getCalls.Load())
+	before, err := manager.operationLogManager().Get(record.ID)
+	require.NoError(t, err)
+	require.Equal(t, OperationLogPending, before.Status)
+	payment, err := manager.RefreshAccountAutopay(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, payment)
+	require.Equal(t, "needs_funding", payment.Status)
+	require.Equal(t, int32(4), transport.getCalls.Load(), "state, height, tx lookup and one history page")
+	local, err := manager.GetAccountView(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, payment, local.Autopay)
+	require.Equal(t, int32(4), transport.getCalls.Load())
 	for i := 0; i < 2; i++ {
 		status, err := manager.GetAccountAutopayFundingStatus()
 		require.NoError(t, err)
@@ -344,6 +369,19 @@ func TestHistoricalSuccessfulAutopayReceiptAllowsRechargeWhenBalanceExhausted(t 
 	stored, err := manager.operationLogManager().Get(record.ID)
 	require.NoError(t, err)
 	require.Equal(t, OperationLogSucceeded, stored.Status)
+	historyCount := len(stored.History)
+	require.NoError(t, manager.finishAccountAutopayReceipt(stored, OperationLogUpdate{Status: OperationLogSucceeded}))
+	stored, err = manager.operationLogManager().Get(record.ID)
+	require.NoError(t, err)
+	require.Len(t, stored.History, historyCount, "duplicate reconciliations must not append another terminal event")
+	transport.bestHeightErr = fmt.Errorf("height unavailable")
+	payment, err = manager.RefreshAccountAutopay(context.Background())
+	require.Error(t, err)
+	require.Nil(t, payment)
+	local, err = manager.GetAccountView(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "unverified", local.Autopay.Status)
+	require.Nil(t, local.Autopay.Quote)
 }
 
 // Pricing/funding faults begin after the actual account lifecycle gate. Keep

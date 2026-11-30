@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/sat20-labs/sat20wallet/sdk/common"
+	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 )
 
 func (p *Manager) enableChannel(channel *Channel) {
@@ -31,7 +32,7 @@ func (p *Manager) EnableChannel(channel *Channel) error {
 	// The current remote commitment is valid, not revoked. Keep this invariant
 	// inside the SDK so every client, including the PWA, restores the same
 	// watchtower state without relying on an upper STP service callback.
-	if tower := p.GetWatchTower(); tower != nil {
+	if tower := p.GetWatchTower(); tower != nil && channel.Status == CS_READY {
 		tower.CleanCurrentRemoteCommitTx(channel)
 	}
 	return nil
@@ -169,33 +170,44 @@ func (p *Manager) HasChannel() bool {
 // RejectStakedAddr checks the current membership for the exact channel
 // address. A failed indexer read must not be treated as an unstaked address.
 func (p *Manager) RejectStakedAddr(pubkey []byte, address string) error {
-	if p == nil || p.l2IndexerClient == nil || len(pubkey) == 0 || address == "" {
-		return fmt.Errorf("stake state is unavailable")
-	}
-	staked, err := p.l2IndexerClient.IsMinerNode(pubkey)
+	info, err := p.stakeAtAddress(pubkey, address)
 	if err != nil {
-		return fmt.Errorf("check stake state: %w", err)
+		return err
 	}
-	if !staked {
-		return nil
-	}
-	info, err := p.l2IndexerClient.GetMinerInfo(pubkey)
-	if err != nil {
-		return fmt.Errorf("read stake address: %w", err)
-	}
-	if info == nil || info.MinerInfo == nil {
-		return fmt.Errorf("stake address is unavailable")
-	}
-	if info.ChannelAddr == "" {
-		if info.AscendUtxo == "" && info.AssetAmt == "0" {
-			return nil // Configured core without a stake allocation.
-		}
-		return fmt.Errorf("stake address is unavailable")
-	}
-	if info.ChannelAddr == address {
+	if info != nil {
 		return fmt.Errorf("channel address %s is used for stake", address)
 	}
 	return nil
+}
+
+func (p *Manager) stakeAtAddress(pubkey []byte, address string) (*sindexer.MinerInfo, error) {
+	if p == nil || p.l2IndexerClient == nil || len(pubkey) == 0 || address == "" {
+		return nil, fmt.Errorf("stake state is unavailable")
+	}
+	staked, err := p.l2IndexerClient.IsMinerNode(pubkey)
+	if err != nil {
+		return nil, fmt.Errorf("check stake state: %w", err)
+	}
+	if !staked {
+		return nil, nil
+	}
+	info, err := p.l2IndexerClient.GetMinerInfo(pubkey)
+	if err != nil {
+		return nil, fmt.Errorf("read stake address: %w", err)
+	}
+	if info == nil || info.MinerInfo == nil {
+		return nil, fmt.Errorf("stake address is unavailable")
+	}
+	if info.ChannelAddr == "" {
+		if info.AscendUtxo == "" && info.AssetAmt == "0" {
+			return nil, nil // Configured core without a stake allocation.
+		}
+		return nil, fmt.Errorf("stake address is unavailable")
+	}
+	if info.ChannelAddr == address {
+		return info.MinerInfo, nil
+	}
+	return nil, nil
 }
 
 // RejectChannelStake protects an existing channel and its opening reservation

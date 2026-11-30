@@ -51,6 +51,7 @@ export const requiredPwaRgbCrossLayerCases = [
 ]
 
 const pollOptions = { timeout: 180000, intervals: [250, 500, 1000, 2000] }
+const privateChannelTab = 'Private Channel'
 const txidPattern = /^[0-9a-f]{64}$/
 const rgbNamePattern = /^rgb11:f:[a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4}$/
 const asInteger = value => {
@@ -162,18 +163,12 @@ export async function runPwaPosCases(t, fixture) {
     return totals.length ? asInteger(totals[0].Amount) : 0n
   }
   const activePanel = () => page.locator('[role="tabpanel"][data-state="active"]')
-  const balancePanel = () => page.getByText('TOTAL BALANCE', { exact: true }).locator('..')
+  const balancePanel = () => page.getByText(/^(TOTAL BALANCE|Your share \/ Channel total)$/).first().locator('..')
   const showTab = async name => {
     const tab = page.getByRole('tab', { name, exact: true })
     await tab.click()
     await expect(tab).toHaveAttribute('aria-selected', 'true')
     await expect(activePanel()).toHaveCount(1)
-  }
-  const selectMode = async mode => {
-    await page.getByRole('button', { name: 'Transcending mode', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Transcending Mode', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: mode === 'lightning' ? 'Lightning' : 'Poolswap', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Transcending Mode', exact: true })).toBeHidden()
   }
   const assetRow = async () => {
     const rows = activePanel().locator('div.bg-muted.border')
@@ -182,10 +177,10 @@ export async function runPwaPosCases(t, fixture) {
       label: fixture.asset.ticker,
     }
     const tab = (await page.getByRole('tab', { selected: true }).innerText()).trim()
-    assert.ok(['Bitcoin', 'SatoshiNet', 'Channel'].includes(tab), 'RGB asset selection requires a known source layer')
+    assert.ok(['Bitcoin', 'SatoshiNet', privateChannelTab].includes(tab), 'RGB asset selection requires a known source layer')
     const expectedKey = tab === 'Bitcoin' ? fixture.asset.key : (publicRGBKey || fixture.asset.chainKey)
     const expectedTicker = expectedKey.split(':').at(-1)
-    if (tab === 'Channel') {
+    if (tab === privateChannelTab) {
       const ticker = JSON.parse((await walletCall(page, 'getTickerInfo', expectedKey)).ticker)
       assert.equal(assetKey(ticker.name), expectedKey)
       assert.equal(ticker.displayname, expectedTicker)
@@ -319,7 +314,7 @@ export async function runPwaPosCases(t, fixture) {
     }, pollOptions).toBe(16)
     const channel = await readChannel()
     assert.equal(channel.channelId, channelId)
-    await showTab('Channel')
+    await showTab(privateChannelTab)
     await expect.poll(() => page.evaluate(async () => {
       const store = (await import('/store/channel.ts')).useChannelStore()
       return store.channel?.status
@@ -330,7 +325,7 @@ export async function runPwaPosCases(t, fixture) {
     }), pollOptions).toBeUndefined()
     await expect(activePanel().getByText('Channel is opening', { exact: true })).toBeHidden()
     await expect(activePanel().getByText('Splicing in', { exact: true })).toBeHidden()
-    await expect(balancePanel().getByRole('heading', { level: 2 })).toHaveText(btcText(channelAmount(channel, '::')))
+    await expect(balancePanel().getByRole('heading', { level: 2 })).toHaveText(new RegExp('^' + btcText(channelAmount(channel, '::')).split(' ')[0].replace('.', '\\.') + ' / '))
     return channel
   }
   const observeAssetCall = (method, stp = false) => page.evaluateHandle(async ({ method, stp }) => {
@@ -498,7 +493,6 @@ export async function runPwaPosCases(t, fixture) {
     await expect(dialog).toBeHidden()
   }
   const deposit = async (token, expectedNodes = 3) => {
-    await selectMode('poolswap')
     const key = token ? (publicRGBKey || fixture.asset.key) : '::'
     const beforeAmount = publicRGBKey && token
       ? await addressAmount('SatoshiNet', fixture.address, key)
@@ -792,7 +786,6 @@ export async function runPwaPosCases(t, fixture) {
     await assertWalletBalanceUI('SatoshiNet', token)
   }
   const privateRoundTrip = async token => {
-    await selectMode('lightning')
     const rgb = token && rgbCrossLayer
     const key = token ? (rgb ? fixture.asset.chainKey : fixture.asset.key) : '::'
     const amount = rgb ? 1n : token ? 100n : 4000n
@@ -878,8 +871,8 @@ export async function runPwaPosCases(t, fixture) {
     if (rgb) {
       assert.ok(await readL2Amount('::') >= asInteger(fixture.rgbCrossLayerFunding.channel_fee_budget),
         'ordinary-2 must keep enough plain sats to pay the two private SatoshiNet transaction fees')
-      unlockTxID = await submit('Unlock', 'Channel')
-    } else await clickAssetOperation('Unlock', amount, token, 'Channel')
+      unlockTxID = await submit('Unlock', privateChannelTab)
+    } else await clickAssetOperation('Unlock', amount, token, privateChannelTab)
     await expect.poll(async () => channelAmount(await readChannel(), key), pollOptions).toBe(channelAmount(before, key) - amount)
     const unlocked = await readyChannelUI()
     assert.notEqual(unlocked.lastPaymentId, before.lastPaymentId)
@@ -933,14 +926,13 @@ export async function runPwaPosCases(t, fixture) {
     }
   }
   const splicingOut = async token => {
-    await selectMode('lightning')
     const key = token ? fixture.asset.key : '::'
     const channelKey = token && rgbCrossLayer ? fixture.asset.chainKey : key
     const amount = token ? (rgbCrossLayer ? asInteger(amounts.splicing_out_asset) : 400n) : 10000n
     const prior = await readChannel()
     const before = await control('snapshot')
     const l1Before = await addressAmount('Bitcoin', fixture.address, key)
-    await clickAssetOperation('Splicing out', amount, token, 'Channel')
+    await clickAssetOperation('Splicing out', amount, token, privateChannelTab)
     const funding = await pendingFunding(before)
     const tx = await confirmL1Payment(funding)
     if (!(token && rgbCrossLayer)) {
@@ -973,7 +965,6 @@ export async function runPwaPosCases(t, fixture) {
     await assertWalletBalanceUI('Bitcoin', token)
   }
   const withdraw = async token => {
-    await selectMode('poolswap')
     const key = token ? fixture.asset.key : '::'
     const l2Key = token ? (publicRGBKey || key) : key
     const amount = token ? (rgbCrossLayer ? asInteger(amounts.withdraw_asset) : 400n) : 4000n
@@ -1058,7 +1049,6 @@ export async function runPwaPosCases(t, fixture) {
   const openEscape = async () => {
     await page.evaluate(() => { location.hash = '#/wallet' })
     await expect(page.getByRole('tab', { name: 'Bitcoin', exact: true })).toBeVisible()
-    await selectMode('lightning')
     await page.evaluate(() => { location.hash = '#/wallet/setting' })
     const heading = page.getByRole('heading', { name: 'Unilateral Withdrawal', exact: true })
     await expect(heading).toBeVisible()
@@ -1209,7 +1199,6 @@ export async function runPwaPosCases(t, fixture) {
     const deployment = await observeAssetCall('deployContract_Remote')
     const feeQuery = await observeAssetCall('getFeeForDeployContract')
     try {
-      await selectMode('poolswap')
       await showTab('Bitcoin')
       await page.getByRole('button', { name: 'RGB', exact: true }).click()
       const { row } = await assetRow()
@@ -1290,7 +1279,6 @@ export async function runPwaPosCases(t, fixture) {
       const deployedRuntime = await readPublicRGBTranscendStatus(deployed.url)
       assert.match(serviceFeeTxid, txidPattern)
       await page.evaluate(() => { location.hash = '#/wallet' })
-      await selectMode('poolswap')
       await showTab('Bitcoin')
       await page.getByRole('button', { name: 'RGB', exact: true }).click()
       await expect((await assetRow()).row).toHaveCount(1)
@@ -1355,7 +1343,6 @@ export async function runPwaPosCases(t, fixture) {
   }
 
   const privateRGBRoundTrip = async key => {
-    await selectMode('lightning')
     const chainKey = fixture.asset.chainKey
     const amount = asInteger(amounts.splicing_asset)
     const initial = await assertReadyChannel()
@@ -1456,21 +1443,19 @@ export async function runPwaPosCases(t, fixture) {
       deposit_anchor: { txid: deposited.anchor.txid, height: deposited.anchor.height },
     } }))
 
-    // Simulate an authoritative list with no bridge while keeping an actual L2
-    // RGB balance in the UI. Withdrawal must reject rather than offer deployment.
+    // Simulate the SDK's no-bridge result for the current core channel while
+    // keeping an actual L2 RGB balance. Withdrawal must not offer deployment.
     await showTab('SatoshiNet')
     await activePanel().getByRole('button', { name: fixture.asset.type, exact: true }).click()
     const withdrawal = await observeAssetCall('withdraw')
     const hideBridge = await page.evaluateHandle(async asset => {
       const manager = (await import('/utils/sat20.ts')).default
-      const original = manager.getDeployedContractsInServer
-      manager.getDeployedContractsInServer = async function (...args) {
-        const [err, result] = await original.apply(this, args)
-        if (err || !Array.isArray(result?.contractURLs)) return [err, result]
-        return [undefined, { ...result, contractURLs: result.contractURLs.filter(url =>
-          !url.endsWith(`_${asset}_amm.tc`) && !url.endsWith(`_${asset}_transcend.tc`)) }]
+      const original = manager.getCrossLayerContractURL
+      manager.getCrossLayerContractURL = async function (requestedAsset) {
+        if (requestedAsset === asset) return [undefined, { url: '' }]
+        return original.call(this, requestedAsset)
       }
-      return { restore: () => { manager.getDeployedContractsInServer = original } }
+      return { restore: () => { manager.getCrossLayerContractURL = original } }
     }, publicRGBKey)
     try {
       await (await assetRow()).row.getByRole('button', { name: 'Withdraw', exact: true }).click()
@@ -1508,7 +1493,6 @@ export async function runPwaPosCases(t, fixture) {
     await expect(page.getByRole('tab', { name: 'Bitcoin', exact: true })).toBeVisible()
     await assertIdentity()
     await waitForAccountWrite(page, accountCall)
-    await selectMode('lightning')
 
     if (fixture.resumePrivateChannel) {
       assert.ok(fixture.realChannel && fixture.privateChannelID, 'continuation must identify the existing real private channel')
@@ -1540,14 +1524,14 @@ export async function runPwaPosCases(t, fixture) {
     await check(requiredPwaPosCases[0], async () => {
       const before = await control('snapshot')
       assert.deepEqual(before.l1.pending_txids, [])
-      await showTab('Channel')
+      await showTab(privateChannelTab)
       const current = await stpRead('getCurrentChannel').then(result => JSON.parse(result.json), error => {
         const firstLine = error.message.split(/\r?\n/, 1)[0]
         if (/getCurrentChannel: (not found|channel is nil|channel not found)$/.test(firstLine)) return null
         throw error
       })
       assert.equal(current, null, 'first channel opening requires a wallet without an existing private channel; preserve existing channels')
-      await activePanel().getByRole('button', { name: 'Open', exact: true }).click()
+      await activePanel().getByRole('button', { name: 'Open Channel', exact: true }).click()
       await activePanel().locator('input').fill(String(amounts.opening))
       await activePanel().getByRole('button', { name: 'Confirm', exact: true }).click()
       const dialog = page.getByRole('dialog')
@@ -1566,7 +1550,7 @@ export async function runPwaPosCases(t, fixture) {
       assert.ok(channelId)
       const signed = deanchorInputs(pending)
       await reopen(false)
-      await showTab('Channel')
+      await showTab(privateChannelTab)
       await expect(activePanel().getByText('Channel is opening', { exact: true })).toBeVisible()
       assert.equal((await readChannel()).channelId, channelId)
       assert.deepEqual(deanchorInputs(await readChannel()), signed)
@@ -1632,14 +1616,14 @@ export async function runPwaPosCases(t, fixture) {
         setStage('submitted')
         const funding = await pendingFunding(before)
         setStage('funding-pending')
-        await showTab('Channel')
+        await showTab(privateChannelTab)
         await expect(activePanel().getByText('Splicing in', { exact: true })).toBeVisible()
         setStage('pending-visible')
         const signed = deanchorInputs(await readChannel())
         setStage('reopen')
         await reopen(true)
         setStage('reopened')
-        await showTab('Channel')
+        await showTab(privateChannelTab)
         await expect(activePanel().getByText('Splicing in', { exact: true })).toBeVisible()
         assert.equal((await readChannel()).channelId, channelId)
         assert.deepEqual(deanchorInputs(await readChannel()), signed)
@@ -1796,7 +1780,6 @@ export async function runPwaPosCases(t, fixture) {
       const total = await readL2Total()
       const broadcasts = (await control('snapshot')).l1.broadcast_count
       await reopen(true)
-      await selectMode('poolswap')
       await showTab('SatoshiNet')
       await expect.poll(() => readL2Amount(fixture.asset.key), pollOptions).toBe(expected)
       await expect.poll(readL2Total, pollOptions).toBe(total)
@@ -1840,7 +1823,6 @@ export async function runPwaPosCases(t, fixture) {
       assertNodes(restarted)
       await reopen(true)
       assert.equal(await readL2Amount('::'), beforeAmount)
-      await selectMode('lightning')
       const channel = await readyChannelUI()
       assert.equal(channel.capacity, beforeChannel.capacity)
       assert.deepEqual(channelBalances(channel), channelBalances(beforeChannel))
@@ -2169,8 +2151,8 @@ export async function runPwaPosCases(t, fixture) {
       // Existing spendable L2 deposits are independent of the private channel.
       assert.equal(await readL2Total(), l2SatsBefore)
       await page.evaluate(() => { location.hash = '#/wallet' })
-      await showTab('Channel')
-      await expect(activePanel().getByRole('button', { name: 'Open', exact: true })).toBeVisible()
+      await showTab(privateChannelTab)
+      await expect(activePanel().getByRole('button', { name: 'Open Channel', exact: true })).toBeVisible()
       await assertWalletBalanceUI('Bitcoin', true)
       const confirmed = await control('snapshot')
       await reopen(false)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
+	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 )
 
 const (
@@ -41,6 +43,9 @@ func (p *Manager) OpenChannel(feeRate int64, amt int64, utxos []string, memo str
 	if err != nil {
 		return "", err
 	}
+	if err := p.rejectPublicChannel(p.wallet); err != nil {
+		return "", err
+	}
 	if err := p.rejectUnfinishedChannelLifecycle(channelAddr); err != nil {
 		return "", err
 	}
@@ -57,13 +62,10 @@ func (p *Manager) OpenChannel(feeRate int64, amt int64, utxos []string, memo str
 	if err := p.RejectStakedAddr(pubkey.SerializeCompressed(), channelAddr); err != nil {
 		return "", err
 	}
-	if p.ServerIsBootstrapNode() {
-		if !p.HasStaked(pubkey.SerializeCompressed()) {
-			addr, _ := indexer.GetCoreNodeChannelAddress(pubkey.SerializeCompressed(), GetChainParam())
-			return "", fmt.Errorf("channel address %s has no stake assets", addr)
-		}
+	if p.ServerIsBootstrapNode() && !p.HasStaked(pubkey.SerializeCompressed()) {
+		addr, _ := indexer.GetCoreNodeChannelAddress(pubkey.SerializeCompressed(), GetChainParam())
+		return "", fmt.Errorf("channel address %s has no stake assets", addr)
 	}
-
 	// Funds already at the channel address can be added after opening via expand.
 	result, err := p.FunderInitFundingProcess(feeRate, amt, utxos, memo, "")
 	Log.Infof("OpenChannel finished: %s, %v", result, time.Since(start))
@@ -967,6 +969,10 @@ func (p *Manager) ExpandAll_SatsNet(channelId string, assetName string) (string,
 }
 
 func (p *Manager) ExpandAsset(channelId string, assetName string) ([]string, string, error) {
+	return p.ExpandAssetWithProgress(channelId, assetName, nil)
+}
+
+func (p *Manager) ExpandAssetWithProgress(channelId, assetName string, progress func(asset string, index, total int)) ([]string, string, error) {
 	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
 	if gateErr != nil {
 		return nil, "", gateErr
@@ -976,10 +982,10 @@ func (p *Manager) ExpandAsset(channelId string, assetName string) ([]string, str
 	if p.wallet == nil {
 		return nil, "", fmt.Errorf("wallet is not created/unlocked")
 	}
-	return p.expandAssetForWallet(p.wallet.Clone(), channelId, assetName)
+	return p.expandAssetForWallet(p.wallet.Clone(), channelId, assetName, progress)
 }
 
-func (p *Manager) expandAssetForWallet(w common.Wallet, channelId string, assetName string) ([]string, string, error) {
+func (p *Manager) expandAssetForWallet(w common.Wallet, channelId, assetName string, progress func(asset string, index, total int)) ([]string, string, error) {
 	start := time.Now()
 	Log.Infof("ExpandAsset")
 	if w == nil {
@@ -988,7 +994,8 @@ func (p *Manager) expandAssetForWallet(w common.Wallet, channelId string, assetN
 	if !p.IsReady() {
 		return nil, "", fmt.Errorf("not ready")
 	}
-	if indexer.GetStakeAssetName(p.GetSyncHeightL1()) == assetName {
+	stakeAsset := indexer.GetStakeAssetName(p.GetSyncHeightL1())
+	if stakeAsset == assetName {
 		return nil, "", fmt.Errorf("asset %s is controlled by contract", assetName)
 	}
 
@@ -998,7 +1005,7 @@ func (p *Manager) expandAssetForWallet(w common.Wallet, channelId string, assetN
 	}
 	channel.Mutex.RLock()
 	matchesWallet := channel.LocalWallet() != nil && channel.LocalWallet().GetWalletId() == w.GetWalletId() && channel.LocalWallet().GetPaymentPubKey().IsEqual(w.GetPaymentPubKey())
-	initiator, address := channel.IsInitiator, channel.Address
+	initiator := channel.IsInitiator
 	channel.Mutex.RUnlock()
 	if !matchesWallet {
 		return nil, "", fmt.Errorf("channel signer does not match captured recovery account")
@@ -1013,38 +1020,29 @@ func (p *Manager) expandAssetForWallet(w common.Wallet, channelId string, assetN
 	var value *Decimal
 	anchorIds := make([]string, 0)
 	var itemErrors []error
+	reads := &expandReads{}
 	asset := ParseAssetString(assetName)
 	if assetName == "" {
-		assets := p.l1IndexerClient.GetAssetSummaryWithAddress(address)
-		if assets != nil {
-			unhandled := make([]*indexer.AssetInfo, 0)
-			for _, u := range assets.Data {
-				if u.Name.String() == indexer.GetStakeAssetName(p.GetSyncHeightL1()) {
-					continue
-				}
-				if !STPPolicyFor(&AssetName{AssetName: u.Name}).AccountBased {
-					unhandled = append(unhandled, u)
-					continue
-				}
-				ids, amt, err := p.expandAssetInChannelForWallet(channel, &u.Name, w)
-				anchorIds = append(anchorIds, ids...)
-				value = value.Add(amt)
-				if err != nil {
-					itemErrors = append(itemErrors, fmt.Errorf("expand asset %s: %w", u.Name.String(), err))
-					continue
-				}
-				Log.Infof("expandAsset %s %s", u.Name.String(), amt.String())
+		assets, err := p.channelOutsideAssets(channel, reads, stakeAsset)
+		if err != nil {
+			return nil, "", err
+		}
+		sort.SliceStable(assets, func(i, j int) bool {
+			return STPPolicyFor(&AssetName{AssetName: assets[i].Name}).AccountBased &&
+				!STPPolicyFor(&AssetName{AssetName: assets[j].Name}).AccountBased
+		})
+		for i, u := range assets {
+			if progress != nil {
+				progress(u.Name.String(), i+1, len(assets))
 			}
-
-			for _, u := range unhandled {
-				ids, amt, err := p.expandAssetInChannelForWallet(channel, &u.Name, w)
-				anchorIds = append(anchorIds, ids...)
-				value = value.Add(amt)
-				if err != nil {
-					itemErrors = append(itemErrors, fmt.Errorf("expand asset %s: %w", u.Name.String(), err))
-					continue
-				}
-				Log.Infof("expandAsset %s %s", u.Name.String(), amt.String())
+			ids, amt, err := p.expandAssetInChannelForWallet(channel, &u.Name, w, reads)
+			anchorIds = append(anchorIds, ids...)
+			value = value.Add(amt)
+			if err != nil && !errors.Is(err, errNoExpansionInput) {
+				itemErrors = append(itemErrors, fmt.Errorf("expand asset %s: %w", u.Name.String(), err))
+			}
+			if errors.Is(err, errExpansionState) {
+				break
 			}
 		}
 	} else {
@@ -1054,8 +1052,11 @@ func (p *Manager) expandAssetForWallet(w common.Wallet, channelId string, assetN
 		if err := ValidateSTPAsset(asset, STPOpExpand); err != nil {
 			return nil, "", err
 		}
+		if progress != nil {
+			progress(assetName, 1, 1)
+		}
 		var err error
-		anchorIds, value, err = p.expandAssetInChannelForWallet(channel, asset, w)
+		anchorIds, value, err = p.expandAssetInChannelForWallet(channel, asset, w, reads)
 		if err != nil {
 			itemErrors = append(itemErrors, fmt.Errorf("expand asset %s: %w", asset.String(), err))
 		}
@@ -1083,18 +1084,28 @@ func (p *Manager) ReopenChannel(expandAll bool) (string, error) {
 }
 
 func (p *Manager) reopenClosedChannelForWallet(w common.Wallet, client NodeRPCClient, expandAll bool) (string, error) {
-	return p.reopenClosedChannelForWalletWithFundingPolicy(context.Background(), w, client, expandAll, closedReopenExplicitFunding, "")
+	return p.reopenClosedChannelForWalletWithFundingPolicy(context.Background(), w, client, expandAll, closedReopenExplicitFunding, "", "")
 }
 
-func (p *Manager) reopenClosedChannelForWalletWithFundingPolicy(ctx context.Context, w common.Wallet, client NodeRPCClient, expandAll bool, policy closedReopenFundingPolicy, expectedChannelID string) (string, error) {
+func (p *Manager) ReopenChannelWithFunds(channelID, parentID string) (string, error) {
+	release, err := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	if err != nil {
+		return "", err
+	}
+	release()
+	w, client, err := p.closedRecoveryWalletSnapshot()
+	if err != nil {
+		return "", err
+	}
+	return p.reopenClosedChannelForWalletWithFundingPolicy(context.Background(), w, client, false, closedReopenExistingFundingOnly, channelID, parentID)
+}
+
+func (p *Manager) reopenClosedChannelForWalletWithFundingPolicy(ctx context.Context, w common.Wallet, client NodeRPCClient, expandAll bool, policy closedReopenFundingPolicy, expectedChannelID, expectedParentID string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if !p.IsReady() {
 		return "", fmt.Errorf("not ready")
-	}
-	if !p.CheckSuperNodeStatus() {
-		return "", fmt.Errorf("peer is offline")
 	}
 	address, err := p.channelIDForWallet(w)
 	if err != nil {
@@ -1102,6 +1113,15 @@ func (p *Manager) reopenClosedChannelForWalletWithFundingPolicy(ctx context.Cont
 	}
 	if expectedChannelID != "" && address != expectedChannelID {
 		return "", fmt.Errorf("captured recovery channel payment keys changed")
+	}
+	if err := p.rejectPublicChannel(w); err != nil {
+		return "", err
+	}
+	if !p.CheckSuperNodeStatus() {
+		return "", fmt.Errorf("peer is offline")
+	}
+	if err := p.RejectStakedAddr(w.GetPaymentPubKey().SerializeCompressed(), address); err != nil {
+		return "", err
 	}
 	var opts FundingInitOptions
 	var fundingFeeCfg *ChannelFeeConfig
@@ -1121,7 +1141,7 @@ func (p *Manager) reopenClosedChannelForWalletWithFundingPolicy(ctx context.Cont
 			fundingPrepared = true
 		}
 	}
-	owner, intent, err := p.closedReopenIntentForWallet(w, address)
+	owner, intent, err := p.closedReopenIntentForWalletWithInitialTopup(w, address, expectedParentID, "")
 	if err != nil {
 		return "", err
 	}
@@ -1186,7 +1206,7 @@ func (p *Manager) reopenClosedChannelForWalletWithFundingPolicy(ctx context.Cont
 		return "", err
 	}
 	channelID, err := p.funderClosedReopenForWallet(w, client, owner, intent, opts, fundingFeeCfg)
-	if err != nil || !expandAll && policy != closedReopenExistingFundingOnly {
+	if err != nil || !expandAll && (policy != closedReopenExistingFundingOnly || expectedParentID != "") {
 		return channelID, err
 	}
 	var ready *Channel
@@ -1217,7 +1237,7 @@ func (p *Manager) reopenClosedChannelForWalletWithFundingPolicy(ctx context.Cont
 		// and wait without a bound; it is not safe automatic authorization.
 		return channelID, nil
 	}
-	_, _, err = p.expandAssetForWallet(w, channelID, "")
+	_, _, err = p.expandAssetForWallet(w, channelID, "", nil)
 	return channelID, err
 }
 
@@ -1278,6 +1298,218 @@ func (p *Manager) prepareClosedReopenFunding(w common.Wallet, address string, st
 	return opts, fundingFeeCfg, nil
 }
 
+type ChannelFundingView struct {
+	Address       string           `json:"address"`
+	State         string           `json:"state"`
+	Reason        string           `json:"reason,omitempty"`
+	OutsideAssets indexer.TxAssets `json:"outsideAssets"`
+	StakeAsset    string           `json:"stakeAsset,omitempty"`
+	StakeAmount   string           `json:"stakeAmount,omitempty"`
+	ClosingTxID   string           `json:"closingTxId,omitempty"`
+}
+
+// GetChannelOverview reads the current account's channel state and, for an
+// active private channel, the unmanaged assets Expand uses as its starting point.
+func (p *Manager) GetChannelOverview() (*ChannelFundingView, error) {
+	w, err := p.captureWalletIdentity()
+	if err != nil {
+		return nil, err
+	}
+	return p.channelOverview(w, true)
+}
+
+func (p *Manager) channelOverview(w common.Wallet, includeOutside bool) (*ChannelFundingView, error) {
+	address, err := p.channelIDForWallet(w)
+	if err != nil {
+		return nil, err
+	}
+	view := &ChannelFundingView{Address: address, State: "unchecked"}
+	public, err := p.isPublicChannel(w)
+	if err != nil {
+		return view, err
+	}
+	if public {
+		view.State = "public"
+		return view, nil
+	}
+	if channel := p.GetActiveChannelWithId(address); channel != nil {
+		channel.Mutex.RLock()
+		hasContract := len(channel.Contract) != 0
+		channel.Mutex.RUnlock()
+		if hasContract {
+			view.State = "public"
+			return view, nil
+		}
+		view.State = "active"
+		if includeOutside {
+			p.mutex.RLock()
+			status := p.status
+			p.mutex.RUnlock()
+			height := -1
+			if status != nil {
+				status.RLock()
+				height = status.SyncHeightL1
+				status.RUnlock()
+			}
+			view.OutsideAssets, err = p.channelOutsideAssets(channel, &expandReads{}, indexer.GetStakeAssetName(height))
+			if view.OutsideAssets == nil {
+				view.OutsideAssets = indexer.TxAssets{}
+			}
+		}
+		return view, err
+	}
+	if stored, err := p.LoadChannelInDB(address); err == nil {
+		if len(stored.Contract) != 0 {
+			view.State = "public"
+			return view, nil
+		}
+		if stored.Status == CS_CLOSED_FORCELY && stored.ClosingTx != nil &&
+			stored.RemoteCommitment != nil && stored.RemoteCommitment.CommitTx != nil &&
+			stored.ClosingTx.TxID() == stored.RemoteCommitment.CommitTx.TxID() &&
+			!p.closedWithdrawalComplete(w, address, stored.ClosingTx.TxID()) {
+			view.State, view.ClosingTxID = "closed", stored.ClosingTx.TxID()
+			return view, nil
+		}
+	} else if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
+		return view, err
+	}
+	if err := p.rejectUnfinishedChannelLifecycleForWallet(address, w); err != nil {
+		view.State, view.Reason = "pending", err.Error()
+	}
+	return view, nil
+}
+
+// PreviewChannelFunding verifies funding eligibility on request before opening
+// or rebuilding. Rendering the channel overview uses GetChannelOverview.
+func (p *Manager) PreviewChannelFunding() (*ChannelFundingView, error) {
+	w, err := p.captureWalletIdentity()
+	if err != nil {
+		return nil, err
+	}
+	view, err := p.channelOverview(w, false)
+	if err != nil || view.State != "unchecked" {
+		return view, err
+	}
+	address := view.Address
+	stake, err := p.stakeAtAddress(w.GetPaymentPubKey().SerializeCompressed(), address)
+	if err != nil {
+		return view, err
+	}
+	if stake != nil {
+		view.State, view.StakeAsset, view.StakeAmount = "staked", stake.AssetName, stake.AssetAmt
+		return view, nil
+	}
+	utxos, err := p.l1IndexerClient.GetUtxosWithAddress(address)
+	if err != nil {
+		return nil, err
+	}
+	if len(utxos) == 0 {
+		view.State = "open"
+		return view, nil
+	}
+	ledger, err := p.l2IndexerClient.GetChannelLedger(address)
+	if err != nil {
+		return nil, err
+	}
+	for outpoint := range utxos {
+		if _, anchored := classifyRebuildFundingUtxo(ledger, outpoint); anchored {
+			view.State = "blocked"
+			break
+		}
+	}
+	if view.State != "blocked" {
+		view.State = "unanchored"
+		return view, nil
+	}
+	output, err := p.selectRebuildOutput(address, ledger)
+	if err != nil || output == nil {
+		return view, err
+	}
+	contracts, err := p.GetDeployedContractInServer()
+	if err != nil {
+		return nil, err
+	}
+	for _, url := range contracts {
+		if ExtractChannelId(url) == address {
+			view.State = "public"
+			return view, nil
+		}
+	}
+	view.State = "rebuild"
+	return view, nil
+}
+
+func (p *Manager) channelOutsideAssets(channel *Channel, reads *expandReads, stakeAsset string) (indexer.TxAssets, error) {
+	channel.Mutex.RLock()
+	address, controlled := channel.Address, channel.UtxosInControl()
+	rawFunding := bytes.Clone(channel.AssetFunding["rgb11"])
+	channel.Mutex.RUnlock()
+	outputs, err := p.loadExpansionOutputs(address, controlled)
+	if err != nil {
+		return nil, err
+	}
+	reads.outputs = outputs
+	rgb, err := expansionRGBSources(rawFunding)
+	if err != nil {
+		return nil, err
+	}
+	var outside indexer.TxAssets
+	for point, output := range outputs {
+		if asset, ok := rgb[point]; ok {
+			if err := outside.Add(&asset); err != nil {
+				return nil, err
+			}
+		} else if output.Value() > 0 && len(output.Assets) == 0 {
+			// Plain expansion only takes entire uncolored outputs. Do not
+			// advertise leftover carrier sats as an independent BTC input.
+			sats := output.Value()
+			if err := outside.Add(&indexer.AssetInfo{Name: indexer.ASSET_PLAIN_SAT, Amount: *indexer.NewDefaultDecimal(sats)}); err != nil {
+				return nil, err
+			}
+		}
+		for _, asset := range output.Assets {
+			if source, ok := rgb[point]; ok && asset.Name == source.Name {
+				continue
+			}
+			if err := outside.Add(&asset); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return slices.DeleteFunc(outside, func(asset indexer.AssetInfo) bool {
+		// Filter asset entries, not whole outputs. A BRC-20 carrier may
+		// also contain its transfer inscription.
+		return asset.Name.String() == stakeAsset ||
+			asset.Name.Protocol == indexer.PROTOCOL_NAME_ORDX && asset.Name.Type == indexer.ASSET_TYPE_NFT
+	}), nil
+}
+
+func (p *Manager) selectRebuildOutput(address string, ledger []*sindexer.ChannelLedgerEntry) (*TxOutput, error) {
+	utxos := p.l1IndexerClient.GetUtxoListWithTicker(address, &indexer.ASSET_PLAIN_SAT)
+	sort.Slice(utxos, func(i, j int) bool {
+		return utxos[i].Value > utxos[j].Value
+	})
+
+	for _, utxo := range utxos {
+		lucky, err := p.isBTCLuckyL1Output(utxo.OutPoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		if lucky {
+			continue
+		}
+
+		reason, ok := classifyRebuildFundingUtxo(ledger, utxo.OutPoint)
+		if !ok {
+			Log.Warnf("skip rebuild candidate %s: %s", utxo.OutPoint, reason)
+			continue
+		}
+		Log.Infof("rebuild funding utxo %s accepted: %s", utxo.OutPoint, reason)
+		return OutputInfoToOutput(utxo), nil
+	}
+	return nil, nil
+}
+
 func (p *Manager) RebuildChannel() (string, error) {
 	return p.RebuildChannelWithUtxo("")
 }
@@ -1293,6 +1525,9 @@ func (p *Manager) RebuildChannelWithUtxo(fundingUtxo string) (string, error) {
 	Log.Infof("RebuildChannel")
 	if p.wallet == nil {
 		return "", fmt.Errorf("wallet is not created/unlocked")
+	}
+	if err := p.rejectPublicChannel(p.wallet); err != nil {
+		return "", err
 	}
 	if !p.IsReady() {
 		return "", fmt.Errorf("not ready")
@@ -1310,6 +1545,9 @@ func (p *Manager) RebuildChannelWithUtxo(fundingUtxo string) (string, error) {
 		return "", err
 	}
 	if err := p.rejectUnfinishedChannelLifecycle(address); err != nil {
+		return "", err
+	}
+	if err := p.RejectStakedAddr(p.wallet.GetPaymentPubKey().SerializeCompressed(), address); err != nil {
 		return "", err
 	}
 	if p.HasContractInChannel(address) {
@@ -1343,32 +1581,9 @@ func (p *Manager) RebuildChannelWithUtxo(fundingUtxo string) (string, error) {
 		}
 		Log.Infof("rebuild funding utxo %s accepted: %s", fundingUtxo, reason)
 	} else {
-		utxos := p.l1IndexerClient.GetUtxoListWithTicker(address, &indexer.ASSET_PLAIN_SAT)
-		if len(utxos) == 0 {
-			return "", fmt.Errorf("ReopenChannel failed. address %s have no enough plain sats", address)
-		}
-
-		sort.Slice(utxos, func(i, j int) bool {
-			return utxos[i].Value > utxos[j].Value
-		})
-
-		for _, utxo := range utxos {
-			lucky, err := p.isBTCLuckyL1Output(utxo.OutPoint, nil)
-			if err != nil {
-				return "", err
-			}
-			if lucky {
-				continue
-			}
-
-			reason, ok := classifyRebuildFundingUtxo(ledger, utxo.OutPoint)
-			if !ok {
-				Log.Warnf("skip rebuild candidate %s: %s", utxo.OutPoint, reason)
-				continue
-			}
-			Log.Infof("rebuild funding utxo %s accepted: %s", utxo.OutPoint, reason)
-			output = OutputInfoToOutput(utxo)
-			break
+		output, err = p.selectRebuildOutput(address, ledger)
+		if err != nil {
+			return "", err
 		}
 		if output == nil {
 			return "", fmt.Errorf("no L1 channel utxo can rebuild without opening anchor; use reopen/open for unanchored assets")

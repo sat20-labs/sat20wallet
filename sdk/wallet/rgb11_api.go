@@ -504,17 +504,27 @@ func (p *Manager) ResolveConfiguredRGB11AddressEndpoint(address string,
 
 func (p *Manager) SyncConfiguredRGB11AddressMailbox(ctx context.Context,
 	verify dkvsindexer.RecordVerificationOptions) (*RGB11AddressMailboxSyncResult, error) {
+	return p.syncConfiguredRGB11AddressMailbox(ctx, verify, mailboxForceReceive)
+}
+
+func (p *Manager) syncConfiguredRGB11AddressMailbox(ctx context.Context, verify dkvsindexer.RecordVerificationOptions,
+	mode accountMailboxReadMode) (*RGB11AddressMailboxSyncResult, error) {
 	return runRootRGB11ManagedOperation(p, ctx, rgb11ManagedOperationContinue,
 		func(manager *rgb11Manager) (*RGB11AddressMailboxSyncResult, error) {
 			if !p.rgb11ManagerIsRoot(manager) {
 				return nil, ErrRGB11DirectRootRequired
 			}
-			return manager.SyncConfiguredRGB11AddressMailbox(ctx, verify)
+			return manager.syncRGBMailbox(ctx, verify, true, mode)
 		})
 }
 
 func (p *Manager) syncRootRGB11AddressMailbox(ctx context.Context,
 	verify dkvsindexer.RecordVerificationOptions) (*RGB11AddressMailboxSyncResult, error) {
+	return p.syncRootRGB11Mailbox(ctx, verify, false)
+}
+
+func (p *Manager) syncRootRGB11Mailbox(ctx context.Context,
+	verify dkvsindexer.RecordVerificationOptions, installedNotification bool) (*RGB11AddressMailboxSyncResult, error) {
 	if p == nil {
 		return nil, ErrRGB11Inconsistent
 	}
@@ -526,7 +536,11 @@ func (p *Manager) syncRootRGB11AddressMailbox(ctx context.Context,
 	}
 	return runRootRGB11ManagedOperation(p, ctx, rgb11ManagedOperationContinue,
 		func(manager *rgb11Manager) (*RGB11AddressMailboxSyncResult, error) {
-			return manager.syncRGBMailbox(ctx, verify, false)
+			mode := mailboxForceReceive
+			if installedNotification {
+				mode = mailboxInstalledReplica
+			}
+			return manager.syncRGBMailbox(ctx, verify, false, mode)
 		})
 }
 

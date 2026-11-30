@@ -79,9 +79,42 @@ func (p *Manager) retryAccountBackup(client *SatsNetDKVSClient) error {
 	return nil
 }
 
+type accountModuleOutbox struct {
+	version uint64
+	byKey   map[string][]*DKVSBatchOutboxEntry
+}
+
+func (b *accountModuleOutbox) entries(replica *dkvsReplicaStore, namespace, key string) ([]*DKVSBatchOutboxEntry, error) {
+	if b == nil {
+		return replica.LoadOutbox(namespace)
+	}
+	version, stable := replica.OutboxVersion(namespace)
+	if stable && b.byKey != nil && b.version == version {
+		return b.byKey[key], nil
+	}
+	b.byKey = nil
+	entries, err := replica.LoadOutbox(namespace)
+	if err != nil {
+		return nil, err
+	}
+	if current, quiet := replica.OutboxVersion(namespace); !stable || !quiet || current != version {
+		// A concurrent mutation prevented reuse. Process this read just as
+		// the unbatched path does; the next lookup must read the DB again.
+		return entries, nil
+	}
+	b.version = version
+	b.byKey = make(map[string][]*DKVSBatchOutboxEntry)
+	for _, entry := range entries {
+		if entry.OriginDomain == accountKVOutboxDomain {
+			b.byKey[entry.OriginKey] = append(b.byKey[entry.OriginKey], entry)
+		}
+	}
+	return b.byKey[key], nil
+}
+
 func (p *Manager) pendingAccountSend(store *dkvsStore, key string) error {
 	replica := newDKVSReplicaStore(p.db)
-	entries, err := replica.LoadOutbox(store.client.replicaNamespace)
+	entries, err := store.moduleOutbox.entries(replica, store.client.replicaNamespace, key)
 	if err != nil {
 		return err
 	}

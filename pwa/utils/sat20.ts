@@ -670,6 +670,10 @@ class WalletManager {
     return this._handleRequest('getDeployedContractsInServer')
   }
 
+  async getCrossLayerContractURL(asset: string): Promise<[Error | undefined, { url: string } | undefined]> {
+    return this._handleRequest('getCrossLayerContractURL', asset)
+  }
+
   async getDeployedContractStatus(url: string): Promise<[Error | undefined, { contractStatus: any } | undefined]> {
     return this._handleRequest('getDeployedContractStatus', url)
   }

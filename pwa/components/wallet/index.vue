@@ -26,7 +26,6 @@
           <L1Card
             :selectedType="selectedType"
             :assets="l1Assets"
-            :mode="'poolswap'"
             @update:selectedType="selectedType = $event"
             @splicing_in="handleSplicingIn"
             @send="handleSend"
@@ -37,7 +36,6 @@
           <L2Card
             :selectedType="selectedType"
             :assets="l2Assets"
-            :mode="'poolswap'"
             @update:selectedType="selectedType = $event"
             @lock="handleLock"
             @send="handleSend"

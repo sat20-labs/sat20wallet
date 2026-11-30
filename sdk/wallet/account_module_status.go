@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/sat20-labs/sat20wallet/sdk/common"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
@@ -39,7 +40,7 @@ func (p *Manager) listAccountLocal(accountID string) ([]*accountLocalKV, error) 
 }
 
 // Caller owns the profile read gate. This function performs local reads only.
-func (p *Manager) fillAccountStatus(status *AccountManagementStatus) {
+func (p *Manager) fillAccountStatus(status *AccountManagementStatus, loadOutbox func() ([]*DKVSBatchOutboxEntry, error), root common.Wallet, rootErr error) {
 	if err := p.accountDBFailure(); err != nil {
 		status.AccountState, status.BackupState = "error", "pending"
 		status.WriteAllowed, status.DKVSWriteAllowed = false, false
@@ -74,17 +75,21 @@ func (p *Manager) fillAccountStatus(status *AccountManagementStatus) {
 		status.AccountState, status.WriteAllowed = "error", false
 		return
 	}
-	outbox, err := newDKVSReplicaStore(p.db).LoadOutbox(p.dkvsReplicaNamespace())
+	outbox, err := loadOutbox()
 	if err != nil {
 		status.AccountState, status.WriteAllowed = "error", false
 		return
 	}
-	entries, err := p.confirmedAccountEntries()
+	entries, err := p.confirmedAccountEntriesFromRows(values)
 	if err != nil {
 		status.AccountState, status.WriteAllowed = "error", false
 		return
 	}
-	controls, err := p.accountControlKeysLocked()
+	if rootErr != nil {
+		status.AccountState, status.WriteAllowed = "error", false
+		return
+	}
+	controls, err := p.accountControlKeysForRootLocked(root)
 	if err != nil {
 		status.AccountState, status.WriteAllowed = "error", false
 		return

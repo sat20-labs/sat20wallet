@@ -149,14 +149,27 @@ func (p *Manager) createCommitTxWithRGBView(whoseCommit int, channel *Channel, k
 		commitTx.AddTxOut(txOut1)
 	}
 
+	// RGB writes the DBC output and changes the parent txid. Finalize it
+	// before deriving any recovery transaction from the parent outpoints.
+	for _, item := range assetPlans {
+		if item.protocol.Protocol() == "rgb11" {
+			if err := item.protocol.CompleteRecovery(p, assetReq, item.plan); err != nil {
+				return nil, nil, nil, nil, err
+			}
+			break
+		}
+	}
+
 	PrintJsonTx(commitTx, fmt.Sprintf("commit %d", whoseCommit))
 	Log.Infof("commitTx(%d->%d): feeRate=%d, requiredFee=%d", len(commitTx.TxIn), len(commitTx.TxOut), feeRate, requiredFee)
 
 	var next []*InscribeResv
 	var others []*CommitmentTx
 	for _, item := range assetPlans {
-		if err := item.protocol.CompleteRecovery(p, assetReq, item.plan); err != nil {
-			return nil, nil, nil, nil, err
+		if item.protocol.Protocol() != "rgb11" {
+			if err := item.protocol.CompleteRecovery(p, assetReq, item.plan); err != nil {
+				return nil, nil, nil, nil, err
+			}
 		}
 		next = append(next, item.plan.NextTxs...)
 		others = append(others, item.plan.OtherTxs...)

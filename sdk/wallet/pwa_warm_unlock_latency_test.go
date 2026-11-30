@@ -15,12 +15,12 @@ import (
 )
 
 // Reuses the existing account fixture and HTTP boundary. The real public RGB
-// refresh or private background-mailbox adapter owns the lock; this test never
+// refresh or public mailbox refresh owns the lock; this test never
 // locks channelIdentityMu to manufacture the failure.
 func TestPWAWarmUnlockDuringRGBNetworkWait(t *testing.T) {
-	for _, entry := range []string{"public-refresh", "background-mailbox"} {
+	for _, entry := range []string{"public-refresh", "explicit-mailbox"} {
 		for _, wrong := range []bool{false, true} {
-			if entry == "background-mailbox" && wrong {
+			if entry == "explicit-mailbox" && wrong {
 				continue
 			}
 			t.Run(fmt.Sprintf("%s/wrong-password=%t", entry, wrong), func(t *testing.T) {
@@ -37,7 +37,16 @@ func TestPWAWarmUnlockDuringRGBNetworkWait(t *testing.T) {
 					require.NoError(t, manager.SyncAccountManagementState(context.Background()))
 				}
 				manager.accountBackgroundWG.Wait()
-				remote := &blockedAccountConfigHTTP{rgb11MemoryDKVSHTTP: syncedRemote, started: make(chan struct{}), release: make(chan struct{})}
+				mailboxID, err := accountWalletID(manager.wallet)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mailboxPrefix, err := mailboxSubscriptionTarget(mailboxID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				remote := newAccountActiveSyncGateHTTP(syncedRemote, func(req dkvsindexer.ActiveSyncRequest) bool { return req.Scope.Prefix == mailboxPrefix })
+				remote.armed.Store(true)
 				var once sync.Once
 				release := func() { once.Do(func() { close(remote.release) }) }
 				defer release()
@@ -61,7 +70,7 @@ func TestPWAWarmUnlockDuringRGBNetworkWait(t *testing.T) {
 						_, e := manager.RefreshRGB11State(context.Background())
 						rgbDone <- e
 					} else {
-						_, e := manager.syncRootRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
+						_, e := manager.SyncConfiguredRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
 						rgbDone <- e
 					}
 				}()

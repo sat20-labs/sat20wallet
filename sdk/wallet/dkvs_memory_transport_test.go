@@ -33,6 +33,7 @@ type rgb11MemoryDKVSHTTP struct {
 	bestHeight        int64
 	bestHeightErr     error
 	statusCalls       int
+	configCalls       int
 	snapshotCalls     int
 	deltaCalls        int
 	snapshotsByPrefix map[string]int
@@ -55,6 +56,7 @@ func newRGB11MemoryDKVSHTTP() *rgb11MemoryDKVSHTTP {
 func (h *rgb11MemoryDKVSHTTP) DKVSClientConfig() (*dkvsindexer.ClientConfig, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.configCalls++
 	return &dkvsindexer.ClientConfig{
 		FreeLocal: h.freeLocal, Blob: dkvsindexer.BlobPolicy{MaxValueSize: swire.MaxDKVSBlobValueSize, MaxFreeLocalKeysPerSigner: 1},
 		MaxBatchMutations: dkvsindexer.MaxBatchCASMutations, MaxBatchBytes: dkvsindexer.MaxBatchCASTotalSize,

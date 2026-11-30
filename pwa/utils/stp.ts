@@ -54,6 +54,28 @@ export interface ChannelOpenFeeInfo {
   validationError?: string
 }
 
+export interface ChannelFundingView {
+  address: string
+  state: 'unchecked' | 'open' | 'rebuild' | 'unanchored' | 'pending' | 'blocked' | 'active' | 'closed' | 'staked' | 'public'
+  reason?: string
+  outsideAssets?: { Name: ChannelAsset['Name'], Amount: { Precision: number, Value: string } }[] | null
+  stakeAsset?: string
+  stakeAmount?: string
+  closingTxId?: string
+}
+
+export interface ChannelAsset {
+  Name: { Protocol: string, Type: string, Ticker: string }
+  Amount: string
+}
+
+interface ExpansionResult {
+  txIds: string[]
+  amount: string
+}
+
+type ExpansionProgress = (asset: string, index: number, total: number) => void
+
 export interface ClosedSingleUTXOTopupQuote {
   quoteId: string
   walletId: number
@@ -72,6 +94,7 @@ export interface ClosedChannelRecoveryOptions {
   channelId: string
   oldParentId: string
   hasLocalClosedState: boolean
+  canReopenExisting: boolean
   canWithdraw: boolean
   withdrawReason: string
   withdrawFeeSats: number
@@ -100,6 +123,11 @@ interface StpWasmModule {
   isWalletExisting: (...args: any[]) => Promise<WasmResponse<boolean>>;
   hello: (...args: any[]) => Promise<WasmResponse<string>>;
   previewOpenChannel: (...args: any[]) => Promise<WasmResponse<ChannelOpenFeeInfo>>;
+  previewChannelFunding: () => Promise<WasmResponse<ChannelFundingView>>;
+  getChannelOverview: () => Promise<WasmResponse<ChannelFundingView>>;
+  expandAsset: (channelId: string, asset: string, progress?: ExpansionProgress) => Promise<WasmResponse<ExpansionResult>>;
+  reopenChannel: (expandAll: boolean, channelId: string, parentId: string) => Promise<WasmResponse<{ txId: string }>>;
+  rebuildChannel: () => Promise<WasmResponse<{ txId: string }>>;
   quoteClosedChannelSingleUTXOTopup: (feeRate: string) => Promise<WasmResponse<string>>;
   confirmClosedChannelSingleUTXOTopup: (quote: string) => Promise<WasmResponse<string>>;
   previewClosedChannelRecovery: (channelId: string) => Promise<WasmResponse<string>>;
@@ -150,7 +178,15 @@ class SatsnetStp {
     methodName: keyof StpWasmModule,
     ...args: any[]
   ): Promise<[Error | undefined, T | undefined]> {
-    return tryit(async () => {
+    const [error, data] = await this.requestResult<T>(methodName, ...args)
+    return [error, error ? undefined : data]
+  }
+
+  private async requestResult<T>(
+    methodName: keyof StpWasmModule,
+    ...args: any[]
+  ): Promise<[Error | undefined, T | undefined]> {
+    const [error, response] = await tryit(async () => {
       const checkSession = walletRequestSessionGuard(methodName)
       const module = (globalThis as any).sat20wallet_wasm as StpWasmModule | undefined
       if (!module || typeof module[methodName] !== 'function') {
@@ -164,19 +200,19 @@ class SatsnetStp {
         finishVersion = beginVersionDispatch(methodName)
         const response = await method(...args)
         checkSession()
-        if (response && typeof response.code === 'number' && response.code !== 0) {
-          throw wasmResponseError(response.msg || `sat20wallet channel ${methodName} failed with code ${response.code}`, response.error_code)
-        }
-
-        checkSession()
-        return response?.data
-      } catch (error) {
-        console.error(`sat20wallet channel ${methodName} failed`)
-        const failure = error instanceof Error ? error : new Error(String(error))
-
-        throw failure
+        return response
       } finally { finishVersion?.() }
     })()
+    if (error) {
+      console.error(`sat20wallet channel ${methodName} failed`)
+      return [error instanceof Error ? error : new Error(String(error)), undefined]
+    }
+    if (response && typeof response.code === 'number' && response.code !== 0) {
+      console.error(`sat20wallet channel ${methodName} failed`)
+      const failure = wasmResponseError(response.msg || `sat20wallet channel ${methodName} failed with code ${response.code}`, response.error_code)
+      return [failure, response.data]
+    }
+    return [undefined, response?.data]
   }
 
   // --- 通道管理相关方法 ---
@@ -263,6 +299,26 @@ class SatsnetStp {
 
   async previewClosedChannelRecovery(channelId: string): Promise<[Error | undefined, string | undefined]> {
     return this._handleRequest<string>('previewClosedChannelRecovery', channelId)
+  }
+
+  async previewChannelFunding() {
+    return this._handleRequest<ChannelFundingView>('previewChannelFunding')
+  }
+
+  async getChannelOverview() {
+    return this._handleRequest<ChannelFundingView>('getChannelOverview')
+  }
+
+  async expandAllAssets(channelId: string, progress: ExpansionProgress) {
+    return this.requestResult<ExpansionResult>('expandAsset', channelId, '', progress)
+  }
+
+  async reopenWithFunds(channelId: string, parentId: string) {
+    return this._handleRequest<{ txId: string }>('reopenChannel', false, channelId, parentId)
+  }
+
+  async rebuildChannel() {
+    return this._handleRequest<{ txId: string }>('rebuildChannel')
   }
 
   async withdrawClosedChannelExact(channelId: string, parentId: string): Promise<[Error | undefined, { resvId: string } | undefined]> {

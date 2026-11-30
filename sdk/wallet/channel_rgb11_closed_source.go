@@ -67,43 +67,15 @@ func (p *Manager) prepareSTPRGBClosedChannelSource(f *STPRGBReservationEvidence,
 			}
 		}
 	}
-	raw, err := p.GetDB().Read([]byte(GetChannelBackupKey(f.channelID)))
-	if errors.Is(err, indexer.ErrKeyNotFound) {
-		return nil, nil
-	}
-	if err != nil {
+	old, pkg, raw, err := p.readClosedRGBProof(owner, f.channelID, f.capturedHeight)
+	if err != nil || pkg == nil {
 		return nil, err
 	}
-	var stored ChannelInDB
-	if err := DecodeFromBytes(raw, &stored); err != nil {
-		return nil, err
-	}
-	remote := stored.RemoteCommitment
-	if remote == nil || len(remote.AssetProofs[rgb11wallet.Protocol]) == 0 || stored.Status != CS_CLOSED_FORCELY {
-		return nil, nil
-	}
-	if !stored.IsInitiator || stored.ChannelId != f.channelID || stored.CommitHeight < 0 || stored.CommitHeight >= f.capturedHeight ||
-		stored.LocalWalletId != f.walletID || stored.LocalChanCfg.WalletId != f.account ||
-		stored.LocalChanCfg.PaymentKey == nil || !bytes.Equal(stored.LocalChanCfg.PaymentKey.SerializeCompressed(), f.paymentKey) ||
-		remote.CommitTx == nil || stored.ClosingTx == nil || remote.CommitTx.TxID() != stored.ClosingTx.TxID() {
-		return nil, fmt.Errorf("RGB closed source backup has a foreign account, generation, or commitment")
-	}
-	witness, _, err := p.channelOwnerWitness(owner, f.channelID)
-	if err != nil || !bytes.Equal(witness, stored.RedeemScript) {
-		return nil, fmt.Errorf("RGB closed source changed its fixed private owner pair")
-	}
-	pkg, err := rgb11wallet.DecodeChannelPackage(remote.AssetProofs[rgb11wallet.Protocol])
-	if err != nil {
-		return nil, err
-	}
-	old := &Channel{ChannelInDB: stored, manager: p, localWallet: owner}
-	if err := verifySTPRGB11PackageContext(old, pkg); err != nil {
-		return nil, err
+	if owner.GetId() != f.walletID || owner.GetSubAccount() != f.account ||
+		!bytes.Equal(owner.GetPaymentPubKey().SerializeCompressed(), f.paymentKey) {
+		return nil, fmt.Errorf("RGB closed source owner changed after evidence capture")
 	}
 	last := pkg.Steps[len(pkg.Steps)-1]
-	if last.Context.Branch != "server" {
-		return nil, fmt.Errorf("RGB closed source is not the stored server-main branch")
-	}
 	var selected *rgb11wallet.ChannelFunding
 	for _, assignment := range last.Assignments {
 		source, err := rgb11wallet.ChannelFundingFromStep(last, assignment.OutputIndex, assignment.Amount)
@@ -117,7 +89,7 @@ func (p *Manager) prepareSTPRGBClosedChannelSource(f *STPRGBReservationEvidence,
 		if err != nil {
 			return nil, err
 		}
-		if selected != nil || name != *asset || !bytes.Equal(source.PkScript, stored.GetChannelPkScript()) {
+		if selected != nil || name != *asset || !bytes.Equal(source.PkScript, old.GetChannelPkScript()) {
 			return nil, fmt.Errorf("RGB closed source is not one complete selected private carrier")
 		}
 		selected = &source
@@ -126,6 +98,7 @@ func (p *Manager) prepareSTPRGBClosedChannelSource(f *STPRGBReservationEvidence,
 		return nil, nil
 	}
 	ctx := context.Background()
+	remote := old.RemoteCommitment
 	chains, err := p.newSettlementChains(ctx, owner)
 	if err != nil {
 		return nil, err
@@ -171,6 +144,73 @@ func (p *Manager) prepareSTPRGBClosedChannelSource(f *STPRGBReservationEvidence,
 	f.closedSourceFunding = append([]byte(nil), funding...)
 	f.closedSourceBackup = append([]byte(nil), raw...)
 	return funding, nil
+}
+
+func (p *Manager) readClosedRGBProof(owner common.Wallet, channelID string, height int) (*Channel, *rgb11wallet.ChannelPackage, []byte, error) {
+	raw, err := p.GetDB().Read([]byte(GetChannelBackupKey(channelID)))
+	if errors.Is(err, indexer.ErrKeyNotFound) {
+		return nil, nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var stored ChannelInDB
+	if err := DecodeFromBytes(raw, &stored); err != nil {
+		return nil, nil, nil, err
+	}
+	remote := stored.RemoteCommitment
+	if remote == nil || len(remote.AssetProofs[rgb11wallet.Protocol]) == 0 || stored.Status != CS_CLOSED_FORCELY {
+		return nil, nil, nil, nil
+	}
+	if owner == nil || owner.GetPaymentPubKey() == nil || !stored.IsInitiator || stored.ChannelId != channelID ||
+		stored.CommitHeight < 0 || stored.CommitHeight >= height || stored.LocalWalletId != owner.GetId() ||
+		stored.LocalChanCfg.WalletId != owner.GetSubAccount() || stored.LocalChanCfg.PaymentKey == nil ||
+		!stored.LocalChanCfg.PaymentKey.IsEqual(owner.GetPaymentPubKey()) || remote.CommitTx == nil ||
+		stored.ClosingTx == nil || remote.CommitTx.TxID() != stored.ClosingTx.TxID() {
+		return nil, nil, nil, fmt.Errorf("RGB closed source backup has a foreign account, generation, or commitment")
+	}
+	witness, _, err := p.channelOwnerWitness(owner, channelID)
+	if err != nil || !bytes.Equal(witness, stored.RedeemScript) {
+		return nil, nil, nil, fmt.Errorf("RGB closed source changed its fixed private owner pair")
+	}
+	pkg, err := rgb11wallet.DecodeChannelPackage(remote.AssetProofs[rgb11wallet.Protocol])
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	old := &Channel{ChannelInDB: stored, manager: p, localWallet: owner}
+	if err := verifySTPRGB11PackageContext(old, pkg); err != nil {
+		return nil, nil, nil, err
+	}
+	if pkg.Steps[len(pkg.Steps)-1].Context.Branch != "server" {
+		return nil, nil, nil, fmt.Errorf("RGB closed source is not the stored server-main branch")
+	}
+	return old, pkg, raw, nil
+}
+
+// This locates a candidate only. Expansion authenticates the exact output
+// against confirmed Bitcoin and SatoshiNet evidence before signing.
+func (p *Manager) nextClosedRGBCarrier(owner common.Wallet, channelID string, height int,
+	parent string, asset indexer.AssetName, controlled map[string]*TxOutput) (string, error) {
+	old, pkg, _, err := p.readClosedRGBProof(owner, channelID, height)
+	if err != nil || pkg == nil {
+		return "", err
+	}
+	if old.ClosingTx.TxID() != parent {
+		return "", fmt.Errorf("RGB closed source does not match the recovery intent")
+	}
+	last := pkg.Steps[len(pkg.Steps)-1]
+	for _, assignment := range last.Assignments {
+		source, err := rgb11wallet.ChannelFundingFromStep(last, assignment.OutputIndex, assignment.Amount)
+		if err != nil {
+			return "", err
+		}
+		if source.AssetName == asset && bytes.Equal(source.PkScript, old.GetChannelPkScript()) {
+			if _, managed := controlled[source.OutPoint]; !managed {
+				return source.OutPoint, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // A retained private terminal is the opposite of a public-pool terminal: its

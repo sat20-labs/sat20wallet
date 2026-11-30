@@ -212,15 +212,19 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		}
 		return err
 	}
-	if err := store.SyncCurrent(entry.Key); err != nil {
-		return err
-	}
-	remote, err := store.Get(entry.Key)
-	if errors.Is(err, ErrDKVSRecordNotFound) {
-		remote, err = nil, nil
-	}
-	if err != nil {
-		return err
+	remote, reused := store.watchModuleRecord(entry.Key)
+	if !reused {
+		if err := store.SyncCurrent(entry.Key); err != nil {
+			return err
+		}
+		var err error
+		remote, err = store.Get(entry.Key)
+		if errors.Is(err, ErrDKVSRecordNotFound) {
+			remote, err = nil, nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 	// A tombstone has no module payload, but its verified record still owns
 	// the CAS baseline when an explicitly reimported wallet republishes data.
@@ -247,6 +251,12 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		return err
 	}
 	if value != nil && value.Deleted {
+		return nil
+	}
+	if reused && !fresh && len(snapshot.pending) == 0 && !snapshot.profile.InitialBackupPending &&
+		sameConfirmedAccountRecord(value, remote, &snapshot.profile) && value.Codec == entry.Codec && store.watchCovers(entry.Key) {
+		// The installed record is already the confirmed business version.
+		// A foreign change or local dirty generation cannot use this path.
 		return nil
 	}
 	var remotePayload []byte
@@ -416,12 +426,16 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 	return err
 }
 
-func (p *Manager) syncAccountModules(ctx context.Context) (result error) {
+func (p *Manager) syncAccountModules(ctx context.Context) error {
+	return p.syncAccountModulesFromWatch(ctx, nil)
+}
+
+func (p *Manager) syncAccountModulesFromWatch(ctx context.Context, view *accountWatchView) (result error) {
 	if err := p.accountDBFailure(); err != nil {
 		return err
 	}
 	defer func() { result = p.stopAccountDB(result) }()
-	base, err := p.prepareAccountBaseline(ctx)
+	base, err := p.prepareAccountBaselineFromWatch(ctx, view)
 	if err != nil {
 		return err
 	}
@@ -433,6 +447,7 @@ func (p *Manager) syncAccountModules(ctx context.Context) (result error) {
 	var failures []error
 	failedKeys := make(map[string]bool)
 	walletsReady := false
+	catalogGeneration := snapshot.generation
 	ordered := make([]account.ManagedEntry, 0, len(index.Entries))
 	for _, entry := range index.Entries {
 		if entry.Provider == "wallets" {
@@ -444,7 +459,15 @@ func (p *Manager) syncAccountModules(ctx context.Context) (result error) {
 			ordered = append(ordered, entry)
 		}
 	}
-	for _, entry := range ordered {
+	// A module can contain a 1 MiB blob. Group normal local reads without
+	// retaining an entire large account's backup payloads at once.
+	const moduleReadBatch = 8
+	prefetch := !needsRestore && store.accountWatch != nil && !store.accountWatch.startup
+	store.moduleOutbox = &accountModuleOutbox{}
+	for i, entry := range ordered {
+		if prefetch && i%moduleReadBatch == 0 {
+			store.prefetchModuleRecords(ordered[i:min(i+moduleReadBatch, len(ordered))])
+		}
 		if entry.Deleted {
 			continue
 		}
@@ -460,11 +483,18 @@ func (p *Manager) syncAccountModules(ctx context.Context) (result error) {
 		} else if entry.Provider == "wallets" {
 			walletsReady = true
 		}
-		catalog, err = p.accountManagedDataCatalog()
+		p.mutex.RLock()
+		if p.accountGeneration != catalogGeneration {
+			catalog, err = p.accountManagedCatalogLocked()
+			catalogGeneration = p.accountGeneration
+		}
+		p.mutex.RUnlock()
 		if err != nil {
 			return err
 		}
 	}
+	store.moduleSnapshot = nil
+	store.moduleOutbox = nil
 	if err := p.ensureAccountModules(catalog, index); err != nil {
 		return err
 	}
@@ -516,12 +546,17 @@ func (p *Manager) syncAccountModules(ctx context.Context) (result error) {
 		finish(nil)
 	}
 	cleanup := false
-	for _, entry := range index.Entries {
-		cleanup = cleanup || entry.Deleted
+	p.mutex.RLock()
+	if p.accountProfile != nil && p.accountProfile.AccountID == snapshot.profile.AccountID {
+		entries := p.confirmedAccountDeletions(values)
+		for _, value := range values {
+			if value.Deleted && !store.accountDeletionComplete(value, entries) {
+				cleanup = true
+				break
+			}
+		}
 	}
-	for _, value := range values {
-		cleanup = cleanup || value.Deleted
-	}
+	p.mutex.RUnlock()
 	if cleanup {
 		p.scheduleAccountCleanup()
 	}

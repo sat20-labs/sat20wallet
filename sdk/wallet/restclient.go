@@ -178,6 +178,46 @@ func (p *IndexerClient) GetTxOutput(utxo string) (*TxOutput, error) {
 	return result.Data.ToTxOutput(), nil
 }
 
+// getTxOutputs reads the L1 indexer's batched equivalent of GetTxOutput.
+func (p *IndexerClient) getTxOutputs(points []string) (map[string]*TxOutput, error) {
+	const batchSize = 100
+	outputs := make(map[string]*TxOutput, len(points))
+	for start := 0; start < len(points); start += batchSize {
+		batch := points[start:min(start+batchSize, len(points))]
+		body, err := json.Marshal(&indexerwire.UtxosReq{Utxos: batch})
+		if err != nil {
+			return nil, err
+		}
+		raw, err := p.Http.SendPostRequest(p.GetUrl("/v3/utxos/info"), body)
+		if err != nil {
+			return nil, err
+		}
+		var result indexerwire.TxOutputListRespV3
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return nil, err
+		}
+		if result.Code != 0 {
+			return nil, fmt.Errorf("%s", result.Msg)
+		}
+		requested := make(map[string]bool, len(batch))
+		for _, point := range batch {
+			requested[point] = true
+		}
+		for _, item := range result.Data {
+			if item == nil || !requested[item.OutPoint] || outputs[item.OutPoint] != nil {
+				return nil, fmt.Errorf("invalid expansion output in Bitcoin indexer response")
+			}
+			outputs[item.OutPoint] = item.ToTxOutput()
+		}
+		for _, point := range batch {
+			if outputs[point] == nil {
+				return nil, fmt.Errorf("missing expansion output %s", point)
+			}
+		}
+	}
+	return outputs, nil
+}
+
 // GetAscendData identifies an explicitly absent mapping with ErrKeyNotFound.
 // Transport, decoding and server-side lookup failures remain distinct errors.
 func (p *IndexerClient) GetAscendData(utxo string) (*sindexer.AscendData, error) {

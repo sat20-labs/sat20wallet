@@ -135,11 +135,6 @@ func (p *Manager) ensureAccountModules(catalog AccountManagedDataCatalog, index 
 	if p.accountProfile == nil || p.accountGeneration != generation || !reflect.DeepEqual(current, catalog) {
 		return errAccountSnapshotChanged
 	}
-	batch, err := NewAtomicWriteBatch(p.db)
-	if err != nil {
-		return err
-	}
-	defer batch.Close()
 	registered := accountEntryMap(index)
 	// WaitBackup may enter without a freshly fetched directory. Retain the
 	// explicit deletion intents from the complete local directory as well.
@@ -162,18 +157,31 @@ func (p *Manager) ensureAccountModules(catalog AccountManagedDataCatalog, index 
 			}
 		}
 	}
-	ensure := func(provider, scope string) error {
-		if entry, ok := registered[provider+"\x00"+scope]; ok && entry.Deleted {
-			return nil
+	// Resolve missing rows before opening a write transaction. The Manager
+	// gate keeps this check and the eventual staging in the same catalog.
+	var missing []account.ManagedEntry
+	for _, entry := range entries {
+		if stored, ok := registered[entry.Provider+"\x00"+entry.Scope]; ok && stored.Deleted {
+			continue
 		}
-		value, err := p.readAccountLocal(catalog.AccountID, provider, scope)
-		if err != nil || value != nil {
+		value, err := p.readAccountLocal(catalog.AccountID, entry.Provider, entry.Scope)
+		if err != nil {
 			return err
 		}
-		return p.stageAccountChange(batch, provider, scope)
+		if value == nil {
+			missing = append(missing, entry)
+		}
 	}
-	for _, entry := range entries {
-		if err := ensure(entry.Provider, entry.Scope); err != nil {
+	if len(missing) == 0 {
+		return nil
+	}
+	batch, err := NewAtomicWriteBatch(p.db)
+	if err != nil {
+		return err
+	}
+	defer batch.Close()
+	for _, entry := range missing {
+		if err := p.stageAccountChange(batch, entry.Provider, entry.Scope); err != nil {
 			return err
 		}
 	}
@@ -186,11 +194,7 @@ func (p *Manager) primeAccountImports(index account.ManagedIndex) (bool, error) 
 	if p.accountProfile == nil {
 		return false, ErrDKVSPathNotSynced
 	}
-	batch, err := NewAtomicWriteBatch(p.db)
-	if err != nil {
-		return false, err
-	}
-	defer batch.Close()
+	var staged []*accountLocalKV
 	needed := false
 	for i, entry := range index.Entries {
 		value, err := p.readAccountLocal(p.accountProfile.AccountID, entry.Provider, entry.Scope)
@@ -220,9 +224,7 @@ func (p *Manager) primeAccountImports(index account.ManagedIndex) (bool, error) 
 			value.Key, value.Codec, value.Deleted = entry.Key, entry.Codec, true
 			value.Captured = value.Generation
 			value.LastError, value.Conflict, value.Restoring = "", false, false
-			if err := p.writeAccountLocal(batch, value); err != nil {
-				return false, err
-			}
+			staged = append(staged, value)
 			continue
 		}
 		if value != nil {
@@ -232,6 +234,17 @@ func (p *Manager) primeAccountImports(index account.ManagedIndex) (bool, error) 
 		needed = true
 		value = &accountLocalKV{Version: 1, AccountID: p.accountProfile.AccountID, Network: p.cfg.Chain,
 			Provider: entry.Provider, Scope: entry.Scope, Key: entry.Key, Codec: entry.Codec, Generation: 1, Restoring: true}
+		staged = append(staged, value)
+	}
+	if len(staged) == 0 {
+		return needed, nil
+	}
+	batch, err := NewAtomicWriteBatch(p.db)
+	if err != nil {
+		return false, err
+	}
+	defer batch.Close()
+	for _, value := range staged {
 		if err := p.writeAccountLocal(batch, value); err != nil {
 			return false, err
 		}

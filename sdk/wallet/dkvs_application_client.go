@@ -312,15 +312,27 @@ func (p *SatsNetDKVSClient) sendDKVSBatch(mutations []dkvsindexer.CASMutation, e
 	return resp.Data, nil
 }
 
-func (p *SatsNetDKVSClient) putRecordBatchCASWithOrigin(mutations []dkvsindexer.CASMutation, origin dkvsOutboxOrigin) (*dkvsindexer.WriteResult, error) {
+func (p *SatsNetDKVSClient) putRecordBatchCASWithOrigin(mutations []dkvsindexer.CASMutation, origin dkvsOutboxOrigin, endpoints ...string) (*dkvsindexer.WriteResult, error) {
 	if p == nil || len(mutations) == 0 {
 		return nil, dkvsindexer.ErrInvalidRecord
 	}
-	config, err := p.GetDKVSClientConfig()
-	if err != nil {
-		return nil, err
+	var endpointID string
+	if len(endpoints) != 0 && endpoints[0] != "" {
+		// Timed renewal pins the startup endpoint before taking the
+		// transport slot. CAS still signs and checks that exact endpoint.
+		p.endpointMu.RLock()
+		endpointID = p.endpointID
+		p.endpointMu.RUnlock()
+		if endpointID != endpoints[0] || origin.Domain != accountKVOutboxDomain || !batchContainsFreeLocal(mutations) {
+			return nil, dkvsindexer.ErrEndpointMismatch
+		}
+	} else {
+		config, err := p.GetDKVSClientConfig()
+		if err != nil {
+			return nil, err
+		}
+		endpointID = strings.TrimSpace(config.EndpointID)
 	}
-	endpointID := strings.TrimSpace(config.EndpointID)
 	if endpointID == "" {
 		return nil, dkvsindexer.ErrStaleEndpoint
 	}
@@ -400,6 +412,13 @@ func IsDKVSErrorCode(err error, code dkvsindexer.ErrorCode) bool {
 
 // Called only while the existing manager transport coordinator is owned.
 func (m *dkvsManager) finishAcknowledgedWrite(client *SatsNetDKVSClient, store *dkvsReplicaStore, entry *DKVSBatchOutboxEntry) error {
+	return m.finishAcknowledgedWriteAfterReceive(client, store, entry, nil)
+}
+
+// result is supplied only for a verified, persisted ACK in the same replay
+// round as a complete receive. Persisted ACKs alone never stand in for a view.
+func (m *dkvsManager) finishAcknowledgedWriteAfterReceive(client *SatsNetDKVSClient, store *dkvsReplicaStore,
+	entry *DKVSBatchOutboxEntry, result *dkvsindexer.WriteResult) error {
 	if entry.State != DKVSOutboxAcknowledged {
 		return dkvsindexer.ErrInvalidRecord
 	}
@@ -424,7 +443,8 @@ func (m *dkvsManager) finishAcknowledgedWrite(client *SatsNetDKVSClient, store *
 		}
 		prefixes = append(prefixes, prefix)
 	}
-	if len(prefixes) > 0 {
+	covered := m.receivedWriteEcho(client, store, entry, result)
+	if len(prefixes) > 0 && !covered {
 		prefixes, err = normalizeWalletSubscriptionPrefixes(prefixes)
 		if err != nil {
 			return err
@@ -442,11 +462,62 @@ func (m *dkvsManager) finishAcknowledgedWrite(client *SatsNetDKVSClient, store *
 			return &DKVSRequestPendingError{RequestID: entry.RequestID, Committed: true, Durable: true, Cause: err}
 		}
 	}
-	if err := m.grantReconciledWriteSession(client, store); err != nil {
-		return err
+	if covered {
+		// The preceding receive already qualified writes. Do not grant them
+		// again here: a newer disconnect may have revoked the session.
+		return nil
 	}
+	return m.grantReconciledWriteSession(client, store)
+}
 
-	return nil
+func (m *dkvsManager) receivedWriteEcho(client *SatsNetDKVSClient, store *dkvsReplicaStore,
+	entry *DKVSBatchOutboxEntry, result *dkvsindexer.WriteResult) bool {
+	if result == nil || result.RequestID != entry.RequestID || result.EndpointID != entry.EndpointID ||
+		entry.Namespace != client.replicaNamespace || len(result.PrefixStates) == 0 ||
+		len(result.Records) == 0 || len(result.Records) != len(result.Hashes) {
+		return false
+	}
+	m.owner.mutex.RLock()
+	defer m.owner.mutex.RUnlock()
+	if !m.scopeReady(m.sessionKey(client, "read")) || !m.scopeReady(m.sessionKey(client, "write")) {
+		return false
+	}
+	state, err := store.LoadSubscriptionState(entry.Namespace)
+	if err != nil || state.Status != DKVSSubscriptionReady || state.EndpointID != result.EndpointID ||
+		!prefixStateReady(state, state.Prefixes) {
+		return false
+	}
+	for _, prefix := range result.PrefixStates {
+		meta, err := store.LoadActiveMeta(entry.Namespace, dkvsindexer.ActiveScope{Prefix: prefix.Prefix})
+		generation, present := state.Generations[prefix.Prefix]
+		if err != nil || !present || generation != prefix.Generation || meta.EndpointID != result.EndpointID ||
+			meta.Generation != generation || meta.ViewHeight < result.ViewHeight {
+			return false
+		}
+		ack, err := store.AckGeneration(entry.Namespace, prefix.Prefix, result.EndpointID)
+		if err != nil || ack != generation {
+			return false
+		}
+	}
+	keys := make([]string, 0, len(result.Records))
+	for _, record := range result.Records {
+		// Absence cannot prove the same delete was installed. Preserve the
+		// full reconciliation path for tombstones and expired records.
+		if record == nil || dkvsindexer.IsTombstone(record.Flags) {
+			return false
+		}
+		keys = append(keys, record.Key)
+	}
+	local, err := store.ReadSnapshot(entry.Namespace, keys)
+	if err != nil {
+		return false
+	}
+	for i, key := range keys {
+		if record := local[key]; record == nil || dkvsindexer.RecordHash(record).String() != result.Hashes[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // DKVSRequestPendingError prevents a known remote commit being retried as a

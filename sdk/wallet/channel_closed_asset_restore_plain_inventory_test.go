@@ -12,19 +12,25 @@ import (
 
 type closedAssetCurrentPlainInventory struct {
 	*closedAssetInventoryIndexer
-	plain []*indexerwire.TxOutputInfo
+	plain      []*indexerwire.TxOutputInfo
+	plainReads int
+	totalReads int
 }
 
 func (c *closedAssetCurrentPlainInventory) GetUtxoListWithTicker(address string, asset *swire.AssetName) []*indexerwire.TxOutputInfo {
 	if indexer.IsPlainAsset(asset) {
+		c.plainReads++
 		return c.plain
+	}
+	if *asset == indexer.ASSET_ALL_SAT {
+		c.totalReads++
 	}
 	return c.closedAssetInventoryIndexer.GetUtxoListWithTicker(address, asset)
 }
 
 // Once a BRC carrier has ascended, the current Bitcoin plain summary/list
 // classifies its sats as plain. Its exact existing controlled snapshot still
-// retains invalid BRC metadata and the330-sat historical inscription footprint.
+// retains invalid BRC metadata and the 330-sat historical inscription footprint.
 // Terminal inventory must reconcile those views, never expand the carrier
 // twice or keep the correctly restored account pending forever.
 func TestClosedAssetRestoreCurrentPlainListingAccountsControlledInvalidBRC(t *testing.T) {
@@ -60,7 +66,16 @@ func TestClosedAssetRestoreCurrentPlainListingAccountsControlledInvalidBRC(t *te
 				listed = append(listed, plainCarrier)
 				wanted += 330
 			}
-			rpc := &closedAssetCurrentPlainInventory{closedAssetInventoryIndexer: &closedAssetInventoryIndexer{closedAssetPipelineIndexer: base, summary: &indexerwire.AssetSummary{Data: []*indexer.AssetInfo{{Name: ASSET_PLAIN_SAT, Amount: *indexer.NewDefaultDecimal(wanted)}}}}, plain: listed}
+			rpc := &closedAssetCurrentPlainInventory{
+				closedAssetInventoryIndexer: &closedAssetInventoryIndexer{
+					closedAssetPipelineIndexer: base,
+					summary: &indexerwire.AssetSummary{Data: []*indexer.AssetInfo{
+						{Name: indexer.ASSET_ALL_SAT, Amount: *indexer.NewDefaultDecimal(wanted)},
+						{Name: indexer.ASSET_PLAIN_SAT, Amount: *indexer.NewDefaultDecimal(wanted)},
+					}},
+				},
+				plain: listed,
+			}
 			manager.l1IndexerClient.SetMaster(rpc)
 			asset, point, err := closedAssetDriverAPI(t, manager).nextClosedChannelAssetRestoreSource(context.Background(), peer.captured, channel.ChannelId)
 			if mode == "current-invalid-carrier" {
@@ -69,6 +84,9 @@ func TestClosedAssetRestoreCurrentPlainListingAccountsControlledInvalidBRC(t *te
 				}
 			} else if err == nil || point != "" {
 				t.Fatalf("uncertain current plain list allowed all-restored: mode=%s point=%s err=%v", mode, point, err)
+			}
+			if rpc.plainReads != 1 || rpc.totalReads != 0 {
+				t.Fatalf("restore must verify only the plain inventory: plain lookups=%d total-sat lookups=%d", rpc.plainReads, rpc.totalReads)
 			}
 			if peer.requests != 0 || base.walletQueries != 0 || base.broadcasts != 0 {
 				t.Fatal("terminal inventory performed a funding/signing action")

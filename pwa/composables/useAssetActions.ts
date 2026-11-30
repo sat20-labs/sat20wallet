@@ -28,7 +28,6 @@ export function useAssetActions() {
 
   const refreshL1Assets = () => {
     queryClient.invalidateQueries({ queryKey: ['summary-l1'] })
-    queryClient.invalidateQueries({ queryKey: ['ns-l1'] })
     queryClient.invalidateQueries({ queryKey: ['rgb11-state'] })
   }
 

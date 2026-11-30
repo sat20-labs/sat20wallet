@@ -1,7 +1,9 @@
 package wallet
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"maps"
 	"reflect"
@@ -250,37 +252,151 @@ func (p *Manager) validateWalletCatalogChangeLocked(candidate *WalletInfo) error
 		}
 	}
 	if p.accountProfile != nil && p.accountPassword != "" {
-		state, err := p.buildInitialManagedStateFromInfosLocked(p.accountPassword, p.accountProfile.RootFingerprint, infos)
+		return p.validateWalletRecoverySizeLocked(infos)
+	}
+	return nil
+}
+
+// WalletInfo carries only process-local evidence about unchanged, decrypted
+// credentials: their canonical size and a tag keyed by the open account.
+// WalletInDB, backup contents and password KDF are unchanged.
+type walletCatalogMaterial struct {
+	tag  [sha256.Size]byte
+	kind account.WalletType
+	size int
+}
+
+func (p *Manager) walletCatalogCredentialTagLocked(info *WalletInfo) (tag [sha256.Size]byte) {
+	mac := hmac.New(sha256.New, p.accountSecret)
+	mac.Write([]byte("sat20/wallet/verified-catalog-material/v1"))
+	mac.Write([]byte(p.accountPassword))
+	var kind [8]byte
+	binary.LittleEndian.PutUint64(kind[:], uint64(info.Type))
+	mac.Write(kind[:])
+	salt, encrypted := sha256.Sum256(info.Salt), sha256.Sum256(info.Mnemonic)
+	mac.Write(salt[:])
+	mac.Write(encrypted[:])
+	mac.Sum(tag[:0])
+	return tag
+}
+
+func (p *Manager) verifyWalletCatalogMaterialLocked(info *WalletInfo, secret []byte,
+	tag [sha256.Size]byte) (walletCatalogMaterial, error) {
+	kind, material, err := accountRecordMaterial(info.Type, secret)
+	if err != nil {
+		return walletCatalogMaterial{}, err
+	}
+	defer zeroBytes(material)
+	size, err := account.ManagedMaterialSize(kind, material)
+	if err != nil {
+		return walletCatalogMaterial{}, err
+	}
+	proof := walletCatalogMaterial{tag: tag, kind: kind, size: size}
+	info.catalogMaterial = proof
+	return proof, nil
+}
+
+// Cold unlock has already authenticated the same encrypted row, so record
+// its size evidence before the unlock operation wipes the temporary plaintext.
+func (p *Manager) rememberWalletCatalogMaterialLocked(info *WalletInfo, decrypted []byte) {
+	if len(p.accountSecret) == 32 && p.accountPassword != "" {
+		_, _ = p.verifyWalletCatalogMaterialLocked(info, decrypted, p.walletCatalogCredentialTagLocked(info))
+	}
+}
+
+func (p *Manager) walletCatalogMaterialLocked(info *WalletInfo) (walletCatalogMaterial, error) {
+	if info == nil || info.Wallet == nil {
+		return walletCatalogMaterial{}, fmt.Errorf("unlocked wallet is required")
+	}
+	tag := p.walletCatalogCredentialTagLocked(info)
+	if proof := info.catalogMaterial; proof.size != 0 && hmac.Equal(proof.tag[:], tag[:]) {
+		return proof, nil
+	}
+	secret, err := p.decryptWalletSecretBytes(&info.WalletInDB, p.accountPassword)
+	if err != nil {
+		return walletCatalogMaterial{}, err
+	}
+	defer zeroBytes(secret)
+	return p.verifyWalletCatalogMaterialLocked(info, secret, tag)
+}
+
+func managedWalletCatalogMetadata(info *WalletInfo, kind account.WalletType) account.ManagedWallet {
+	item := account.ManagedWallet{
+		Fingerprint: walletFingerprint(info.Wallet), Name: info.Name, Type: kind,
+		AccountCount: uint32(info.Accounts), SubAccounts: make([]account.SubAccount, 0, info.Accounts),
+	}
+	for index := uint32(0); index < item.AccountCount; index++ {
+		item.SubAccounts = append(item.SubAccounts, account.SubAccount{
+			Index: index, Name: info.AccountNames[index], DID: info.AccountDIDs[index],
+		})
+		if info.SPEnabled[index] {
+			item.SPEnabled = append(item.SPEnabled, index)
+		}
+	}
+	return item
+}
+
+func (p *Manager) validateWalletRecoverySizeLocked(infos []*WalletInfo) error {
+	// Retain confirmed tombstones from the wallet module's durable value.
+	var previous account.ManagedState
+	value, err := p.readAccountLocal(p.accountProfile.AccountID, "wallets", AccountManagedDataGlobalScope)
+	if err != nil {
+		return err
+	}
+	if value != nil && len(value.Value) != 0 {
+		previous, err = account.OpenManagedState(p.accountSecret, p.accountProfile.AccountID, value.Value)
 		if err != nil {
 			return err
 		}
 		defer func() {
-			for index := range state.Wallets {
-				zeroBytes(state.Wallets[index].Secret)
-				state.Wallets[index].Secret = nil
+			for _, wallet := range previous.Wallets {
+				zeroBytes(wallet.Secret)
 			}
 		}()
-		// Retain confirmed tombstones from the wallet module's durable value.
-		value, err := p.readAccountLocal(p.accountProfile.AccountID, "wallets", AccountManagedDataGlobalScope)
-		if err != nil {
-			return err
+	}
+	retainTombstones := func(state *account.ManagedState) {
+		for _, wallet := range previous.Wallets {
+			if findManagedWallet(state, wallet.Fingerprint) == nil {
+				state.Wallets = append(state.Wallets, account.ManagedWallet{Fingerprint: wallet.Fingerprint, Deleted: true})
+			}
 		}
-		if value != nil && len(value.Value) != 0 {
-			base, err := account.OpenManagedState(p.accountSecret, p.accountProfile.AccountID, value.Value)
+	}
+
+	if len(p.accountSecret) == 32 {
+		state := account.ManagedState{
+			Version: account.ManagedStateVersion, RootFingerprint: p.accountProfile.RootFingerprint,
+			Wallets: make([]account.ManagedWallet, 0, len(infos)+len(previous.Wallets)),
+		}
+		sizes := make(map[string]int, len(infos))
+		for _, info := range infos {
+			proof, err := p.walletCatalogMaterialLocked(info)
 			if err != nil {
 				return err
 			}
-			for _, previous := range base.Wallets {
-				if findManagedWallet(&state, previous.Fingerprint) == nil {
-					state.Wallets = append(state.Wallets, account.ManagedWallet{
-						Fingerprint: previous.Fingerprint, Deleted: true,
-					})
-				}
-			}
+			item := managedWalletCatalogMetadata(info, proof.kind)
+			state.Wallets = append(state.Wallets, item)
+			sizes[item.Fingerprint] = proof.size
 		}
-		return account.ValidateManagedState(state)
+		retainTombstones(&state)
+		fits, err := account.ManagedStateMetadataFits(state, sizes)
+		if err != nil || fits {
+			return err
+		}
 	}
-	return nil
+
+	// Near the envelope limit, only the actual canonical compression can
+	// decide. Keep the existing path and error rather than rejecting a bound.
+	state, err := p.buildInitialManagedStateFromInfosLocked(p.accountPassword, p.accountProfile.RootFingerprint, infos)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		for _, wallet := range state.Wallets {
+			zeroBytes(wallet.Secret)
+		}
+	}()
+	retainTombstones(&state)
+	return account.ValidateManagedState(state)
 }
 
 func (p *Manager) UpdateWalletName(id int64, name string) (opErr error) {
@@ -493,6 +609,7 @@ func (p *Manager) commitWalletCatalogMutationLocked(candidate *WalletInfo, statu
 	}
 	if live := p.walletInfoMap[candidate.Id]; live != nil {
 		live.WalletInDB = candidate.WalletInDB
+		live.catalogMaterial = candidate.catalogMaterial
 	} else {
 		p.walletInfoMap[candidate.Id] = candidate
 	}

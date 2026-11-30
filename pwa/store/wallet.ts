@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { walletStorage, type AccountRecoveryState } from '@/lib/walletStorage'
 import { finishWallet038, upgradeWallet038Password } from '@/lib/wallet-upgrade-038'
-import { Network, Chain, WalletData, WalletAccount } from '@/types'
+import { Network, Chain, WalletData } from '@/types'
 import walletManager, { type MnemonicValidation } from '@/utils/sat20'
 import satsnetStp from '@/utils/stp'
 import { useChannelStore } from './channel'
@@ -11,7 +11,6 @@ import { getConfig, logLevel } from '@/config/wasm'
 import { awaitAccountChannelRefresh } from '@/lib/accountSwitchChannel'
 import {
 	isWalletSessionUnlocked,
-	isWalletRuntimeUnlocked,
 	setWalletSessionUnlocked,
 	setWalletRuntimeUnlocked,
 	walletRequestSessionGuard,
@@ -453,18 +452,37 @@ export const useWalletStore = defineStore('wallet', () => {
     feeRate.value = value
   }
 
-  const syncWalletCatalog = async (_selectedWalletId?: string, signal?: AbortSignal) => {
+  const sameWalletCatalog = (current: WalletData[], next: WalletData[]) =>
+    current.length === next.length && current.every((item, index) => {
+      const candidate = next[index]
+      return item.id === candidate.id && item.name === candidate.name &&
+        item.fingerprint === candidate.fingerprint && item.avatar === candidate.avatar &&
+        item.accounts.length === candidate.accounts.length && item.accounts.every((account, i) => {
+          const target = candidate.accounts[i]
+          return account.index === target.index && account.name === target.name && account.did === target.did &&
+            account.address === target.address && account.pubKey === target.pubKey &&
+            account.accountId === target.accountId && account.spEnabled === target.spEnabled
+        })
+    })
+
+  const readAndApplyWalletCatalog = async (signal?: AbortSignal, background = false) => {
     const readGeneration = getWalletIdentityState().generation
-    const snapshot = await readWalletCatalogState()
+    const isCurrent = () => getWalletIdentityState().generation === readGeneration
+    const snapshot = await readWalletCatalogState().catch((error) => {
+      // The WASM facade may have rejected the response at this same identity
+      // boundary. A catalog event can be replayed; an unlock still must abort.
+      if (background && !isCurrent()) return
+      throw error
+    })
     signal?.throwIfAborted()
     // A user switch supersedes an earlier asynchronous catalog read. The
     // switch itself publishes its verified selection; discard the stale read.
-    if (getWalletIdentityState().generation !== readGeneration) return wallets.value
+    if (!snapshot || !isCurrent()) return
     const selected = snapshot.catalog.find(item => item.id === snapshot.walletId)
     const selectedAccount = selected?.accounts.find(item => item.index === snapshot.accountIndex)
     const selectionChanged = walletId.value !== snapshot.walletId || accountIndex.value !== snapshot.accountIndex
     if (selectionChanged && (isSwitchingWallet.value || isSwitchingAccount.value || isSwitchingNetwork.value)) {
-      return wallets.value
+      return
     }
     const generation = selectionChanged && isWalletSessionUnlocked() ? beginWalletIdentityTransition() : undefined
     try {
@@ -473,13 +491,18 @@ export const useWalletStore = defineStore('wallet', () => {
       const identity = selectedAccount
         ? { address: selectedAccount.address, pubKey: selectedAccount.pubKey } : undefined
       if (selectedAccount && (!identity?.address || !identity.pubKey)) throw new Error('SDK wallet identity is unavailable')
+      const nextHasWallet = snapshot.catalog.length > 0
+      const accountChanged = selectionChanged || rootAccountId.value !== snapshot.rootAccountId ||
+        address.value !== (identity?.address ?? null) || publicKey.value !== (identity?.pubKey ?? null) ||
+        hasWallet.value !== nextHasWallet || !sameWalletCatalog(toRaw(wallets.value), snapshot.catalog)
+      if (!accountChanged) return wallets.value
       await walletStorage.batchUpdate({
-        wallets: snapshot.catalog, hasWallet: snapshot.catalog.length > 0,
+        wallets: snapshot.catalog, hasWallet: nextHasWallet,
         walletId: snapshot.walletId, accountIndex: snapshot.accountIndex,
         rootAccountId: snapshot.rootAccountId,
         address: identity?.address ?? null, pubkey: identity?.pubKey ?? null,
       })
-      if (signal?.aborted) return wallets.value
+      if (signal?.aborted || getWalletIdentityState().generation !== (generation ?? readGeneration)) return
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('sat20:account-status-updated'))
       }
@@ -495,6 +518,13 @@ export const useWalletStore = defineStore('wallet', () => {
       throw error
     }
   }
+
+  const syncWalletCatalog = async (_selectedWalletId?: string, signal?: AbortSignal) =>
+    (await readAndApplyWalletCatalog(signal)) ?? wallets.value
+
+  // A background event discarded at an identity boundary still needs to be
+  // replayed for the new selection; foreground callers keep the catalog API.
+  const syncManagedWalletCatalog = async () => (await readAndApplyWalletCatalog(undefined, true)) !== undefined
 
   const switchWallet = async (walletIdToSwitch: string) => {
     // 如果正在切换，直接返回
@@ -706,7 +736,6 @@ export const useWalletStore = defineStore('wallet', () => {
   }
 
   const unlockWallet = async (password: string) => {
-    const runtimeRunning = isWalletRuntimeUnlocked()
     const checkSession = walletRequestSessionGuard('unlockWallet')
     let [err, result] = await walletManager.unlockWallet(password)
     if (err) {
@@ -722,7 +751,6 @@ export const useWalletStore = defineStore('wallet', () => {
 
     if (!err && result) {
       try {
-        if (!runtimeRunning) await getWalletInfo()
         // The SDK keeps syncing while the UI is locked. Reconcile its local
         // catalog before authorizing the displayed identity, including offline.
         await syncWalletCatalog(String(result.walletId))
@@ -732,11 +760,7 @@ export const useWalletStore = defineStore('wallet', () => {
         openWalletSession()
         checkSession()
         // UI unlock must not switch/rebuild a live channel with pending work.
-        if (runtimeRunning) {
-          completeWalletIdentityTransition(getWalletIdentityState().generation)
-        } else {
-          completeWalletIdentityTransition(getWalletIdentityState().generation)
-        }
+        completeWalletIdentityTransition(getWalletIdentityState().generation)
         refreshCurrentChannelInBackground('unlockWallet')
         await finishWallet038().catch(() => console.warn('Legacy wallet cleanup can be retried after unlock'))
         checkSession()
@@ -791,22 +815,9 @@ export const useWalletStore = defineStore('wallet', () => {
   const addAccount = async (name: string, accountId: number) => {
     const [ensureError] = await walletManager.ensureAccount(walletId.value, accountId, name)
     if (ensureError) throw ensureError
-	await switchToAccount(accountId)
-	if (address.value && publicKey.value) {
-      const newAccount: WalletAccount = {
-        index: accountId,
-        name,
-		address: address.value,
-		pubKey: publicKey.value,
-      }
-      const _wallets = structuredClone(walletStorage.getValue('wallets'))
-      const _wallet = _wallets?.find((w: any) => w.id === walletId.value)
-      if (_wallet) {
-        _wallet.accounts.push(newAccount)
-      }
-      wallets.value = _wallets
-      await walletStorage.setValue('wallets', _wallets)
-    }
+    await switchToAccount(accountId)
+    // Publish only the catalog read back from the SDK. A provisional row
+    // would be incomplete (e.g. no account ID) and immediately replaced.
     await syncWalletCatalog()
   }
 
@@ -999,6 +1010,7 @@ export const useWalletStore = defineStore('wallet', () => {
     updateAccountDID,
     updateWalletName,
     syncWalletCatalog,
+    syncManagedWalletCatalog,
     accounts,
     switchWallet,
     btcFeeRate,

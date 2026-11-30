@@ -1,9 +1,11 @@
-import satsnetStp from '@/utils/stp'
+import satsnetStp, { type ChannelAsset, type ChannelFundingView } from '@/utils/stp'
 import walletManager from '@/utils/sat20'
+import { satnetApi } from '@/apis'
+import { useWalletStore } from './wallet'
 import { parseRGB11AssetName } from '@/utils/walletViews'
+import { decimalText } from '@/utils/assetAmount'
 import { defineStore } from 'pinia'
-import { computed, nextTick, ref, watch } from 'vue'
-import { parallel } from 'radash'
+import { computed, ref, watch } from 'vue'
 export interface ClosedRebuildFundingNotice {
   walletId: string
   accountIndex: number
@@ -88,8 +90,8 @@ interface Channel {
   csvdelay: number
   peer: string
   capacity: number
-  localbalanceL1: any[]
-  remotebalance_L1: any[]
+  localbalanceL1?: ChannelAsset[] | null
+  remotebalanceL1?: ChannelAsset[] | null
   commitheight: number
   lastpaymentid: string
   totalsent: number
@@ -103,6 +105,23 @@ interface Channel {
   localDeAnchorTx: CommitTx
   remoteDeAnchorTx: CommitTx
 }
+const assetKey = ({ Protocol, Type, Ticker }: ChannelAsset['Name']) =>
+  Protocol ? `${Protocol}:${Type}:${Ticker}` : '::'
+
+const combineAmounts = (left: string, right: string) => {
+  const [li, lf = ''] = left.split('.')
+  const [ri, rf = ''] = right.split('.')
+  const scale = Math.max(lf.length, rf.length)
+  const a = BigInt(li + lf.padEnd(scale, '0'))
+  const b = BigInt(ri + rf.padEnd(scale, '0'))
+  const value = a + b
+  if (value <= 0n) return '0'
+  const units = value.toString().padStart(scale + 1, '0')
+  if (!scale) return units
+  const fraction = units.slice(-scale).replace(/0+$/, '')
+  return fraction ? `${units.slice(0, -scale)}.${fraction}` : units.slice(0, -scale)
+}
+
 export const useChannelStore = defineStore('channel', () => {
 
   const channel = ref<Channel | null>(null)
@@ -116,6 +135,13 @@ export const useChannelStore = defineStore('channel', () => {
   const allAssetList = ref<any[]>([])
   const plainBalance = ref(0)
   const totalSats = ref(0)
+  const channelSats = ref('0')
+  const fundingView = ref<ChannelFundingView | null>(null)
+  const addressAssets = ref<ChannelAsset[]>([])
+  const fundingLoading = ref(false)
+  const fundingError = ref('')
+  const channelAddress = computed(() => channel.value?.address || fundingView.value?.address || '')
+  let fundingRequest = 0
   let channelRequestGeneration = 0
   let getCurrentChannelPromise: {
     generation: number
@@ -125,12 +151,18 @@ export const useChannelStore = defineStore('channel', () => {
   const clearChannelState = () => {
     channel.value = null
     totalSats.value = 0
+    channelSats.value = '0'
     plainBalance.value = 0
     allAssetList.value = []
   }
 
   const invalidateCurrentChannel = () => {
     channelRequestGeneration += 1
+    fundingRequest += 1
+    fundingView.value = null
+    addressAssets.value = []
+    fundingLoading.value = false
+    fundingError.value = ''
     clearChannelState()
   }
 
@@ -164,26 +196,17 @@ export const useChannelStore = defineStore('channel', () => {
       }
 
       if (currentChannel?.json) {
-        try {
-          const c = JSON.parse(currentChannel.json)
-          if (generation !== channelRequestGeneration) {
-            return
-          }
-          if (c.status === 0) {
-            clearChannelState()
-            return
-          }
-          if (c.status === 16 && !closedRebuildFundingNotice.value?.assetRestorationOnly && c.channelId === closedRebuildFundingNotice.value?.channelId) {
-            clearClosedRebuildFundingNotice()
-          }
-          if (c.localbalanceL1) {
-            channel.value = c
-          } else {
-            console.warn('当前通道数据不完整，保留现有通道状态:', c)
-          }
-        } catch (error) {
-          console.warn('解析当前通道 JSON 出错，保留现有通道状态:', error)
+        const c: Channel = JSON.parse(currentChannel.json)
+        if (generation !== channelRequestGeneration) return
+        if (!c.channelId || !c.address || !Number.isInteger(c.status)) throw new Error('Invalid channel response')
+        if (c.status <= 0) {
+          clearChannelState()
+          return
         }
+        if (c.status === 16 && !closedRebuildFundingNotice.value?.assetRestorationOnly && c.channelId === closedRebuildFundingNotice.value?.channelId) {
+          clearClosedRebuildFundingNotice()
+        }
+        channel.value = c
       } else {
         clearChannelState()
       }
@@ -197,85 +220,84 @@ export const useChannelStore = defineStore('channel', () => {
     return promise
   }
 
-  const parseChannel = async () => {
-    console.log('开始解析通道资产...')
-    console.log('当前channel:', channel.value)
-
-    if (!channel.value) {
-      //console.log('channel.value 尚未加载，退出解析')
-      return
-    }
-
-    allAssetList.value = []
-    const { localbalanceL1 } = channel.value || {}
-    console.log('channel. localbalanceL1:', localbalanceL1)
-    //console.log('channel. localbalanceL1?.length:', localbalanceL1?.length)
-
-    if (localbalanceL1?.length) {
-      //console.log('localbalanceL1 内容:', localbalanceL1)
-      for (let i = 0; i < localbalanceL1.length; i++) {
-        const item = localbalanceL1[i]
-        if (item.Name.Type === '') {
-          totalSats.value = item.Amount
-        }
-        if (item.Name.Type === 'n') {
-          continue
-        }
-        const protocol = item.Name.Protocol
-        const key = protocol
-          ? `${protocol}:${item.Name.Type}:${item.Name.Ticker}`
-          : '::'
-
-        const amt = protocol === 'rgb11' ? String(item.Amount) : Number(item.Amount) || 0
-        const assetItem = {
-          id: key,
-          key,
-          protocol: protocol,
-          type: item.Name.Type,
-          ticker: item.Name.Ticker,
-          label:
-            protocol === 'rgb11' ? (parseRGB11AssetName(key)?.ticker ?? 'RGB') : item.Name.Type === 'e'
-              ? `${item.Name.Ticker}（raresats）`
-              : item.Name.Ticker,
-          utxos: [],
-          amount: amt,
-        }
-        //console.log('添加资产项:', assetItem)
-        //console.log('allAssetList', allAssetList.value)
-        //console.log('l1', localbalanceL1)
-        allAssetList.value.push(assetItem)
+  const refreshChannelFunding = async () => {
+    const request = ++fundingRequest
+    fundingLoading.value = true
+    fundingError.value = ''
+    try {
+      await getCurrentChannel()
+      if (request !== fundingRequest) return
+      const [error, view] = await satsnetStp.getChannelOverview()
+      if (request !== fundingRequest) return
+      if (error || !view?.address || (channel.value && view.address !== channel.value.address)) {
+        throw error || new Error('Channel address is unavailable')
       }
-      const getAssetInfo = async (key: string) => {
-        //console.log('获取资产信息:', key)
-        const [err, res] = await walletManager.getTickerInfo(key)
-        if (res?.ticker) {
-          const { ticker } = res
-          const result = JSON.parse(ticker)
-          const findItem = allAssetList.value?.find((a: any) => a.key === key)
-          if (findItem) {
-            if (findItem.protocol !== 'rgb11') {
-              findItem.label = result?.name.Ticker || findItem.label
-            }
-            findItem.precision = result?.divisibility ?? 0
-            console.log('更新资产标签:', findItem)
-          }
+      fundingView.value = view
+      const address = view.address
+      const readSummary = async () => {
+        if (view.state === 'active') {
+          if (!Array.isArray(view.outsideAssets)) throw new Error('Channel assets are unavailable')
+          addressAssets.value = view.outsideAssets
+            .map(({ Name, Amount }) => ({ Name, Amount: decimalText(Amount) }))
+            .filter(item => /^\d+(?:\.\d+)?$/.test(item.Amount) && /[1-9]/.test(item.Amount))
+          return
         }
+        const [summaryError, summary] = await walletManager.getAssetSummary(address)
+        if (request !== fundingRequest || address !== channelAddress.value) return
+        if (summaryError || !Array.isArray(summary?.assets)) throw summaryError || new Error('Bitcoin assets are unavailable')
+        const assets: ChannelAsset[] = summary.assets.filter(item =>
+          /^\d+(?:\.\d+)?$/.test(String(item.Amount)) && /[1-9]/.test(String(item.Amount)))
+        const btc = assets.find(item => !item.Name.Protocol && item.Name.Type === '*')
+          ?? assets.find(item => !item.Name.Protocol && !item.Name.Type)
+        addressAssets.value = [...(btc ? [btc] : []), ...assets.filter(item => item.Name.Protocol)]
       }
-
-      const tickers = allAssetList.value.map((a) => a.key)
-      //console.log('待处理的ticker列表:', tickers)
-      await parallel(
-        3,
-        tickers.filter((r) => r !== '::') || [],
-        async (ticker) => {
-          return await getAssetInfo(ticker)
-        }
-      )
-    } else {
-      console.log('没有找到localbalanceL1或为空')
+      const readStake = async () => {
+        if (view.state !== 'unchecked') return
+        const { publicKey, network } = useWalletStore()
+        if (!publicKey) throw new Error('Channel payment key is unavailable')
+        const result = await satnetApi.getMinerInfo({ pubkey: publicKey, network })
+        if (request !== fundingRequest || address !== channelAddress.value) return
+        if (result?.code === -1 && result.msg === 'not found') return
+        if (result?.code !== 0 || !result.data) throw new Error(result?.msg || 'Stake state is unavailable')
+        if (result.data.ChannelAddr !== address) return
+        fundingView.value = { ...view, state: 'staked', stakeAsset: result.data.AssetName, stakeAmount: result.data.AssetAmt }
+      }
+      const outcomes = await Promise.allSettled([readSummary(), readStake()])
+      const failure = outcomes.find(result => result.status === 'rejected')
+      if (failure?.status === 'rejected') throw failure.reason
+    } catch (error) {
+      if (request === fundingRequest) {
+        addressAssets.value = []
+        fundingError.value = String(error instanceof Error ? error.message : error)
+      }
+    } finally {
+      if (request === fundingRequest) fundingLoading.value = false
     }
+  }
 
-    console.log('解析完成，最终资产列表:', allAssetList.value)
+  const parseChannel = (current: Channel | null) => {
+    const assets = new Map<string, { name: ChannelAsset['Name'], local: string, remote: string }>()
+    const readBalance = (balance: ChannelAsset[], side: 'local' | 'remote') => {
+      for (const { Name, Amount } of balance) {
+        if (!/^\d+(?:\.\d+)?$/.test(Amount)) continue
+        const key = assetKey(Name)
+        const asset = assets.get(key) || { name: Name, local: '0', remote: '0' }
+        asset[side] = Amount
+        assets.set(key, asset)
+      }
+    }
+    readBalance(current?.localbalanceL1 || [], 'local')
+    readBalance(current?.remotebalanceL1 || [], 'remote')
+    totalSats.value = Number(assets.get('::')?.local || '0')
+    channelSats.value = combineAmounts(assets.get('::')?.local || '0', assets.get('::')?.remote || '0')
+    allAssetList.value = [...assets].map(([key, { name, local, remote }]) => ({
+      id: key, key, protocol: name.Protocol, type: name.Type, ticker: name.Ticker,
+      label: name.Protocol === 'rgb11' ? (parseRGB11AssetName(key)?.ticker ?? 'RGB')
+        : name.Type === 'e' ? `${name.Ticker}（raresats）` : name.Ticker,
+      utxos: [],
+      amount: local,
+      totalAmount: combineAmounts(local, remote),
+    })).filter(asset => /[1-9]/.test(asset.totalAmount))
   }
   const plainList = computed(() => {
     //console.log('调试信息plainList:', allAssetList.value)
@@ -322,28 +344,7 @@ export const useChannelStore = defineStore('channel', () => {
     return _assetTypes
   })
 
-  // watch(
-  //   channel,
-  //   () => {
-  //     parseChannel()
-  //   },
-  //   {
-  //     immediate: true,
-  //     deep: true,
-  //   }
-  // )
-
-  watch(
-    channel,
-    async (newValue) => {
-      if (newValue) {
-        console.log('channel 更新，等待数据稳定...')
-        await nextTick() // 等待 DOM 和响应式数据更新
-        parseChannel()
-      }
-    },
-    { immediate: true }
-  )
+  watch(channel, parseChannel, { immediate: true })
 
   return {
     closedRebuildFundingNotice,
@@ -356,9 +357,17 @@ export const useChannelStore = defineStore('channel', () => {
     ordList,
     rgb11List,
     plainList,
+    allAssetList,
     plainBalance,
     channel,
     totalSats,
+    channelSats,
+    channelAddress,
+    fundingView,
+    addressAssets,
+    fundingLoading,
+    fundingError,
+    refreshChannelFunding,
     invalidateCurrentChannel,
     getCurrentChannel,
   }

@@ -49,21 +49,21 @@
             </div>
           </div>
 
-          <div class="flex justify-end gap-2 mt-2">
+          <div class="mt-2 flex flex-wrap justify-end gap-2">
             <Button size="sm" variant="outline" class="border border-zinc-700/50 hover:bg-zinc-700 gap-[1px]"
               @click="$emit('send', asset)">
               <Icon icon="lucide:send" class="w-4 h-4 mr-1" />
               {{ $t('l2AssetsTabs.send') }}
             </Button>
-            <Button v-if="mode === 'lightning'" size="sm" variant="outline" class="border border-zinc-700/50 hover:bg-zinc-700 gap-[1px]"
+            <Button size="sm" variant="outline" class="border border-zinc-700/50 hover:bg-zinc-700 gap-[1px]"
               @click="$emit('lock', asset)">
               <Icon icon="lucide:lock" class="w-4 h-4 mr-1" />
               {{ $t('l2AssetsTabs.lock') }}
             </Button>
-            <Button v-else-if="mode === 'poolswap' && (asset.protocol !== 'rgb11' || asset.type === 'f')" size="sm" variant="outline" class="border border-zinc-700/50 hover:bg-zinc-700 gap-[1px]"
+            <Button v-if="asset.protocol !== 'rgb11' || asset.type === 'f'" size="sm" variant="outline"
+              class="border border-zinc-700/50 hover:bg-zinc-700"
               @click="$emit('withdraw', asset)">
-              <Icon icon="lucide:arrow-up-right" class="w-4 h-4 mr-1" />
-              {{ $t('l2AssetsTabs.withdraw') }}
+              <ChannelActionLabel action="withdraw" :label="$t('l2AssetsTabs.withdraw')" />
             </Button>
           </div>
         </div>
@@ -80,6 +80,7 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import { Button } from '@/components/ui/button'
+import ChannelActionLabel from '@/components/asset/ChannelActionLabel.vue'
 import { Icon } from '@iconify/vue'
 import { useWalletStore } from '@/store'
 import RGBVersion from '@/components/asset/RGBVersion.vue'
@@ -103,7 +104,6 @@ interface Asset {
 const props = defineProps<{
   modelValue?: string,
   assets: Asset[],
-  mode: 'poolswap' | 'lightning'
 }>()
 
 const emit = defineEmits(['update:modelValue', 'lock', 'send', 'withdraw', 'refresh'])

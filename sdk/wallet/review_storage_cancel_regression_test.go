@@ -1,6 +1,8 @@
 package wallet
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -10,18 +12,33 @@ import (
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
-// Discovery and confirmation use the same service. Only the target policy
-// request blocks after the real inactive discovery phase has completed.
-type accountPolicyGateHTTP struct {
-	*blockedAccountConfigHTTP
-	armed atomic.Bool
+// Hold a real ActiveSync response, not a now-cached config request.
+type accountActiveSyncGateHTTP struct {
+	*rgb11MemoryDKVSHTTP
+	started, release chan struct{}
+	match            func(dkvsindexer.ActiveSyncRequest) bool
+	armed            atomic.Bool
 }
 
-func (h *accountPolicyGateHTTP) DKVSClientConfig() (*dkvsindexer.ClientConfig, error) {
-	if !h.armed.Load() {
-		return h.rgb11MemoryDKVSHTTP.DKVSClientConfig()
+func newAccountActiveSyncGateHTTP(base *rgb11MemoryDKVSHTTP, match func(dkvsindexer.ActiveSyncRequest) bool) *accountActiveSyncGateHTTP {
+	return &accountActiveSyncGateHTTP{rgb11MemoryDKVSHTTP: base, started: make(chan struct{}), release: make(chan struct{}), match: match}
+}
+
+func (h *accountActiveSyncGateHTTP) SendDKVSPostContext(ctx context.Context, path string, body []byte) ([]byte, error) {
+	raw, err := h.rgb11MemoryDKVSHTTP.SendDKVSPostContext(ctx, path, body)
+	if err != nil || path != "/v3/dkvs/active/sync" || !h.armed.Load() {
+		return raw, err
 	}
-	return h.blockedAccountConfigHTTP.DKVSClientConfig()
+	var request dkvsindexer.ActiveSyncRequest
+	if json.Unmarshal(body, &request) == nil && h.match(request) && h.armed.CompareAndSwap(true, false) {
+		close(h.started)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-h.release:
+		}
+	}
+	return raw, nil
 }
 
 func TestReviewStorageCancelInvalidatesInflightConfirmation(t *testing.T) {
@@ -35,14 +52,10 @@ func TestReviewStorageCancelInvalidatesInflightConfirmation(t *testing.T) {
 			name = "cancel_before_policy_returns"
 		}
 		t.Run(name, func(t *testing.T) {
-			var remote *accountPolicyGateHTTP
+			var remote *accountActiveSyncGateHTTP
 			manager, _, _ := newInactiveAccountGroup(t, accountRootWrapperTestMnemonic, "password",
 				func(manager *Manager, base *rgb11MemoryDKVSHTTP) {
-					remote = &accountPolicyGateHTTP{blockedAccountConfigHTTP: &blockedAccountConfigHTTP{
-						rgb11MemoryDKVSHTTP: base,
-						started:             make(chan struct{}), release: make(chan struct{}),
-						continueAfterRelease: true,
-					}}
+					remote = newAccountActiveSyncGateHTTP(base, func(req dkvsindexer.ActiveSyncRequest) bool { return req.PageSize == 1 })
 					manager.http = remote
 					manager.SetDKVSHttpClient(remote)
 				})
@@ -59,9 +72,9 @@ func TestReviewStorageCancelInvalidatesInflightConfirmation(t *testing.T) {
 			select {
 			case <-remote.started:
 			case err := <-done:
-				t.Fatalf("confirmation did not reach the policy request: %v", err)
+				t.Fatalf("confirmation did not reach the bound height response: %v", err)
 			case <-time.After(5 * time.Second):
-				t.Fatal("confirmation did not reach the policy request")
+				t.Fatal("confirmation did not reach the bound height response")
 			}
 			if cancelBeforeReturn {
 				manager.CancelPendingAccountStorageAuthorization()
@@ -76,7 +89,7 @@ func TestReviewStorageCancelInvalidatesInflightConfirmation(t *testing.T) {
 					t.Fatalf("successful control failed: %v", err)
 				}
 			case <-time.After(5 * time.Second):
-				t.Fatal("confirmation did not finish after releasing the policy request")
+				t.Fatal("confirmation did not finish after releasing the bound height response")
 			}
 			value, err := manager.PendingAccountStorageAuthorization()
 			if cancelBeforeReturn {

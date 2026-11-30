@@ -3,6 +3,7 @@ package wallet
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/account"
@@ -87,6 +88,73 @@ func (b accountRemovalBatch) Delete(key []byte) error {
 	return accountDBWriteError(b.WriteBatch.Delete(key))
 }
 
+// SetWalletCatalogUpdateCallback notifies clients after an account sync changes
+// the local wallet catalog. Generic DKVS and RGB updates are separate signals.
+func (p *Manager) SetWalletCatalogUpdateCallback(callback func()) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.walletCatalogUpdateCallback = callback
+}
+
+// Existing wallet IDs retain the same Wallet instance during import. Compare
+// the catalog metadata without deriving public keys or touching credentials.
+func managedWalletCatalogChanged(old, next map[int64]*WalletInfo) bool {
+	if len(old) != len(next) {
+		return true
+	}
+	for id, after := range next {
+		before, found := old[id]
+		if !found || (before == nil) != (after == nil) {
+			return true
+		}
+		if before == nil {
+			continue
+		}
+		if before.Accounts != after.Accounts || (before.Wallet == nil) != (after.Wallet == nil) {
+			return true
+		}
+		nameBefore, nameAfter := strings.TrimSpace(before.Name), strings.TrimSpace(after.Name)
+		if nameBefore != nameAfter {
+			if nameBefore != "" && nameAfter != "" {
+				return true
+			}
+			// The public catalog derives a missing wallet label from its
+			// position in the sorted, unchanged set of IDs.
+			position := 0
+			for other := range next {
+				if other < id {
+					position++
+				}
+			}
+			if nameBefore+nameAfter != defaultWalletName(position) {
+				return true
+			}
+		}
+		for i := 0; i < after.Accounts; i++ {
+			index := uint32(i)
+			nameBefore, nameAfter := strings.TrimSpace(before.AccountNames[index]), strings.TrimSpace(after.AccountNames[index])
+			if nameBefore != nameAfter {
+				if nameBefore == "" {
+					nameBefore = defaultAccountName(index)
+				}
+				if nameAfter == "" {
+					nameAfter = defaultAccountName(index)
+				}
+				if nameBefore != nameAfter {
+					return true
+				}
+			}
+			// Materializing an empty DID or false SP flag does not change
+			// what the public catalog reports.
+			if strings.TrimSpace(before.AccountDIDs[index]) != strings.TrimSpace(after.AccountDIDs[index]) ||
+				before.SPEnabled[index] != after.SPEnabled[index] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Prepare wallet keys and serialization outside the short publication gate.
 // A module-local restoring marker, written by the caller first, owns resumption.
 func (p *Manager) importAccountWallets(state account.ManagedState) error {
@@ -141,6 +209,7 @@ func (p *Manager) importAccountWallets(state account.ManagedState) error {
 		}
 		puts[info.Id] = encoded
 	}
+	var notifyCatalog func()
 	err := p.withAccountLocalState(false, func() error {
 		p.rgbReservationMu.Lock()
 		defer p.rgbReservationMu.Unlock()
@@ -205,8 +274,13 @@ func (p *Manager) importAccountWallets(state account.ManagedState) error {
 		}
 		finish(true)
 		finish = nil
-		if status.CurrentWallet != p.status.CurrentWallet || status.CurrentAccount != p.status.CurrentAccount {
+		selectionChanged := status.CurrentWallet != p.status.CurrentWallet || status.CurrentAccount != p.status.CurrentAccount
+		if selectionChanged {
 			p.clearRGBDirectPreviews()
+		}
+		if callback := p.walletCatalogUpdateCallback; callback != nil &&
+			(selectionChanged || managedWalletCatalogChanged(p.walletInfoMap, wallets)) {
+			notifyCatalog = callback
 		}
 		p.walletInfoMap = wallets
 		applyStatusSnapshot(p.status, status)
@@ -217,6 +291,10 @@ func (p *Manager) importAccountWallets(state account.ManagedState) error {
 	})
 	if err != nil {
 		return err
+	}
+	if notifyCatalog != nil {
+		// The database committed even if the subsequent RGB rebind fails.
+		defer notifyCatalog()
 	}
 	// Rebind the existing selected scope before dependent providers import.
 	// No transport is performed and no Manager mutex spans these operations.
