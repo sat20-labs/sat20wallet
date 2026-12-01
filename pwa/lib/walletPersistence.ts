@@ -30,6 +30,18 @@ const admitWalletStorage = async (): Promise<WalletPersistence> => {
 
 export const checkWalletPersistence = () => admission ??= admitWalletStorage()
 
+export type WalletStorageAccess = 'granted' | 'best-effort' | 'unavailable'
+
+export const checkWalletStorage = async (probe: () => Promise<void>): Promise<WalletStorageAccess> => {
+  if (await checkWalletPersistence() === 'granted') return 'granted'
+  try {
+    await probe()
+    return 'best-effort'
+  } catch {
+    return 'unavailable'
+  }
+}
+
 export const localWalletError = (t: (key: string) => string, error: unknown) => {
   switch ((error as CodedWasmError | undefined)?.code) {
     case 'WALLET_RECORD_MISSING': return t('unlock.recordMissing')

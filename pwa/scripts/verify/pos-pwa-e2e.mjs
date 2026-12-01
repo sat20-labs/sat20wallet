@@ -163,7 +163,8 @@ export async function runPwaPosCases(t, fixture) {
     return totals.length ? asInteger(totals[0].Amount) : 0n
   }
   const activePanel = () => page.locator('[role="tabpanel"][data-state="active"]')
-  const balancePanel = () => page.getByText(/^(TOTAL BALANCE|Your share \/ Channel total)$/).first().locator('..')
+  const balancePanel = () => page.getByText(/^(TOTAL BALANCE|Your share \/ Channel total)$/)
+    .filter({ visible: true }).first().locator('..')
   const showTab = async name => {
     const tab = page.getByRole('tab', { name, exact: true })
     await tab.click()
@@ -224,7 +225,20 @@ export async function runPwaPosCases(t, fixture) {
     await expect(row).toHaveCount(1)
     // Fixture quantities stay below 1000 so this is an exact visible amount,
     // rather than only a rounded K/M suffix. SDK and chain amounts are exact.
-    if (amount < 1000n) await expect(row.locator('div.text-sm.font-semibold').first()).toHaveText(String(amount))
+    if (amount < 1000n) {
+      let shown = String(amount)
+      const tab = (await page.getByRole('tab', { selected: true }).innerText()).trim()
+      if (tab === privateChannelTab) {
+        const channel = await readChannel()
+        const local = channelAmount(channel, fixture.asset.key)
+        const remote = (channel.remotebalanceL1 || [])
+          .filter(asset => assetKey(asset.Name) === fixture.asset.key)
+          .reduce((sum, asset) => sum + asInteger(asset.Amount), 0n)
+        assert.equal(local, amount, 'channel asset row must show the exact local share')
+        shown = `${local} / ${local + remote}`
+      }
+      await expect(row.locator('div.text-sm.font-semibold').first()).toHaveText(shown)
+    }
   }
   const assertNodes = (snapshot, expected = fixture.node_count ?? 3) => {
     assert.match(snapshot.hash, txidPattern)
@@ -426,7 +440,10 @@ export async function runPwaPosCases(t, fixture) {
       await expect(row).toHaveCount(1)
       displayLabel = label.toUpperCase()
       await row.getByRole('button', { name: operation, exact: true }).click()
-    } else await balancePanel().getByRole('button', { name: operation, exact: true }).click()
+    } else {
+      // ChannelActionLabel appends the channel caption to channel action names.
+      await balancePanel().getByRole('button', { name: new RegExp(`^${operation}(?:\\s|$)`) }).click()
+    }
     const dialog = page.getByRole('dialog')
     const titles = {
       Deposit: 'Deposit Asset', Withdraw: 'Withdraw Asset', Send: 'Send Asset',
@@ -1282,6 +1299,18 @@ export async function runPwaPosCases(t, fixture) {
       await showTab('Bitcoin')
       await page.getByRole('button', { name: 'RGB', exact: true }).click()
       await expect((await assetRow()).row).toHaveCount(1)
+      await expect.poll(async () => {
+        try {
+          const runtime = await readPublicRGBTranscendStatus(deployed.url)
+          return runtime.enableBlockL1 > 0 && txidPattern.test(runtime.enableTxId || '')
+        } catch (error) {
+          if (/getDeployedContractStatus: contract .* not found/i.test(String(error))) return false
+          throw error
+        }
+      }, {
+        ...pollOptions,
+        message: 'Transcend enable height must be set before mining its L1 activation block',
+      }).toBe(true)
       const beforeActivationBlock = await control('snapshot')
       assert.deepEqual(beforeActivationBlock.l1.pending_txids, [],
         'L1 activation block must not confirm unrelated or pending transactions')

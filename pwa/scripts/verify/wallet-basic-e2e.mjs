@@ -141,8 +141,9 @@ export async function runPwaWalletBasicCases(t, fixture) {
     await check(requiredPwaWalletBasicCases[2], async () => {
       await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(page.url()).origin })
       await visit(page, '/wallet')
-      const actions = page.getByText('TOTAL BALANCE', { exact: true }).locator('..')
-      await actions.getByRole('button', { name: 'Receive', exact: true }).click()
+      const receiveButton = page.getByRole('button', { name: 'Receive', exact: true })
+      await expect(receiveButton).toBeVisible()
+      await receiveButton.click()
       await expect(page.getByRole('heading', { name: 'Receive Address', exact: true })).toBeVisible()
       const canvas = page.locator('canvas').last()
       await expect(canvas).toBeVisible()

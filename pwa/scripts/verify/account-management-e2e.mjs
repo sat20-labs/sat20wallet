@@ -821,6 +821,24 @@ async function device(sharedContext, waitForReady = true, beforeGoto, diagnostic
   }
   const diagnosticDeviceId = ++accountDiagnosticDevice
   const context = sharedContext ?? await browser.newContext({ locale: 'en-US', ...(storageState ? { storageState } : {}) })
+  if (!sharedContext && regtestMode) {
+    // Playwright's newContext uses an ephemeral profile, where Chromium denies
+    // persistent storage. Model the user's successful browser grant so the
+    // real WalletStorageGate path remains active in these regtest journeys.
+    const pwaURL = new URL(server.resolvedUrls.local[0])
+    const pwaOrigins = [pwaURL.origin]
+    if (pwaURL.hostname === '127.0.0.1') {
+      pwaURL.hostname = 'localhost'
+      pwaOrigins.push(pwaURL.origin)
+    }
+    await context.addInitScript(origins => {
+      if (!origins.includes(location.origin)) return
+      const storage = navigator.storage
+      if (typeof storage?.persist !== 'function') return
+      Object.defineProperty(storage, 'persisted', { configurable: true, value: async () => false })
+      Object.defineProperty(storage, 'persist', { configurable: true, value: async () => true })
+    }, pwaOrigins)
+  }
   if (!sharedContext && posFixture && process.env.SAT20_PWA_DIAGNOSTIC === '1') auditAccountCAS(context)
   context.setDefaultTimeout(30000)
   context.setDefaultNavigationTimeout(90000)

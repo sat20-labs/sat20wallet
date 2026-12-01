@@ -119,8 +119,9 @@ export async function runPwaRgbCases(t, fixture) {
     assert.match(asset.contract_id ?? '', /^rgb:/)
     const exported = JSON.parse((await walletCall(page, 'exportPublicRGB11Contract', asset.contract_id)).result)
     assert.match(exported.contract_id, /^[0-9a-f]{64}$/)
-    const displayName = `rgb11:${kind === 'UDA' ? 'o' : 'f'}:${ticker.toLowerCase()}@${exported.contract_id.slice(-4)}`
-    assert.equal(asset.asset, displayName, 'the issued asset name contains only the canonical short ticker')
+    const displayName = `${ticker.toLowerCase()}@${exported.contract_id.slice(-4)}`
+    const canonicalName = `rgb11:${kind === 'UDA' ? 'o' : 'f'}:${displayName}`
+    assert.equal(asset.asset, canonicalName, 'the issued asset name must retain its protocol and type prefix')
     assert.equal(protocol, 'rgb11')
     assert.equal(type, kind === 'UDA' ? 'o' : 'f')
     const pending = page.waitForEvent('download')
@@ -189,7 +190,8 @@ export async function runPwaRgbCases(t, fixture) {
     for (const [index, recipient] of prepared.recipients.entries()) {
       const row = form.getByRole('listitem').nth(index)
       await expect(row.getByText(recipient.amount.amount, { exact: true })).toBeVisible()
-      await expect(row.getByText(await assetDisplay(page, recipient.amount.asset, displayName), { exact: true })).toBeVisible()
+      await assetDisplay(page, recipient.amount.asset, displayName)
+      await expect(row.getByText(recipient.amount.asset, { exact: true })).toBeVisible()
       await expect(row.getByText(recipient.destination, { exact: true })).toBeVisible()
     }
   }
@@ -282,7 +284,7 @@ export async function runPwaRgbCases(t, fixture) {
       const issued = await issue(sender, 'NIA', 'PWANIA', description)
       const details = dialog(sender, messages.rgb11Contract.title)
       const metadata = await observe(sender, 'getTickerInfo', () =>
-        button(card(sender, issued.asset), `${tr.contractId}: ${issued.asset.contract_id}`).click())
+        button(card(sender, issued.asset), issued.asset.contract_id).click())
       const { genesis_outpoint: outpoint } = JSON.parse(Buffer.from(JSON.parse(metadata.ticker).content, 'base64').toString())
       assert.match(outpoint, /^[0-9a-f]{64}:\d+$/)
       await expect(details.getByText(messages.rgb11Contract.genesisOutput, { exact: true })).toBeVisible()
@@ -290,7 +292,7 @@ export async function runPwaRgbCases(t, fixture) {
       await expect(details.getByText(description, { exact: true })).toBeVisible()
       await close(details)
       await importContract(receiver, issued)
-      await button(card(receiver, issued.asset), `${tr.contractId}: ${issued.asset.contract_id}`).click()
+      await button(card(receiver, issued.asset), issued.asset.contract_id).click()
       const importedDetails = dialog(receiver, messages.rgb11Contract.title)
       await expect(importedDetails.getByText(description, { exact: true })).toBeVisible()
       await close(importedDetails)
@@ -337,7 +339,7 @@ export async function runPwaRgbCases(t, fixture) {
       }
       const issued = await issue(sender, 'UDA', 'PWAUDA')
       await importContract(receiver, issued)
-      await button(card(receiver, issued.asset), `${tr.contractId}: ${issued.asset.contract_id}`).click()
+      await button(card(receiver, issued.asset), issued.asset.contract_id).click()
       const uniqueDetails = dialog(receiver, messages.rgb11Contract.title)
       for (const label of [tr.initialSupply, tr.fixedSupply]) {
         await expect(uniqueDetails.getByText(label, { exact: true }).locator('+ dd')).toHaveText('1')

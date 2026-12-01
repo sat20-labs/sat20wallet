@@ -497,7 +497,6 @@
     "unlockButton": "Unlock",
     "invalidPassword": "Invalid password. Please try again.",
     "unlockFailed": "Could not unlock the wallet. Please try again.",
-    "storageRequired": "This browser did not grant persistent storage. Open the wallet in a regular browser window, or install the PWA and reopen it, then try again.",
     "recordMissing": "A local wallet record is missing. Reload the wallet and use your recovery phrase if the record is still missing.",
     "recordReadFailed": "Could not read local wallet data. Reload the wallet and try again.",
     "biometricPrompt": "Click the button below to use biometric authentication for quick unlock",
@@ -1930,8 +1929,8 @@
       "restoreAccount": "Restore self-custodial account",
       "continueAccount": "Continue account recovery",
       "continuePhrase": "Continue recovery with a recovery phrase",
-      "storageUnsupported": "This browser does not provide persistent storage. Open the wallet in a browser that supports it.",
-      "storageDeniedInstalled": "Persistent storage was not granted. Open the wallet in a browser that allows persistent storage."
+      "storageBestEffort": "This browser may clear local wallet data. Install the wallet and set up account backup, including RGB assets and channels.",
+      "storageUnavailable": "The local wallet database could not be written or read. Check available space and browser storage settings, then retry."
     },
     "agentSign": {
       "title": "Agent Sign Data",

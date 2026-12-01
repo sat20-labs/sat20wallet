@@ -82,7 +82,12 @@ export async function runSDKWASMCases({ check, device, pageErrors, preserveBrows
   const poll = { timeout: 180000, intervals: [250, 500, 1000, 2000] }
   // A verified inactive root can edit locally without configuring backup.
   const assertLocalAccount = async page => {
-    const s = await call(page, 'getAccountView', ['{}'], 'sat20account_wasm')
+    let s
+    await expect.poll(async () => {
+      s = await call(page, 'getAccountView', ['{}'], 'sat20account_wasm')
+      return s.state
+    }, { timeout: 35000, message: 'inactive root discovery must finish before local-account assertions' })
+      .toBe('local')
     assert.deepEqual({ state: s.state, locator: s.locator, mode: s.recovery_mode },
       { state: 'local', locator: '', mode: '' })
     assert.ok(['notConfigured', 'unconfirmed'].includes(s.backup_risk))

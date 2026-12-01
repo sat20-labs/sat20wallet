@@ -19,6 +19,11 @@ type CommitAssetOutput struct {
 }
 
 func (p *Manager) isControlByContract(channelId string, assetName string) bool {
+	// An active private channel cannot host a contract. Commitment builders
+	// already hold the channel lock, so use its local identity here.
+	if channel := p.GetChannel(channelId); channel != nil && channel.IsPrivateChannel() {
+		return false
+	}
 	return p.IsControlByContract(channelId, assetName)
 }
 

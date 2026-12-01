@@ -651,6 +651,30 @@ test('persistent storage is requested once, never rechecked after admission, and
   assert.equal(checks, 2)
 })
 
+test('wallet falls back only when its writable IndexedDB probe succeeds', async () => {
+  for (const [storage, writable, expected, probeCount] of [
+    [{ persisted: async () => true, persist: async () => { throw new Error('already granted') } }, true, 'granted', 0],
+    [{ persist: async () => false }, true, 'best-effort', 1],
+    [undefined, true, 'best-effort', 1],
+    [{ persist: async () => { throw new Error('permission request failed') } }, true, 'best-effort', 1],
+    [{ persist: async () => false }, false, 'unavailable', 1],
+    [undefined, false, 'unavailable', 1],
+  ]) {
+    const values = new Map()
+    const { checkWalletStorage } = loadModule('../../lib/walletPersistence.ts', {}, {
+      navigator: { storage },
+      localStorage: { getItem: k => values.get(k), setItem: (k, v) => values.set(k, v) },
+    })
+    let calls = 0
+    assert.equal(await checkWalletStorage(async () => {
+      calls++
+      if (!writable) throw new Error('database write failed')
+    }), expected)
+    assert.equal(calls, probeCount)
+    assert.equal(values.size, expected === 'granted' ? 1 : 0)
+  }
+})
+
 test('asset cache stores only statistics and skips an unchanged summary', async () => {
   const assetContext = loadModule('../../lib/assetContext.ts')
   let stored, writes = 0

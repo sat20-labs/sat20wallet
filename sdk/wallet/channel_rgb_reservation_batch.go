@@ -63,6 +63,13 @@ func querySTPRGBEvidenceBatch(f *STPRGBReservationEvidence, materials []stpRGBMa
 	// Capture every lookup made by RGB core, not just the witnesses
 	// retained in the SDK report's selected allocation/consumer graph.
 	maps.Copy(keys.txids, planner.witness)
+	for id := range keys.txids {
+		_, hasRaw := f.rawTxs[id]
+		_, hasStatus := f.statuses[id]
+		if hasRaw && hasStatus {
+			delete(keys.txids, id)
+		}
+	}
 	points := slices.Sorted(maps.Keys(keys.points))
 	ids := slices.Sorted(maps.Keys(keys.txids))
 	err = fillSTPRGBEvidenceBatch(f, batch, points, ids, genesis)
@@ -243,8 +250,10 @@ func fillSTPRGBEvidenceBatch(f *STPRGBReservationEvidence, batch rgb11BitcoinBat
 		}
 		outspendFacts[point], utxoFacts[point] = outspend, utxo
 	}
-	f.rawTxs, f.statuses = rawFacts, statusFacts
-	f.outspends, f.utxos = outspendFacts, utxoFacts
+	maps.Copy(f.rawTxs, rawFacts)
+	maps.Copy(f.statuses, statusFacts)
+	maps.Copy(f.outspends, outspendFacts)
+	maps.Copy(f.utxos, utxoFacts)
 	f.genesisHash = genesis
 	return nil
 }

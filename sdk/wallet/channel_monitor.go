@@ -269,7 +269,7 @@ func (p *Manager) HandleChannelReservationStatus(sendTxInL1 bool) {
 				_ = p.HandleSplicingInStarted(resv)
 			case RS_SPLICINGIN_BROADCASTED, RS_SPLICINGIN_CONFIRMED:
 				if !resv.NeedSendSplicingTx {
-					_ = p.HandleSplicingInConfirmed(resv)
+					_ = p.HandleSplicingInStarted(resv)
 				} else {
 					txId := resv.SplicingTx.TxID()
 					if p.GetIndexerRPCClient().IsTxConfirmed(txId) {

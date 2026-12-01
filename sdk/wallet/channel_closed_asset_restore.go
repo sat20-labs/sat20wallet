@@ -242,7 +242,7 @@ func (p *Manager) startClosedChannelAssetRestoreForWallet(ctx context.Context, w
 		return 0, err
 	}
 	policy := &closedChannelAssetRestorePolicy{ctx: ctx, wallet: captured, owner: owner}
-	_, _, childID, err = p.funderInitExpandingProcessWithRGBEvidenceAndPolicy(channel, asset, exactUTXO, "", nil, evidence, policy, tickerInfo)
+	_, _, childID, err = p.funderInitExpandingProcessWithRGBEvidenceAndPolicy(channel, asset, exactUTXO, "", nil, evidence, policy, tickerInfo, false)
 	return childID, err
 }
 

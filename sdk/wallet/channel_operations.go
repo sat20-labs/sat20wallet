@@ -1023,25 +1023,34 @@ func (p *Manager) expandAssetForWallet(w common.Wallet, channelId, assetName str
 	reads := &expandReads{}
 	asset := ParseAssetString(assetName)
 	if assetName == "" {
-		assets, err := p.channelOutsideAssets(channel, reads, stakeAsset)
-		if err != nil {
+		if err := p.planExpansion(channel, reads); err != nil {
 			return nil, "", err
 		}
-		sort.SliceStable(assets, func(i, j int) bool {
-			return STPPolicyFor(&AssetName{AssetName: assets[i].Name}).AccountBased &&
-				!STPPolicyFor(&AssetName{AssetName: assets[j].Name}).AccountBased
-		})
-		for i, u := range assets {
-			if progress != nil {
-				progress(u.Name.String(), i+1, len(assets))
+		assets := make([]indexer.AssetName, 0, len(reads.inputs))
+		for name := range reads.inputs {
+			if name.String() != stakeAsset {
+				assets = append(assets, name)
 			}
-			ids, amt, err := p.expandAssetInChannelForWallet(channel, &u.Name, w, reads)
+		}
+		sort.Slice(assets, func(i, j int) bool {
+			left := STPPolicyFor(&AssetName{AssetName: assets[i]}).AccountBased
+			right := STPPolicyFor(&AssetName{AssetName: assets[j]}).AccountBased
+			if left != right {
+				return left
+			}
+			return assets[i].String() < assets[j].String()
+		})
+		for i, name := range assets {
+			if progress != nil {
+				progress(name.String(), i+1, len(assets))
+			}
+			ids, amt, err := p.expandAssetInChannelForWallet(channel, &name, w, reads)
 			anchorIds = append(anchorIds, ids...)
 			value = value.Add(amt)
 			if err != nil && !errors.Is(err, errNoExpansionInput) {
-				itemErrors = append(itemErrors, fmt.Errorf("expand asset %s: %w", u.Name.String(), err))
+				itemErrors = append(itemErrors, fmt.Errorf("expand asset %s: %w", name.String(), err))
 			}
-			if errors.Is(err, errExpansionState) {
+			if errors.Is(err, errExpansionState) || errors.Is(err, errExpansionBroadcast) {
 				break
 			}
 		}
@@ -1343,7 +1352,7 @@ func (p *Manager) channelOverview(w common.Wallet, includeOutside bool) (*Channe
 				height = status.SyncHeightL1
 				status.RUnlock()
 			}
-			view.OutsideAssets, err = p.channelOutsideAssets(channel, &expandReads{}, indexer.GetStakeAssetName(height))
+			view.OutsideAssets, err = p.channelOutsideAssets(channel, indexer.GetStakeAssetName(height))
 			if view.OutsideAssets == nil {
 				view.OutsideAssets = indexer.TxAssets{}
 			}
@@ -1431,7 +1440,7 @@ func (p *Manager) PreviewChannelFunding() (*ChannelFundingView, error) {
 	return view, nil
 }
 
-func (p *Manager) channelOutsideAssets(channel *Channel, reads *expandReads, stakeAsset string) (indexer.TxAssets, error) {
+func (p *Manager) channelOutsideAssets(channel *Channel, stakeAsset string) (indexer.TxAssets, error) {
 	channel.Mutex.RLock()
 	address, controlled := channel.Address, channel.UtxosInControl()
 	rawFunding := bytes.Clone(channel.AssetFunding["rgb11"])
@@ -1440,7 +1449,6 @@ func (p *Manager) channelOutsideAssets(channel *Channel, reads *expandReads, sta
 	if err != nil {
 		return nil, err
 	}
-	reads.outputs = outputs
 	rgb, err := expansionRGBSources(rawFunding)
 	if err != nil {
 		return nil, err

@@ -144,7 +144,7 @@ func TestChannelOverviewSharesExpansionInventory(t *testing.T) {
 	require.Equal(t, 1, transport.gets, "do not read each UTXO separately")
 	require.Equal(t, [][]string{wantPoints}, transport.batches)
 
-	expansion, err := m.channelOutsideAssets(channel, &expandReads{}, stakeName.String())
+	expansion, err := m.channelOutsideAssets(channel, stakeName.String())
 	require.NoError(t, err)
 	require.Equal(t, view.OutsideAssets, expansion)
 

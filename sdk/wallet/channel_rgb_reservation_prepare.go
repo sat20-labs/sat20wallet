@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
@@ -20,6 +21,11 @@ import (
 // closed backup, without projecting it or counting it in the new channel yet.
 func (p *Manager) prepareSTPRGBExpansionEvidence(channel *Channel, asset *indexer.AssetName,
 	point string, request []byte) (*STPRGBReservationEvidence, error) {
+	return p.prepareExpandEvidence(channel, asset, point, request, nil)
+}
+
+func (p *Manager) prepareExpandEvidence(channel *Channel, asset *indexer.AssetName,
+	point string, request []byte, reads *expandReads) (*STPRGBReservationEvidence, error) {
 	if channel == nil {
 		return nil, fmt.Errorf("missing RGB evidence channel")
 	}
@@ -43,9 +49,41 @@ func (p *Manager) prepareSTPRGBExpansionEvidence(channel *Channel, asset *indexe
 	if len(closedFunding) != 0 {
 		inventories = append(inventories, closedFunding)
 	}
-	if err := p.querySTPRGBEvidence(facts, inventories, packages); err != nil {
+	if reads == nil {
+		if err := p.querySTPRGBEvidence(facts, inventories, packages); err != nil {
+			return nil, err
+		}
+		return facts, nil
+	}
+	if reads.rgbProvider == nil {
+		provider, err := stpRGB11Evidence(p)
+		if err != nil {
+			return nil, err
+		}
+		reads.rgbProvider = rgb11wallet.ScopedBitcoinEvidence(provider)
+	}
+	p.status.RLock()
+	height := p.status.SyncHeightL1
+	block := p.status.BlockHashMapL1[height]
+	p.status.RUnlock()
+	if height == reads.rgbHeight && block == reads.rgbBlock {
+		maps.Copy(facts.rawTxs, reads.rawTxs)
+		maps.Copy(facts.statuses, reads.statuses)
+	}
+	if err := queryRGBEvidence(facts, inventories, packages, reads.rgbProvider, true, true); err != nil {
 		return nil, err
 	}
+	// Mempool spends can change between anchors at the same Bitcoin tip.
+	// Keep outpoint observations in this reservation only.
+	reads.rawTxs = maps.Clone(facts.rawTxs)
+	maps.DeleteFunc(reads.rawTxs, func(_ string, fact stpRGBRawFact) bool {
+		return fact.err != nil || len(fact.raw) == 0
+	})
+	reads.statuses = maps.Clone(facts.statuses)
+	maps.DeleteFunc(reads.statuses, func(_ string, fact stpRGBStatusFact) bool {
+		return fact.err != nil || fact.value == nil || !fact.value.Confirmed
+	})
+	reads.rgbHeight, reads.rgbBlock = height, block
 	return facts, nil
 }
 
@@ -390,12 +428,13 @@ func (f *STPRGBReservationEvidence) captureConstructedProof(tx *wire.MsgTx, raw 
 	return nil
 }
 
-// One RGB splice phase can reuse positive transaction bytes observed by its
-// history discovery. Live status and outspend checks still run independently.
+// A splice phase can reuse transaction bytes observed during discovery.
+// Expansion also shares chain observations between discovery and collection.
 type stpRGBSpliceReads struct {
 	rgb11wallet.BitcoinEvidenceProvider
 	genesis string
 	raw     map[string][]byte
+	facts   *STPRGBReservationEvidence
 }
 
 func (r *stpRGBSpliceReads) GetGenesisHash() (string, error) {
@@ -415,6 +454,42 @@ func (r *stpRGBSpliceReads) GetRawTx(txid string) ([]byte, error) {
 		}
 	}
 	return raw, err
+}
+
+func (r *stpRGBSpliceReads) GetTxStatus(id string) (*rgb11wallet.BitcoinTxStatus, error) {
+	if r.facts == nil {
+		return r.BitcoinEvidenceProvider.GetTxStatus(id)
+	}
+	fact, ok := r.facts.statuses[id]
+	if !ok {
+		fact.value, fact.err = r.BitcoinEvidenceProvider.GetTxStatus(id)
+		r.facts.statuses[id] = fact
+	}
+	return fact.value, fact.err
+}
+
+func (r *stpRGBSpliceReads) GetOutspend(point string) (*rgb11wallet.BitcoinOutspend, error) {
+	if r.facts == nil {
+		return r.BitcoinEvidenceProvider.GetOutspend(point)
+	}
+	fact, ok := r.facts.outspends[point]
+	if !ok {
+		fact.value, fact.err = r.BitcoinEvidenceProvider.GetOutspend(point)
+		r.facts.outspends[point] = fact
+	}
+	return fact.value, fact.err
+}
+
+func (r *stpRGBSpliceReads) GetUTXO(point string) (*rgb11wallet.BitcoinUTXO, error) {
+	if r.facts == nil {
+		return r.BitcoinEvidenceProvider.GetUTXO(point)
+	}
+	fact, ok := r.facts.utxos[point]
+	if !ok {
+		fact.value, fact.err = r.BitcoinEvidenceProvider.GetUTXO(point)
+		r.facts.utxos[point] = fact
+	}
+	return fact.value, fact.err
 }
 
 func (p *Manager) querySTPRGBEvidence(f *STPRGBReservationEvidence, inventories, packages [][]byte) error {
@@ -554,8 +629,13 @@ func (p *Manager) querySTPRGBEvidenceWithReuse(f *STPRGBReservationEvidence, inv
 	if err != nil {
 		return err
 	}
-	evidence = rgb11wallet.ScopedBitcoinEvidence(evidence)
+	return queryRGBEvidence(f, inventories, packages, rgb11wallet.ScopedBitcoinEvidence(evidence), rgbSplice, false)
+}
+
+func queryRGBEvidence(f *STPRGBReservationEvidence, inventories, packages [][]byte,
+	evidence rgb11wallet.BitcoinEvidenceProvider, rgbSplice, expanding bool) error {
 	var genesisHash string
+	var err error
 	if rgbSplice {
 		// The configured Bitcoin network is authoritative for RGB splice proofs.
 		genesisHash = GetChainParam().GenesisHash.String()
@@ -581,7 +661,17 @@ func (p *Manager) querySTPRGBEvidenceWithReuse(f *STPRGBReservationEvidence, inv
 	}
 	f.genesisHash = genesisHash
 	if rgbSplice {
-		evidence = &stpRGBSpliceReads{BitcoinEvidenceProvider: evidence, genesis: genesisHash, raw: make(map[string][]byte)}
+		raw := make(map[string][]byte, len(f.rawTxs))
+		for id, fact := range f.rawTxs {
+			if fact.err == nil && len(fact.raw) != 0 {
+				raw[id] = fact.raw
+			}
+		}
+		scoped := &stpRGBSpliceReads{BitcoinEvidenceProvider: evidence, genesis: genesisHash, raw: raw}
+		if expanding {
+			scoped.facts = f
+		}
+		evidence = scoped
 	}
 	materials, sources, err := stpRGBEvidenceMaterials(inventories, packages)
 	if err != nil {
@@ -592,29 +682,37 @@ func (p *Manager) querySTPRGBEvidenceWithReuse(f *STPRGBReservationEvidence, inv
 		return err
 	}
 	for point := range keys.points {
-		value, queryErr := evidence.GetOutspend(point)
-		if value != nil {
-			copy := *value
-			value = &copy
+		if _, ok := f.outspends[point]; !ok {
+			value, queryErr := evidence.GetOutspend(point)
+			if value != nil {
+				copy := *value
+				value = &copy
+			}
+			f.outspends[point] = stpRGBOutspendFact{value: value, err: queryErr}
 		}
-		f.outspends[point] = stpRGBOutspendFact{value: value, err: queryErr}
-		utxo, utxoErr := evidence.GetUTXO(point)
-		if utxo != nil {
-			copy := *utxo
-			copy.PkScript = append([]byte(nil), utxo.PkScript...)
-			utxo = &copy
+		if _, ok := f.utxos[point]; !ok {
+			utxo, utxoErr := evidence.GetUTXO(point)
+			if utxo != nil {
+				copy := *utxo
+				copy.PkScript = append([]byte(nil), copy.PkScript...)
+				utxo = &copy
+			}
+			f.utxos[point] = stpRGBUTXOFact{value: utxo, err: utxoErr}
 		}
-		f.utxos[point] = stpRGBUTXOFact{value: utxo, err: utxoErr}
 	}
 	for id := range keys.txids {
-		raw, queryErr := evidence.GetRawTx(id)
-		f.rawTxs[id] = stpRGBRawFact{raw: append([]byte(nil), raw...), err: queryErr}
-		status, statusErr := evidence.GetTxStatus(id)
-		if status != nil {
-			copy := *status
-			status = &copy
+		if _, ok := f.rawTxs[id]; !ok {
+			raw, queryErr := evidence.GetRawTx(id)
+			f.rawTxs[id] = stpRGBRawFact{raw: bytes.Clone(raw), err: queryErr}
 		}
-		f.statuses[id] = stpRGBStatusFact{value: status, err: statusErr}
+		if _, ok := f.statuses[id]; !ok {
+			status, statusErr := evidence.GetTxStatus(id)
+			if status != nil {
+				copy := *status
+				status = &copy
+			}
+			f.statuses[id] = stpRGBStatusFact{value: status, err: statusErr}
+		}
 	}
 	return verifySTPRGBEvidence(f, materials, sources, false)
 }

@@ -32,6 +32,11 @@ func IsBootstrapChannelWitness(witness []byte) bool {
 	return err == nil && bytes.Equal(canonical, witness)
 }
 
+// IsPrivateChannel identifies a channel whose assets are never contract-controlled.
+func (p *ChannelInDB) IsPrivateChannel() bool {
+	return len(p.Contract) == 0 && len(p.RedeemScript) != 0 && !IsBootstrapChannelWitness(p.RedeemScript)
+}
+
 // A Core–Bootstrap pair identifies the public channel from either side.
 // Use the node identity that authenticates contract deployment, not the
 // selected subaccount's payment key.

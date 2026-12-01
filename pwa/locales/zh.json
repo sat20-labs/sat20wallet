@@ -497,7 +497,6 @@
     "unlockButton": "解锁",
     "invalidPassword": "密码错误，请重试。",
     "unlockFailed": "无法解锁钱包，请重试。",
-    "storageRequired": "浏览器未授予持久存储权限。请在常规浏览器窗口中打开钱包，或安装 PWA 后重新打开，再试一次。",
     "recordMissing": "缺少本地钱包记录。请重新加载钱包，若记录仍缺失，请用助记词恢复。",
     "recordReadFailed": "无法读取本地钱包数据。请重新加载钱包后重试。",
     "biometricPrompt": "点击下方按钮使用生物识别快速解锁",
@@ -1930,8 +1929,8 @@
       "restoreAccount": "恢复自托管账户",
       "continueAccount": "继续账户恢复",
       "continuePhrase": "继续助记词恢复",
-      "storageUnsupported": "当前浏览器不支持持久存储。请用支持此功能的浏览器打开钱包。",
-      "storageDeniedInstalled": "当前环境未授予持久存储权限。请在允许持久存储的浏览器中打开钱包。"
+      "storageBestEffort": "浏览器可能清理本地钱包数据。建议安装钱包并启用账户备份，确认 RGB 资产和通道也已备份。",
+      "storageUnavailable": "本地钱包数据库读写失败。请检查可用空间和浏览器存储设置后重试。"
     },
     "agentSign": {
       "title": "Agent 数据签名",

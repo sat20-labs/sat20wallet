@@ -164,7 +164,12 @@ func isPeerChannelPendingError(err error) bool {
 }
 
 type expandReads struct {
-	outputs map[string]*TxOutput
+	inputs      map[swire.AssetName][]string
+	rawTxs      map[string]stpRGBRawFact
+	statuses    map[string]stpRGBStatusFact
+	rgbProvider rgb11wallet.BitcoinEvidenceProvider
+	rgbHeight   int
+	rgbBlock    string
 }
 
 func (p *Manager) loadExpansionOutputs(address string, controlled map[string]bool) (map[string]*TxOutput, error) {
@@ -191,47 +196,59 @@ func (p *Manager) unmanagedChannelExpansionInputs(channel *Channel, assetName *s
 }
 
 func (p *Manager) expansionInputs(channel *Channel, assetName *swire.AssetName, reads *expandReads) ([]string, error) {
-	channel.Mutex.RLock()
-	address, controlled := channel.Address, channel.UtxosInControl()
-	rawFunding := bytes.Clone(channel.AssetFunding["rgb11"])
-	channel.Mutex.RUnlock()
-	if reads.outputs == nil {
-		var err error
-		reads.outputs, err = p.loadExpansionOutputs(address, controlled)
+	if reads.inputs == nil {
+		if err := p.planExpansion(channel, reads); err != nil {
+			return nil, err
+		}
+	}
+	if assetName.Protocol == rgb11wallet.Protocol {
+		local, err := p.RGB11LocalAsset(assetName)
 		if err != nil {
 			return nil, err
 		}
+		assetName = local
+	}
+	return reads.inputs[*assetName], nil
+}
+
+func (p *Manager) planExpansion(channel *Channel, reads *expandReads) error {
+	channel.Mutex.RLock()
+	address, controlled := channel.Address, channel.UtxosInControl()
+	rawFunding := bytes.Clone(channel.AssetFunding[rgb11wallet.Protocol])
+	channel.Mutex.RUnlock()
+
+	outputs, err := p.loadExpansionOutputs(address, controlled)
+	if err != nil {
+		return err
 	}
 	rgbSources, err := expansionRGBSources(rawFunding)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var local *indexer.AssetName
-	if assetName.Protocol == "rgb11" {
-		local, err = p.RGB11LocalAsset(assetName)
-		if err != nil {
-			return nil, err
+	reads.inputs = make(map[swire.AssetName][]string)
+	for point, output := range outputs {
+		if rgb, ok := rgbSources[point]; ok {
+			reads.inputs[rgb.Name] = append(reads.inputs[rgb.Name], point)
+		} else if len(output.Assets) == 0 && output.GetPlainSat() > 0 {
+			name := indexer.ASSET_PLAIN_SAT
+			reads.inputs[name] = append(reads.inputs[name], point)
 		}
-	}
-	result := make([]string, 0)
-	for point, output := range reads.outputs {
-		if controlled[point] || (p.utxoLockerL1 != nil && p.utxoLockerL1.IsLocked(point)) {
-			continue
-		}
-		amount, invalid := output.GetAssetV2(assetName)
-		rgb, carriesRGB := rgbSources[point]
-		if local != nil {
-			if !carriesRGB || rgb.Name != *local {
+		for _, asset := range output.Assets {
+			name := asset.Name
+			// RGB identity comes from the authenticated channel inventory.
+			if name.Protocol == rgb11wallet.Protocol ||
+				name.Protocol == indexer.PROTOCOL_NAME_ORDX && name.Type == indexer.ASSET_TYPE_NFT ||
+				asset.Amount.Sign() <= 0 ||
+				output.Invalids[name] && !STPPolicyFor(&AssetName{AssetName: name}).AccountBased {
 				continue
 			}
-		} else if (invalid && !STPPolicyFor(&AssetName{AssetName: *assetName}).AccountBased) || amount == nil || amount.Sign() <= 0 ||
-			(indexer.IsPlainAsset(assetName) && (carriesRGB || len(output.Assets) != 0)) {
-			continue
+			reads.inputs[name] = append(reads.inputs[name], point)
 		}
-		result = append(result, point)
 	}
-	sort.Strings(result)
-	return result, nil
+	for _, points := range reads.inputs {
+		sort.Strings(points)
+	}
+	return nil
 }
 
 func expansionRGBSources(raw []byte) (map[string]indexer.AssetInfo, error) {
@@ -251,6 +268,7 @@ func expansionRGBSources(raw []byte) (map[string]indexer.AssetInfo, error) {
 
 var errNoExpansionInput = errors.New("no new utxo")
 var errExpansionState = errors.New("channel is no longer ready; expansion stopped")
+var errExpansionBroadcast = errors.New("expansion stopped before confirming broadcast")
 
 func (p *Manager) getAllUnmanagedUtxos(channel *Channel, assetName *swire.AssetName, reads *expandReads) ([]string, error) {
 	utxos, err := p.expansionInputs(channel, assetName, reads)
@@ -372,25 +390,29 @@ func (p *Manager) expandAssetInChannelForWallet(channel *Channel, assetName *swi
 	anchorIDs := make([]string, 0)
 	for _, output := range utxos {
 		channel.Mutex.RLock()
-		ready := p.GetChannel(channel.ChannelId) == channel && channel.Status == CS_READY
+		ready := p.GetChannel(channel.ChannelId) == channel && channel.Status == CS_READY && !channel.IsBusy()
+		managed := len(channel.InControl([]string{output})) != 0
 		channel.Mutex.RUnlock()
 		if !ready {
 			itemErrors = append(itemErrors, errExpansionState)
 			break
+		}
+		if managed || (p.utxoLockerL1 != nil && p.utxoLockerL1.IsLocked(output)) {
+			continue
 		}
 		request, err := json.Marshal(struct{ Channel, Asset, Input string }{channel.ChannelId, assetName.String(), output})
 		if err != nil {
 			itemErrors = append(itemErrors, err)
 			continue
 		}
-		evidence, err := p.prepareSTPRGBExpansionEvidence(channel, assetName, output, request)
+		evidence, err := p.prepareExpandEvidence(channel, assetName, output, request, reads)
 		if err != nil {
 			itemErrors = append(itemErrors, fmt.Errorf("input %s: %w", output, err))
 			continue
 		}
 		channel.Mutex.Lock()
 		err = evidence.ValidateForChannel(channel, request)
-		if err == nil && channel.Status != CS_READY {
+		if err == nil && (channel.Status != CS_READY || channel.IsBusy()) {
 			err = errExpansionState
 		}
 		if err == nil && (p.GetChannel(channel.ChannelId) != channel || channel.LocalWallet() == nil ||
@@ -400,17 +422,25 @@ func (p *Manager) expandAssetInChannelForWallet(channel *Channel, assetName *swi
 		var txid string
 		var amt *Decimal
 		var id int64
-		if err == nil {
-			txid, amt, id, err = p.funderInitExpandingProcessWithRGBEvidence(channel, assetName, output, "", nil, evidence, tickerInfo)
+		if err == nil && len(channel.InControl([]string{output})) == 0 &&
+			(p.utxoLockerL1 == nil || !p.utxoLockerL1.IsLocked(output)) {
+			txid, amt, id, err = p.funderInitExpandingProcessWithRGBEvidenceAndPolicy(
+				channel, assetName, output, "", nil, evidence, nil, tickerInfo, true)
 		}
 		ready = p.GetChannel(channel.ChannelId) == channel && channel.Status == CS_READY
 		channel.Mutex.Unlock()
 		if err != nil {
 			itemErrors = append(itemErrors, fmt.Errorf("input %s: %w", output, err))
+			if errors.Is(err, errExpansionState) || errors.Is(err, errExpansionBroadcast) {
+				break
+			}
 			if !ready {
 				itemErrors = append(itemErrors, errExpansionState)
 				break
 			}
+			continue
+		}
+		if txid == "" {
 			continue
 		}
 		value = value.Add(amt)
@@ -435,15 +465,18 @@ func (p *Manager) FunderInitExpandingProcess(channel *Channel, assetName *swire.
 
 func (p *Manager) funderInitExpandingProcessWithRGBEvidence(channel *Channel, assetName *swire.AssetName, utxo string,
 	reason string, memo []byte, evidence *STPRGBReservationEvidence, tickerInfo *indexer.TickerInfo) (string, *Decimal, int64, error) {
-	return p.funderInitExpandingProcessWithRGBEvidenceAndPolicy(channel, assetName, utxo, reason, memo, evidence, nil, tickerInfo)
+	return p.funderInitExpandingProcessWithRGBEvidenceAndPolicy(channel, assetName, utxo, reason, memo, evidence, nil, tickerInfo, false)
 }
 
 // A non-nil policy is private to closed-channel restoration. Explicit expansion
 // keeps its former funding, locking, RPC order and cleanup behavior.
 func (p *Manager) funderInitExpandingProcessWithRGBEvidenceAndPolicy(channel *Channel, assetName *swire.AssetName, utxo string,
-	reason string, memo []byte, evidence *STPRGBReservationEvidence, policy *closedChannelAssetRestorePolicy, tickerInfo *indexer.TickerInfo) (string, *Decimal, int64, error) {
+	reason string, memo []byte, evidence *STPRGBReservationEvidence, policy *closedChannelAssetRestorePolicy, tickerInfo *indexer.TickerInfo, batch bool) (string, *Decimal, int64, error) {
 	if err := ValidateSTPAssetForChannel(channel, assetName, STPOpExpand); err != nil {
 		return "", nil, 0, err
+	}
+	if policy == nil && p.hasPendingSplicingReservation(channel.ChannelId, channel.LocalWallet().GetWalletId()) {
+		return "", nil, 0, fmt.Errorf("%w: waiting for the previous channel operation to confirm", errExpansionState)
 	}
 	if err := p.rejectClosedChannelAssetRestoreOverlap(channel, assetName.String(), utxo, policy); err != nil {
 		return "", nil, 0, err
@@ -687,8 +720,19 @@ func (p *Manager) funderInitExpandingProcessWithRGBEvidenceAndPolicy(channel *Ch
 			Log.Errorf("saveChannelToDB failed. %v", err)
 			break
 		}
+		if !batch || resv.RecoverAscended {
+			p.addResv(&resv)
+			_ = p.HandleSplicingInStarted(&resv)
+			break
+		}
+		// The new commitment is already durable on both peers. Keep the
+		// reservation for monitoring even if the broadcast result is unknown.
+		broadcastErr := p.HandleSplicingInStarted(&resv)
 		p.addResv(&resv)
-		_ = p.HandleSplicingInStarted(&resv)
+		if broadcastErr != nil {
+			channel.ResvId = 0
+			return "", nil, resv.Id, fmt.Errorf("%w for %s: %v", errExpansionBroadcast, resv.AnchorTxId(), broadcastErr)
+		}
 		break
 	}
 
