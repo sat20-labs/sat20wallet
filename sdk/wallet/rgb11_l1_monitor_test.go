@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"reflect"
+	"runtime/debug"
 	"sync"
 	"testing"
 	"time"
@@ -64,6 +66,7 @@ func (p *rgb11L1MonitorEvidence) GetRawTx(txid string) ([]byte, error) {
 		p.rawByID = make(map[string]int)
 	}
 	p.rawByID[txid]++
+	fmt.Print("DETACHTRACE raw ", txid, " ", string(debug.Stack()))
 	return p.BitcoinEvidenceProvider.GetRawTx(txid)
 }
 
@@ -421,7 +424,7 @@ func testRGBForkDetached(t *testing.T, rebind bool) {
 		t.Fatalf("ordinary refresh after detach: %v", err)
 	}
 	if after := ([3]int{f.probe.statusByID[witness], f.probe.rawByID[witness], f.probe.pairs[witness]}); !rebind && after != before {
-		t.Fatalf("ordinary refresh re-observed the exact detached receive: before=%v after=%v", before, after)
+		t.Errorf("ordinary refresh re-observed the exact detached receive: before=%v after=%v", before, after)
 	}
 	state, err := m.projectionStore.LoadTransferState(f.state.TransferID)
 	if err != nil || state.Status != "settled" {
