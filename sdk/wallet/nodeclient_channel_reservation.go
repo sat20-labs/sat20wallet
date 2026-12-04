@@ -25,8 +25,7 @@ func (p *NodeClient) prepareCommitRecovery(info *RevocationInfo,
 	if info == nil || info.Channel == nil {
 		return fmt.Errorf("missing commitment recovery context")
 	}
-	if !needsRecoveryExchange(info.Channel, info.Channel.RemoteCommitment) &&
-		!hasSTPRGBClientRecoveryContext(info.Channel, info.Channel.RemoteCommitment) {
+	if !needsRecoveryExchange(info.Channel, info.Channel.RemoteCommitment) {
 		return nil
 	}
 	manager := info.Channel.manager
@@ -256,7 +255,7 @@ func (p *NodeClient) SendLockCommitSigAndRevokeReservationReq(info *PaymentReser
 			return nil, fmt.Errorf("invalid recovery-only lock response")
 		}
 		return &wwire.CommitSigInfo{RecoveryOnly: resp.RecoveryOnly, RecoveryCommitTxID: resp.RecoveryCommitTxID,
-			OtherTxs: resp.OtherTxs, RGBRecoveryTxs: resp.RGBRecoveryTxs}, nil
+			CommitOtherPrevTxSig: resp.CommitOtherPrevTxSig, CommitOtherTxSig: resp.CommitOtherTxSig}, nil
 	}); err != nil {
 		return err
 	}
@@ -456,7 +455,7 @@ func (p *NodeClient) SendSplicingInReq(info *SplicingReservation) error {
 }
 
 func (p *NodeClient) SendSplicingInCommitSigReq(info *SplicingReservation) error {
-	mark := spliceInTimer(info.AssetName != nil && info.AssetName.Protocol == "rgb11")
+	mark := spliceInTimer(info.AssetName != nil && stpFundingAdmission(&info.AssetName.AssetName) != nil)
 	if err := p.prepareCommitRecovery(&info.RevocationInfo, func(prepared *wwire.CommitSigInfo) (*wwire.CommitSigInfo, error) {
 		req := &wwire.SplicingInCommitSigReq{ChannelId: info.Channel.ChannelId, Id: info.Id,
 			CommitSigInfo: *prepared, RevKey: info.LocalRevKey, NextRevKey: info.LocalNextRevKey}
@@ -557,6 +556,10 @@ func (p *NodeClient) SendSplicingOutReq(info *SplicingReservation) error {
 }
 
 func (p *NodeClient) SendSplicingOutCommitSigReq(info *SplicingReservation) error {
+	return p.sendSpliceOutCommitSig(info, nil)
+}
+
+func (p *NodeClient) sendSpliceOutCommitSig(info *SplicingReservation, before func() error) error {
 	if err := p.prepareCommitRecovery(&info.RevocationInfo, func(prepared *wwire.CommitSigInfo) (*wwire.CommitSigInfo, error) {
 		req := &wwire.SplicingOutCommitSigReq{ChannelId: info.Channel.ChannelId, Id: info.Id,
 			CommitSigInfo: *prepared, RevKey: info.LocalRevKey, NextRevKey: info.LocalNextRevKey}
@@ -590,8 +593,9 @@ func (p *NodeClient) SendSplicingOutCommitSigReq(info *SplicingReservation) erro
 	}
 	req.Sig = sig
 
-	resp, err := p.SendChannelSplicingOutCommitSigReq(req)
-	if err != nil {
+	var resp wwire.SplicingOutCommitSigResp
+	if err := p.postChannelProtocolBefore(wwire.STP_SPLICING_OUT_COMMITSIG, req, &resp,
+		"SendChannelSplicingOutCommitSigReq", before); err != nil {
 		return err
 	}
 	info.RemoteRev = resp.Rev

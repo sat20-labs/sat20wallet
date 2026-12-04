@@ -1,7 +1,6 @@
 package wallet
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -33,97 +32,12 @@ func ParsePunishTxKey(key string) (string, string, error) {
 	return parts[0], parts[1], nil
 }
 
-func savePunishTx(db db.KVDB, channel *Channel, commitTxId string, txs []*wire.MsgTx) error {
-	var txsHex string
-	for _, tx := range txs {
-		if len(txsHex) != 0 {
-			txsHex += "-"
-		}
-		value, err := EncodeMsgTx(tx)
-		if err != nil {
-			Log.Errorf("savePunishTx EncodeMsgTx failed. %v", err)
-			return err
-		}
-		txsHex += value
-	}
-
-	err := db.Write([]byte(GetPunishTxKey(channel.ChannelId, commitTxId)), []byte(txsHex))
-	if err != nil {
-		Log.Infof("savePunishTx failed. %v", err)
-		return err
-	}
-	Log.Infof("savePunishTx succ. %s", channel.ChannelId)
-	return nil
-}
-
 func loadPunishTx(db db.KVDB, channelId, commitTxId string) ([]*wire.MsgTx, error) {
-	key := GetPunishTxKey(channelId, commitTxId)
-
-	buf, err := db.Read([]byte(key))
-	if err != nil {
-		Log.Errorf("Read %s failed. %v", key, err)
-		return nil, err
-	}
-
-	result, err := decodePunishTxValue(buf)
+	record, err := loadSTPPunishRecord(db, channelId, commitTxId)
 	if err != nil {
 		return nil, err
 	}
-	return result, nil
-}
-
-func decodePunishTxValue(buf []byte) ([]*wire.MsgTx, error) {
-	var receipt rgb11PunishRecord
-	if DecodeFromBytes(buf, &receipt) == nil && receipt.Version != 0 {
-		if receipt.Version != 1 || receipt.ChannelID == "" || receipt.CommitTxID == "" || len(receipt.Transactions) == 0 || len(receipt.Proofs) == 0 {
-			return nil, fmt.Errorf("invalid RGB11 punishment record")
-		}
-		for _, tx := range receipt.Transactions {
-			if tx == nil {
-				return nil, fmt.Errorf("nil RGB11 punishment transaction")
-			}
-		}
-		return receipt.Transactions, nil
-	}
-	result := make([]*wire.MsgTx, 0)
-	var textErr error
-	parts := strings.Split(string(buf), "-")
-	for _, txHex := range parts {
-		tx, err := DecodeMsgTx(txHex)
-		if err != nil {
-			textErr = err
-			break
-		}
-		result = append(result, tx)
-	}
-	if textErr == nil {
-		return result, nil
-	}
-
-	var txsHex []string
-	if err := DecodeFromBytes(buf, &txsHex); err == nil && len(txsHex) != 0 {
-		result = result[:0]
-		for _, txHex := range txsHex {
-			tx, err := DecodeMsgTx(txHex)
-			if err != nil {
-				return nil, err
-			}
-			result = append(result, tx)
-		}
-		return result, nil
-	}
-
-	var txs []*wire.MsgTx
-	if err := DecodeFromBytes(buf, &txs); err == nil && len(txs) != 0 {
-		return txs, nil
-	}
-
-	tx := wire.NewMsgTx(2)
-	if err := tx.Deserialize(bytes.NewReader(buf)); err == nil {
-		return []*wire.MsgTx{tx}, nil
-	}
-
-	return nil, textErr
+	return record.Transactions, nil
 }
 
 func deletePunishTx(db db.KVDB, channel *Channel, commitTxIds map[string]bool) error {
@@ -275,11 +189,11 @@ func deleteAllWatchtowerDataWithPending(kv db.KVDB, channelId, commitTxId string
 	}
 
 	var batch db.WriteBatch
-	receipt, err := loadRGB11PunishRecord(kv, channelId, commitTxId)
+	receipt, err := loadSTPPunishRecord(kv, channelId, commitTxId)
 	if err != nil && !errors.Is(err, db.ErrKeyNotFound) {
 		return nil, nil, err
 	}
-	if receipt != nil {
+	if receipt != nil && len(receipt.Proofs) != 0 {
 		batch, err = NewAtomicWriteBatch(kv)
 		if err != nil {
 			return nil, nil, err

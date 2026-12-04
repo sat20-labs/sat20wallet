@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -27,8 +26,29 @@ const (
 	SPLICING_REASON_CONTRACT string = "contract"
 )
 
+// Ordinary L1 funding must not start during a restore that can change carrier
+// ownership. Unlike an actual RGB operation, it is not blocked by an RGB
+// backup conflict after the local protection state is available.
+func (p *Manager) beginChannelAssetWrite(assetName string) (func(), error) {
+	name := ParseAssetString(assetName)
+	if name != nil {
+		if policy, ok := stpAssetProtocols.byName[name.Protocol].(stpAssetWritePolicy); ok {
+			return policy.beginChannelAssetWrite(p)
+		}
+	}
+	release, err := p.beginL1Send(p.GetWallet())
+	if err != nil {
+		return nil, err
+	}
+	if err := p.CheckAccountWrite("wallets", AccountManagedDataGlobalScope); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
 func (p *Manager) OpenChannel(feeRate int64, amt int64, utxos []string, memo string) (string, error) {
-	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	release, gateErr := p.beginChannelAssetWrite("")
 	if gateErr != nil {
 		return "", gateErr
 	}
@@ -141,8 +161,8 @@ func (p *Manager) BatchUnlockFromChannelV2(channelId string, destAddr []string, 
 	if channel == nil {
 		return "", 0, fmt.Errorf("can't find channel %s", channelId)
 	}
-	if channel.Status != CS_READY {
-		return "", 0, fmt.Errorf("channel is not ready")
+	if err := checkAssetChannelExecutionReady(channel); err != nil {
+		return "", 0, err
 	}
 	if !channel.IsInitiator {
 		return "", 0, fmt.Errorf("can't perform this action from remote peer")
@@ -158,7 +178,7 @@ func (p *Manager) BatchUnlockFromChannelV2(channelId string, destAddr []string, 
 	feeUtxos = append([]string(nil), feeUtxos...)
 	memo = append([]byte(nil), memo...)
 	moreData = append([]byte(nil), moreData...)
-	rgbRequest, err := json.Marshal(struct {
+	channelRequest, err := json.Marshal(struct {
 		Channel, Asset, Reason      string
 		Destinations, Amounts, Fees []string
 		Memo, MoreData              []byte
@@ -166,7 +186,7 @@ func (p *Manager) BatchUnlockFromChannelV2(channelId string, destAddr []string, 
 	if err != nil {
 		return "", 0, err
 	}
-	rgbEvidence, err := p.PrepareSTPRGBSplicingEvidence(channel, nil, nil, nil, rgbRequest, nil)
+	channelEvidence, err := p.PrepareChannelPaymentEvidence(channel, channelRequest)
 	if err != nil {
 		return "", 0, err
 	}
@@ -185,7 +205,7 @@ func (p *Manager) BatchUnlockFromChannelV2(channelId string, destAddr []string, 
 
 	channel.Mutex.Lock()
 	defer channel.Mutex.Unlock()
-	if err := rgbEvidence.ValidateForChannel(channel, rgbRequest); err != nil {
+	if err := channelEvidence.ValidateForChannel(channel, channelRequest); err != nil {
 		return "", 0, err
 	}
 	if channel.Status != CS_READY {
@@ -244,10 +264,10 @@ func (p *Manager) BatchUnlockFromChannelV2(channelId string, destAddr []string, 
 			MoreData:        moreData,
 		},
 		RevocationInfo: RevocationInfo{
-			RGBEvidence: rgbEvidence,
-			OldChannel:  oldChannel,
-			Channel:     channel,
-			FeeRate:     p.GetFeeRate(),
+			ChannelEvidence: channelEvidence,
+			OldChannel:      oldChannel,
+			Channel:         channel,
+			FeeRate:         p.GetFeeRate(),
 		},
 		TickerInfo: tickerInfo,
 	}
@@ -277,8 +297,8 @@ func (p *Manager) LockToChannel(channelId string, assetName string, amt string,
 	if channel == nil {
 		return "", 0, fmt.Errorf("can't find channel %s", channelId)
 	}
-	if channel.Status != CS_READY {
-		return "", 0, fmt.Errorf("channel is not ready")
+	if err := checkAssetChannelExecutionReady(channel); err != nil {
+		return "", 0, err
 	}
 	if !channel.IsInitiator {
 		return "", 0, fmt.Errorf("can't perform this action from remote peer")
@@ -286,12 +306,12 @@ func (p *Manager) LockToChannel(channelId string, assetName string, amt string,
 	if !p.IsPeerOnline(channel.PeerNodeId) {
 		return "", 0, fmt.Errorf("peer is offline")
 	}
-	// Bind the synchronous lock operation to its request-owned RGB facts.
+	// Bind the synchronous lock operation to its request-owned asset facts.
 	// Existing L2 input selection and peer exchange stay in the original lock.
 	utxos = append([]string(nil), utxos...)
 	fees = append([]string(nil), fees...)
 	memo = append([]byte(nil), memo...)
-	rgbRequest, err := json.Marshal(struct {
+	channelRequest, err := json.Marshal(struct {
 		Channel, Asset, Amount string
 		Inputs, Fees           []string
 		Memo                   []byte
@@ -299,7 +319,7 @@ func (p *Manager) LockToChannel(channelId string, assetName string, amt string,
 	if err != nil {
 		return "", 0, err
 	}
-	rgbEvidence, err := p.PrepareSTPRGBSplicingEvidence(channel, nil, nil, nil, rgbRequest, nil)
+	channelEvidence, err := p.PrepareChannelPaymentEvidence(channel, channelRequest)
 	if err != nil {
 		return "", 0, err
 	}
@@ -318,7 +338,7 @@ func (p *Manager) LockToChannel(channelId string, assetName string, amt string,
 
 	channel.Mutex.Lock()
 	defer channel.Mutex.Unlock()
-	if err := rgbEvidence.ValidateForChannel(channel, rgbRequest); err != nil {
+	if err := channelEvidence.ValidateForChannel(channel, channelRequest); err != nil {
 		return "", 0, err
 	}
 	if channel.Status != CS_READY {
@@ -374,11 +394,11 @@ func (p *Manager) LockToChannel(channelId string, assetName string, amt string,
 			Amt:             dAmt,
 		},
 		RevocationInfo: RevocationInfo{
-			RGBEvidence:   rgbEvidence,
-			OldChannel:    oldChannel,
-			Channel:       channel,
-			FeeRate:       p.GetFeeRate(),
-			RevealPrivKey: revealPrivKey,
+			ChannelEvidence: channelEvidence,
+			OldChannel:      oldChannel,
+			Channel:         channel,
+			FeeRate:         p.GetFeeRate(),
+			RevealPrivKey:   revealPrivKey,
 		},
 		TickerInfo: tickerInfo,
 	}
@@ -421,7 +441,7 @@ func (p *Manager) SplicingOut(channelId string, destAddr string,
 	assetName string, amt string,
 	fees []string, preTxInputs []string, revealKey []byte,
 	feeRate int64, reason string, moreData []byte) (string, int64, error) {
-	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	release, gateErr := p.beginChannelAssetWrite(assetName)
 	if gateErr != nil {
 		return "", 0, gateErr
 	}
@@ -440,15 +460,15 @@ func (p *Manager) SplicingOut(channelId string, destAddr string,
 	if channel == nil {
 		return "", 0, fmt.Errorf("can't find channel %s", channelId)
 	}
-	if channel.Status != CS_READY {
-		return "", 0, fmt.Errorf("channel is not ready")
+	if err := checkAssetChannelExecutionReady(channel); err != nil {
+		return "", 0, err
 	}
 	if !p.IsPeerOnline(channel.PeerNodeId) {
 		return "", 0, fmt.Errorf("peer is offline")
 	}
 
-	// Observe RGB dependencies before the unchanged synchronous business lock.
-	rgbRequest, err := json.Marshal(struct {
+	// Observe actual asset dependencies before taking the business lock.
+	channelRequest, err := json.Marshal(struct {
 		Channel, Destination, Asset, Amount, Reason string
 		Fees, Previous                              []string
 		Reveal, More                                []byte
@@ -457,14 +477,14 @@ func (p *Manager) SplicingOut(channelId string, destAddr string,
 	if err != nil {
 		return "", 0, err
 	}
-	rgbEvidence, err := p.PrepareSTPRGBSplicingEvidence(channel, ParseAssetString(assetName), nil, nil, rgbRequest, nil)
+	channelEvidence, err := p.prepareSTPSpliceOutEvidence(channel, ParseAssetString(assetName), nil, channelRequest)
 	if err != nil {
 		return "", 0, err
 	}
 
 	channel.Mutex.Lock()
 	defer channel.Mutex.Unlock()
-	if err := rgbEvidence.ValidateForChannel(channel, rgbRequest); err != nil {
+	if err := channelEvidence.ValidateForChannel(channel, channelRequest); err != nil {
 		return "", 0, err
 	}
 
@@ -524,7 +544,7 @@ func (p *Manager) SplicingOut(channelId string, destAddr string,
 		}
 	} else {
 		for _, utxo := range fees {
-			info, err := p.getL1TxOutput(utxo)
+			info, err := p.readSTPBaseInput(utxo)
 			if err != nil {
 				Log.Errorf("SplicingOut: GetTxOutput %s failed, %v", utxo, err)
 				return "", 0, err
@@ -533,8 +553,8 @@ func (p *Manager) SplicingOut(channelId string, destAddr string,
 		}
 	}
 
-	txid, id, err := p.funderInitSplicingOutProcessWithRGBEvidence(channel, destAddr, name, feeRate, dAmt,
-		utxos, feeInputs, inscribe, revealKey, reason, moreData, rgbEvidence)
+	txid, id, err := p.funderInitSpliceOutWithEvidence(channel, destAddr, name, feeRate, dAmt,
+		utxos, feeInputs, inscribe, revealKey, reason, moreData, channelEvidence)
 	Log.Infof("SplicingOut finished, %v", time.Since(start))
 	return txid, id, err
 }
@@ -542,8 +562,8 @@ func (p *Manager) SplicingOut(channelId string, destAddr string,
 func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 	utxos, fees, preTxInputs []string, revealKey []byte, feeRate int64, reason string) (string, int64, error) {
 	start := time.Now()
-	mark := spliceInTimer(strings.HasPrefix(assetName, "rgb11:"))
-	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	mark := spliceInTimer(stpFundingAdmission(ParseAssetString(assetName)) != nil)
+	release, gateErr := p.beginChannelAssetWrite(assetName)
 	mark("account_write_gate")
 	if gateErr != nil {
 		return "", 0, gateErr
@@ -562,35 +582,25 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 	if channel == nil {
 		return "", 0, fmt.Errorf("can't find channel %s", channelId)
 	}
-	if channel.Status != CS_READY {
-		return "", 0, fmt.Errorf("channel is not ready")
+	if err := checkAssetChannelExecutionReady(channel); err != nil {
+		return "", 0, err
 	}
 	if !p.IsPeerOnline(channel.PeerNodeId) {
 		return "", 0, fmt.Errorf("peer is offline")
 	}
 	mark("channel_checks")
 
-	// RGB11 validation must observe the chain before the original
+	// Proof-backed asset validation observes the chain before the original
 	// synchronous operation takes its channel lock. Existing lock/RPC order
 	// below is unchanged, including both signature exchanges.
-	var rgbEvidence *STPRGBReservationEvidence
-	var rgbRequest []byte
-	preAsset := ParseAssetString(assetName)
-	if preAsset != nil && preAsset.Protocol == "rgb11" {
-		// Register a missing public name before selecting or locking inputs.
-		registered, err := p.RGB11ChainAsset(preAsset, true)
-		if err != nil {
-			return "", 0, err
-		}
-		preAsset, assetName = registered, registered.String()
-	}
-	if err := p.requireRGB11PublicRegistration(preAsset); err != nil {
+	var channelEvidence *ChannelReservationEvidence
+	var channelRequest []byte
+	preAsset, err := p.resolveSpliceFundingAsset(ParseAssetString(assetName))
+	if err != nil {
 		return "", 0, err
 	}
-	mark("rgb_registration")
-	if preAsset == nil {
-		return "", 0, fmt.Errorf("invalid asset name %s", assetName)
-	}
+	assetName = preAsset.String()
+	mark("asset_admission")
 	if err := ValidateSTPAsset(preAsset, STPOpSpliceIn); err != nil {
 		return "", 0, err
 	}
@@ -598,7 +608,7 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 	if tickerInfo == nil {
 		return "", 0, fmt.Errorf("can't get ticker %s info", assetName)
 	}
-	if preAsset.Protocol == "rgb11" && len(utxos) == 0 {
+	if adapter := stpFundingAdmission(preAsset); adapter != nil && len(utxos) == 0 {
 		amount, parseErr := indexer.NewDecimalFromString(amt, tickerInfo.Divisibility)
 		if parseErr != nil {
 			return "", 0, parseErr
@@ -609,7 +619,7 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 			address = channel.GetRemoteAddress()
 		}
 		channel.Mutex.RUnlock()
-		prepared, prepareErr := p.PrepareSTPAssetInputs(STPAssetInputRequest{
+		prepared, prepareErr := adapter.preselectSpliceFunding(p, STPAssetInputRequest{
 			Asset: preAsset, Amount: amount, FundingAddress: address, AssetAddress: address,
 			ExcludedUtxos: map[string]bool{}, PreviousInputs: append([]string(nil), preTxInputs...),
 			RevealKey: append([]byte(nil), revealKey...), FeeRate: feeRate, LockInputs: true, Operation: STPOpSpliceIn,
@@ -623,8 +633,8 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 			}
 		}
 	}
-	mark("select_rgb_inputs")
-	rgbRequest, err := json.Marshal(struct {
+	mark("select_asset_inputs")
+	channelRequest, err = json.Marshal(struct {
 		Channel, Asset, Amount, Reason string
 		Inputs, Fees, Previous         []string
 		Reveal                         []byte
@@ -633,20 +643,27 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 	if err != nil {
 		return "", 0, err
 	}
-	rgbEvidence, err = p.PrepareSTPRGBSplicingEvidence(channel, preAsset, utxos, nil, rgbRequest, nil)
-	mark("prepare_rgb_proofs")
+	channelEvidence, err = p.PrepareChannelSplicingEvidence(channel, preAsset, utxos, nil, channelRequest, nil)
+	mark("prepare_asset_proofs")
 	if err != nil {
-		if preAsset != nil && preAsset.Protocol == "rgb11" {
-			Log.Debugf("RGB STP evidence rejected: manager=%d phase=splice-input inconsistent=%t account_unsynced=%t",
-				p.debugID, errors.Is(err, ErrRGB11Inconsistent), errors.Is(err, ErrDKVSPathNotSynced))
-		}
 		return "", 0, err
+	}
+
+	// Own saved carriers are constructed from the captured channel wallet's
+	// local allocation and Locker, not from the selected UI account. The
+	// Core independently verifies foreign inputs and their public co-assets.
+	var privateInputs []*TxOutput
+	if adapter := stpFundingAdmission(preAsset); adapter != nil && len(utxos) != 0 {
+		privateInputs, err = adapter.localSpliceFunding(p, channel, preAsset, utxos, channelEvidence)
+		if err != nil {
+			return "", 0, err
+		}
 	}
 
 	channel.Mutex.Lock()
 	defer channel.Mutex.Unlock()
 	mark("wait_channel_lock")
-	if err := rgbEvidence.ValidateForChannel(channel, rgbRequest); err != nil {
+	if err := channelEvidence.ValidateForChannel(channel, channelRequest); err != nil {
 		return "", 0, err
 	}
 	if channel.Status != CS_READY || p.GetChannel(channelId) != channel {
@@ -690,7 +707,7 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 		} else {
 			all := append(utxos, fees...)
 			for _, utxo := range all {
-				info, err := p.getL1TxOutput(utxo)
+				info, err := p.readSTPBaseInput(utxo)
 				if err != nil {
 					Log.Errorf("SplicingIn: GetTxOutput %s failed, %v", utxo, err)
 					return "", 0, err
@@ -717,9 +734,11 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 			if err != nil {
 				return "", -1, err
 			}
+		} else if privateInputs != nil {
+			assetInputs = privateInputs
 		} else {
 			for _, utxo := range utxos {
-				info, err := p.getL1TxOutput(utxo)
+				info, err := p.readSTPBaseInput(utxo)
 				if err != nil {
 					Log.Errorf("SplicingIn: GetTxOutput %s failed, %v", utxo, err)
 					return "", 0, err
@@ -736,7 +755,7 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 			}
 		} else {
 			for _, utxo := range fees {
-				info, err := p.getL1TxOutput(utxo)
+				info, err := p.readSTPBaseInput(utxo)
 				if err != nil {
 					Log.Errorf("SplicingIn: GetTxOutput %s failed, %v", utxo, err)
 					return "", 0, err
@@ -747,14 +766,14 @@ func (p *Manager) SplicingIn(channelId string, assetName string, amt string,
 	}
 
 	mark("load_inputs_and_fees")
-	txid, id, err := p.funderInitSplicingInProcessWithRGBEvidence(channel, asset, dAmt, feeRate,
-		assetInputs, feeInputs, inscribe, revealKey, reason, rgbEvidence, tickerInfo)
+	txid, id, err := p.funderInitSpliceInWithEvidence(channel, asset, dAmt, feeRate,
+		assetInputs, feeInputs, inscribe, revealKey, reason, channelEvidence, tickerInfo)
 	Log.Infof("SplicingIn finished, %v", time.Since(start))
 	return txid, id, err
 }
 
 func (p *Manager) ExpandChannel(channelId string, assetName string, utxo string, reason string, memo []byte) (string, string, int64, error) {
-	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	release, gateErr := p.beginChannelAssetWrite(assetName)
 	if gateErr != nil {
 		return "", "", 0, gateErr
 	}
@@ -782,27 +801,38 @@ func (p *Manager) ExpandChannel(channelId string, assetName string, utxo string,
 	if !p.IsPeerOnline(channel.PeerNodeId) {
 		return "", "", 0, fmt.Errorf("peer is offline")
 	}
-	if err := p.requireRGB11PublicRegistration(ParseAssetString(assetName)); err != nil {
+	asset := ParseAssetString(assetName)
+	if asset == nil {
+		return "", "", 0, fmt.Errorf("invalid asset name %s", assetName)
+	}
+	if err := ValidateSTPAsset(asset, STPOpExpand); err != nil {
 		return "", "", 0, err
 	}
-	// Collect RGB observations before the original business lock. Expansion
+	channel.Mutex.RLock()
+	initiator := channel.IsInitiator
+	channel.Mutex.RUnlock()
+	if !initiator {
+		return "", "", 0, fmt.Errorf("only initiator can perform this interface")
+	}
+	if err := p.checkSTPFundingAdmission(asset); err != nil {
+		return "", "", 0, err
+	}
+	// Capture any protocol funding evidence before the business lock. Expansion
 	// sources are private channel inventory, not ordinary wallet projections.
-	rgbRequest, err := json.Marshal(struct {
+	channelRequest, err := json.Marshal(struct {
 		Channel, Asset, Input, Reason string
 		Memo                          []byte
 	}{channelId, assetName, utxo, reason, memo})
 	if err != nil {
 		return "", "", 0, err
 	}
-	rgbEvidence, err := p.prepareSTPRGBExpansionEvidence(channel, ParseAssetString(assetName), utxo, rgbRequest)
+	observation, err := p.ObserveChannelExpansion(channel, asset, utxo)
 	if err != nil {
 		return "", "", 0, err
 	}
-	asset := ParseAssetString(assetName)
-	if asset == nil {
-		return "", "", 0, fmt.Errorf("invalid asset name %s", assetName)
-	}
-	if err := ValidateSTPAsset(asset, STPOpExpand); err != nil {
+
+	channelEvidence, err := p.prepareChannelExpansionEvidence(channel, asset, utxo, channelRequest)
+	if err != nil {
 		return "", "", 0, err
 	}
 
@@ -813,7 +843,7 @@ func (p *Manager) ExpandChannel(channelId string, assetName string, utxo string,
 
 	channel.Mutex.Lock()
 	defer channel.Mutex.Unlock()
-	if err := rgbEvidence.ValidateForChannel(channel, rgbRequest); err != nil {
+	if err := channelEvidence.ValidateForChannel(channel, channelRequest); err != nil {
 		return "", "", 0, err
 	}
 
@@ -821,7 +851,7 @@ func (p *Manager) ExpandChannel(channelId string, assetName string, utxo string,
 		return "", "", 0, fmt.Errorf("only initiator can perform this interface")
 	}
 
-	txid, amt, id, err := p.funderInitExpandingProcessWithRGBEvidence(channel, asset, utxo, reason, memo, rgbEvidence, tickerInfo)
+	txid, amt, id, err := p.funderInitExpandWithEvidence(channel, asset, utxo, reason, memo, channelEvidence, tickerInfo, observation)
 	if err != nil {
 		Log.Errorf("funderInitExpandingProcess %s failed. %v", utxo, err)
 		return "", "", 0, err
@@ -862,19 +892,17 @@ func (p *Manager) expandChannelSatsNet(channelId string, assetName string, utxos
 	if !p.IsPeerOnline(channel.PeerNodeId) {
 		return nil, fmt.Errorf("peer is offline")
 	}
-	if err := p.requireRGB11PublicRegistration(ParseAssetString(assetName)); err != nil {
-		return nil, err
-	}
-	// Own the exact inputs before querying RGB outside the original write lock.
+	// This is the same SatsNet payment handshake as LockToChannel. No
+	// Bitcoin funding or new RGB identity is being admitted.
 	utxos = append([]string(nil), utxos...)
-	rgbRequest, err := json.Marshal(struct {
+	channelRequest, err := json.Marshal(struct {
 		Channel, Asset string
 		Inputs         []string
 	}{channelId, assetName, utxos})
 	if err != nil {
 		return nil, err
 	}
-	rgbEvidence, err := p.PrepareSTPRGBSplicingEvidence(channel, ParseAssetString(assetName), nil, nil, rgbRequest, nil)
+	channelEvidence, err := p.PrepareChannelPaymentEvidence(channel, channelRequest)
 	if err != nil {
 		return nil, err
 	}
@@ -890,7 +918,7 @@ func (p *Manager) expandChannelSatsNet(channelId string, assetName string, utxos
 
 	channel.Mutex.Lock()
 	defer channel.Mutex.Unlock()
-	if err := rgbEvidence.ValidateForChannel(channel, rgbRequest); err != nil {
+	if err := channelEvidence.ValidateForChannel(channel, channelRequest); err != nil {
 		return nil, err
 	}
 
@@ -898,7 +926,7 @@ func (p *Manager) expandChannelSatsNet(channelId string, assetName string, utxos
 		return nil, fmt.Errorf("only initiator can perform this interface")
 	}
 
-	amt, err := p.funderInitExpandingProcessSatsNetWithRGBEvidence(channel, asset, utxos, rgbEvidence, tickerInfo)
+	amt, err := p.funderInitExpandL2WithEvidence(channel, asset, utxos, channelEvidence, tickerInfo)
 	if err != nil {
 		Log.Errorf("funderInitExpandingProcess_SatsNet failed. %v", err)
 		return nil, err
@@ -973,7 +1001,20 @@ func (p *Manager) ExpandAsset(channelId string, assetName string) ([]string, str
 }
 
 func (p *Manager) ExpandAssetWithProgress(channelId, assetName string, progress func(asset string, index, total int)) ([]string, string, error) {
-	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	// An unqualified request may expand every asset in the channel.
+	if assetName == "" {
+		release, err := p.beginChannelAssetWrite("")
+		if err != nil {
+			return nil, "", err
+		}
+		w := p.GetWallet()
+		release()
+		if w == nil {
+			return nil, "", fmt.Errorf("wallet is not created/unlocked")
+		}
+		return p.expandAssetForWallet(w.Clone(), channelId, assetName, progress)
+	}
+	release, gateErr := p.beginChannelAssetWrite(assetName)
 	if gateErr != nil {
 		return nil, "", gateErr
 	}
@@ -1023,7 +1064,7 @@ func (p *Manager) expandAssetForWallet(w common.Wallet, channelId, assetName str
 	reads := &expandReads{}
 	asset := ParseAssetString(assetName)
 	if assetName == "" {
-		if err := p.planExpansion(channel, reads); err != nil {
+		if err := p.planExpansion(channel, reads, nil); err != nil {
 			return nil, "", err
 		}
 		assets := make([]indexer.AssetName, 0, len(reads.inputs))
@@ -1079,7 +1120,7 @@ func (p *Manager) expandAssetForWallet(w common.Wallet, channelId, assetName str
 }
 
 func (p *Manager) ReopenChannel(expandAll bool) (string, error) {
-	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	release, gateErr := p.beginChannelAssetWrite("")
 	if gateErr != nil {
 		return "", gateErr
 	}
@@ -1097,7 +1138,7 @@ func (p *Manager) reopenClosedChannelForWallet(w common.Wallet, client NodeRPCCl
 }
 
 func (p *Manager) ReopenChannelWithFunds(channelID, parentID string) (string, error) {
-	release, err := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	release, err := p.beginChannelAssetWrite("")
 	if err != nil {
 		return "", err
 	}
@@ -1269,7 +1310,15 @@ func (p *Manager) prepareClosedReopenFunding(w common.Wallet, address string, st
 	sort.Slice(utxos, func(i, j int) bool { return utxos[i].Value > utxos[j].Value })
 	var readErr error
 	output := selectReopenFundingOutput(utxos, feeCfg.MinCapacity(), func(outpoint string) bool {
-		_, err := p.l2IndexerClient.GetAscendData(outpoint)
+		protected, err := p.utxoLockerL1.inputRequiresProtocolProof(outpoint)
+		if err != nil {
+			readErr = err
+			return true
+		}
+		if protected {
+			return true
+		}
+		_, err = p.l2IndexerClient.GetAscendData(outpoint)
 		if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 			readErr = err
 			return true
@@ -1300,13 +1349,17 @@ func (p *Manager) prepareClosedReopenFunding(w common.Wallet, address string, st
 }
 
 type ChannelFundingView struct {
-	Address       string           `json:"address"`
-	State         string           `json:"state"`
-	Reason        string           `json:"reason,omitempty"`
-	OutsideAssets indexer.TxAssets `json:"outsideAssets"`
-	StakeAsset    string           `json:"stakeAsset,omitempty"`
-	StakeAmount   string           `json:"stakeAmount,omitempty"`
-	ClosingTxID   string           `json:"closingTxId,omitempty"`
+	Address         string               `json:"address"`
+	State           string               `json:"state"`
+	Reason          string               `json:"reason,omitempty"`
+	OutsideAssets   indexer.TxAssets     `json:"outsideAssets"`
+	AddressAssets   []DisplayAsset       `json:"addressAssets"`
+	FundingAction   ChannelFundingAction `json:"fundingAction,omitempty"`
+	CanReviewExpand bool                 `json:"canReviewExpand"`
+	DisplayError    string               `json:"displayError,omitempty"`
+	StakeAsset      string               `json:"stakeAsset,omitempty"`
+	StakeAmount     string               `json:"stakeAmount,omitempty"`
+	ClosingTxID     string               `json:"closingTxId,omitempty"`
 }
 
 // GetChannelOverview reads the current account's channel state and, for an
@@ -1316,7 +1369,12 @@ func (p *Manager) GetChannelOverview() (*ChannelFundingView, error) {
 	if err != nil {
 		return nil, err
 	}
-	return p.channelOverview(w, true)
+	view, err := p.channelOverview(w, true)
+	if err != nil {
+		return view, err
+	}
+	p.populateChannelFundingDisplay(w, view)
+	return view, nil
 }
 
 func (p *Manager) channelOverview(w common.Wallet, includeOutside bool) (*ChannelFundingView, error) {
@@ -1406,6 +1464,7 @@ func (p *Manager) PreviewChannelFunding() (*ChannelFundingView, error) {
 	}
 	if len(utxos) == 0 {
 		view.State = "open"
+		view.FundingAction = channelFundingOpen
 		return view, nil
 	}
 	ledger, err := p.l2IndexerClient.GetChannelLedger(address)
@@ -1420,6 +1479,7 @@ func (p *Manager) PreviewChannelFunding() (*ChannelFundingView, error) {
 	}
 	if view.State != "blocked" {
 		view.State = "unanchored"
+		view.FundingAction = channelFundingOpen
 		return view, nil
 	}
 	output, err := p.selectRebuildOutput(address, ledger)
@@ -1437,27 +1497,39 @@ func (p *Manager) PreviewChannelFunding() (*ChannelFundingView, error) {
 		}
 	}
 	view.State = "rebuild"
+	view.FundingAction = channelFundingRebuild
 	return view, nil
 }
 
 func (p *Manager) channelOutsideAssets(channel *Channel, stakeAsset string) (indexer.TxAssets, error) {
 	channel.Mutex.RLock()
 	address, controlled := channel.Address, channel.UtxosInControl()
-	rawFunding := bytes.Clone(channel.AssetFunding["rgb11"])
+	proofInventories := captureExpansionInventories(channel, nil)
+	custody := snapshotExternalFundingCustody(channel)
 	channel.Mutex.RUnlock()
-	outputs, err := p.loadExpansionOutputs(address, controlled)
+	outputs, staged, err := p.loadChannelExpansionOutputs(address, controlled, custody, nil)
 	if err != nil {
 		return nil, err
 	}
-	rgb, err := expansionRGBSources(rawFunding)
+	ownedProofAssets, err := expansionInventoryAssets(proofInventories)
 	if err != nil {
 		return nil, err
 	}
 	var outside indexer.TxAssets
 	for point, output := range outputs {
-		if asset, ok := rgb[point]; ok {
+		if admitted := staged[point]; admitted != nil {
+			asset := admitted.Allocation
+			asset.Name = admitted.Asset
 			if err := outside.Add(&asset); err != nil {
 				return nil, err
+			}
+			continue
+		}
+		if allocations := ownedProofAssets[point]; len(allocations) != 0 {
+			for _, asset := range allocations {
+				if err := outside.Add(&asset); err != nil {
+					return nil, err
+				}
 			}
 		} else if output.Value() > 0 && len(output.Assets) == 0 {
 			// Plain expansion only takes entire uncolored outputs. Do not
@@ -1468,7 +1540,7 @@ func (p *Manager) channelOutsideAssets(channel *Channel, stakeAsset string) (ind
 			}
 		}
 		for _, asset := range output.Assets {
-			if source, ok := rgb[point]; ok && asset.Name == source.Name {
+			if _, private := stpAssetProtocols.byName[asset.Name.Protocol].(stpExpansionInventoryAdapter); private {
 				continue
 			}
 			if err := outside.Add(&asset); err != nil {
@@ -1491,6 +1563,13 @@ func (p *Manager) selectRebuildOutput(address string, ledger []*sindexer.Channel
 	})
 
 	for _, utxo := range utxos {
+		protected, err := p.utxoLockerL1.inputRequiresProtocolProof(utxo.OutPoint)
+		if err != nil {
+			return nil, err
+		}
+		if protected {
+			continue
+		}
 		reason, ok := classifyRebuildFundingUtxo(ledger, utxo.OutPoint)
 		if !ok {
 			Log.Warnf("skip rebuild candidate %s: %s", utxo.OutPoint, reason)
@@ -1507,7 +1586,7 @@ func (p *Manager) RebuildChannel() (string, error) {
 }
 
 func (p *Manager) RebuildChannelWithUtxo(fundingUtxo string) (string, error) {
-	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	release, gateErr := p.beginChannelAssetWrite("")
 	if gateErr != nil {
 		return "", gateErr
 	}
@@ -1553,11 +1632,18 @@ func (p *Manager) RebuildChannelWithUtxo(fundingUtxo string) (string, error) {
 
 	var output *TxOutput
 	if fundingUtxo != "" {
-		output, err = p.getL1TxOutput(fundingUtxo)
+		protected, err := p.utxoLockerL1.inputRequiresProtocolProof(fundingUtxo)
 		if err != nil {
 			return "", err
 		}
-		if output.HasAsset() {
+		if protected {
+			return "", fmt.Errorf("funding utxo %s is a protected asset carrier", fundingUtxo)
+		}
+		output, err = p.l1IndexerClient.GetTxOutput(fundingUtxo)
+		if err != nil {
+			return "", err
+		}
+		if output == nil || output.HasAsset() {
 			return "", fmt.Errorf("funding utxo %s has assets", fundingUtxo)
 		}
 		pkScript, err := GetPkScriptFromAddress(address)
@@ -1590,28 +1676,156 @@ func (p *Manager) RestoreChannel(channelId string) (*Channel, error) {
 	if gateErr := p.CheckAccountWrite("wallets", AccountManagedDataGlobalScope); gateErr != nil {
 		return nil, gateErr
 	}
-
-	Log.Infof("RestoreChannel")
-	if err := p.rejectUnfinishedChannelLifecycle(channelId); err != nil {
-		return nil, err
-	}
-	if err := p.CleanChannelData(channelId); err != nil {
-		return nil, err
-	}
-
-	c, err := p.GetChannelFromDKVS(channelId)
+	owner, err := p.captureWalletIdentity()
 	if err != nil {
-		Log.Errorf("getChannelFromDKVS %s failed, %v", channelId, err)
 		return nil, err
+	}
+	if err := p.rejectUnfinishedChannelLifecycleForWallet(channelId, owner); err != nil {
+		return nil, err
+	}
+	if p.db == nil {
+		return nil, fmt.Errorf("channel backup storage unavailable")
 	}
 
-	if err := p.SaveChannelToDB(c); err != nil {
+	// Snapshot before any remote reads. The old runtime and its durable input
+	// claims remain usable until a wholly validated replacement can be written.
+	current := p.GetChannel(channelId)
+	before, err := p.db.Read([]byte(GetChannelKey(channelId)))
+	if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 		return nil, err
 	}
-	if err := p.EnableChannel(c); err != nil {
+	candidate, err := p.getChannelFromDKVSForWallet(channelId, owner)
+	if err != nil {
 		return nil, err
 	}
-	c.PeerRPC = p.GetPeerNodeClient(&c.ChannelInDB)
-	Log.Infof("channel %s %d is restored from dkvs", channelId, c.CommitHeight)
-	return c, nil
+	if candidate.Status == CS_READY {
+		if _, err := p.inspectSTPReadyJournals(&candidate.ChannelInDB); err != nil {
+			return nil, err
+		}
+		if recovered, err := p.LoadSTPRevocationRecovery(&candidate.ChannelInDB); err != nil {
+			return nil, err
+		} else if recovered != nil {
+			candidate = newPeerSnapshotChannel(recovered, p, owner)
+		}
+	}
+	view, err := p.channelMaterialRestoreView(candidate)
+	if err != nil {
+		return nil, err
+	}
+	for _, commit := range []*ChannelCommitment{candidate.LocalCommitment, candidate.RemoteCommitment} {
+		if commit == nil {
+			return nil, fmt.Errorf("missing channel backup commitment")
+		}
+		if _, err := encodeAuxiliaryRecovery(candidate, commit); err != nil {
+			return nil, err
+		}
+		if view != nil {
+			if err := p.verifySTPChannelProofsWithView(candidate, commit.CommitTx, commit.AssetProofs, STPOpCommit, view); err != nil {
+				return nil, err
+			}
+			for _, child := range commit.AuxiliaryRecovery {
+				if err := p.verifySTPChannelProofsWithView(candidate, child.CommitTx, child.AssetProofs, STPOpForceClose, view); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	result, err := p.installDKVSChannel(candidate, current, owner, before)
+	if err != nil {
+		return nil, err
+	}
+	if tower := p.GetWatchTower(); tower != nil && result.Status == CS_READY {
+		tower.CleanCurrentRemoteCommitTx(result)
+	}
+	Log.Infof("channel %s %d is restored from dkvs", channelId, result.CommitHeight)
+	return result, nil
+}
+
+// Called only after detached backup validation. No indexer, backup or proof
+// provider runs under the live channel/manager locks.
+func (p *Manager) installDKVSChannel(candidate, current *Channel, owner common.Wallet, before []byte) (*Channel, error) {
+	channelID := candidate.ChannelId
+	if current != nil {
+		if !current.Mutex.TryLock() {
+			return nil, fmt.Errorf("channel %s is busy; restore not applied", channelID)
+		}
+		defer current.Mutex.Unlock()
+		if current.IsBusy() {
+			return nil, fmt.Errorf("channel %s is busy; restore not applied", channelID)
+		}
+	}
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.wallet == nil || p.wallet.GetWalletId() != owner.GetWalletId() || p.wallet.GetPaymentPubKey() == nil ||
+		!p.wallet.GetPaymentPubKey().IsEqual(owner.GetPaymentPubKey()) || p.channelMap[channelID] != current {
+		return nil, fmt.Errorf("account or channel changed during backup restore")
+	}
+	if err := p.rejectUnfinishedChannelLifecycleLocked(channelID, owner.GetWalletId(), owner.GetPaymentPubKey().SerializeCompressed()); err != nil {
+		return nil, err
+	}
+	raw, err := p.db.Read([]byte(GetChannelKey(channelID)))
+	if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
+		return nil, err
+	}
+	if !bytes.Equal(raw, before) {
+		return nil, fmt.Errorf("durable channel changed during backup restore")
+	}
+	if len(raw) != 0 {
+		var local ChannelInDB
+		if err := DecodeFromBytes(raw, &local); err != nil {
+			return nil, err
+		}
+		if err := validateDKVSReplacement(&local, &candidate.ChannelInDB); err != nil {
+			return nil, err
+		}
+		if candidate.Status == CS_READY && local.Status == CS_READY &&
+			(local.FundingTime != candidate.FundingTime || local.CommitHeight != candidate.CommitHeight) {
+			if err := p.requireSTPReadyJournals(&local); err != nil {
+				return nil, fmt.Errorf("existing channel recovery remains unresolved: %w", err)
+			}
+		}
+	}
+	if current != nil {
+		if err := validateDKVSReplacement(&current.ChannelInDB, &candidate.ChannelInDB); err != nil {
+			return nil, err
+		}
+	}
+	if candidate.Status == CS_READY {
+		if err := p.requireSTPReadyJournals(&candidate.ChannelInDB); err != nil {
+			return nil, err
+		}
+	}
+	// This replaces the c- value and its Locker claims in the same atomic
+	// write. Do not delete the old key, reservation or journal as a pre-step.
+	if p.utxoLockerL1 == nil && len(stpProtectedInputs(&candidate.ChannelInDB)) != 0 {
+		return nil, fmt.Errorf("channel backup cannot restore protected inputs without the L1 locker")
+	}
+	if err := p.SaveChannelInDB(&candidate.ChannelInDB); err != nil {
+		return nil, err
+	}
+	if current != nil {
+		current.ChannelInDB, current.PeerRPC, current.localWallet = candidate.ChannelInDB, candidate.PeerRPC, candidate.localWallet
+		candidate = current
+	}
+	if candidate.Status > CS_CLOSED {
+		p.installChannelLocked(candidate)
+	} else if current != nil {
+		p.removeChannelLocked(current)
+	}
+	return candidate, nil
+}
+
+func validateDKVSReplacement(local, candidate *ChannelInDB) error {
+	if local.ChannelId != candidate.ChannelId || candidate.FundingTime < local.FundingTime ||
+		(candidate.FundingTime == local.FundingTime && candidate.CommitHeight < local.CommitHeight) {
+		return fmt.Errorf("channel backup would restore an earlier obligation")
+	}
+	if candidate.FundingTime == local.FundingTime && candidate.CommitHeight == local.CommitHeight &&
+		(local.Status != candidate.Status || !bytes.Equal(local.ChannelHash, candidate.ChannelHash) ||
+			!equalSTPAssetProofs(local.AssetFunding, candidate.AssetFunding) ||
+			!equalSTPCommitmentPackage(local.LocalCommitment, candidate.LocalCommitment) ||
+			!equalSTPCommitmentPackage(local.RemoteCommitment, candidate.RemoteCommitment)) {
+		return fmt.Errorf("channel backup conflicts with the current commitment")
+	}
+	return nil
 }

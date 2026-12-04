@@ -29,6 +29,7 @@ import (
 	btcbtcutil "github.com/btcsuite/btcd/btcutil"
 	btcchaincfg "github.com/btcsuite/btcd/chaincfg"
 	btcwire "github.com/btcsuite/btcd/wire"
+	indexercommon "github.com/sat20-labs/indexer/common"
 	indexerdb "github.com/sat20-labs/indexer/indexer/db"
 	"github.com/sat20-labs/indexer/share/btclucky"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
@@ -432,9 +433,13 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 	require.NotEmpty(t, seeds["core"])
 	require.NotEmpty(t, seeds["ordinary-1"])
 	coreKey := keyFromMnemonic(t, seeds["core"], 0)
-	corePub := hex.EncodeToString(coreKey.PubKey().SerializeCompressed())
+	servicePub := coreKey.PubKey().SerializeCompressed()
+	corePub := hex.EncodeToString(servicePub)
+	bootstrapPub := keyFromMnemonic(t, seeds["bootstrap"], 0).PubKey().SerializeCompressed()
+	publicChannel, err := indexercommon.GetChannelAddress(servicePub, bootstrapPub, &btcchaincfg.RegressionNetParams)
+	require.NoError(t, err)
 
-	indexer := newLuckyIndexer(t, core, corePub)
+	indexer := newLuckyIndexer(t, core, corePub, publicChannel)
 	indexer.start(t)
 	t.Setenv("SAT20_REAL_L1_INDEXER", indexer.url)
 	waitLuckyIndexer(t, indexer, core)
@@ -450,10 +455,6 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 
 	minerWallet := manager.GetWallet()
 	require.NotNil(t, minerWallet)
-	servicePub := coreKey.PubKey().SerializeCompressed()
-	bootstrapPub := keyFromMnemonic(t, seeds["bootstrap"], 0).PubKey().SerializeCompressed()
-	publicChannel, err := wallet.GetP2WSHaddress(servicePub, bootstrapPub)
-	require.NoError(t, err)
 	_, publicScript, err := wallet.GetP2WSHscript(servicePub, bootstrapPub)
 	require.NoError(t, err)
 	rewardAddress := wallet.PublicKeyToP2TRAddress_SatsNet(minerWallet.GetPubKey())
@@ -526,7 +527,7 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 	})
 
 	t.Run("B_backup_indexer_accepts_after_primary_outage", func(t *testing.T) {
-		backup := newLuckyIndexer(t, core, corePub)
+		backup := newLuckyIndexer(t, core, corePub, publicChannel)
 		backup.start(t)
 		waitLuckyIndexer(t, backup, core)
 		primaryRelay := newLuckyRPCRelay(t, indexer.url)
@@ -807,7 +808,7 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 	})
 
 	t.Run("D_missing_parent_retry_and_chain_readback", func(t *testing.T) {
-		backup := newLuckyIndexer(t, core, corePub)
+		backup := newLuckyIndexer(t, core, corePub, publicChannel)
 		backup.start(t)
 		waitLuckyIndexer(t, backup, core)
 		primaryRelay := newLuckyRPCRelay(t, indexer.url)
@@ -956,9 +957,9 @@ func (g *luckyMinerGate) releaseAll() {
 	}
 }
 
-func newLuckyIndexer(t *testing.T, core *spRealCoreRPC, pubkey string) *luckyIndexerProc {
+func newLuckyIndexer(t *testing.T, core *spRealCoreRPC, pubkey, coinbaseAddress string) *luckyIndexerProc {
 	t.Helper()
-	return newLuckyIndexerWithFlush(t, core, pubkey, 1)
+	return newLuckyIndexerWithFlush(t, core, pubkey, coinbaseAddress, 1)
 }
 
 var luckyIndexerBuild struct {
@@ -990,7 +991,7 @@ func buildLuckyIndexer(t *testing.T) string {
 	return binary
 }
 
-func newLuckyIndexerWithFlush(t *testing.T, core *spRealCoreRPC, pubkey string, flushPeriod int) *luckyIndexerProc {
+func newLuckyIndexerWithFlush(t *testing.T, core *spRealCoreRPC, pubkey, coinbaseAddress string, flushPeriod int) *luckyIndexerProc {
 	t.Helper()
 	binary := buildLuckyIndexer(t)
 	dir := testCaseDirectory(t)
@@ -1014,6 +1015,7 @@ share_rpc:
     user: %q
     password: %q
     coinbase_maturity: 100
+    lucky_coinbase_address: %q
 log:
   level: warn
   path: %q
@@ -1025,7 +1027,7 @@ rpc_service:
   proxy: btc/regtest
   log_path: %q
 pubkey: %q
-`, dbPath, rpcPort, core.user, core.pass, filepath.Join(dir, "log"), flushPeriod, httpPort, filepath.Join(dir, "rpc-log"), pubkey)
+`, dbPath, rpcPort, core.user, core.pass, coinbaseAddress, filepath.Join(dir, "log"), flushPeriod, httpPort, filepath.Join(dir, "rpc-log"), pubkey)
 	require.NoError(t, os.WriteFile(config, []byte(configBody), 0o600))
 	proc := &luckyIndexerProc{
 		dir: dir, binary: binary, config: config,

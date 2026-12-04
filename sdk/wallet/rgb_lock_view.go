@@ -1,7 +1,10 @@
 package wallet
 
 import (
+	"errors"
 	"sort"
+
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 )
@@ -24,7 +27,7 @@ func DescribeUtxoLock(lock *LockedUtxo) UtxoLockView {
 	case common.UtxoLockManual:
 		view.Category = "manual"
 	}
-	if lock.ReservationPreviousReason == common.UtxoLockRGB {
+	if isRGB11CarrierLock(lock) {
 		// Another operation can temporarily hold an RGB carrier. Retain its
 		// actual reason, but never offer it as a generic unlockable row.
 		view.Category = "rgb"
@@ -54,16 +57,26 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 	}
 	releaseReservations := runtime.beginRGB11ReservationRead()
 	defer releaseReservations()
-	state, err := runtime.rgb11StateSnapshot()
-	if err != nil {
-		return nil, scope, nil, err
-	}
 	reservations, err := runtime.loadRGB11Reservations()
 	if err != nil {
 		return nil, scope, nil, err
 	}
+	carrierLocks := runtime.utxoLockerL1.GetLockedUtxoList()
+	state, err := runtime.rgb11StateSnapshot(reservations, carrierLocks)
+	if err != nil {
+		return nil, scope, nil, err
+	}
 
+	damaged := make(map[string]bool)
+	scopeState := runtime.rgb11ScopeState()
+	for _, fault := range scopeState.ProofFaults {
+		if errors.Is(fault.Cause, rgb11wallet.ErrInvalidProof) {
+			damaged[fault.OutPoint] = true
+		}
+	}
 	points := make(map[string]bool)
+	history := make(map[string]bool)
+	live := make(map[string]bool)
 	pointIDs := make(map[string]map[string]bool)
 	ownerIDs := make(map[string]map[string]bool)
 	knownOwners := make(map[string]bool)
@@ -85,6 +98,11 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 	}
 	for _, proof := range state.Proofs {
 		points[proof.OutPoint] = true
+		if proof.Status == "spending" || proof.Status == "inconsistent" {
+			history[proof.OutPoint] = true
+		} else {
+			live[proof.OutPoint] = true
+		}
 	}
 	transferIDs := make(map[string]bool)
 	for _, transfer := range state.Transfers {
@@ -111,11 +129,8 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 	}
 
 	rows := make([]RGBLockView, 0)
-	appendLocks := func(chain string, locker *UtxoLocker) {
-		if locker == nil {
-			return
-		}
-		for outpoint, lock := range locker.GetLockedUtxoList() {
+	appendLocks := func(chain string, locks map[string]*LockedUtxo) {
+		for outpoint, lock := range locks {
 			if lock == nil || DescribeUtxoLock(lock).Category != "rgb" {
 				continue
 			}
@@ -129,10 +144,16 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 			}
 			// The L1 records above establish associations, not a claim of
 			// ownership. L2 withdrawal locks lack that evidence and stay unknown.
-			if chain == "btc" && (points[outpoint] || knownOwners[lock.ReservationID]) {
+			if chain == "btc" && (points[outpoint] || knownOwners[lock.ReservationID] || damaged[outpoint]) {
 				row.Scope = "current"
+				row.Damaged = damaged[outpoint]
+				row.VerificationPending = scopeState.ReservationConflicts[outpoint] ||
+					history[outpoint] && !live[outpoint] && isRGB11ExactCarrierMarker(lock)
 				if len(assets[outpoint]) > 0 {
 					row.Assets = append([]AssetAmount(nil), assets[outpoint]...)
+				}
+				if row.VerificationPending {
+					row.Assets, row.Value = nil, nil
 				}
 				ids := make(map[string]bool)
 				for id := range pointIDs[outpoint] {
@@ -149,8 +170,18 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 			rows = append(rows, row)
 		}
 	}
-	appendLocks("btc", runtime.utxoLockerL1)
-	appendLocks("satsnet", runtime.utxoLockerL2)
+	visible, err := runtime.utxoLockerL1.lockedUtxoView(true, true)
+	if err != nil {
+		return nil, scope, nil, err
+	}
+	appendLocks("btc", visible)
+	if runtime.utxoLockerL2 != nil {
+		visible, err := runtime.utxoLockerL2.lockedUtxoView(true, true)
+		if err != nil {
+			return nil, scope, nil, err
+		}
+		appendLocks("satsnet", visible)
+	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Chain != rows[j].Chain {
 			return rows[i].Chain < rows[j].Chain

@@ -32,7 +32,7 @@
 
       <TabsContent value="l1">
         <L1Card v-model:selectedType="selectedAssetType" :assets="filteredAssets"
-          @splicing_in="handleSplicingIn" @send="handleSend" @receive="handleRGB11Receive"
+          @splicing_in="handleSplicingIn" @send="handleSend" @send-invoice="handleRGB11InvoiceSend" @receive="handleRGB11Receive"
           @issue-rgb11="showRGB11Issue = true"
           @import-rgb11="showRGB11Import = true" @deposit="handleDeposit"
           @refresh="refreshL1Assets" />
@@ -53,8 +53,11 @@
     <!-- Asset Operation Dialog -->
     <AssetOperationDialog v-model:open="showDialog" :title="translatedOperationTitle"
       :description="operationDescription" :amount="operationAmount" :chain="selectedChain" :address="operationAddress"
-      :operation-type="operationType" :max-amount="operationMaxAmount" :amount-precision="sendPrecision" :asset-type="selectedAsset?.type"
-      :asset-ticker="selectedAsset?.label" :asset-key="selectedAsset?.key" @update:amount="operationAmount = $event"
+      :operation-type="operationType" :max-amount="operationMaxAmount" :suggested-max-amount="operationSuggestedMax" :amount-precision="sendPrecision" :asset-type="selectedAsset?.type"
+      :service-fee-sats="operationServiceFee" :exit-reserve-sats="operationExitReserve"
+      :withdrawal-fee-notice="operationWithdrawalFeeNotice" :advanced-send="operationAdvancedSend"
+      :asset-ticker="selectedAsset?.label" :asset-key="selectedAsset?.key"
+      :prepare-send="prepareAssetSend" :discard-send-preview="discardAssetSendPreview" @update:amount="operationAmount = $event"
       @update:address="operationAddress = $event" @confirm="handleOperationConfirm" />
     <Dialog v-model:open="showChannelRequired">
       <DialogContent>
@@ -119,9 +122,9 @@ import { storeToRefs } from 'pinia'
 import { useI18n } from 'vue-i18n'
 import { validateSendDispatch } from '@/utils/sendAmount'
 import { useAssetActions } from '@/composables/useAssetActions'
+import { useRgb11Assets } from '@/composables/hooks/useRgb11Assets'
 import { useQueryClient } from '@tanstack/vue-query'
 import { walletRequestSessionGuard } from '@/lib/walletSession'
-import { parseRGB11AssetName } from '@/utils/walletViews'
 
 const queryClient = useQueryClient()
 const walletStore = useWalletStore()
@@ -160,7 +163,6 @@ const { address, btcFeeRate } = storeToRefs(walletStore)
 
 const refreshL1Assets = () => {
   queryClient.invalidateQueries({ queryKey: ['summary-l1'] })
-  queryClient.invalidateQueries({ queryKey: ['rgb11-state'] })
 }
 
 const refreshRGB11Assets = async () => {
@@ -259,16 +261,20 @@ const operationAddress = ref('')
 const operationType = ref<OperationType | undefined>()
 const selectedAsset = ref<any>(null)
 const sendPrecision = ref<number | undefined>()
+const operationSDKMaximum = ref<string | undefined>()
+const operationSuggestedMax = ref<string | undefined>()
+const operationServiceFee = ref<string | undefined>()
+const operationExitReserve = ref<string | undefined>()
+const operationWithdrawalFeeNotice = ref(false)
+const operationAdvancedSend = ref(false)
 const openedSendScope = ref('')
 const assetScope = () => [globalStore.env, walletStore.rootAccountId, walletStore.walletId, walletStore.accountIndex, walletStore.network, walletStore.address, selectedChain.value].join('|')
 const sendScope = () => `${assetScope()}|${channel.value?.channelId || ''}`
 const currentSendAsset = computed(() => filteredAssets.value.find((item: any) => item.key === selectedAsset.value?.key))
-const currentOperationAsset = computed(() => selectedChain.value === 'channel'
-  ? channelStore.rgb11List.find((item: any) => item.key === selectedAsset.value?.key)
-  : currentSendAsset.value)
-const operationMaxAmount = computed(() => selectedAsset.value?.protocol === 'rgb11'
-  ? (selectedChain.value === 'l1' ? currentOperationAsset.value?.available_amount : currentOperationAsset.value?.amount)
-  : operationType.value === 'send' ? currentSendAsset.value?.amount : selectedAsset.value?.amount)
+const operationMaxAmount = computed(() => {
+  const asset = currentSendAsset.value || selectedAsset.value
+  return operationSDKMaximum.value ?? asset?.available_amount ?? asset?.amount
+})
 
 const showLockExpandDialog = ref(false)
 const pendingLockExpand = ref<null | {
@@ -285,6 +291,12 @@ const showRGB11Send = ref(false)
 const rgb11SendAsset = ref<any>(null)
 const showRGB11Issue = ref(false)
 const showRGB11Import = ref(false)
+// Detailed RGB state belongs to the RGB tab/actions, not the L1 balance refresh.
+useRgb11Assets({ enabled: computed(() => selectedChain.value === 'l1' && (
+  selectedAssetType.value === 'RGB11' || showRGB11Invoice.value || showRGB11Send.value ||
+  showRGB11Issue.value || showRGB11Import.value
+)) })
+
 
 const { t } = useI18n()
 
@@ -313,7 +325,7 @@ const operationDescription = computed(() => {
   if (!selectedAsset.value) return ''
   const asset = selectedAsset.value
   const type = asset.protocol === 'rgb11' ? 'RGB' : asset.type || 'BTC'
-  const amount = asset.amount || 0
+  const amount = asset.amount ?? (asset.protocol === 'rgb11' ? '—' : 0)
   if (asset.key === '::') return `BTC · ${amount} sats`
   return `${type}: ${asset.protocol === 'rgb11' ? String(amount) : Number(amount).toLocaleString()} ${asset.label || 'sats'}`
 })
@@ -338,95 +350,52 @@ const handleTabChange = (value: string | number) => {
   changeTab(String(value)); // 调用 changeTab 函数来发出事件
 }
 
-const handleSend = async (asset: any) => {
-  if (loading.value || assetActionLoading.value) return
-  if (asset?.protocol === 'rgb11' && !parseRGB11AssetName(asset.key)) {
-    handleError(t('assetOperationDialog.amountErrors.unavailable'))
-    return
-  }
-  if (asset?.protocol === 'rgb11' && selectedChain.value === 'l1') {
-    rgb11SendAsset.value = asset
-    showRGB11Send.value = true
-    return
-  }
-  // console.log('TranscendingMode - Send:', asset)
-  operationType.value = 'send'
-  selectedAsset.value = asset
-  operationAmount.value = ''
-  openedSendScope.value = sendScope()
-  sendPrecision.value = asset.protocol === '' || asset.key === '::' ? 0 : undefined
-  showDialog.value = true
-  if (sendPrecision.value === undefined) {
-    const scope = openedSendScope.value
-    const [err, result] = await walletManager.getTickerInfo(asset.key)
-    if (err || sendScope() !== scope || selectedAsset.value?.key !== asset.key) return
-    try {
-      const ticker = JSON.parse(result.ticker)
-      // Successful SDK ticker JSON omits divisibility when it is exactly zero.
-      const precision = ticker.divisibility ?? 0
-      if (Number.isInteger(precision) && precision >= 0 && precision <= 64) sendPrecision.value = precision
-    } catch { /* Unknown precision keeps sending disabled. */ }
-  }
+const handleRGB11InvoiceSend = (asset: any) => {
+  if (loading.value || assetActionLoading.value || selectedChain.value !== 'l1') return
+  rgb11SendAsset.value = asset
+  showRGB11Send.value = true
 }
+
+const handleSend = (asset: any) => openAssetOperation('send', asset)
 
 const handleRGB11Receive = (asset: any) => {
   rgb11ReceiveAsset.value = asset
   showRGB11Invoice.value = true
 }
 
-const TRANSCEND_TEMPLATE = 'transcend.tc'
 const transcendDeployment = ref<{
   asset: string
-  content: string
   scope: string
   feeRate: string
-  fee?: number
-  networkFee?: number
+  fee?: string
+  networkFee?: string
+  serviceFee?: string
 } | null>(null)
-
-const findCrossLayerContract = async (chainKey: string, check: () => void) => {
-  const [lookupError, route] = await walletManager.getCrossLayerContractURL(chainKey)
-  check()
-  if (lookupError) throw lookupError
-  if (typeof route?.url !== 'string') throw new Error(t('rgb11Transfer.crossLayerContractLookupFailed'))
-  return route.url
-}
 
 const confirmTranscendDeployment = async () => {
   const pending = transcendDeployment.value
   if (!pending || loading.value) return
-  const checkSession = walletRequestSessionGuard('getDeployedContractStatus')
-  const check = () => {
+  const checkSession = walletRequestSessionGuard('quoteAssetMarket')
+  const isCurrent = () => {
     checkSession()
-    if (sendScope() !== pending.scope || transcendDeployment.value !== pending ||
-        selectedAsset.value?.key !== pending.asset || operationType.value !== 'deposit') {
-      throw new Error(t('rgb11Transfer.scopeChanged'))
-    }
+    return sendScope() === pending.scope && transcendDeployment.value === pending &&
+      selectedAsset.value?.key === pending.asset && operationType.value === 'deposit'
   }
   loading.value = true
   try {
-    check()
-    if (pending.fee === undefined) {
-      const [error, quote] = await walletManager.getFeeForDeployContract(TRANSCEND_TEMPLATE, pending.content, pending.feeRate)
-      check()
-      if (error) throw error
-      const networkFee = quote?.networkFeeSatsNet
-      if (!quote || !Number.isSafeInteger(quote.fee) || quote.fee <= 0 ||
-          typeof networkFee !== 'number' || !Number.isSafeInteger(networkFee) || networkFee < 0 ||
-          !Number.isSafeInteger(quote.fee + networkFee)) throw new Error(t('deployContractRemote.feeError'))
-      pending.networkFee = networkFee
-      pending.fee = quote.fee + networkFee
+    if (!isCurrent()) return
+    if (pending.serviceFee === undefined) {
+      const [error, quote] = await walletManager.quoteAssetMarket(pending.asset, pending.feeRate)
+      if (!isCurrent()) return
+      if (error || !quote) throw error || new Error(t('deployContractRemote.feeError'))
+      pending.networkFee = quote.networkFee
+      pending.fee = quote.totalFee
+      pending.serviceFee = quote.serviceFee
       return
     }
-    if (await findCrossLayerContract(pending.asset, check)) {
-      transcendDeployment.value = null
-      throw new Error(t('rgb11Transfer.deployTranscendAlreadyExists'))
-    }
-    // Only this second confirmation can submit the paid SatoshiNet action.
-    const [error, deployment] = await walletManager.deployContract_Remote(TRANSCEND_TEMPLATE, pending.content, pending.feeRate, false)
-    check()
-    if (error) throw error
-    if (!deployment?.txId) throw new Error(t('approvalUi.deployInvalidResult'))
+    const [error, deployment] = await walletManager.deployAssetMarket(pending.asset, pending.feeRate, pending.serviceFee)
+    if (!isCurrent()) return
+    if (error || !deployment?.txId) throw error || new Error(t('approvalUi.deployInvalidResult'))
     transcendDeployment.value = null
     toast({
       title: t('common.success'),
@@ -438,31 +407,6 @@ const confirmTranscendDeployment = async () => {
   } finally {
     loading.value = false
   }
-}
-
-const getCrossLayerContract = async (asset: any, operation: OperationType, check: () => void) => {
-  const chainKey = asset.key
-  if (asset.protocol === 'rgb11' && parseRGB11AssetName(chainKey)?.type !== 'f') {
-    throw new Error(t('rgb11Transfer.crossLayerFungibleOnly'))
-  }
-  const url = await findCrossLayerContract(chainKey, check)
-  if (!url) return null
-  const [statusError, result] = await walletManager.getDeployedContractStatus(url)
-  check()
-  if (statusError) throw statusError
-  const status = JSON.parse(result?.contractStatus || '{}')
-  const contractType = url.endsWith('_amm.tc') ? 'amm.tc' : TRANSCEND_TEMPLATE
-  const ending = `_${chainKey}_${contractType}`
-  const name = status.Contract?.assetName
-  const actualKey = name?.Protocol ? `${name.Protocol}:${name.Type}:${name.Ticker}` : '::'
-  const current = operation === 'deposit' ? status.currentBlockL1 : status.currentBlock
-  const enabled = operation === 'deposit' ? status.enableBlockL1 : status.enableBlock
-  if (status.channelAddr !== url.slice(0, -ending.length) || status.Contract?.contractType !== contractType ||
-      !name || actualKey !== chainKey || !(status.status >= 100 && status.status < 200) ||
-      !Number.isSafeInteger(current) || !Number.isSafeInteger(enabled) || current < enabled) {
-    throw new Error(t('rgb11Transfer.crossLayerContractInactive'))
-  }
-  return { chainKey, precision: status.divisibility }
 }
 
 const needsChannel = (operation: OperationType) =>
@@ -480,79 +424,50 @@ const openAssetOperation = async (type: OperationType, asset: any) => {
   operationAmount.value = ''
   operationAddress.value = ''
   sendPrecision.value = undefined
+  operationSDKMaximum.value = undefined
+  operationSuggestedMax.value = undefined
+  operationServiceFee.value = undefined
+  operationExitReserve.value = undefined
+  operationWithdrawalFeeNotice.value = false
+  operationAdvancedSend.value = false
   openedSendScope.value = sendScope()
-  const isRGB = asset.protocol === 'rgb11'
-  if (isRGB && type === 'withdraw') {
-    const current = walletStore.wallet?.accounts.find(account => account.index === walletStore.accountIndex)
-    if (walletStore.accountIndex !== 0 || (walletStore.rootAccountId && current?.accountId !== walletStore.rootAccountId)) {
-      handleError(t('rgb11Transfer.withdrawRootRequired'))
-      return
-    }
-  }
   let scope = openedSendScope.value
   loading.value = true
   try {
-    const checkSession = walletRequestSessionGuard('getTickerInfo')
-    const check = () => {
-      checkSession()
-      if (sendScope() !== scope || selectedAsset.value?.key !== asset.key || operationType.value !== type) {
-        throw new Error(t('rgb11Transfer.scopeChanged'))
-      }
-    }
+    const checkSession = walletRequestSessionGuard('prepareAssetOperation')
     if (needsChannel(type)) {
-      // Channel discovery may fill the current channel ID in the same wallet session.
+      // Read current UI context; SDK decides whether the channel is usable.
       const before = assetScope()
       await channelStore.getCurrentChannel()
       checkSession()
       if (assetScope() !== before) return
       scope = openedSendScope.value = sendScope()
-      if (!channel.value && (type === 'splicing_in' || type === 'lock')) {
+    }
+    const [error, view] = await walletManager.prepareAssetOperation(type, selectedChain.value, asset.key, channel.value?.channelId || '')
+    checkSession()
+    if (sendScope() !== scope || selectedAsset.value?.key !== asset.key || operationType.value !== type) return
+    if (error || !view) throw error || new Error(t('walletComponents.operationFailed'))
+    switch (view.status) {
+      case 'channel_required':
         showChannelRequired.value = true
         return
-      }
-      if (channel.value?.status !== 16 || channel.value.pendingSplicing) {
-        throw new Error(t('pwaUi.assetActions.channelUnconfirmed'))
-      }
-    }
-    const destination = type === 'splicing_in' || type === 'lock' ? channel.value?.address : address.value
-    if (!destination) throw new Error(t('approvalUi.addressEmpty'))
-
-    if (type === 'deposit' || type === 'withdraw') {
-      const contract = await getCrossLayerContract(asset, type, check)
-      if (!contract) {
-        if (type !== 'deposit') throw new Error(t('rgb11Transfer.withdrawContractMissing'))
-        const name = isRGB ? parseRGB11AssetName(asset.key) : undefined
-        if (isRGB && !name) throw new Error(t('assetOperationDialog.amountErrors.unavailable'))
-        const [protocol, assetType, ticker] = asset.key.split(':')
-        transcendDeployment.value = {
-          asset: asset.key,
-          scope,
-          feeRate: String(btcFeeRate.value),
-          content: JSON.stringify({
-            contractType: TRANSCEND_TEMPLATE,
-            assetName: { Protocol: protocol, Type: assetType, Ticker: name?.ticker || ticker },
-          }),
-        }
+      case 'market_required':
+        transcendDeployment.value = { asset: asset.key, scope, feeRate: String(btcFeeRate.value) }
         return
-      }
-      if (isRGB && type === 'withdraw') sendPrecision.value = contract.precision
+      case 'ready':
+        sendPrecision.value = view.precision
+        operationSDKMaximum.value = view.maximumAmount || undefined
+        operationSuggestedMax.value = view.suggestedMaxAmount || undefined
+        operationServiceFee.value = view.serviceFeeSats || undefined
+        operationExitReserve.value = view.exitReserveSats || undefined
+        operationWithdrawalFeeNotice.value = view.withdrawalFeeNotice === true
+        operationAdvancedSend.value = view.advancedSend === true
+        operationAddress.value = type === 'send' ? '' : view.destination
+        showDialog.value = true
+        return
+      default:
+        throw new Error(t('walletComponents.operationFailed'))
     }
-    if (isRGB && sendPrecision.value === undefined) {
-      sendPrecision.value = asset.precision
-      if (sendPrecision.value === undefined) {
-        const [error, result] = await walletManager.getTickerInfo(asset.key)
-        check()
-        if (error) throw error
-        const ticker = JSON.parse(result?.ticker || '{}')
-        if (ticker.name?.Protocol !== asset.protocol || ticker.name.Type !== asset.type || ticker.name.Ticker !== asset.ticker) {
-          throw new Error(t('assetOperationDialog.amountErrors.unavailable'))
-        }
-        sendPrecision.value = ticker.divisibility ?? 0
-      }
-    }
-    check()
-    operationAddress.value = destination
-    showDialog.value = true
   } catch (error) {
     if (sendScope() === scope) handleError(error instanceof Error ? error.message : String(error))
   } finally {
@@ -580,8 +495,28 @@ const handleError = (message: string) => {
   })
 }
 
+const prepareAssetSend = async (destination: string, asset: string, amount: string, feeRate: string) => {
+  if (/^(sp1|tsp1)/i.test(destination.trim())) {
+    if (asset !== '::') throw new Error(t('walletComponents.silentBtcOnly'))
+    return {}
+  }
+  const [error, preview] = await walletManager.previewAssetSend(destination, asset, amount, feeRate)
+  if (error) throw error
+  if (!preview || !['basic', 'exact'].includes(preview.mode) ||
+      (preview.mode === 'exact' && (!preview.previewId || !/^\d+$/.test(preview.feeSats || ''))) ||
+      (preview.mode === 'basic' && preview.previewId)) {
+    if (preview?.previewId) discardAssetSendPreview(preview.previewId)
+    throw new Error(t('assetOperationDialog.sendPreviewUnavailable'))
+  }
+  return preview
+}
+
+const discardAssetSendPreview = (id: string) => {
+  void walletManager.discardAssetSendPreview(id).catch(() => {})
+}
+
 // L1 发送操作
-const l1Send = async ({ toAddress, asset_name, amt }: any) => {
+const l1Send = async ({ toAddress, asset_name, amt, previewId }: any) => {
   loading.value = true
 
   // BIP352 is BTC-only. Do not let a generic asset transfer or ordinary
@@ -594,7 +529,13 @@ const l1Send = async ({ toAddress, asset_name, amt }: any) => {
       [err] = await walletManager.sendSilentPayment(toAddress, amt, btcFeeRate.value)
     }
   } else {
-    [err] = await walletManager.sendAssets(toAddress, asset_name, amt, btcFeeRate.value)
+    [err] = await walletManager.sendAssets(toAddress, asset_name, amt, btcFeeRate.value, previewId)
+  }
+  if ((err as (Error & { code?: string }) | undefined)?.code === 'ASSET_SEND_PENDING') {
+    loading.value = false
+    refreshL1Assets()
+    toast({ description: t('assetOperationDialog.sendPending'), duration: 4500 })
+    return
   }
   if (err) {
     toast({
@@ -678,23 +619,27 @@ const deposit = async ({
   refreshL2Assets()
   toast({
     title: t('walletComponents.success'),
-    description: t(asset_name.startsWith('rgb11:') ? 'rgb11Transfer.crossLayerSubmitted' : 'walletComponents.depositSuccess'),
+    description: t('pwaUi.assetActions.depositSubmitted'),
     variant: 'success',
     duration: 1500,
   })
 }
 
 // 更新 handleOperationConfirm 函数
-const handleOperationConfirm = async () => {
+const handleOperationConfirm = async (previewId?: string) => {
+  try {
+    await submitOperation(previewId)
+  } finally {
+    if (previewId) discardAssetSendPreview(previewId)
+  }
+}
+
+const submitOperation = async (previewId?: string) => {
   if (!selectedAsset.value || !operationAmount.value || loading.value || assetActionLoading.value) return
   const type = operationType.value
   const scope = openedSendScope.value
   if (scope !== sendScope()) {
     handleError(t('rgb11Transfer.scopeChanged'))
-    return
-  }
-  if (type && needsChannel(type) && (channel.value?.status !== 16 || channel.value.pendingSplicing)) {
-    handleError(t('pwaUi.assetActions.channelUnconfirmed'))
     return
   }
   if (type === 'send' && !operationAddress.value) {
@@ -706,7 +651,7 @@ const handleOperationConfirm = async () => {
     return
   }
 
-  if (type === 'send' || selectedAsset.value.protocol === 'rgb11') {
+  if (type) {
     const error = validateSendDispatch(operationAmount.value, sendPrecision.value, operationMaxAmount.value, openedSendScope.value, sendScope())
     if (error) { handleError(t(`assetOperationDialog.amountErrors.${error}`)); return }
   }
@@ -717,29 +662,14 @@ const handleOperationConfirm = async () => {
     type === 'send' ? operationAddress.value : address.value
 
   try {
-    let operationAsset = asset.key
-    if (type === 'deposit' || type === 'withdraw') {
-      loading.value = true
-      try {
-        const checkSession = walletRequestSessionGuard('getDeployedContractStatus')
-        const contract = await getCrossLayerContract(asset, type, () => {
-          checkSession()
-          if (scope !== sendScope() || operationType.value !== type || selectedAsset.value?.key !== asset.key) throw new Error(t('rgb11Transfer.scopeChanged'))
-        })
-        if (!contract) throw new Error(t(type === 'withdraw' ? 'rgb11Transfer.withdrawContractMissing' : 'rgb11Transfer.crossLayerMarketRequired'))
-        operationAsset = contract.chainKey
-      } finally { loading.value = false }
-    }
     switch (type) {
       case 'send':
-        if (asset?.protocol === 'rgb11' && selectedChain.value === 'l1') {
-          throw new Error(t('rgb11Invoice.sendUnavailable'))
-        }
         if (selectedChain.value === 'l1') {
           await l1Send({
             toAddress,
             asset_name: asset.key,
             amt: amount,
+            previewId,
           })
         } else {
           await l2Send({
@@ -752,7 +682,7 @@ const handleOperationConfirm = async () => {
       case 'deposit':
         await deposit({
           toAddress: address.value,
-          asset_name: operationAsset,
+          asset_name: asset.key,
           amt: amount,
           utxos: [],
           fees: [],
@@ -761,7 +691,7 @@ const handleOperationConfirm = async () => {
       case 'withdraw':
         await withdraw({
           toAddress: address.value,
-          asset_name: operationAsset,
+          asset_name: asset.key,
           amt: amount,
           utxos: [],
           fees: [],
@@ -848,12 +778,13 @@ watch(showLockExpandDialog, (open) => {
 })
 
 watch(assetScope, () => {
-  if (selectedAsset.value?.protocol === 'rgb11') {
-    showDialog.value = false
-    selectedAsset.value = null
-    operationType.value = undefined
-    operationAmount.value = ''
-  }
+  showDialog.value = false
+  selectedAsset.value = null
+  operationType.value = undefined
+  operationAmount.value = ''
+  operationAddress.value = ''
+  showLockExpandDialog.value = false
+  pendingLockExpand.value = null
   showRGB11Send.value = false
   showRGB11Invoice.value = false
 }, { flush: 'sync' })

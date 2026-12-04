@@ -81,7 +81,7 @@ type rgb11SettlementManager struct {
 	stateKeys   [][]byte
 }
 
-func (m *rgb11SettlementManager) AppendRGB11ContractState(batch indexer.WriteBatch, reservation ContractDeployResvIF, candidate ContractRuntime) error {
+func (m *rgb11SettlementManager) AppendContractState(batch indexer.WriteBatch, reservation ContractDeployResvIF, candidate ContractRuntime) error {
 	if m.appendError != nil {
 		return m.appendError
 	}

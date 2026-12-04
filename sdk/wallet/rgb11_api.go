@@ -111,6 +111,7 @@ func (p *Manager) beginExclusiveRGB11Operation() func() {
 func (p *Manager) beginRGB11ScopeChange() func() {
 	p.rgbOperationMu.Lock()
 	p.clearRGBDirectPreviews()
+	p.ClearSettingsUTXORelease()
 	return p.rgbOperationMu.Unlock
 }
 
@@ -209,6 +210,9 @@ func (p *Manager) CancelRGB11OutOfBandTransfer(transferID string) error {
 		})
 	if errors.Is(err, dkvsindexer.ErrWriteConflict) {
 		if cancelErr := p.cancelUnpublishedRGB11Transfer(transferID); cancelErr != nil {
+			if !errors.Is(err, ErrRGB11ConflictNeedsReview) && !errors.Is(cancelErr, ErrRGB11ConflictNeedsReview) {
+				return errors.Join(err, cancelErr, ErrRGB11ConflictNeedsReview)
+			}
 			return errors.Join(err, cancelErr)
 		}
 		return nil
@@ -469,6 +473,7 @@ func (p *Manager) RebuildRGB11Locks() error {
 }
 
 func (p *Manager) RefreshRGB11State(ctx context.Context) (*RGB11RefreshResult, error) {
+	p.retryRGB11ColdCheck()
 	return runRGB11ManagedOperation(p, ctx, rgb11ManagedOperationRefresh,
 		func(manager *rgb11Manager) (*RGB11RefreshResult, error) {
 			result, err := manager.refreshRGB11State(ctx)
@@ -550,11 +555,6 @@ func (p *Manager) ValidateRGB11Consignment(ctx context.Context, raw []byte) (*rg
 		return nil, err
 	}
 	return manager.ValidateRGB11Consignment(ctx, raw)
-}
-
-// getL1TxOutput is the single non-RGB transaction-builder integration point.
-func (p *Manager) getL1TxOutput(outpoint string) (*TxOutput, error) {
-	return p.rgbManager.getL1TxOutput(outpoint)
 }
 
 // SetRGB11LocalAssetName changes SDK-local metadata only. Contract identity,

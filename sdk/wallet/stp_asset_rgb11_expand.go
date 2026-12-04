@@ -46,7 +46,7 @@ func (protocol rgb11STPProtocol) BuildExpansionAnchorProof(p *Manager, channel *
 		if err != nil {
 			return nil, err
 		}
-		if err := completeSTPRGBView(protocol.view); err != nil {
+		if err := completeSTPAssetView(protocol.view); err != nil {
 			return nil, err
 		}
 		if validated.Value != output.Value() || validated.Asset.Name != source.AssetName ||

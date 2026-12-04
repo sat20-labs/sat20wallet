@@ -17,54 +17,6 @@ import (
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
-// isL1SendInputProtected is shared by ordinary asset and fee selectors,
-// including channel sends. Bitcoin indexers cannot identify RGB allocations;
-// a missing derived lock must never turn a locally known carrier into fee BTC.
-func (p *Manager) isL1SendInputProtected(outpoint string) bool {
-	if p.utxoLockerL1.IsLocked(outpoint) {
-		return true
-	}
-	return p.isL1RGBInputProtected(outpoint)
-}
-
-// Explicit inputs may legitimately carry a non-RGB reservation (for example
-// a channel sweep), but may never be used to inscribe over RGB state.
-func (p *Manager) isL1RGBInputProtected(outpoint string) bool {
-	if p.db != nil {
-		if protected, err := p.RGB11ContractInputProtected(outpoint); err != nil || protected {
-			return true
-		}
-	}
-	// Private RGB11 funding remains protected even before derived wallet
-	// locks have been restored from the channel's durable proof inventory.
-	if p.isSTPInputProtected(outpoint) {
-		return true
-	}
-	if p.utxoLockerL1.IsLocked(outpoint) {
-		lock := p.utxoLockerL1.GetLockedUtxoList()[outpoint]
-		if lock != nil && (lock.Reason == common.UtxoLockRGB || lock.Reason == common.UtxoLockRGBPending) {
-			return true
-		}
-	}
-	if p.rgbManager == nil || p.rgbManager.projectionStore == nil {
-		return false
-	}
-	output, err := p.rgbManager.projectionStore.LoadOutput(outpoint)
-	if errors.Is(err, indexer.ErrKeyNotFound) || errors.Is(err, rgb11wallet.ErrWalletScope) {
-		return false
-	}
-	if err != nil || output == nil {
-		Log.Errorf("cannot resolve local RGB state for send input %s: %v", outpoint, err)
-		return true
-	}
-	for _, asset := range output.Assets {
-		if asset.Name.Protocol == rgb11wallet.Protocol {
-			return true
-		}
-	}
-	return false
-}
-
 // RGB11SendPendingError retains the durable transfer identity when delivery,
 // receiver availability or the caller's deadline prevents a synchronous send.
 // ResumeRGB11Send continues this transaction without selecting new inputs.
@@ -77,7 +29,8 @@ type RGB11SendPendingError struct {
 func (e *RGB11SendPendingError) Error() string {
 	return fmt.Sprintf("RGB11 send pending: transfer=%s txid=%s: %v", e.TransferID, e.TxID, e.Err)
 }
-func (e *RGB11SendPendingError) Unwrap() error { return e.Err }
+func (e *RGB11SendPendingError) Unwrap() error                    { return e.Err }
+func (e *RGB11SendPendingError) assetSendResumeReference() string { return e.TransferID }
 
 func parseRGB11SendAmount(raw string) (uint64, error) {
 	amount, err := strconv.ParseUint(raw, 10, 64)
@@ -133,7 +86,7 @@ func (p *Manager) sendRGB11AssetsWithChannel(localWallet common.Wallet, dest []*
 		}
 		manager.channelSend = channel
 		defer func() { manager.channelSend = nil }()
-		return manager.prepareRGB11AddressBatch(ctx, requests, dkvsindexer.RecordVerificationOptions{})
+		return manager.prepareRGB11AddressBatch(ctx, requests, dkvsindexer.RecordVerificationOptions{}, channel == nil)
 	})
 	if err != nil {
 		if prepared != nil && prepared.State != nil {
@@ -204,7 +157,7 @@ func (p *Manager) resumeRGB11Send(ctx context.Context, transferID string) (*wire
 						fee += parent.TxOut[input.PreviousOutPoint.Index].Value
 						continue
 					}
-					previous, err := manager.l1IndexerClient.GetTxOutput(input.PreviousOutPoint.String())
+					previous, err := manager.l1IndexerClient.getIndexedTxOutput(input.PreviousOutPoint.String())
 					if err != nil {
 						return result, err
 					}

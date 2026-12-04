@@ -87,9 +87,9 @@ type CommitInfo struct {
 }
 
 type RevocationInfo struct {
-	// RGBEvidence is a runtime, phase-local set of prequeried Bitcoin facts.
+	// ChannelEvidence is the asset adapter's opaque phase-local runtime state.
 	// It is not part of reservation DataInDB or any wire message.
-	RGBEvidence *STPRGBReservationEvidence
+	ChannelEvidence *ChannelReservationEvidence
 	// LocalRevKey is the current local revocation public key known by the peer;
 	// LocalNextRevKey is the next point sent with RevokeAndAck.
 	LocalRevKey     []byte
@@ -151,9 +151,10 @@ type SplicingReservation struct {
 	OutReq *wwire.SplicingOutRequest
 	ReqSig []byte
 
-	SplicingInputs []*TxOutput
-	Fees           []*TxOutput
-	StubUtxo       *TxOutput
+	SplicingInputs    []*TxOutput
+	admittedExpansion *stpAdmittedExpansion // local validation only; not a wire/persistent field
+	Fees              []*TxOutput
+	StubUtxo          *TxOutput
 
 	Bonus int64
 

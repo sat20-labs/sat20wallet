@@ -155,7 +155,7 @@ func TestLocalReadyInitializationPreservesExistingBusyRuntime(t *testing.T) {
 	}
 }
 
-func TestLocalReadyInitializationRejectsInvalidPersistedChannel(t *testing.T) {
+func TestLocalReadyInitializationQuarantinesInvalidPersistedChannel(t *testing.T) {
 	manager, stored := localReadyTestFixture(t, 1)
 	stored.ChannelHash = []byte("invalid persisted channel hash")
 	raw, err := EncodeToBytes(stored)
@@ -165,11 +165,18 @@ func TestLocalReadyInitializationRejectsInvalidPersistedChannel(t *testing.T) {
 	if err := manager.db.Write([]byte(GetChannelKey(stored.ChannelId)), raw); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.initializeLocalReadyChannels(); err == nil {
-		t.Fatal("invalid channel bypassed LoadAllChannelInDBFromDB validation")
+	if _, err := LoadAllChannelInDBFromDB(manager.db); err == nil {
+		t.Fatal("strict loading accepted an invalid channel")
 	}
-	if manager.GetChannel(stored.ChannelId) != nil || manager.localReadyChannelsInitialized {
-		t.Fatal("invalid channel was installed or initialization marked complete")
+	if err := manager.initializeLocalReadyChannels(); err != nil {
+		t.Fatalf("startup did not isolate the corrupt record: %v", err)
+	}
+	if manager.GetChannel(stored.ChannelId) != nil || !manager.localReadyChannelsInitialized {
+		t.Fatal("invalid channel was installed or startup did not complete")
+	}
+	after, err := manager.db.Read([]byte(GetChannelKey(stored.ChannelId)))
+	if err != nil || !bytes.Equal(after, raw) {
+		t.Fatalf("startup changed the isolated record: %v", err)
 	}
 }
 

@@ -134,6 +134,7 @@ func NewManager(cfg *common.Config, db db.KVDB) *Manager {
 		return nil
 	}
 	mgr.rgbManager = rgbManager
+	l1IndexerMgr.localAssets = mgr
 	if err := mgr.RegisterAccountManagedDataProvider(&rgb11AccountManagedDataProvider{owner: mgr}); err != nil {
 		Log.Errorf("register RGB11 account-managed data provider failed: %v", err)
 		return nil
@@ -160,8 +161,16 @@ func (p *Manager) Start() {
 		p.watchTower.Start()
 	}
 	p.startStatusBootstrap()
+	if !p.IsServerMode() && p.rgbManager != nil && p.rgbManager.scopeStates.resumeReconciliations() {
+		p.startRGB11ColdCheck(p.localRGB11Accounts())
+		p.rgbManager.scheduleRGB11ChainReconciliation()
+	}
 	p.startActionMonitor()
 	p.startChannelHeartbeat()
+	if p.IsServerMode() && p.rgbManager != nil && p.rgbManager.scopeStates.resumeReconciliations() {
+		p.retryRGB11ColdCheck()
+		p.rgbManager.scheduleRGB11ChainReconciliation()
+	}
 	if err := p.refreshDKVSRegistrations(); err != nil {
 		Log.Warningf("register DKVS paths at startup failed: %v", err)
 	}
@@ -210,6 +219,7 @@ func (p *Manager) Stop() {
 func (p *Manager) Close() {
 	p.Stop()
 	p.clearRGBDirectPreviews()
+	p.ClearSettingsUTXORelease()
 	p.clearRecoverySessions()
 	p.bInited = false
 }
@@ -753,18 +763,9 @@ func (p *Manager) UnlockWallet(password string) (opValue0 int64, opErr error) {
 		if recoveryErr := p.rehydratePendingRemoteActionRuntime(true); recoveryErr != nil {
 			Log.Warningf("restore pending remote action signers failed: %v", recoveryErr)
 		}
+		p.startRGB11ColdCheck(p.localRGB11Accounts())
 		if refreshErr := p.refreshDKVSRegistrations(); refreshErr != nil {
 			Log.Warningf("refresh DKVS registrations after unlock failed: %v", refreshErr)
-		}
-		// Cold unlock checks saved carriers once for every local RGB account.
-		// Reuse the existing worker so this never blocks authentication on L1.
-		for _, account := range p.localRGB11Accounts() {
-			rgb, openErr := p.newScopedRGB11Manager(account)
-			if openErr != nil {
-				Log.Warningf("open RGB startup scope failed: %v", openErr)
-				continue
-			}
-			rgb.scheduleRGB11ChainReconciliation(true)
 		}
 		p.wakeChannelHeartbeat()
 	}
@@ -868,6 +869,20 @@ func (p *Manager) unlockWallet(password string) (int64, error) {
 		return -1, fmt.Errorf("can't unlock wallet %d", selectedWalletID)
 	}
 	prepared.SetSubAccount(selectedAccount)
+	// The encrypted catalog is already authenticated. Rebuild all local
+	// carrier markers before installing an identity that can sign L1 inputs.
+	accounts := rgb11AccountsForWallets(p.walletInfoMap, preparedWallets)
+	if err := p.restoreLocalRGB11CarrierLocks(accounts); err != nil {
+		return -1, fmt.Errorf("restore local RGB carrier locks: %w", err)
+	}
+	if !p.IsServerMode() && p.rgbManager != nil && p.rgbManager.scopeStates != nil {
+		p.l1CarrierFrontierMu.Lock()
+		for _, account := range accounts {
+			key := rgb11StorageScope(account.WalletID, account.AccountIndex)
+			p.rgbManager.scopeStates.setColdCarrierCheck(key, "syncing")
+		}
+		p.l1CarrierFrontierMu.Unlock()
+	}
 	p.applyWalletCredentialCacheLocked(storedCredentials)
 	for id, walletInfo := range p.walletInfoMap {
 		walletInfo.Wallet = preparedWallets[id]
@@ -883,8 +898,12 @@ func (p *Manager) unlockWallet(password string) (int64, error) {
 		p.rememberWalletCatalogMaterialLocked(info, decryptedSecrets[id])
 	}
 	p.bumpAccountGenerationLocked()
-	_ = p.rgbManager.selectRGB11Scope()
-	_ = p.rgbManager.rebuildRGB11Locks()
+	if err := p.rgbManager.selectRGB11Scope(); err == nil && p.utxoLockerL1 != nil {
+		p.rgbManager.consistencyStatus = "ok"
+		if view, err := p.rgbManager.localL1AssetView(); err != nil || len(view.faults) != 0 {
+			p.rgbManager.consistencyStatus = "broken"
+		}
+	}
 
 	return p.status.CurrentWallet, nil
 }
@@ -946,7 +965,7 @@ func (p *Manager) SwitchWallet(id int64, password string) error {
 	if err := p.refreshDKVSRegistrations(); err != nil {
 		Log.Warningf("refresh DKVS registrations after wallet switch failed: %v", err)
 	}
-	p.rgbManager.scheduleRGB11ChainReconciliation(false)
+	p.rgbManager.scheduleRGB11ChainReconciliation()
 	p.wakeChannelHeartbeat()
 	return nil
 }
@@ -1120,7 +1139,7 @@ func (p *Manager) SwitchAccount(id uint32) error {
 	if err := p.refreshDKVSRegistrations(); err != nil {
 		Log.Warningf("refresh DKVS registrations after account switch failed: %v", err)
 	}
-	p.rgbManager.scheduleRGB11ChainReconciliation(false)
+	p.rgbManager.scheduleRGB11ChainReconciliation()
 	p.wakeChannelHeartbeat()
 	return nil
 }
@@ -1306,9 +1325,11 @@ func (p *Manager) signPsbtWithWallet(wallet common.Wallet, psbtHex string, bExtr
 		Log.Errorf("NewFromRawBytes failed, %v", err)
 		return "", err
 	}
-	p.utxoLockerL1.Reload(wallet.GetAddress())
+	if err := p.utxoLockerL1.Reload(wallet.GetAddress()); err != nil {
+		return "", err
+	}
 	for _, input := range packet.UnsignedTx.TxIn {
-		if point := input.PreviousOutPoint.String(); p.isL1RGBInputProtected(point) {
+		if point := input.PreviousOutPoint.String(); p.isL1ManagedInputProtected(point) {
 			return "", fmt.Errorf("PSBT input %s is protected", point)
 		}
 	}

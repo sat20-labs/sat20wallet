@@ -46,10 +46,13 @@ export interface UnlockOrdinalsResp {
 }
 
 export interface LockedUtxoInfo {
+  damaged?: boolean
+  verificationPending?: boolean
   utxo: string
   txid: string
   vout: string
   reason?: string
+  manualLabel?: string
   lockedTime?: number
   category?: 'manual' | 'rgb' | 'other'
   chain?: 'btc' | 'satsnet'

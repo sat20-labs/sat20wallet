@@ -95,6 +95,9 @@ func (p *Manager) accountBackupDoneFor(targets map[string]uint64, scope *account
 		if value.Restoring {
 			return false, ErrAccountManagedDataImportIncomplete
 		}
+		if hasRGB11ManualReview(value) {
+			return false, rgb11ManualConflict("", "", "")
+		}
 		if value.Conflict {
 			return false, dkvsindexer.ErrWriteConflict
 		}

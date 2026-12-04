@@ -19,6 +19,7 @@ const dappCases = [
   'DApp PWA: authorized Bitcoin PSBT signing preserves exact outputs without broadcasting',
   'DApp PWA: separately authorized broadcast confirms the same signed transaction exactly once',
   'DApp PWA: switching subaccounts and locking invalidate pending signatures',
+  'DApp PWA: private UTXO Settings never expose release, signature or broadcast',
 ]
 export const requiredPwaDappCases = dappCases
 export const requiredPwaIntegrationCases = [...dappCases, ...requiredPwaRgbCases, ...requiredPwaBiometricCases]
@@ -317,6 +318,26 @@ export async function runPwaDappCases(t, fixture) {
         assert.equal(result.success, true)
         assert.deepEqual(result.result, expected)
       }
+    })
+
+    await check(dappCases[9], async () => {
+      if (!(await direct('getAccounts')).success) await approveConnection(permissions)
+      const advertised = await frame.evaluate(() => window.pwaAcceptanceClient.events.find(event => event.event === 'ready')?.payload?.methods ?? [])
+      assert.ok(advertised.includes('getAccounts'), 'ordinary methods are genuinely advertised by the cross-origin client')
+      const before = (await control('snapshot')).l1
+      for (const [method, params] of [
+        ['prepareSettingsUTXORelease', { chain: 'btc', outpoint: `${'f'.repeat(64)}:0` }],
+        ['confirmSettingsUTXORelease', { token: 'unknown confirmation' }],
+        ['clearSettingsUTXORelease', {}],
+      ]) {
+        assert.ok(!advertised.includes(method), `${method} must not be advertised`)
+        const result = await direct(method, params)
+        denied(result)
+        assert.match(result.error.message, /unsupported dapp action/i)
+      }
+      await expect(page.getByRole('dialog')).toHaveCount(0)
+      const after = (await control('snapshot')).l1
+      assert.deepEqual(after.broadcast_count, before.broadcast_count, 'private Settings cannot submit any DApp BTC transaction')
     })
 
     await check(dappCases[2], async () => {

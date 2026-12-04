@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 
 	"github.com/btcsuite/btcd/txscript"
@@ -94,7 +95,7 @@ func (protocol rgb11STPProtocol) BuildChannelRecovery(p *Manager, req STPAssetRe
 		}
 	}
 	if len(sources) == 0 {
-		return &STPAssetRecoveryPlan{NoRGB11Assets: true}, nil
+		return &STPAssetRecoveryPlan{NoProtocolAssets: true}, nil
 	}
 	tx := wire.NewMsgTx(2)
 	tx.LockTime = req.Height
@@ -116,7 +117,7 @@ func (protocol rgb11STPProtocol) BuildChannelRecovery(p *Manager, req STPAssetRe
 		}
 		used[output.OutPointStr] = true
 		sequence := req.CSVDelay
-		if req.Operation == STPOpPunish {
+		if req.Operation == STPOpPunish || req.Branch == "other-sweep" {
 			sequence = wire.MaxTxInSequenceNum
 		}
 		tx.AddTxIn(&wire.TxIn{PreviousOutPoint: *point, Sequence: sequence})
@@ -157,7 +158,7 @@ func (protocol rgb11STPProtocol) BuildChannelRecovery(p *Manager, req STPAssetRe
 		feeValue += input.Value()
 	}
 	feeChangeScript := req.RecipientScript
-	if req.Branch == rgbClientRecoveryBranch {
+	if req.Branch == rgbClientRecoveryBranch || req.Branch == "other-sweep" {
 		if req.Channel == nil {
 			return nil, fmt.Errorf("RGB client recovery requires its channel fee-change script")
 		}
@@ -189,4 +190,11 @@ func (protocol rgb11STPProtocol) BuildChannelRecovery(p *Manager, req STPAssetRe
 		return nil, err
 	}
 	return &STPAssetRecoveryPlan{Tx: tx, PrevFetcher: fetcher, Fee: fee, AssetProofs: map[string][]byte{rgb11wallet.Protocol: proof}}, nil
+}
+
+// Both peers independently reconstruct and verify the full commitment proof.
+// The equality tag binds its exact bytes without retransmitting transactions.
+func (rgb11STPProtocol) commitmentWireProof(proof []byte) []byte {
+	hash := sha256.Sum256(proof)
+	return hash[:]
 }

@@ -18,7 +18,6 @@ import { assertWalletIdentityReady } from '@/lib/identity-boundary'
 import { assertNoMnemonicView } from '@/lib/sensitive-session'
 import { buildWalletMessagePayload, walletMessageDigest } from '@/lib/wallet-message-domain'
 import { toAssetAmountString, toBoundedNumber, toDecimalString } from '@/lib/strict-integers'
-import { parseRGB11AssetName } from '@/utils/walletViews'
 
 const getAllowedOrigins = () => {
   return getAllowedDappOrigins({
@@ -319,14 +318,10 @@ export function usePwaDappBridge(iframeWindow: () => Window | null, currentUrl: 
     }
 
     if (action === 'listRGB11Tickers') {
-      const result = unwrapTuple(await sat20Wallet.getRGB11View())
+      const result = unwrapTuple(await sat20Wallet.getAssetTickerCatalog('rgb11'))
       assertWalletIdentityReady(identityGeneration)
-      if (!result) throw new Error('RGB wallet view is unavailable')
-      return result.assets.flatMap(info => {
-        const name = parseRGB11AssetName(info.asset)
-        return name?.type === 'f' && info.contract_id
-          ? [{ ticker: name.ticker, displayName: info.asset, contractId: info.contract_id }] : []
-      })
+      if (!result) throw new Error('Asset ticker catalog is unavailable')
+      return result
     }
 
     if (action === 'exportPublicRGB11Contract') {

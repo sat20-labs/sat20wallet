@@ -83,10 +83,11 @@ const pendingQuery=new Promise(r=>resolveQueries=r)
 globalThis.sat20wallet_wasm={
  sendAssets:async()=>{calls++;return new Promise(r=>resolveWasm=r)},
  getAssetSummary:()=>pendingQuery,
+ getAssetTickerCatalog:()=>pendingQuery,
  getRGB11View:()=>pendingQuery,
 }
 globalThis.sat20account_wasm={getAccountView:()=>pendingQuery}
-const reads=[facades[0].getAssetSummary('a'),facades[0].getRGB11View(),facades[2].getAccountView()]
+const reads=[facades[0].getAssetSummary('a'),facades[0].getAssetTickerCatalog('rgb11'),facades[0].getRGB11View(),facades[2].getAccountView()]
 const inFlight=mutations[0]();await new Promise(r=>setTimeout(r,0))
 assert.equal(singleton.versionPolicy.activeWrites,1)
 singleton.acceptVersionPolicy({...release,minVersion:'2.0.0'})
@@ -99,7 +100,7 @@ assert.equal(error,undefined);assert.equal(result.txId,'preserved');assert.equal
 assert.equal(singleton.versionPolicy.activeWrites,0,'pending reads must not delay activation')
 resolveQueries({code:0,data:{ok:true}})
 const results=await Promise.all(reads)
-assert.deepEqual(results,[[undefined,{ok:true}],[undefined,{ok:true}],{ok:true},{ok:true}])
+assert.deepEqual(results,[[undefined,{ok:true}],[undefined,{ok:true}],[undefined,{ok:true}],{ok:true},{ok:true}])
 // Unlock can run before an enforced update starts, but it can write durable
 // recovery state, so activation must wait for the original WASM call.
 let finishUnlock

@@ -139,7 +139,13 @@ func (p *Manager) SignRecoveredChannelAnchorTx(tx *swire.MsgTx, sign func([]byte
 	if err != nil || end != tip {
 		return nil, fmt.Errorf("L2 changed during anchor recovery")
 	}
-	return p.SignAnchorTx(tx, sign)
+	// readChannelChainTip already checked the synchronized best height.
+	// Sign for that same next block instead of taking a third tip sample.
+	bindOutputs, err := anchorOutputsAt(GetChainParam_SatsNet(), int64(end.height))
+	if err != nil {
+		return nil, err
+	}
+	return signAnchorTx(tx, bindOutputs, sign)
 }
 
 type channelChainTip struct {

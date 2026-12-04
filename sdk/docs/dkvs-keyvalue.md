@@ -121,9 +121,11 @@ Strict 指工作区 `rgb11/strict_encoding`：固定整数为小端，集合/字
 
 ### 3.3 DirectMessage 内的业务数据
 
-SDK `wallet/message_payload_codec.go` 把 `AccountMessagePayload` 编为 `AMSG` + version u8(1) + Kind + ApplicationID + Body；后三项均使用 Bitcoin CompactSize 长度前缀，Body 为原始 bytes，不经过 JSON/base64。`message_manager.go` 在编码后加密，再签名完整 DirectMessage；kind 包括 GENERIC、OFFLINE、RGB11_CONSIGNMENT、RGB11_ACK、ACCOUNT_MANAGED_ACTIVE。网络上的 mailbox key 始终使用消息 ID，业务 application ID 不直接成为 mailbox key。
+SDK `wallet/message_payload_codec.go` 把 `AccountMessagePayload` 编为 `AMSG` + version u8(1) + Kind + ApplicationID + Body；后三项均使用 Bitcoin CompactSize 长度前缀，Body 为原始 bytes，不经过 JSON/base64。`message_manager.go` 在编码后加密，再签名完整 DirectMessage；kind 包括 GENERIC、OFFLINE、RGB11_CONSIGNMENT、RGB11_CONSIGNMENT_GROUP、RGB11_ACK、ACCOUNT_MANAGED_ACTIVE。网络上的 mailbox key 始终使用消息 ID，业务 application ID 不直接成为 mailbox key。
 
 - RGB11 consignment：当前 `deliverRGB11AddressTransferStore` 发送 `AccountMessageKindRGB11Consignment`，载荷为接收方 consignment；当前发送路径为 DirectMessage。
+- RGB11 grouped consignment：普通钱包 Direct 批次给同一已绑定根账户的多个输出共用一条 `RGB11_CONSIGNMENT_GROUP`。Body 为版本 u8(1)、CompactSize 输出数（2–32）、严格升序且互异的 CompactSize vout、原生 consignment 至结尾。组 ID 绑定 Bitcoin 网络、发收账户、确定的 Bitcoin 交易主体、consignment 哈希和输出列表。仅签名账户描述符声明 capability bit 1 时使用。旧描述符仍可收单输出，重复输出组在签名前拒绝。Bitcoin 签发仍只等待每个收件 Core 的原 mailbox commit。
+- 分组发送只等待收件 Core 的真实 mailbox commit，收件钱包可以离线。钱包上线后逐输出核验并在同一作用域原子落盘，用原本机 processed 游标记录完成。钱包不发送分组 ACK。交易未确认时沿原待链路径保留保护，已确认才按链上见证完成。原邮箱 TTL 和清理规则照旧。
 - RGB11 ACK：`EncodeAddressACK` 为 4B：version u8(1)、status u8、code u16be；status 为 accepted / need-resend / rejected。
 - 账户活动备份：`AMA1` + provider 长度 u8 + provider + scope 长度 u16be + scope + SHA256(payload)(32B) + payload；由账户消息层加密投递。它与持久模块 Blob 的生命周期不同。
 - 旧 `DKWA` kind=3 offline codec 仍有定义（Version、FromPubKey、ToMailboxID、MessageID、EncryptedMessage、Metadata），但客户端 `SendOfflineMessage*` / `ReadOfflineMessages` 直接返回 `ErrDKVSMessageManagerRequired`。不能把它登记为当前消息发送协议。

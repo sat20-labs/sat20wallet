@@ -32,17 +32,6 @@ type closedWithdrawalInputFact struct {
 	Assets                       indexer.TxAssets
 }
 
-// Read indexed assets in the captured wallet. Include its known RGB11
-// allocations so a mixed carrier cannot be admitted as a pure ARC20 input.
-func (p *Manager) indexedAccountView(channel *Channel) (*Manager, error) {
-	w := channel.LocalWallet().Clone()
-	scope, err := p.newScopedRGB11Manager(localRGB11Account{WalletID: w.GetId(), AccountIndex: w.GetSubAccount(), Address: w.GetAddress(), Wallet: w})
-	if err != nil {
-		return nil, err
-	}
-	return scope.Manager, nil
-}
-
 func closedWithdrawalUsesInputFacts(channel *ChannelInDB) bool {
 	if channel == nil {
 		return false
@@ -70,7 +59,7 @@ func closedWithdrawalUsesInputFacts(channel *ChannelInDB) bool {
 // unimplemented receipt merely because its Bitcoin signatures are valid.
 func validateIndexedClosedWithdrawalChannel(channel *Channel) error {
 	if channel == nil || channel.LocalWallet() == nil || !channel.IsInitiator || channel.RemoteCommitment == nil ||
-		channel.RemoteCommitment.DeAnchorTx == nil || channel.RemoteCommitment.RGBClientRecovery != nil ||
+		channel.RemoteCommitment.DeAnchorTx == nil || channel.RemoteCommitment.hasAuxiliaryAssetRecovery() ||
 		len(channel.AssetFunding) != 0 || len(channel.ClosingAssetProofs) != 0 {
 		return fmt.Errorf("missing or mixed indexed closed withdrawal context")
 	}
@@ -192,14 +181,14 @@ func indexedClosedWithdrawalFrontier(channel *Channel, parent *wire.MsgTx, txs [
 	return points, consumers, nil
 }
 
-// The receiver is the captured-account SDK view created below, never the
-// live selected wallet. Its mandatory getL1TxOutput preserves RPC failures.
+// The public indexer is authoritative for ARC20 allocation; the Locker alone
+// establishes whether any input requires a separate private proof.
 func (p *Manager) validateIndexedWithdrawalCurrent(chains *settlementChains, output *TxOutput) error {
 	spent, err := chains.bitcoin.GetOutspend(output.OutPointStr)
 	if err != nil || spent == nil || spent.Spent || spent.SpendingTx != "" {
 		return fmt.Errorf("indexed withdrawal carrier is not independently current: %v", err)
 	}
-	current, err := p.getL1TxOutput(output.OutPointStr)
+	current, err := p.indexedRecoveryOutpoint(output.OutPointStr)
 	if err != nil {
 		return fmt.Errorf("read complete current ARC20 allocation: %w", err)
 	}
@@ -269,14 +258,12 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 	if err != nil || !bytes.Equal(witness, channel.RedeemScript) {
 		return nil, fmt.Errorf("indexed withdrawal changed its fixed channel pair")
 	}
-	// Compose current public facts with the captured account's existing RGB
-	// projection. This is the established scoped SDK view, not a new scan or
-	// the potentially changed p.wallet/p.rgbManager selection.
-	captured := channel.LocalWallet().Clone()
-	view, err := p.indexedAccountView(channel)
-	if err != nil {
+	// Already spent roots are checked against the same registered-carrier
+	// boundary before relying on the durable indexed input facts.
+	if err := p.needProoflessRecoveryOutpoints(points); err != nil {
 		return nil, err
 	}
+	captured := channel.LocalWallet().Clone()
 	first := intent.InputFacts == nil
 	if first && (intent.Step == "withdraw_pending" || complete) {
 		return nil, fmt.Errorf("pending indexed withdrawal has no verified current-frontier snapshot")
@@ -300,7 +287,7 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 		}
 		var output *TxOutput
 		if first {
-			output, err = view.getL1TxOutput(point)
+			output, err = p.l1IndexerClient.GetTxOutput(point)
 			if err != nil {
 				return nil, fmt.Errorf("first indexed withdrawal requires all frontier outputs current: %w", err)
 			}
@@ -345,7 +332,7 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 			if first || consumers[point] == "" || spent.SpendingTx != "" && spent.SpendingTx != consumers[point] {
 				return nil, fmt.Errorf("indexed withdrawal frontier was spent without this verified package")
 			}
-		} else if err := view.validateIndexedWithdrawalCurrent(chains, output); err != nil {
+		} else if err := p.validateIndexedWithdrawalCurrent(chains, output); err != nil {
 			return nil, err
 		}
 		available[point] = output.Clone()
@@ -446,7 +433,7 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 			if complete && allConfirmed && consumers[point] == "" && bytes.Equal(output.OutValue.PkScript, walletScript) {
 				spender := spent.SpendingTx
 				if spender == "" {
-					spender, err = view.indexedSelfSpend(chains, captured.GetAddress(), output)
+					spender, err = p.indexedSelfSpend(chains, captured.GetAddress(), output)
 					if err != nil {
 						return nil, err
 					}
@@ -460,7 +447,7 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 				return nil, fmt.Errorf("indexed recovery output was consumed outside its authorized package")
 			}
 		} else if len(output.Assets) != 0 {
-			if err := view.validateIndexedWithdrawalCurrent(chains, output); err != nil {
+			if err := p.validateIndexedWithdrawalCurrent(chains, output); err != nil {
 				return nil, err
 			}
 		}

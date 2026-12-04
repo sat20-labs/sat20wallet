@@ -15,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 
+	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	"github.com/sat20-labs/indexer/share/btclucky"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
@@ -105,18 +106,24 @@ func (noopChannelBackupHandler) BackupChannel(*Channel, []byte) error {
 
 // 密码只有一个，助记词可以有多组，对应不同的wallet
 type Manager struct {
-	recoverySessions  recoverySessions
-	rgbDirectPreviews sync.Map
-	mutex             sync.RWMutex
-	rgbOperationMu    sync.RWMutex
-	channelIdentityMu sync.RWMutex
+	recoverySessions   recoverySessions
+	rgbDirectPreviews  sync.Map
+	mutex              sync.RWMutex
+	rgbOperationMu     sync.RWMutex
+	settingsUTXOMu     sync.Mutex
+	settingsUTXOIntent *settingsUTXOReleaseIntent
+	channelIdentityMu  sync.RWMutex
 	// Exact returned FundingCreated results, scoped to live recovery owners only.
 	closedFundingCreatedReturns sync.Map
 	// Serializes L1 wallet coin selection through broadcast or input reservation.
 	// UtxoLocker protects recorded inputs, but cannot cover concurrent selectors.
 	l1SendMu sync.Mutex
 	// Shared by all RGB scope views of this manager; never held for network I/O.
-	rgbReservationMu sync.RWMutex
+	rgbReservationMu       sync.RWMutex
+	rgbSpliceOriginFlights map[int64]rgbSpliceOriginFlight
+	rgbSpliceEndsPending   atomic.Bool
+	rgbSpliceEndJobs       sync.Map
+	rgbSpliceRepairs       sync.Map
 
 	cfg                    *common.Config
 	bInited                bool
@@ -156,6 +163,12 @@ type Manager struct {
 
 	accountProfile              *accountManagementProfile
 	walletCatalogUpdateCallback func() // Protected by mutex; called after publication.
+	l1AssetSummaryMu            sync.RWMutex
+	l1AssetSummaryBases         map[string]l1SummaryBase
+	l1AssetAddressIndex         map[string]localRGB11AddressScope
+	l1AssetAddressGeneration    uint64
+	localL1AssetUpdateCallback  func()
+	localL1AssetEventPending    bool
 	rootCheck                   accountRootCheck
 	accountSecret               []byte
 	accountPassword             string
@@ -203,28 +216,45 @@ type Manager struct {
 	resvMap                map[int64]Reservation
 
 	nodeMap    map[string]string   // key: peer address + local address -> channelId
+	stpArchive stpChannelArchive   // admitted, local channel proof history only
 	channelMap map[string]*Channel // key: channelId. 活跃的channel，维持状态是最新的
 
 	localReadyChannelsInitialized bool // local DB initialization after keys become available
 	deferChannelStartupRestore    bool // embedded STP runs restoration after its legacy schema migration
 
-	actionMonitorLock         sync.Mutex
-	actionMonitorL1Lock       sync.Mutex
-	actionMonitorL2Lock       sync.Mutex
-	actionMonitorStop         chan struct{}
-	actionMonitorContext      context.Context
-	actionMonitorCancel       context.CancelFunc
-	actionMonitorWG           sync.WaitGroup
-	actionMonitorRunning      bool
-	channelHeartbeatMu        sync.Mutex
-	channelHeartbeatStop      chan struct{}
-	channelHeartbeatWake      chan struct{}
-	channelHeartbeatCancel    context.CancelFunc
-	channelHeartbeatWG        sync.WaitGroup
-	channelHeartbeatRunning   bool
-	channelRebuildNotices     map[string]string
-	statusBootstrapMu         sync.Mutex
-	statusBootstrapGeneration uint64
+	actionMonitorLock    sync.Mutex
+	actionMonitorL1Lock  sync.Mutex
+	actionMonitorL2Lock  sync.Mutex
+	actionMonitorStop    chan struct{}
+	actionMonitorContext context.Context
+	actionMonitorCancel  context.CancelFunc
+	actionMonitorWG      sync.WaitGroup
+	actionMonitorRunning bool
+	actionMonitorDrain   chan struct{}
+	l1CarrierFrontierMu  sync.Mutex
+	l1CarrierReorgEpoch  atomic.Uint64
+	// Shared local handoff between this wallet's block consumer and new
+	// physical asset publication; none of these gates cover network I/O.
+	l1CarrierApplyGeneration       uint64
+	l1CarrierPublicationGeneration atomic.Uint64
+	l1CarrierApplyActive           int
+	l1CarrierHighestApplied        int64
+	l1CarrierAppliedEffect         l1CarrierPoint
+	coreSpliceTracks               *coreSpliceState // frontier lock; nil until first load
+	coreSpliceApplied              *coreSpliceApply
+	l1CarrierRewinds               int // guarded by l1CarrierFrontierMu
+	l1CarrierForkWriteFailed       atomic.Bool
+	l1CarrierUnrecordedSource      atomic.Pointer[string]
+	l1RGBPublicationWriteFailed    atomic.Bool
+	channelHeartbeatMu             sync.Mutex
+	channelHeartbeatStop           chan struct{}
+	channelHeartbeatWake           chan struct{}
+	channelHeartbeatCancel         context.CancelFunc
+	channelHeartbeatWG             sync.WaitGroup
+	channelHeartbeatRunning        bool
+	channelRebuildNotices          map[string]string
+	statusBootstrapMu              sync.Mutex
+	statusBootstrapGeneration      uint64
 
 	btcLuckyMiner          *btclucky.Miner
 	btcLuckyHistory        btcLuckyHistoryCache
@@ -293,6 +323,18 @@ func (p *Manager) SetStatus(status *Status) {
 
 func (p *Manager) GetIndexerRPCClient() IndexerRPCClient {
 	return p.l1IndexerClient
+}
+
+// GetBitcoinPrevOutput supplies the value and script committed by a Bitcoin signature.
+func (p *Manager) GetBitcoinPrevOutput(point string) (*wire.TxOut, error) {
+	out, err := p.l1IndexerClient.getIndexedTxOutput(point)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil || out.OutPointStr != point {
+		return nil, fmt.Errorf("missing Bitcoin previous output %s", point)
+	}
+	return &out.OutValue, nil
 }
 
 func (p *Manager) SetIndexerHttpClient(client IndexerRPCClient) {
@@ -860,15 +902,11 @@ func (p *Manager) getBindingSatNum(name *swire.AssetName, amt *Decimal) int64 {
 }
 
 func newAssetInfo(name *AssetName, amt *Decimal) *swire.AssetInfo {
-	info := &swire.AssetInfo{
+	return &swire.AssetInfo{
 		Name:       name.AssetName,
 		Amount:     *amt.Clone(),
-		BindingSat: uint32(name.N),
+		BindingSat: STPAssetBindingSat(name),
 	}
-	if name.Protocol == rgb11wallet.Protocol {
-		info.BindingSat = 0
-	}
-	return info
 }
 
 func (p *Manager) GetMaxSupplyWithRune(name *swire.AssetName) (uint128.Uint128, int, error) {
@@ -938,7 +976,9 @@ func (p *Manager) GetUtxosForStubs(address string, n int, excludedUtxoMap map[st
 	}
 
 	utxos := p.l1IndexerClient.GetUtxoListWithTicker(address, &indexer.ASSET_PLAIN_SAT)
-	p.utxoLockerL1.Reload(address)
+	if err := p.utxoLockerL1.Reload(address); err != nil {
+		return nil, err
+	}
 
 	// 有序的utxo列表，直接放最后一个
 	result := make([]string, 0)
@@ -981,6 +1021,9 @@ func (p *Manager) GetUtxosWithAsset(address string, amt *Decimal, assetName *swi
 	if address == "" {
 		address = p.wallet.GetAddress()
 	}
+	if adapter := walletL1AssetProtocol(assetName); adapter != nil {
+		return adapter.selectWalletL1Asset(p, address, assetName, amt, excludedUtxoMap)
+	}
 	return p.SelectUtxosForAssetV2(address, excludedUtxoMap, assetName, amt, false)
 }
 
@@ -999,7 +1042,13 @@ func (p *Manager) GetUtxosWithAssetV2(address string, plainSats int64,
 		address = p.wallet.GetAddress()
 	}
 
-	resultAssets, err := p.SelectUtxosForAssetV2(address, excludedUtxoMap, assetName, amt, excludeRecentBlock)
+	var resultAssets []string
+	var err error
+	if adapter := walletL1AssetProtocol(assetName); adapter != nil {
+		resultAssets, err = adapter.selectWalletL1Asset(p, address, assetName, amt, excludedUtxoMap)
+	} else {
+		resultAssets, err = p.SelectUtxosForAssetV2(address, excludedUtxoMap, assetName, amt, excludeRecentBlock)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1095,22 +1144,53 @@ func (p *Manager) GetAssetAmount(address string, name *swire.AssetName,
 	if address == "" {
 		address = p.wallet.GetAddress()
 	}
-	if balance, local, err := p.getLocalRGB11AssetBalance(address, name); local {
-		if err != nil || balance == nil {
-			return indexer.NewDefaultDecimal(0), indexer.NewDefaultDecimal(0)
+	if adapter := walletL1AssetProtocol(name); adapter != nil {
+		available, locked, err := p.checkedLocalL1AssetAmount(adapter, address, name, excludedUtxoMap)
+		if err != nil {
+			Log.Warningf("read local L1 asset amounts: %v", err)
+			// The legacy two-value signature denotes an unknown amount by
+			// nil. Only a successfully read empty asset is a real zero.
+			return nil, nil
 		}
-		return balance, indexer.NewDefaultDecimal(0)
+		return available, locked
 	}
-	bPlainAsset := indexer.IsPlainAsset(name)
+	outputs := p.l1IndexerClient.GetUtxoListWithTicker(address, name)
+	return p.l1AssetAmountFromOutputs(address, name, outputs, excludedUtxoMap)
+}
 
+func (p *Manager) checkedLocalL1AssetAmount(adapter localL1AssetProtocol, address string, name *swire.AssetName,
+	excluded map[string]bool) (*Decimal, *Decimal, error) {
+	available, locked, err := adapter.walletL1AssetAmounts(p, address, name, excluded, true)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrL1AssetBalanceUnavailable, err)
+	}
+	if available == nil {
+		available = indexer.NewDefaultDecimal(0)
+	}
+	if locked == nil {
+		locked = indexer.NewDefaultDecimal(0)
+	}
+	return available, locked, nil
+}
+
+func (p *Manager) l1AssetAmountFromOutputs(address string, name *swire.AssetName,
+	outputs []*indexerwire.TxOutputInfo, excludedUtxoMap map[string]bool) (*Decimal, *Decimal) {
+	bPlainAsset := indexer.IsPlainAsset(name)
 	var availableSats, lockedSats int64
 	var available, locked *Decimal
-	outputs := p.l1IndexerClient.GetUtxoListWithTicker(address, name)
-
-	p.utxoLockerL1.Reload(address)
+	locker := p.utxoLockerL1
+	locker.Reload(address)
+	locker.mutex.RLock()
+	defer locker.mutex.RUnlock()
 	for _, u := range outputs {
+		if locker.confirmedL1InputSpent(u.OutPoint) {
+			continue // an out-of-date indexer must not add spent history to current totals
+		}
+		if bPlainAsset && locker.knownRGB11Carrier(u.OutPoint) {
+			continue
+		}
 		_, ok := excludedUtxoMap[u.OutPoint]
-		if ok || p.utxoLockerL1.IsLocked(u.OutPoint) {
+		if ok || locker.inputLocked(u.OutPoint) {
 			if bPlainAsset {
 				lockedSats += u.Value
 			} else {
@@ -1197,12 +1277,16 @@ func (p *Manager) GetAssetBalance(address string, name *swire.AssetName) *Decima
 	if address == "" {
 		address = p.wallet.GetAddress()
 	}
-	if balance, local, err := p.getLocalRGB11AssetBalance(address, name); local {
+	if name == nil {
+		return nil
+	}
+	if adapter := walletL1AssetProtocol(name); adapter != nil {
+		available, locked, err := adapter.walletL1AssetAmounts(p, address, name, nil, false)
 		if err != nil {
-			Log.Errorf("GetRGB11AssetBalance %s failed: %v", name.String(), err)
+			Log.Warningf("read local L1 balance: %v", err)
 			return nil
 		}
-		return balance
+		return available.AddAlignPrecision(locked)
 	}
 
 	assets := p.l1IndexerClient.GetAssetSummaryWithAddress(address)
@@ -1244,7 +1328,11 @@ func (p *Manager) BroadcastTx(tx *wire.MsgTx) (string, error) {
 		Log.Errorf("BroadCastTx %s failed. %v", tx.TxID(), err)
 		return "", err
 	}
-	p.utxoLockerL1.LockUtxosWithTx(tx)
+	if txId == tx.TxID() {
+		p.utxoLockerL1.recordAcceptedBitcoinBroadcast(tx)
+	} else {
+		p.utxoLockerL1.LockUtxos(bitcoinTxInputPoints(tx), common.UtxoLockBroadcasted)
+	}
 	// tx确认后自动解锁
 	return txId, nil
 }
@@ -1264,13 +1352,17 @@ func (p *Manager) BroadcastTxsContext(ctx context.Context, txs []*wire.MsgTx) er
 		return err
 	}
 	for _, tx := range txs {
-		p.utxoLockerL1.LockUtxosWithTx(tx)
+		p.utxoLockerL1.recordAcceptedBitcoinBroadcast(tx)
 		// tx确认后自动解锁
 	}
 	return nil
 }
 
 func (p *Manager) BroadcastTx_SatsNet(tx *swire.MsgTx) (string, error) {
+	return p.broadcastTxSatsNetWithScopes(tx, nil)
+}
+
+func (p *Manager) broadcastTxSatsNetWithScopes(tx *swire.MsgTx, scopes map[string]string) (string, error) {
 	if ENABLE_TESTING && NOT_SEND_TX {
 		return tx.TxID(), nil
 	}
@@ -1280,7 +1372,9 @@ func (p *Manager) BroadcastTx_SatsNet(tx *swire.MsgTx) (string, error) {
 		Log.Errorf("BroadCastTx_SatsNet %s failed. %v", tx.TxID(), err)
 		return "", err
 	}
-	p.utxoLockerL2.LockUtxosWithTx_SatsNet(tx)
+	if err := p.utxoLockerL2.recordAcceptedSatsNetBroadcast(tx, scopes, txId); err != nil {
+		Log.Warningf("persist SatsNet broadcast protection for %s: %v", tx.TxID(), err)
+	}
 	return txId, nil
 }
 

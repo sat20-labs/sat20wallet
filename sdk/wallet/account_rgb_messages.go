@@ -175,33 +175,39 @@ func (p *Manager) sendAccountMessage(wallet common.Wallet, id, kind, recipient s
 }
 
 func (p *Manager) resolveRGBAddress(address string, verify dkvsindexer.RecordVerificationOptions) (*RGB11AddressEndpoint, error) {
+	endpoint, _, err := p.resolveRGBGroupBinding(address, verify)
+	return endpoint, err
+}
+
+func (p *Manager) resolveRGBGroupBinding(address string,
+	verify dkvsindexer.RecordVerificationOptions) (*RGB11AddressEndpoint, *dkvsindexer.AccountServiceDescriptor, error) {
 	store, err := p.ensureDKVSManager().primaryStore()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	key, err := dkvsindexer.AccountMappingKey(GetChainParam().Name, address)
 	if err != nil {
-		return nil, ErrRGB11TraditionalReceiveRequired
+		return nil, nil, ErrRGB11TraditionalReceiveRequired
 	}
 	value, err := store.GetVerified(key, verify)
 	if err != nil {
-		return nil, ErrRGB11TraditionalReceiveRequired
+		return nil, nil, ErrRGB11TraditionalReceiveRequired
 	}
 	service, err := dkvsindexer.DecodeAccountServiceDescriptor(value.Value)
 	if err != nil || service.Capabilities&accountServiceCapabilityRGB11Direct == 0 {
-		return nil, ErrRGB11TraditionalReceiveRequired
+		return nil, nil, ErrRGB11TraditionalReceiveRequired
 	}
 	pubkey, err := dkvsindexer.AccountPubKey(service.AccountID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	script, err := AddrToPkScript(address, GetChainParam())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return &RGB11AddressEndpoint{AccountID: service.AccountID, Address: address, MailboxID: service.AccountID,
 		CompressedPubKey: pubkey, PkScript: script, CapabilityFlags: RGB11ReceiveCapabilityAddress | RGB11ReceiveCapabilityAny,
-		CapabilityRecordKey: key, CapabilityRecordHash: value.Hash, IssueHeight: value.IssueHeight, TTL: value.TTL}, nil
+		CapabilityRecordKey: key, CapabilityRecordHash: value.Hash, IssueHeight: value.IssueHeight, TTL: value.TTL}, service, nil
 }
 
 func (p *Manager) forgetAccountMessage(wallet common.Wallet, id string) error {
@@ -240,7 +246,35 @@ func (p *Manager) registerDKVSDomainObservers() {
 
 // Notify UI subscribers after a module has committed local state.
 func (p *Manager) notifyAccountData() {
-	if p != nil && p.dkvs != nil {
+	if p == nil {
+		return
+	}
+	if p.dkvs != nil {
 		p.dkvs.notifyCallback()
 	}
+	p.queueLocalL1AssetUpdate()
+}
+
+// Projection stores can notify while holding a commit gate. Dispatch outside
+// that stack so a WASM callback can open a read view without reentering it.
+func (p *Manager) queueLocalL1AssetUpdate() {
+	if p == nil {
+		return
+	}
+	p.l1AssetSummaryMu.Lock()
+	if p.localL1AssetEventPending || p.localL1AssetUpdateCallback == nil {
+		p.l1AssetSummaryMu.Unlock()
+		return
+	}
+	p.localL1AssetEventPending = true
+	p.l1AssetSummaryMu.Unlock()
+	go func() {
+		p.l1AssetSummaryMu.Lock()
+		callback := p.localL1AssetUpdateCallback
+		p.localL1AssetEventPending = false
+		p.l1AssetSummaryMu.Unlock()
+		if callback != nil {
+			callback()
+		}
+	}()
 }

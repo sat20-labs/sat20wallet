@@ -17,7 +17,11 @@ func (p *ContractRuntimeBase) verifyRGB11ContractWithdrawal(req *wwire.RemoteSig
 	if !p.rgb11PublicContract() || deal.Reason != INVOKE_RESULT_WITHDRAW {
 		return nil
 	}
-	if !req.RGB11Withdrawal || descend == nil || req.RGB11Proof == nil {
+	material, err := rgbSignFromWire(req)
+	if err != nil {
+		return err
+	}
+	if !material.PairedDescend || descend == nil || material.Proof == nil {
 		return fmt.Errorf("RGB11 withdrawal requires a paired descend and RGB11 proof")
 	}
 	if len(deal.SendInfo) == 0 || len(deal.SendInfo) > 9 {
@@ -45,7 +49,7 @@ func (p *ContractRuntimeBase) verifyRGB11ContractWithdrawal(req *wwire.RemoteSig
 	if core == nil || req.ContractURL != p.URL() {
 		return fmt.Errorf("RGB11 withdrawal mail has no authenticated contract origin")
 	}
-	recipients, err := checkRGB11WithdrawalMail(req.ContractURL, bitcoin, req.RGB11Proof, core)
+	recipients, err := checkRGB11WithdrawalMail(req.ContractURL, bitcoin, material.Proof, core)
 	if err != nil {
 		return err
 	}

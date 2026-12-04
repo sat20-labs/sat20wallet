@@ -1,14 +1,14 @@
 package wallet
 
 import (
+	"errors"
 	"testing"
 )
 
-// This is the shared C2 CURRENT-fact boundary, not a synthetic ARC fact fault.
-// A real RGB issuance and its ordinary validated projection already occupy an
-// otherwise public-plain carrier. A C2 plain fee/stub frontier must not lose
-// that locally known allocation merely because the Bitcoin RPC cannot see it.
-func TestClosedWithdrawalCurrentFrontierIncludesCapturedLocalRGB(t *testing.T) {
+// A real issuance occupies an otherwise public-plain carrier. The Locker
+// marker, not selection of a private account or opening its RGB store, is
+// the indexed C2 frontier's authority for excluding that carrier.
+func TestClosedWithdrawalCurrentFrontierUsesGlobalLocker(t *testing.T) {
 	manager, _, imported, evidence, rpc := newRGB11GenericSendFixture(t)
 	captured := manager.wallet.Clone()
 	point := rgb11GenericFixtureSource(t, manager, imported)
@@ -32,9 +32,10 @@ func TestClosedWithdrawalCurrentFrontierIncludesCapturedLocalRGB(t *testing.T) {
 		t.Fatal("channel fact verifier did not reject the real local RGB co-asset")
 	}
 	chains := &settlementChains{bitcoin: evidence}
-	t.Run("same-captured-account", func(t *testing.T) {
-		if err := scoped.Manager.validateIndexedWithdrawalCurrent(chains, chainOnly); err == nil {
-			t.Fatal("CURRENT C2 channel frontier accepted a public-plain fee carrier with a real locally validated RGB allocation")
+	t.Run("without-opening-a-protocol-scope", func(t *testing.T) {
+		publicOnly := &Manager{l1IndexerClient: manager.l1IndexerClient, utxoLockerL1: manager.utxoLockerL1}
+		if err := publicOnly.validateIndexedWithdrawalCurrent(chains, chainOnly); err == nil {
+			t.Fatal("public-only C2 frontier ignored a registered private carrier")
 		}
 	})
 	t.Run("later-selection-does-not-change-captured-scope", func(t *testing.T) {
@@ -52,15 +53,15 @@ func TestClosedWithdrawalCurrentFrontierIncludesCapturedLocalRGB(t *testing.T) {
 			}
 		}()
 		selected, err := manager.getL1TxOutput(point)
-		if err != nil || selected == nil || len(selected.Assets) != 0 {
-			t.Fatalf("new selection was not an independent empty RGB scope: %v", err)
+		if selected != nil || !errors.Is(err, ErrL1AssetBalanceUnavailable) || !errors.Is(err, errL1CarrierUnverified) {
+			t.Fatalf("new selection must not treat another account's protected RGB carrier as plain BTC: %v", err)
 		}
 		retained, err := scoped.getL1TxOutput(point)
 		if err != nil || retained.GetAsset(&imported.AssetName).Sign() <= 0 {
 			t.Fatalf("captured scope lost its actual RGB allocation after selection changed: %v", err)
 		}
-		if err := scoped.Manager.validateIndexedWithdrawalCurrent(chains, chainOnly); err == nil {
-			t.Fatal("CURRENT C2 frontier used a raw or later-selected view instead of its captured RGB overlay")
+		if err := manager.validateIndexedWithdrawalCurrent(chains, chainOnly); err == nil {
+			t.Fatal("changing selected account defeated the global carrier marker")
 		}
 	})
 	t.Run("genuine-plain-fee-remains-accepted", func(t *testing.T) {
@@ -71,18 +72,18 @@ func TestClosedWithdrawalCurrentFrontierIncludesCapturedLocalRGB(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := scoped.Manager.validateIndexedWithdrawalCurrent(chains, plain); err != nil {
+		if err := manager.validateIndexedWithdrawalCurrent(chains, plain); err != nil {
 			t.Fatalf("same-source plain fee positive control: %v", err)
 		}
 	})
-	t.Run("overlay-never-resurrects-unavailable-rpc-facts", func(t *testing.T) {
+	t.Run("no-protocol-fallback-for-unavailable-public-facts", func(t *testing.T) {
 		retained := rpc.outputs[point]
 		delete(rpc.outputs, point)
 		defer func() { rpc.outputs[point] = retained }()
 		if _, err := scoped.getL1TxOutput(point); err == nil {
 			t.Fatal("SDK overlay replaced unavailable public facts with a projected holding")
 		}
-		if err := scoped.Manager.validateIndexedWithdrawalCurrent(chains, chainOnly); err == nil {
+		if err := manager.validateIndexedWithdrawalCurrent(chains, chainOnly); err == nil {
 			t.Fatal("CURRENT C2 frontier accepted unavailable public facts because a projection existed")
 		}
 	})

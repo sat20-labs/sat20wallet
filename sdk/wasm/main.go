@@ -128,6 +128,7 @@ func registerWalletDataUpdateCallback() {
 		}
 	}
 	_mgr.SetDKVSUpdateCallback(func() { dispatch("sat20:wallet-data-updated") })
+	_mgr.SetLocalL1AssetUpdateCallback(func() { dispatch("sat20:l1-assets-updated") })
 	_mgr.SetWalletCatalogUpdateCallback(func() { dispatch("sat20:wallet-catalog-updated") })
 	_mgr.SetDKVSStatusUpdateCallback(func() { dispatch("sat20:account-status-updated") })
 }
@@ -1379,14 +1380,11 @@ func reservationStatus(this js.Value, p []js.Value) any {
 		"type":           resv.GetType(),
 		"status":         int(resv.GetStatus()),
 	}
-	// RGB11 reservation details are exposed only through the redacted RGB11 state API.
-	// The common reservation record contains internal transport/lifecycle fields
-	// that must not be surfaced to JavaScript as a raw persistence object.
-	if resv.GetType() != wallet.RESV_TYPE_RGB11 {
-		buf, err := json.Marshal(resv.GetStructInDB())
-		if err != nil {
-			return createJsRet(nil, -1, err.Error())
-		}
+	buf, err := wallet.PublicReservationPayload(resv)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	if len(buf) != 0 {
 		data["json"] = string(buf)
 	}
 	return createJsRet(data, 0, "ok")
@@ -2812,62 +2810,99 @@ func sendGarbage(this js.Value, p []js.Value) any {
 	return js.Global().Get("Promise").New(jsHandler)
 }
 
-func sendAssets(this js.Value, p []js.Value) any {
+func parseAssetSendArgs(args []js.Value) (address, asset, amount string, feeRate int64, err error) {
+	if len(args) < 4 {
+		err = fmt.Errorf("expected address, asset, amount and fee rate")
+		return
+	}
+	for _, value := range args[:4] {
+		if value.Type() != js.TypeString {
+			err = fmt.Errorf("asset send parameters must be strings")
+			return
+		}
+	}
+	address, asset, amount = args[0].String(), args[1].String(), args[2].String()
+	feeRate, err = strconv.ParseInt(args[3].String(), 10, 64)
+	return
+}
+
+func previewAssetSend(_ js.Value, args []js.Value) any {
 	if _mgr == nil {
 		return createJsRet(nil, -1, "Manager not initialized")
 	}
-
-	if len(p) < 4 {
-		return createJsRet(nil, -1, "Expected 4 parameters")
-	}
-
-	if p[0].Type() != js.TypeString {
-		return createJsRet(nil, -1, "destAddr parameter should be a string")
-	}
-	destAddress := p[0].String()
-
-	if p[1].Type() != js.TypeString {
-		return createJsRet(nil, -1, "asset name parameter should be a string")
-	}
-	assetName := p[1].String()
-
-	// amount
-	p2 := p[2]
-	if p2.Type() != js.TypeString {
-		return createJsRet(nil, -1, "amount parameter should be a string")
-	}
-	amt := p2.String()
-
-	if p[3].Type() != js.TypeString {
-		return createJsRet(nil, -1, "feeRate parameter should be a string")
-	}
-	feeRate := p[3].String()
-	feeRate64, err := strconv.ParseInt(feeRate, 10, 64)
+	address, asset, amount, feeRate, err := parseAssetSendArgs(args)
 	if err != nil {
 		return createJsRet(nil, -1, err.Error())
 	}
-
-	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
-		name := indexer.NewAssetNameFromString(assetName)
-		if name != nil && name.Protocol == indexer.PROTOCOL_NAME_ORDX {
-			txID, err := _mgr.SendAssetsV3(destAddress, assetName, amt, feeRate64, nil)
-			if err != nil {
-				wallet.Log.Errorf("SendAssetsV3 error: %v", err)
-				return nil, -1, err.Error()
-			}
-			return map[string]interface{}{"txId": txID}, 0, "ok"
-		}
-		tx, err := _mgr.SendAssets(destAddress, assetName, amt, feeRate64, nil)
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		view, err := _mgr.PreviewAssetSend(context.Background(), address, asset, amount, feeRate)
 		if err != nil {
-			wallet.Log.Errorf("SendAssets error: %v", err)
 			return nil, -1, err.Error()
 		}
+		return map[string]interface{}{"mode": view.Mode, "previewId": view.ID, "feeSats": view.FeeSats, "warning": view.Warning}, 0, "ok"
+	}))
+}
 
-		return map[string]interface{}{
-			"txId": tx.TxID(),
-		}, 0, "ok"
-	})
-	return js.Global().Get("Promise").New(jsHandler)
+func discardAssetSendPreview(_ js.Value, args []js.Value) any {
+	if _mgr == nil || len(args) != 1 || args[0].Type() != js.TypeString {
+		return createJsRet(nil, -1, "invalid send preview")
+	}
+	id := args[0].String()
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		_mgr.DiscardAssetSendPreview(id)
+		return nil, 0, "ok"
+	}))
+}
+
+func assetSendAsyncError(err error) (interface{}, int, string) {
+	if wallet.AssetSendHasResumeReference(err) {
+		return accountErrorData{code: "ASSET_SEND_PENDING"}, -1, "Transfer saved; continue it from Operation Logs instead of sending again."
+	}
+	return nil, -1, err.Error()
+}
+
+func sendAssets(_ js.Value, args []js.Value) any {
+	if _mgr == nil {
+		return createJsRet(nil, -1, "Manager not initialized")
+	}
+	address, asset, amount, feeRate, err := parseAssetSendArgs(args)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	var previewID string
+	if len(args) > 4 {
+		if len(args) != 5 || args[4].Type() != js.TypeString || args[4].String() == "" {
+			return createJsRet(nil, -1, "invalid send preview")
+		}
+		previewID = args[4].String()
+	}
+	if previewID == "" && wallet.RequiresExactAssetSendPreview(wallet.ParseAssetString(asset)) {
+		return createJsRet(nil, -1, wallet.ErrInvalidAssetSendPreview.Error())
+	}
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		if previewID != "" {
+			txid, err := _mgr.ConfirmAssetSend(context.Background(), previewID, address, asset, amount, feeRate)
+			if err != nil {
+				return assetSendAsyncError(err)
+			}
+			return map[string]interface{}{"txId": txid}, 0, "ok"
+		}
+		name := indexer.NewAssetNameFromString(asset)
+		if name != nil && name.Protocol == indexer.PROTOCOL_NAME_ORDX {
+			txid, err := _mgr.SendAssetsV3(address, asset, amount, feeRate, nil)
+			if err != nil {
+				wallet.Log.Errorf("SendAssetsV3 error: %v", err)
+				return assetSendAsyncError(err)
+			}
+			return map[string]interface{}{"txId": txid}, 0, "ok"
+		}
+		tx, err := _mgr.SendAssets(address, asset, amount, feeRate, nil)
+		if err != nil {
+			wallet.Log.Errorf("SendAssets error: %v", err)
+			return assetSendAsyncError(err)
+		}
+		return map[string]interface{}{"txId": tx.TxID()}, 0, "ok"
+	}))
 }
 
 func sendAssets_SatsNet(this js.Value, p []js.Value) any {
@@ -2997,6 +3032,9 @@ func batchSendAssets(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "asset name parameter should be a string")
 	}
 	assetName := pn.String()
+	if wallet.RequiresExactAssetSendPreview(wallet.ParseAssetString(assetName)) {
+		return createJsRet(nil, -1, wallet.ErrInvalidAssetSendPreview.Error())
+	}
 
 	// amount
 	pn = p[2]
@@ -3113,10 +3151,11 @@ func getTxAssetInfoFromPsbt(this js.Value, p []js.Value) any {
 		}
 
 		return map[string]any{
-			"txId":    info.TxId,
-			"txHex":   info.TxHex,
-			"inputs":  string(inputs),
-			"outputs": string(outputs),
+			"txId":            info.TxId,
+			"txHex":           info.TxHex,
+			"inputs":          string(inputs),
+			"outputs":         string(outputs),
+			"l1StatusUnknown": info.L1StatusUnknown,
 		}, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)
@@ -3234,11 +3273,7 @@ func getTickerInfo(this js.Value, p []js.Value) any {
 			return nil, -1, "GetTickerInfo error"
 		}
 
-		detail := *tickerInfo
-		if name.Protocol == "rgb11" {
-			detail.DisplayName = detail.AssetName.Ticker
-		}
-		jsonStr, err := json.Marshal(&detail)
+		jsonStr, err := json.Marshal(wallet.AssetTickerPresentation(tickerInfo))
 		if err != nil {
 			return nil, -1, err.Error()
 		}
@@ -3384,6 +3419,48 @@ func isUtxoLocked(this js.Value, p []js.Value) any {
 		return r, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)
+}
+
+// These actions are for the owning wallet's Settings screen. They are not
+// registered with the DApp/provider bridge.
+func prepareSettingsUTXORelease(this js.Value, p []js.Value) any {
+	if _mgr == nil || len(p) != 2 || p[0].Type() != js.TypeString || p[1].Type() != js.TypeString {
+		return createJsRet(nil, -1, "Expected chain and exact outpoint")
+	}
+	manager, chain, point := _mgr, p[0].String(), p[1].String()
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		info, err := manager.PrepareSettingsUTXORelease(chain, point)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		raw, err := json.Marshal(info)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return string(raw), 0, "ok"
+	}))
+}
+
+func confirmSettingsUTXORelease(this js.Value, p []js.Value) any {
+	if _mgr == nil || len(p) < 1 || len(p) > 2 || p[0].Type() != js.TypeString ||
+		(len(p) == 2 && p[1].Type() != js.TypeBoolean) {
+		return createJsRet(nil, -1, "Expected the reviewed settings token and optional RGB confirmation")
+	}
+	manager, token := _mgr, p[0].String()
+	discardRGB := len(p) == 2 && p[1].Bool()
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		if err := manager.ConfirmSettingsUTXORelease(token, discardRGB); err != nil {
+			return nil, -1, err.Error()
+		}
+		return nil, 0, "ok"
+	}))
+}
+
+func clearSettingsUTXORelease(this js.Value, p []js.Value) any {
+	if _mgr != nil {
+		_mgr.ClearSettingsUTXORelease()
+	}
+	return createJsRet(nil, 0, "ok")
 }
 
 func getAllLockedUtxo(this js.Value, p []js.Value) any {
@@ -3836,32 +3913,24 @@ func getAssetSummary(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "address parameter should be a string")
 	}
 	address := strings.TrimSpace(p[0].String())
+	if len(p) > 2 || (len(p) == 2 && p[1].Type() != js.TypeBoolean) {
+		return createJsRet(nil, -1, "expected an optional cached-only flag")
+	}
+	cached := len(p) == 2 && p[1].Bool()
 	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
-		summary, err := _mgr.GetAssetSummary(address)
+		display, err := _mgr.GetL1AssetDisplay(address, cached)
 		if err != nil {
 			return nil, -1, err.Error()
 		}
-		assets := make([]*indexer.DisplayAsset, 0, len(summary.Data))
-		for _, asset := range summary.Data {
-			if asset == nil {
-				continue
-			}
-			assets = append(assets, &indexer.DisplayAsset{
-				AssetName:  asset.Name,
-				Amount:     asset.Amount.String(),
-				Precision:  asset.Amount.Precision,
-				BindingSat: int(asset.BindingSat),
-			})
-		}
-		encoded, err := json.Marshal(assets)
+		encoded, err := json.Marshal(display)
 		if err != nil {
 			return nil, -1, err.Error()
 		}
-		var payload []any
+		var payload map[string]any
 		if err := json.Unmarshal(encoded, &payload); err != nil {
 			return nil, -1, err.Error()
 		}
-		return map[string]any{"assets": payload}, 0, "ok"
+		return payload, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)
 }
@@ -4115,6 +4184,69 @@ func getDeployedContractsInServer(this js.Value, p []js.Value) any {
 		}, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)
+}
+
+func prepareAssetOperation(_ js.Value, args []js.Value) any {
+	if _mgr == nil || len(args) != 4 {
+		return createJsRet(nil, -1, "expected operation, network, asset and channel")
+	}
+	for _, arg := range args {
+		if arg.Type() != js.TypeString {
+			return createJsRet(nil, -1, "invalid asset operation parameters")
+		}
+	}
+	operation, network, asset, channel := args[0].String(), args[1].String(), args[2].String(), args[3].String()
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		view, err := _mgr.PrepareAssetOperation(operation, network, asset, channel)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return map[string]any{"status": view.Status, "destination": view.Destination, "precision": view.Precision,
+			"maximumAmount": view.MaximumAmount, "suggestedMaxAmount": view.SuggestedMaxAmount, "serviceFeeSats": view.ServiceFeeSats, "exitReserveSats": view.ExitReserveSats,
+			"withdrawalFeeNotice": view.WithdrawalFeeNotice, "advancedSend": view.AdvancedSend}, 0, "ok"
+	}))
+}
+
+func quoteAssetMarket(_ js.Value, args []js.Value) any {
+	if _mgr == nil || len(args) != 2 || args[0].Type() != js.TypeString || args[1].Type() != js.TypeString {
+		return createJsRet(nil, -1, "expected asset and fee rate")
+	}
+	asset := args[0].String()
+	feeRate, err := strconv.ParseInt(args[1].String(), 10, 64)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		quote, err := _mgr.QuoteAssetMarket(asset, feeRate)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return map[string]any{"serviceFee": strconv.FormatInt(quote.ServiceFee, 10),
+			"networkFee": strconv.FormatInt(quote.NetworkFee, 10), "totalFee": strconv.FormatInt(quote.TotalFee, 10)}, 0, "ok"
+	}))
+}
+
+func deployAssetMarket(_ js.Value, args []js.Value) any {
+	if _mgr == nil || len(args) != 3 || args[0].Type() != js.TypeString ||
+		args[1].Type() != js.TypeString || args[2].Type() != js.TypeString {
+		return createJsRet(nil, -1, "expected asset, fee rate and reviewed service fee")
+	}
+	asset := args[0].String()
+	feeRate, err := strconv.ParseInt(args[1].String(), 10, 64)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	fee, err := strconv.ParseInt(args[2].String(), 10, 64)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		txid, err := _mgr.DeployAssetMarket(asset, feeRate, fee)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return map[string]any{"txId": txid}, 0, "ok"
+	}))
 }
 
 func getCrossLayerContractURL(this js.Value, p []js.Value) any {
@@ -4969,12 +5101,6 @@ func withdraw(this js.Value, p []js.Value) any {
 			int64(feeRate64))
 		if err != nil {
 			wallet.Log.Errorf("Withdraw error: %v", err)
-			switch {
-			case errors.Is(err, wallet.ErrRGBWithdrawRoot):
-				return accountErrorData{code: "RGB_WITHDRAW_ROOT_REQUIRED"}, -1, err.Error()
-			case errors.Is(err, wallet.ErrRGBWithdrawNotRegistered):
-				return accountErrorData{code: "RGB_WITHDRAW_ROOT_UNREGISTERED"}, -1, err.Error()
-			}
 			return nil, -1, err.Error()
 		}
 
@@ -5525,6 +5651,8 @@ func main() {
 	obj.Set("addInputsToPsbt_SatsNet", js.FuncOf(addInputsToPsbt_SatsNet))
 	obj.Set("addOutputsToPsbt_SatsNet", js.FuncOf(addOutputsToPsbt_SatsNet))
 
+	obj.Set("previewAssetSend", js.FuncOf(previewAssetSend))
+	obj.Set("discardAssetSendPreview", js.FuncOf(discardAssetSendPreview))
 	obj.Set("sendAssets", js.FuncOf(sendAssets))
 	obj.Set("sendSilentPayment", js.FuncOf(sendSilentPayBitcoin))
 	obj.Set("sendGarbage", js.FuncOf(sendGarbage))
@@ -5540,6 +5668,9 @@ func main() {
 	obj.Set("unlockUtxoForOwner", js.FuncOf(unlockUtxoForOwner))
 	obj.Set("isUtxoLocked", js.FuncOf(isUtxoLocked))
 	obj.Set("getAllLockedUtxo", js.FuncOf(getAllLockedUtxo))
+	obj.Set("prepareSettingsUTXORelease", js.FuncOf(prepareSettingsUTXORelease))
+	obj.Set("confirmSettingsUTXORelease", js.FuncOf(confirmSettingsUTXORelease))
+	obj.Set("clearSettingsUTXORelease", js.FuncOf(clearSettingsUTXORelease))
 	obj.Set("lockUtxo_SatsNet", js.FuncOf(lockUtxo_SatsNet))
 	obj.Set("unlockUtxo_SatsNet", js.FuncOf(unlockUtxo_SatsNet))
 	obj.Set("lockUtxoForOwner_SatsNet", js.FuncOf(lockUtxoForOwner_SatsNet))
@@ -5554,6 +5685,7 @@ func main() {
 	obj.Set("getAssetAmount", js.FuncOf(getAssetAmount))
 	obj.Set("getAssetAmount_SatsNet", js.FuncOf(getAssetAmount_SatsNet))
 	obj.Set("getAssetSummary", js.FuncOf(getAssetSummary))
+	obj.Set("getAssetTickerCatalog", js.FuncOf(getAssetTickerCatalog))
 	registerRGBViews(obj)
 	obj.Set("exportPublicRGB11Contract", js.FuncOf(exportPublicRGB11Contract))
 	obj.Set("verifyRGB11PublicContract", js.FuncOf(verifyRGB11PublicContract))
@@ -5567,6 +5699,9 @@ func main() {
 	obj.Set("getFeeForInvokeUnifiedContract", js.FuncOf(getFeeForInvokeUnifiedContract))
 	obj.Set("getSupportedContracts", js.FuncOf(getSupportedContracts))
 	obj.Set("getDeployedContractsInServer", js.FuncOf(getDeployedContractsInServer))
+	obj.Set("prepareAssetOperation", js.FuncOf(prepareAssetOperation))
+	obj.Set("quoteAssetMarket", js.FuncOf(quoteAssetMarket))
+	obj.Set("deployAssetMarket", js.FuncOf(deployAssetMarket))
 	obj.Set("getCrossLayerContractURL", js.FuncOf(getCrossLayerContractURL))
 	obj.Set("getDeployedContractStatus", js.FuncOf(getDeployedContractStatus))
 	obj.Set("getDeployedContractAnalytics", js.FuncOf(getDeployedContractAnalytics))

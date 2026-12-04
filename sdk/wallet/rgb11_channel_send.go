@@ -76,7 +76,7 @@ func (p *rgb11Manager) rgb11ChannelInputWithinHeight(outpoint string) bool {
 		return true
 	}
 	if p.channelSend.excludeRecentBlock {
-		output, err := p.l1IndexerClient.GetTxOutput(outpoint)
+		output, err := p.l1IndexerClient.getIndexedTxOutput(outpoint)
 		if err != nil || output == nil {
 			return false
 		}
@@ -109,12 +109,15 @@ func (p *Manager) newRGB11ChannelSendContext(local common.Wallet, channelID, rea
 	if reason == "" || json.Unmarshal(moreData, &fields) != nil || fields == nil {
 		return nil, fmt.Errorf("invalid RGB11 channel signing context")
 	}
-	var rgb11Withdrawal bool
-	if raw := fields["rgb11Withdrawal"]; len(raw) != 0 {
-		if err := json.Unmarshal(raw, &rgb11Withdrawal); err != nil {
-			return nil, err
-		}
+	var envelope wwire.RemoteSignMoreData_Contract
+	if err := json.Unmarshal(moreData, &envelope); err != nil {
+		return nil, err
 	}
+	material, err := rgbSignFromWire(&envelope)
+	if err != nil {
+		return nil, err
+	}
+
 	witness, peer, err := p.channelWitness(local, channelID)
 	if err != nil {
 		return nil, err
@@ -134,7 +137,7 @@ func (p *Manager) newRGB11ChannelSendContext(local common.Wallet, channelID, rea
 			return nil, err
 		}
 	}
-	return &rgb11ChannelSendContext{wallet: local, pkScript: script, excluded: excluded, preserveChannelValue: rgb11Withdrawal,
+	return &rgb11ChannelSendContext{wallet: local, pkScript: script, excluded: excluded, preserveChannelValue: material.PairedDescend,
 		data: rgb11wallet.ChannelSendData{ChannelID: channelID, WitnessScript: witness,
 			PeerPubKey: peer, Reason: reason, MoreData: append([]byte(nil), moreData...), PayFeeByLocal: payFeeByLocal}}, nil
 }
@@ -192,7 +195,7 @@ func (p *rgb11Manager) signRGB11ChannelBatch(batch []*rgb11wallet.PendingTransfe
 		return nil
 	}
 	if data.Signed {
-		return p.broadcastRGB11ContractDescend(first)
+		return nil // signed BTC and any paired descend are already durable
 	}
 	for _, item := range batch {
 		if item == nil || !sameRGB11ChannelSend(data, item.ChannelSend) || !item.State.AddressMode ||
@@ -226,8 +229,12 @@ func (p *rgb11Manager) signRGB11ChannelBatch(batch []*rgb11wallet.PendingTransfe
 		prevFetcher.AddPrevOut(input.PreviousOutPoint, packet.Inputs[i].WitnessUtxo)
 	}
 	tx := packet.UnsignedTx.Copy()
-	sigs, err := PartialSignTxWithWallet(context.wallet, tx, prevFetcher, data.WitnessScript, false, data.PeerPubKey)
-	if err != nil {
+	var sigs [][]byte
+	if err := p.withBoundRGB11Spend(first, func() error {
+		var err error
+		sigs, err = PartialSignTxWithWallet(context.wallet, tx, prevFetcher, data.WitnessScript, false, data.PeerPubKey)
+		return err
+	}); err != nil {
 		return err
 	}
 	txHex, err := EncodeMsgTx(tx)
@@ -239,7 +246,8 @@ func (p *rgb11Manager) signRGB11ChannelBatch(batch []*rgb11wallet.PendingTransfe
 		return err
 	}
 	signInfos := []*wwire.TxSignInfo{{Tx: txHex, L1Tx: true, LocalSigs: sigs}}
-	proof := &wwire.RGB11SigningProof{Consignment: first.LocalConsignment}
+	proof := &RGB11SigningProof{Consignment: first.LocalConsignment}
+	material := rgb11SigningDependency{Proof: proof}
 	descend, descendPrev, err := p.rgb11ContractDescendPlan(first, batch, proof)
 	if err != nil {
 		return err
@@ -249,14 +257,7 @@ func (p *rgb11Manager) signRGB11ChannelBatch(batch []*rgb11wallet.PendingTransfe
 		if err != nil {
 			return err
 		}
-		if len(receipts) != 0 {
-			fields["rgb11SettlementReceipts"], err = json.Marshal(receipts)
-			if err != nil {
-				return err
-			}
-		} else {
-			delete(fields, "rgb11SettlementReceipts")
-		}
+		material.PairedDescend, material.Receipts = true, receipts
 		sigs2, err := PartialSignTxWithWallet_SatsNet(context.wallet, descend, descendPrev, data.WitnessScript, data.PeerPubKey)
 		if err != nil {
 			return err
@@ -282,7 +283,11 @@ func (p *rgb11Manager) signRGB11ChannelBatch(batch []*rgb11wallet.PendingTransfe
 		}
 		proof.ChangeSeals = append(proof.ChangeSeals, raw)
 	}
-	fields["rgb11"], err = json.Marshal(proof)
+	dependencies, err := rgbSignToWire(material)
+	if err != nil {
+		return err
+	}
+	fields["assetDependencies"], err = json.Marshal(dependencies)
 	if err != nil {
 		return err
 	}
@@ -308,7 +313,19 @@ func (p *rgb11Manager) signRGB11ChannelBatch(batch []*rgb11wallet.PendingTransfe
 	if err != nil {
 		return err
 	}
-	peerSigs, err := peer.client.SendSigReq(&req, sig)
+	if err := p.requireUnquarantinedRGB11Witness(tx); err != nil {
+		return err
+	}
+	// Sending the partial signature can itself lead to a BTC broadcast by
+	// the peer. Use the same exact-input protection as a local backend call.
+	peerSigs, err := func() ([][][]byte, error) {
+		release, err := p.pinDurableRGB11Spend(first)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return peer.client.SendSigReq(&req, sig)
+	}()
 	if err != nil {
 		return err
 	}
@@ -347,10 +364,7 @@ func (p *rgb11Manager) signRGB11ChannelBatch(batch []*rgb11wallet.PendingTransfe
 		item.SignedTx = append([]byte(nil), signed.Bytes()...)
 		item.ChannelSend.Signed = true
 	}
-	if err := p.projectionStore.CompareAndSavePendingTransferStates(baseline, batch); err != nil {
-		return err
-	}
-	return p.broadcastRGB11ContractDescend(first)
+	return p.projectionStore.CompareAndSavePendingTransferStates(baseline, batch)
 }
 
 func sameRGB11ChannelSend(a, b *rgb11wallet.ChannelSendData) bool {
@@ -419,4 +433,45 @@ func (p *rgb11Manager) recoverRGB11BroadcastWitness(batch []*rgb11wallet.Pending
 		}
 	}
 	return p.projectionStore.CompareAndSavePendingTransferStates(baseline, batch)
+}
+
+func (rgb11STPProtocol) maxAssetContractMemo() int {
+	return 4096
+}
+
+func (rgb11STPProtocol) sendChannelAsset(p *Manager, request stpAssetCoSendRequest) (string, int64, error) {
+	if request.reason != "contract" && (request.reason != "unstake" || request.action != "unstake") {
+		return "", 0, fmt.Errorf("channel asset sign reason %q is not supported for %s", request.reason, request.name)
+	}
+
+	var more []byte
+	var err error
+	if request.contract == "" {
+		if request.descend {
+			return "", 0, fmt.Errorf("paired channel withdrawal requires a supported contract or authorized splice-out for %s", request.name)
+		}
+		more, err = json.Marshal(wwire.RemoteSignMoreData{Action: request.action, MoreData: request.memo})
+	} else {
+		var dependencies map[string][]byte
+		if request.descend {
+			dependencies, err = rgbSignToWire(rgb11SigningDependency{PairedDescend: true})
+			if err != nil {
+				return "", 0, err
+			}
+		}
+		more, err = json.Marshal(wwire.RemoteSignMoreData_Contract{
+			ContractURL: request.contract, InvokeCount: request.invokeCount,
+			StaticMerkleRoot: request.staticRoot, RuntimeMerkleRoot: request.runtimeRoot,
+			MoreData: request.memo, AssetDependencies: dependencies,
+		})
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	if request.descend {
+		return p.SendRGB11ContractWithdrawal(request.wallet, request.destinations, request.name, request.feeRate,
+			request.channel, request.reason, more, request.excludeRecent, request.maxConfirmedInputHeight)
+	}
+	return p.sendRGB11FromChannelAtHeight(request.wallet, request.destinations, request.name, request.feeRate,
+		request.channel, request.reason, more, request.payFeeLocally, request.excludeRecent, request.maxConfirmedInputHeight)
 }

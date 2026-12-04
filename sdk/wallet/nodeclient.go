@@ -550,6 +550,7 @@ func (p *NodeClient) SendActionResultNfty(localWallet common.Wallet, msgId int64
 		Result:    ret,
 		Reason:    reason,
 	}
+	encodeSTPAssetNotice(&req)
 	// Only the empty, read-only readiness probe can be sent without a wallet.
 	if localWallet != nil {
 		req.PubKey = localWallet.GetPaymentPubKey().SerializeCompressed()

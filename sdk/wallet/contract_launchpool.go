@@ -71,11 +71,8 @@ type LaunchPoolContract struct {
 	LaunchRatio   int    `json:"launchRation"`            // 铸造量达到总量的多少比例后，自动发射，向之前所有铸造者自动转token；
 	ReserveRatio  int    `json:"reserveRation,omitempty"` // 预留给部署者的比例，默认为0。注意如果有预留部分，其中的RESERVE_TO_FOUNDATION会给到foundation
 	DisplayName   string `json:"displayName,omitempty"`
-	// RGB identity is fixed by PrepareRGB11LaunchPool before the static
-	// contract is encoded, signed or assigned a URL.
-	RGBPrecision   int    `json:"rgbPrecision,omitempty"`
-	RGBGenesisHash string `json:"rgbGenesisHash,omitempty"`
-	RGBSourcePoint string `json:"rgbSourcePoint,omitempty"`
+	// Opaque, immutable static terms belonging to the asset protocol.
+	AssetDependencies map[string][]byte `json:"assetDependencies,omitempty"`
 	// 剩下的比例，留存在池子中当作流动性池子
 	// 比例必须在LAUNCH_POOL_MIN_RATION 和 LAUNCH_POOL_MAX_RATION 之间
 }
@@ -107,18 +104,12 @@ func (p *LaunchPoolContract) GetAssetName() *swire.AssetName {
 
 // 发射水位：asset num
 func (p *LaunchPoolContract) TotalAssetToMint() *Decimal {
-	if p.AssetName.Protocol == "rgb11" {
-		return p.rgb11LaunchRatioAmount(p.LaunchRatio)
-	}
-	return p.launchAssetAmount(p.MaxSupply * int64(p.LaunchRatio) / 100)
+	return p.assetRatioAmount(p.LaunchRatio)
 }
 
 // 铸造的总额度: asset num
 func (p *LaunchPoolContract) MaxAssetToMint() *Decimal {
-	if p.AssetName.Protocol == "rgb11" {
-		return p.rgb11LaunchRatioAmount(LAUNCH_POOL_MAX_RATION)
-	}
-	return p.launchAssetAmount(p.MaxSupply * int64(LAUNCH_POOL_MAX_RATION) / 100)
+	return p.assetRatioAmount(LAUNCH_POOL_MAX_RATION)
 }
 
 // sat num
@@ -134,7 +125,7 @@ func (p *LaunchPoolContract) CheckContent() error {
 	if err != nil {
 		return err
 	}
-	if err := p.checkRGB11LaunchPoolContent(); err != nil {
+	if err := p.checkLaunchPoolAssetDependency(); err != nil {
 		return err
 	}
 	if p.AssetName.Protocol == indexer.PROTOCOL_NAME_BRC20 && len(p.AssetName.Ticker) != 4 { // 暂时不支持5字符
@@ -200,7 +191,17 @@ func (p *LaunchPoolContract) CheckContent() error {
 }
 
 func (p *LaunchPoolContract) Content() string {
-	b, err := json.Marshal(p)
+	asset, err := p.launchPoolWireAsset()
+	if err != nil {
+		Log.Errorf("Marshal LaunchPoolContract failed, %v", err)
+		return ""
+	}
+	terms := *p
+	terms.AssetDependencies = nil
+	b, err := json.Marshal(struct {
+		LaunchPoolContract
+		launchPoolJSONAsset
+	}{terms, asset})
 	if err != nil {
 		Log.Errorf("Marshal LaunchPoolContract failed, %v", err)
 		return ""
@@ -225,12 +226,12 @@ func (p *LaunchPoolContract) Encode() ([]byte, error) {
 		AddInt64(int64(p.LaunchRatio)).
 		AddInt64(int64(p.ReserveRatio)).
 		AddData([]byte(p.DisplayName))
-	if p.AssetName.Protocol == "rgb11" {
-		extension, err := p.encodeRGB11LaunchPoolIdentity()
-		if err != nil {
-			return nil, err
-		}
-		builder.AddData(extension)
+	dependency, err := p.launchPoolAssetDependency()
+	if err != nil {
+		return nil, err
+	}
+	if len(dependency) != 0 {
+		builder.AddData(dependency)
 	}
 	return builder.Script()
 }
@@ -251,11 +252,15 @@ func (p *LaunchPoolContract) Decode(data []byte) error {
 		return fmt.Errorf("missing asset name")
 	}
 	name := string(tokenizer.Data())
-	p.AssetName = *indexer.NewAssetNameFromString(name)
+	asset := indexer.NewAssetNameFromString(name)
+	if asset == nil {
+		return fmt.Errorf("invalid launchpool asset name")
+	}
+	p.AssetName = *asset
 	// 检查下protocol
 	if p.AssetName.Protocol != indexer.PROTOCOL_NAME_BRC20 &&
 		p.AssetName.Protocol != indexer.PROTOCOL_NAME_ORDX &&
-		p.AssetName.Protocol != indexer.PROTOCOL_NAME_RUNES && p.AssetName.Protocol != "rgb11" {
+		p.AssetName.Protocol != indexer.PROTOCOL_NAME_RUNES && p.launchPoolAssetAdapter() == nil {
 		return fmt.Errorf("invalid protocol %s", p.AssetName.Protocol)
 	}
 
@@ -307,33 +312,66 @@ func (p *LaunchPoolContract) Decode(data []byte) error {
 	}
 	p.LaunchRatio = int(tokenizer.ExtractInt64())
 
-	if !tokenizer.Next() || tokenizer.Err() != nil {
-		p.ReserveRatio = 0
-	} else {
+	p.ReserveRatio, p.DisplayName, p.AssetDependencies = 0, "", nil
+	if p.launchPoolAssetAdapter() == nil {
+		// Preserve the deployed ordinary format: read its optional fields
+		// and do not interpret the remainder as an asset dependency.
+		if tokenizer.Next() && tokenizer.Err() == nil {
+			if len(tokenizer.Data()) > 8 {
+				return fmt.Errorf("reserve ratio exceeds eight bytes")
+			}
+			p.ReserveRatio = int(tokenizer.ExtractInt64())
+		}
+		if tokenizer.Next() && tokenizer.Err() == nil {
+			p.DisplayName = string(tokenizer.Data())
+		}
+		return nil
+	}
+
+	// Optional fields may be absent only at a clean end of the script.
+	nextPush := func(field string) (bool, error) {
+		if !tokenizer.Next() {
+			if err := tokenizer.Err(); err != nil {
+				return false, fmt.Errorf("invalid launchpool %s: %w", field, err)
+			}
+			return false, nil
+		}
+		if opcode := tokenizer.Opcode(); opcode > stxscript.OP_16 || opcode == stxscript.OP_RESERVED {
+			return false, fmt.Errorf("invalid launchpool %s opcode", field)
+		}
+		return true, nil
+	}
+	if present, err := nextPush("reserve ratio"); err != nil {
+		return err
+	} else if present {
 		if len(tokenizer.Data()) > 8 {
 			return fmt.Errorf("reserve ratio exceeds eight bytes")
 		}
 		p.ReserveRatio = int(tokenizer.ExtractInt64())
 	}
 
-	if !tokenizer.Next() || tokenizer.Err() != nil {
-		p.DisplayName = ""
-	} else {
+	if present, err := nextPush("display name"); err != nil {
+		return err
+	} else if present {
 		p.DisplayName = string(tokenizer.Data())
 	}
-	if p.AssetName.Protocol == "rgb11" {
-		if !tokenizer.Next() || tokenizer.Err() != nil {
-			return fmt.Errorf("missing fixed RGB genesis identity")
-		}
-		if err := p.decodeRGB11LaunchPoolIdentity(tokenizer.Data()); err != nil {
-			return err
-		}
-		if tokenizer.Next() || tokenizer.Err() != nil {
-			return fmt.Errorf("trailing RGB launchpool content")
-		}
+	present, err := nextPush("asset dependency")
+	if err != nil {
+		return err
 	}
-
-	return nil
+	if !present || len(tokenizer.Data()) == 0 {
+		return fmt.Errorf("missing launchpool asset dependency")
+	}
+	// The signed asset name keys the sole opaque push; there is no second wrapper.
+	dependency := tokenizer.Data()
+	if tokenizer.Next() {
+		return fmt.Errorf("unexpected trailing launchpool data")
+	}
+	if err := tokenizer.Err(); err != nil {
+		return fmt.Errorf("invalid trailing launchpool data: %w", err)
+	}
+	p.AssetDependencies = map[string][]byte{p.AssetName.Protocol: bytes.Clone(dependency)}
+	return p.checkLaunchPoolAssetDependency()
 }
 
 // 仅仅是估算，并且尽可能多预估了输入和输出
@@ -343,6 +381,9 @@ func (p *LaunchPoolContract) DeployFee(feeRate int64) int64 {
 		N:         p.BindingSat,
 	}
 	feeLen := 4
+	if adapter := p.launchPoolAccounting(); adapter != nil {
+		return adapter.launchPoolDeployFee(p, feeLen, feeRate)
+	}
 	var total int64
 	switch assetName.Protocol {
 	case indexer.PROTOCOL_NAME_ORDX:
@@ -401,12 +442,6 @@ func (p *LaunchPoolContract) DeployFee(feeRate int64) int64 {
 
 		// deploy service fee
 		total += DEFAULT_SERVICE_FEE_DEPLOY_CONTRACT
-
-	case "rgb11":
-		// The fixed NIA is issued locally; installation funds one RGB11
-		// Bitcoin transfer, its carrier and the L2 activation/AMM operations.
-		total = CalcFee_SplicingIn(1, feeLen, p.GetAssetName(), feeRate, 0, 0) + 330 +
-			2*DEFAULT_FEE_SATSNET + SWAP_INVOKE_FEE + DEFAULT_SERVICE_FEE_DEPLOY_CONTRACT
 	}
 
 	return total
@@ -550,13 +585,14 @@ func (p *LaunchPoolContractRunTime) GobEncode() ([]byte, error) {
 func (p *LaunchPoolContractRunTime) GobDecode(data []byte) error {
 	buf := bytes.NewBuffer(data)
 	dec := gob.NewDecoder(buf)
+	var static LaunchPoolContract
 
 	if ContractRuntimeBaseUpgrade {
 		var oldC LaunchPoolContract_old
 		if err := dec.Decode(&oldC); err != nil {
 			return err
 		}
-		p.LaunchPoolContract = *oldC.ToNewVersion()
+		static = *oldC.ToNewVersion()
 
 		var old ContractRuntimeBase_old
 		if err := dec.Decode(&old); err != nil {
@@ -564,7 +600,7 @@ func (p *LaunchPoolContractRunTime) GobDecode(data []byte) error {
 		}
 		p.ContractRuntimeBase = *old.ToNewVersion()
 	} else {
-		if err := dec.Decode(&p.LaunchPoolContract); err != nil {
+		if err := dec.Decode(&static); err != nil {
 			return err
 		}
 		if err := dec.Decode(&p.ContractRuntimeBase); err != nil {
@@ -572,6 +608,10 @@ func (p *LaunchPoolContractRunTime) GobDecode(data []byte) error {
 		}
 	}
 
+	if err := static.checkLaunchPoolAssetDependency(); err != nil {
+		return err
+	}
+	p.LaunchPoolContract = static
 	if err := dec.Decode(&p.LaunchPoolInstallData); err != nil {
 		return err
 	}
@@ -623,16 +663,17 @@ func (p *LaunchPoolContractRunTime) InitFromContent(content []byte, stp Contract
 	}
 	p.Divisibility = 0
 	p.N = p.BindingSat
-	if p.AssetName.Protocol == "rgb11" {
-		p.Divisibility, p.N = p.RGBPrecision, 0
-		p.rgb11MetadataInitialized = true
+	if adapter := p.launchPoolFunding(); adapter != nil {
+		adapter.initializeLaunchPoolAsset(p)
 	}
 	return nil
 }
 
 func (p *LaunchPoolContractRunTime) InitFromJson(content []byte, stp ContractManager) error {
-	err := json.Unmarshal(content, p)
-	if err != nil {
+	if err := json.Unmarshal(content, p); err != nil {
+		return err
+	}
+	if err := p.checkLaunchPoolAssetDependency(); err != nil {
 		return err
 	}
 	p.init()
@@ -641,19 +682,18 @@ func (p *LaunchPoolContractRunTime) InitFromJson(content []byte, stp ContractMan
 }
 
 func (p *LaunchPoolContractRunTime) InitFromDB(stp ContractManager, resv ContractDeployResvIF) error {
+	if err := p.checkLaunchPoolAssetDependency(); err != nil {
+		return err
+	}
 	err := p.ContractRuntimeBase.InitFromDB(stp, resv)
 	if err != nil {
 		Log.Errorf("LaunchPoolContractRunTime.InitFromDB failed, %v", err)
 		return err
 	}
 	p.init()
-	if p.AssetName.Protocol == "rgb11" {
-		if err := p.checkRGB11LaunchPoolContent(); err != nil {
-			return err
-		}
-		p.Divisibility, p.N = p.RGBPrecision, 0
-		p.rgb11MetadataInitialized = true
-		if err := p.restoreRGB11PublicMetadata(); err != nil {
+	if adapter := p.launchPoolFunding(); adapter != nil {
+		adapter.initializeLaunchPoolAsset(p)
+		if err := p.restorePublicAssetMetadata(); err != nil {
 			return err
 		}
 	}
@@ -746,8 +786,11 @@ func (p *LaunchPoolContractRunTime) DeploySelf() bool {
 }
 
 func (p *LaunchPoolContractRunTime) AllowDeploy() error {
-	if p.AssetName.Protocol == "rgb11" {
-		return p.allowRGB11LaunchPoolDeploy()
+	if adapter := p.launchPoolFunding(); adapter != nil {
+		if err := adapter.authorizeLaunchPoolAsset(p); err != nil {
+			return err
+		}
+		return p.ContractRuntimeBase.AllowDeploy()
 	}
 
 	// 看看对应的资产是否存在
@@ -796,8 +839,8 @@ func (p *LaunchPoolContractRunTime) UnconfirmedTxId_SatsNet() string {
 }
 
 func (p *LaunchPoolContractRunTime) GetDeployAction() *ContractDeployAction {
-	if p.AssetName.Protocol == "rgb11" && p.HasExpanded == 0 {
-		return &ContractDeployAction{Action: installRGB11LaunchPool, Name: "installRGB11LaunchPool"}
+	if p.HasExpanded == 0 && p.launchPoolFunding() != nil {
+		return &ContractDeployAction{Action: installFundedLaunchPool, Name: "installFundedLaunchPool"}
 	}
 	if p.HasDeployed == 0 {
 		return &ContractDeployAction{
@@ -1222,9 +1265,16 @@ func (p *LaunchPoolContractRunTime) RuntimeStatus() string {
 		*LaunchPoolContractRunTimeInDB
 
 		// 增加更多参数
-		DisplayName string `json:"displayName"`
+		DisplayName string          `json:"displayName"`
+		Draft       json.RawMessage `json:"assetDependencies,omitempty"`
+		launchPoolJSONAsset
 	}
 
+	asset, err := p.launchPoolWireAsset()
+	if err != nil {
+		Log.Errorf("Marshal LaunchPoolContract status failed, %v", err)
+		return ""
+	}
 	var displayName string
 	tickerInfo := p.stp.GetTickerInfo(p.GetAssetName())
 	if tickerInfo != nil {
@@ -1233,6 +1283,7 @@ func (p *LaunchPoolContractRunTime) RuntimeStatus() string {
 	result := &responseStatus{
 		LaunchPoolContractRunTimeInDB: &p.LaunchPoolContractRunTimeInDB,
 		DisplayName:                   displayName,
+		launchPoolJSONAsset:           asset,
 	}
 
 	buf, err := json.Marshal(result)
@@ -1391,12 +1442,8 @@ func (p *LaunchPoolContractRunTime) IsReadyToRun(deployTx *swire.MsgTx) error {
 	if err != nil {
 		return fmt.Errorf("invalid contract output asset")
 	}
-	if p.AssetName.Protocol == "rgb11" {
-		if len(output.Assets) != 1 || asset.BindingSat != 0 || asset.Amount.Precision != p.RGBPrecision ||
-			asset.Amount.Cmp(p.launchAssetAmount(p.MaxSupply)) != 0 {
-			return fmt.Errorf("RGB launchpool must activate with its exact complete supply")
-		}
-		return nil
+	if adapter := p.launchPoolFunding(); adapter != nil {
+		return adapter.validateLaunchPoolFundingOutput(p, len(output.Assets), asset)
 	}
 	if asset.Amount.Int64() < p.MaxSupply {
 		return fmt.Errorf("invalid contract output asset amount %s", asset.Amount.String())
@@ -1425,11 +1472,11 @@ func (p *LaunchPoolContractRunTime) CheckInvokeParam(param string) (int64, error
 		if err != nil {
 			return 0, fmt.Errorf("invalid mint amount %s", amt)
 		}
-		if p.AssetName.Protocol == "rgb11" {
+		if adapter := p.launchPoolAccounting(); adapter != nil {
 			if dAmt.Sign() <= 0 || (p.Limit > 0 && dAmt.Cmp(p.launchAssetAmount(p.Limit)) > 0) {
-				return 0, fmt.Errorf("invalid RGB launchpool mint amount %s", amt)
+				return 0, fmt.Errorf("invalid launchpool mint amount %s", amt)
 			}
-			return p.rgb11LaunchMintValue(dAmt)
+			return adapter.launchPoolMintValue(&p.LaunchPoolContract, dAmt)
 		}
 		if p.Limit > 0 && dAmt.Int64() > p.Limit {
 			return 0, fmt.Errorf("mint amount %s exceed the limit %d", amt, p.Limit)
@@ -1548,8 +1595,16 @@ func (p *LaunchPoolContractRunTime) InvokeWithBlock_SatsNet(data *InvokeDataInBl
 
 func (p *LaunchPoolContractRunTime) handleReserveRatio() {
 	if p.ReserveRatio != 0 && p.Status == CONTRACT_STATUS_CLOSING {
-		if p.AssetName.Protocol == "rgb11" {
-			p.handleRGB11LaunchReserve()
+		if adapter := p.launchPoolAccounting(); adapter != nil {
+			deployerPart, foundationPart := adapter.launchPoolReserveAllocations(&p.LaunchPoolContract, p.AssetAmtInPool)
+			if deployerPart != nil {
+				deployer := addMintInfo(p.Deployer, p.mintInfoMap)
+				deployer.TotalAmt = deployer.TotalAmt.Add(deployerPart)
+			}
+			if foundationPart != nil && foundationPart.Sign() > 0 {
+				foundation := addMintInfo(p.GetFoundationAddress(), p.mintInfoMap)
+				foundation.TotalAmt = foundation.TotalAmt.Add(foundationPart)
+			}
 			return
 		}
 		totalReservedAmt := p.MaxSupply * int64(p.ReserveRatio) / 100
@@ -1754,10 +1809,11 @@ func (p *LaunchPoolContractRunTime) VerifyAndAcceptInvokeItem_SatsNet(invokeTx *
 	}
 
 	var amt *Decimal
+	accounting := p.launchPoolAccounting()
 	amtParam := string(param.Param)
 	if amtParam == "0" || amtParam == "" {
-		if p.AssetName.Protocol == "rgb11" {
-			amt, err = p.rgb11LaunchMintAmount(value)
+		if accounting != nil {
+			amt, err = accounting.launchPoolMintAmount(&p.LaunchPoolContract, value)
 			if err != nil {
 				return nil, err
 			}
@@ -1771,10 +1827,13 @@ func (p *LaunchPoolContractRunTime) VerifyAndAcceptInvokeItem_SatsNet(invokeTx *
 			return nil, fmt.Errorf("invalid contract amt %s", amtParam)
 		}
 		requiredValue := indexer.GetBindingSatNum(amt, uint32(p.MintAmtPerSat))
-		if p.AssetName.Protocol == "rgb11" {
-			requiredValue, err = p.rgb11LaunchMintValue(amt)
-			if err != nil || amt.Sign() <= 0 {
-				return nil, fmt.Errorf("invalid RGB launchpool mint quantity: %w", err)
+		if accounting != nil {
+			if amt.Sign() <= 0 {
+				return nil, fmt.Errorf("invalid launchpool mint quantity")
+			}
+			requiredValue, err = accounting.launchPoolMintValue(&p.LaunchPoolContract, amt)
+			if err != nil {
+				return nil, fmt.Errorf("invalid launchpool mint quantity: %w", err)
 			}
 		}
 		if value < requiredValue {
@@ -1801,24 +1860,18 @@ func (p *LaunchPoolContractRunTime) VerifyAndAcceptInvokeItem_SatsNet(invokeTx *
 		}
 
 		// 2. 是否该地址还有额度，是否超过池子总额度
-		if p.AssetName.Protocol == "rgb11" {
-			available := p.LeftToMint()
+		if accounting != nil {
+			var alreadyMinted *Decimal
 			if p.Limit > 0 {
-				limit := p.launchAssetAmount(p.Limit)
 				address := HexPubKeyToP2TRAddress(invokeData.PubKey)
 				if info := p.mintInfoMap[address]; info != nil {
-					limit = limit.Sub(info.TotalAmt)
-				}
-				if limit.Cmp(available) < 0 {
-					available = limit
+					alreadyMinted = info.TotalAmt
 				}
 			}
-			if available.Sign() < 0 {
-				available = p.launchAssetAmount(0)
-			}
+			available := accounting.launchPoolMintCapacity(&p.LaunchPoolContract, p.LeftToMint(), alreadyMinted)
 			if amt.Cmp(available) > 0 {
 				amt = available.Clone()
-				requiredValue, err := p.rgb11LaunchMintValue(amt)
+				requiredValue, err := accounting.launchPoolMintValue(&p.LaunchPoolContract, amt)
 				if err != nil {
 					return nil, err
 				}
@@ -2395,48 +2448,39 @@ func (p *LaunchPoolContractRunTime) AllowPeerAction(action string, param any) (a
 		return nil, err
 	}
 
-	// Installing a RGB11 pool materializes its confirmed Bitcoin receipt and
-	// initializes durable asset metadata. That operation acquires the runtime
-	// write lock, so it must finish before the legacy read-only action checks.
-	if action == wwire.STP_ACTION_SIGN && p.AssetName.Protocol == "rgb11" {
-		if req, ok := param.(*wwire.RemoteSignMoreData_Contract); ok && req.Action == INVOKE_API_DEPOSIT {
-			p.mutex.RLock()
-			installing := p.HasRun == 0
-			p.mutex.RUnlock()
-			if installing {
-				return p.verifyRGB11LaunchAnchor(req)
+	var req *wwire.RemoteSignMoreData_Contract
+	var dealInfo *DealInfo
+	var onBitcoin bool
+	if action == wwire.STP_ACTION_SIGN {
+		var ok bool
+		req, ok = param.(*wwire.RemoteSignMoreData_Contract)
+		if !ok || len(req.Tx) != 1 || req.Tx[0] == nil {
+			return nil, fmt.Errorf("only one contract signing transaction can be accepted")
+		}
+		if adapter := proofBackedPublicSettlement(p.GetRuntimeBase().runtime); adapter != nil {
+			proofAnchor := adapter.hasContractDepositAnchor(req)
+			if proofAnchor || req.Action == INVOKE_API_DEPOSIT {
+				p.mutex.RLock()
+				installing := p.HasRun == 0
+				p.mutex.RUnlock()
+				if proofAnchor && (req.Action != INVOKE_API_DEPOSIT || !installing) {
+					return nil, fmt.Errorf("proof-backed launchpool anchor requires a matching installation action")
+				}
+				if installing {
+					return adapter.verifyLaunchPoolInstall(p, req)
+				}
 			}
 		}
-	}
-
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-
-	switch action {
-	case wwire.STP_ACTION_SIGN: // 通道外资产
-
-		req, ok := param.(*wwire.RemoteSignMoreData_Contract)
-		if !ok {
-			return nil, fmt.Errorf("not RemoteSignMoreData_Contract")
-		}
-		if len(req.Tx) != 1 {
-			return nil, fmt.Errorf("only one tx can be accepted")
-		}
-		var dealInfo *DealInfo
-		if req.Tx[0].L1Tx {
+		onBitcoin = req.Tx[0].L1Tx
+		if onBitcoin {
 			tx, err := DecodeMsgTx(req.Tx[0].Tx)
 			if err != nil {
 				return nil, err
 			}
-			dealInfo, err = p.genSendInfoFromTx(tx, nil, req.MoreData, req.RGB11Proof)
+			dealInfo, err = p.genSendInfoFromTx(tx, nil, req)
 			if err != nil {
 				return nil, err
 			}
-
-			if dealInfo.Height > p.CurrBlockL1 {
-				return nil, fmt.Errorf("L1 not sync to %d yet, only in %d", dealInfo.Height, p.CurrBlockL1)
-			}
-
 		} else {
 			tx, err := DecodeMsgTx_SatsNet(req.Tx[0].Tx)
 			if err != nil {
@@ -2446,10 +2490,22 @@ func (p *LaunchPoolContractRunTime) AllowPeerAction(action string, param any) (a
 			if err != nil {
 				return nil, err
 			}
+		}
+	}
 
-			if dealInfo.Height > p.CurrBlock {
-				return nil, fmt.Errorf("L2 not sync to %d yet, only in %d", dealInfo.Height, p.CurrBlock)
-			}
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+
+	switch action {
+	case wwire.STP_ACTION_SIGN:
+		if err := p.checkPeerSignSnapshotLocked(req); err != nil {
+			return nil, err
+		}
+		if onBitcoin && dealInfo.Height > p.CurrBlockL1 {
+			return nil, fmt.Errorf("L1 not sync to %d yet, only in %d", dealInfo.Height, p.CurrBlockL1)
+		}
+		if !onBitcoin && dealInfo.Height > p.CurrBlock {
+			return nil, fmt.Errorf("L2 not sync to %d yet, only in %d", dealInfo.Height, p.CurrBlock)
 		}
 
 		dealInfo.InvokeCount = req.InvokeCount

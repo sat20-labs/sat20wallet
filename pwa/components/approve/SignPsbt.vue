@@ -187,6 +187,14 @@ watch(() => [props.data?.psbtHex, props.data.options?.chain, network.value, prop
        parseError.value = true // Mark as error
     } else if (res) {
       parsedPsbt.value = res // Store raw response
+      if (res.l1StatusUnknown) {
+        parseError.value = true
+        toast.toast({
+          title: t('approvalUi.parsePsbtError'),
+          description: t('approvalUi.l1StatusUnknown'),
+          variant: 'destructive',
+        })
+      }
       let inputParseFailed = false;
       let outputParseFailed = false;
 

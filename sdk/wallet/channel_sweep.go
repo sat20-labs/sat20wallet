@@ -15,7 +15,7 @@ import (
 )
 
 type SignedSweepTxPackage struct {
-	AssetProofs  map[string][]byte
+	AssetProofs   map[string][]byte
 	SweepTx       *wire.MsgTx
 	Txs           []*wire.MsgTx
 	PrevFetcher   txscript.PrevOutputFetcher
@@ -46,7 +46,7 @@ func commitmentRecoveryFeeIndexes(commit *ChannelCommitment, selected []int, vie
 	indexes := append([]uint32(nil), commit.RecoveryFeeIndexes...)
 	if len(indexes) == 0 {
 		if len(commit.AssetProofs) != 0 {
-			return nil, fmt.Errorf("RGB11 commitment is missing explicit recovery fee outputs")
+			return nil, fmt.Errorf("asset commitment is missing explicit recovery fee outputs")
 		}
 		for name, amount := range commit.LocalBalance {
 			if amount != nil && amount.Sign() != 0 && STPPolicyFor(&name).NoOrdinalInputStub {
@@ -111,10 +111,10 @@ func FindOutputIndexes(commitTx *wire.MsgTx, ourPkScript, theirPkScript []byte) 
 }
 
 func (p *Manager) CreateAndVerifyPunishTx(channel *Channel, rev []byte, feeRate int64) (*wire.MsgTx, error) {
-	return p.createAndVerifyPunishTxWithRGBView(channel, rev, feeRate, nil)
+	return p.createVerifiedPunishTxWithView(channel, rev, feeRate, nil)
 }
 
-func (p *Manager) createAndVerifyPunishTxWithRGBView(channel *Channel, rev []byte, feeRate int64, view *stpRGBEvidenceView) (*wire.MsgTx, error) {
+func (p *Manager) createVerifiedPunishTxWithView(channel *Channel, rev []byte, feeRate int64, view stpAssetEvidenceView) (*wire.MsgTx, error) {
 	// punish tx 花费的是对端已经撤销的 remote commitment 的 delayed output。
 	// rev 是对端刚释放的旧 commitment secret，本地用它派生 revocation 私钥。
 	bootstrapKey := p.GetBootstrapNodePaymentPubKey()
@@ -144,7 +144,7 @@ func (p *Manager) createAndVerifyPunishTxWithRGBView(channel *Channel, rev []byt
 	if err != nil {
 		return nil, err
 	}
-	recovery, err := p.buildSTPChannelRecoveryWithRGBView(STPAssetRecoveryRequest{
+	recovery, err := p.buildSTPRecoveryWithAssetView(STPAssetRecoveryRequest{
 		Channel: channel, Commitment: channel.RemoteCommitment, Operation: STPOpPunish,
 		Branch: "punish", OutputIndexes: remoteIndex, RecipientScript: recvScript,
 		CommitmentScript: toLocalScript.WitnessScriptToSign(), ScriptType: SCRIPT_TYPE_PUNISH, FeeRate: feeRate,
@@ -152,7 +152,7 @@ func (p *Manager) createAndVerifyPunishTxWithRGBView(channel *Channel, rev []byt
 	if err != nil {
 		return nil, err
 	}
-	if err := completeSTPRGBView(view); err != nil {
+	if err := completeSTPAssetView(view); err != nil {
 		return nil, err
 	}
 	var punishTx *wire.MsgTx
@@ -163,7 +163,7 @@ func (p *Manager) createAndVerifyPunishTxWithRGBView(channel *Channel, rev []byt
 		for i, input := range punishTx.TxIn {
 			previous := prevFetcher.FetchPrevOutput(input.PreviousOutPoint)
 			if previous == nil || !bytes.Equal(previous.PkScript, toLocalScript.PkScript()) {
-				return nil, fmt.Errorf("RGB11 punishment changed the spending branch")
+				return nil, fmt.Errorf("asset recovery changed the punishment spending branch")
 			}
 			signature, err := txscript.RawTxInWitnessSignature(punishTx, hashes, i, previous.Value,
 				toLocalScript.WitnessScriptToSign(), txscript.SigHashAll, revPrivKey)
@@ -238,12 +238,12 @@ func (p *Manager) BuildSignedSweepTxForClient(channel *Channel, height int, feeR
 
 	result := &SignedSweepTxPackage{
 		AssetProofs: cloneSTPAssetProofs(channel.LocalCommitment.RecoveryProofs),
-		SweepTx:      sweepTx,
-		Txs:          []*wire.MsgTx{sweepTx},
-		PrevFetcher:  prevFetcher,
-		Fee:          fee,
-		CommitTxId:   commitTx.TxID(),
-		SweepTxId:    sweepTx.TxID(),
+		SweepTx:     sweepTx,
+		Txs:         []*wire.MsgTx{sweepTx},
+		PrevFetcher: prevFetcher,
+		Fee:         fee,
+		CommitTxId:  commitTx.TxID(),
+		SweepTxId:   sweepTx.TxID(),
 	}
 
 	_, err = PartialSignTxWithWallet(channel.LocalWallet(), sweepTx, prevFetcher, commitmentScript, true, nil)

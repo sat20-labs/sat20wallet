@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
@@ -18,8 +20,12 @@ import (
 	"github.com/sat20-labs/satoshinet/anchortx/nativeproof"
 )
 
-func (protocol rgb11STPProtocol) ImportPreparedChannelFunding(p *Manager, channel *Channel, parents []*wire.MsgTx) error {
-	inventory, err := stpRGB11Inventory(channel)
+func (protocol rgb11STPProtocol) ImportPreparedChannelFunding(p *Manager, req STPPreparedFundingSettlement) error {
+	if req.Channel == nil || req.Candidate == nil {
+		return fmt.Errorf("prepared funding settlement is missing its channel candidate")
+	}
+	protocol.prepared = req.Candidate
+	inventory, err := stpRGB11Inventory(req.Channel)
 	if err != nil {
 		return err
 	}
@@ -35,7 +41,7 @@ func (protocol rgb11STPProtocol) ImportPreparedChannelFunding(p *Manager, channe
 	if err := expected.Deserialize(bytes.NewReader(last.Tx)); err != nil {
 		return err
 	}
-	for _, parent := range parents {
+	for _, parent := range req.Parents {
 		if parent != nil && parent.TxHash() == expected.TxHash() {
 			return protocol.ImportChannelSettlement(p, parent, inventory.LastPackage)
 		}
@@ -89,8 +95,73 @@ func (protocol rgb11STPProtocol) confirmedFundingInputs(p *Manager, evidence rgb
 }
 
 func (protocol rgb11STPProtocol) ImportChannelSettlement(p *Manager, tx *wire.MsgTx, raw []byte) (err error) {
+	return protocol.importChannelSettlement(p, tx, raw, nil)
+}
+
+func (protocol rgb11STPProtocol) importSpliceSettlement(p *Manager, own *SplicingReservation, raw []byte) error {
+	return protocol.importChannelSettlement(p, own.SplicingTx, raw, own)
+}
+
+func (p *Manager) clientRGB11SpliceIn(own *SplicingReservation) bool {
+	return !p.IsServerMode() && own != nil && own.IsInitiator && own.NeedSendSplicingTx &&
+		own.AssetName != nil && own.AssetName.Protocol == rgb11wallet.Protocol &&
+		len(own.AssetProofs[rgb11wallet.Protocol]) != 0
+}
+
+var errRGB11SpliceInPending = errors.New("RGB11 splice-in confirmation unavailable")
+
+func (p *Manager) confirmedSpliceInFacts(tx *wire.MsgTx, pkg *rgb11wallet.ChannelPackage) (*rgb11CandidateEvidence, error) {
+	if tx == nil || !tx.HasWitness() || len(pkg.Steps) != 1 || pkg.Steps[0].Context.Operation != string(STPOpSpliceIn) {
+		return nil, ErrRGB11AssetPreservation
+	}
+	step := pkg.Steps[0]
+	planned, err := decodeRGB11BroadcastTx(step.Tx)
+	if err != nil || !sameRGB11UnsignedTx(planned, tx) {
+		return nil, ErrRGB11AssetPreservation
+	}
+	evidence, err := stpRGB11Evidence(p)
+	if err != nil {
+		return nil, err
+	}
+	facts := newRGB11CandidateEvidence(evidence)
+	source, ok := facts.BitcoinEvidenceProvider.(*indexerBitcoinEvidenceProvider)
+	if !ok || source.client == nil {
+		return nil, errRGB11SpliceInPending
+	}
+	id := tx.TxID()
+	facts.loadTxPair(id)
+	status := facts.statuses[id]
+	if status == nil || !status.Confirmed || status.BlockHeight <= 0 || !canonicalSettlementTxID(status.BlockHash) {
+		return nil, errRGB11SpliceInPending
+	}
+	var signed bytes.Buffer
+	if err := tx.Serialize(&signed); err != nil || !bytes.Equal(signed.Bytes(), facts.rawTxs[id]) {
+		return nil, ErrRGB11AssetPreservation
+	}
+	tip, err := source.GetTip()
+	if err != nil || tip == nil || tip.Height < status.BlockHeight || !canonicalSettlementTxID(tip.BlockHash) ||
+		tip.Height == status.BlockHeight && tip.BlockHash != status.BlockHash {
+		return nil, errRGB11SpliceInPending
+	}
+	facts.observedTip = tip
+	facts.spliceIn = &rgb11SpliceInEvidence{txid: id, sources: make(map[string]indexer.AssetName, len(step.Sources))}
+	for _, input := range step.Sources {
+		vin := slices.IndexFunc(tx.TxIn, func(in *wire.TxIn) bool {
+			return in != nil && in.PreviousOutPoint.String() == input.OutPoint
+		})
+		if vin < 0 {
+			return nil, ErrRGB11AssetPreservation
+		}
+		facts.spliceIn.sources[input.OutPoint] = input.AssetName
+		facts.outspends[input.OutPoint] = &rgb11wallet.BitcoinOutspend{Spent: true, SpendingTx: id, Vin: uint32(vin)}
+	}
+	return facts, nil
+}
+
+func (protocol rgb11STPProtocol) importChannelSettlement(p *Manager, tx *wire.MsgTx, raw []byte, own *SplicingReservation,
+	shared ...*rgb11CandidateEvidence) (err error) {
 	defer func() {
-		if err != nil && tx != nil {
+		if err != nil && tx != nil && !errors.Is(err, errRGB11SpliceInPending) {
 			Log.Warningf("RGB11 channel settlement %s import failed: %v", tx.TxID(), err)
 		}
 	}()
@@ -115,12 +186,45 @@ func (protocol rgb11STPProtocol) ImportChannelSettlement(p *Manager, tx *wire.Ms
 	if protocol.prepared == nil {
 		protocol.prepared = &channel.ChannelInDB
 	}
-	if _, err := protocol.VerifyChannelProof(p, nil, tx, raw, STPOpForceClose); err != nil {
+	var history *ownedSpliceHistory
+	var checked rgb11wallet.BitcoinEvidenceProvider
+	if len(shared) == 1 && shared[0] != nil {
+		checked = shared[0]
+	}
+	var spliceIn *rgb11CandidateEvidence
+	var spliceArchive *stpRGBReservationEvidence
+	var spliceWitnesses map[string]bool
+	if p.clientRGB11SpliceIn(own) {
+		spliceArchive = &stpRGBReservationEvidence{
+			channel: channel, channelID: channel.ChannelId, archiveGeneration: p.stpArchive.generation.Load(),
+		}
+		spliceIn, err = p.confirmedSpliceInFacts(tx, pkg)
+		if err != nil {
+			return err
+		}
+		checked = spliceIn
+		spliceWitnesses = map[string]bool{spliceIn.spliceIn.txid: true}
+	}
+	if own != nil {
+		history = p.spliceHistoryCapture(own, channel, owner, pkg)
+		if history != nil && spliceIn == nil {
+			checked, err = protocol.evidence(p)
+			if err != nil {
+				return err
+			}
+			history.BitcoinEvidenceProvider = checked
+			checked = history
+		}
+	}
+	if _, err := protocol.verifyChannelProof(p, nil, tx, raw, checked); err != nil {
 		return err
 	}
-	evidence, err := stpRGB11Evidence(p)
-	if err != nil {
-		return err
+	evidence := checked
+	if spliceIn == nil && (len(shared) == 0 || shared[0] == nil) {
+		evidence, err = stpRGB11Evidence(p)
+		if err != nil {
+			return err
+		}
 	}
 	// Prepared graph validity is insufficient here. Every terminal is checked
 	// against an actually mined witness, even if this account owns none of it.
@@ -130,8 +234,14 @@ func (protocol rgb11STPProtocol) ImportChannelSettlement(p *Manager, tx *wire.Ms
 		if err != nil {
 			return err
 		}
-		if _, err := rgb11wallet.ValidateChannelFunding(context.Background(), funding, evidence, nativeproof.Historical, GetChainParam().Name); err != nil {
+		result, err := rgb11wallet.ValidateChannelFunding(context.Background(), funding, evidence, nativeproof.Historical, GetChainParam().Name)
+		if err != nil {
 			return err
+		}
+		if spliceIn != nil {
+			for _, id := range result.History.Validation.WitnessTxIDs {
+				spliceWitnesses[chainhash.Hash(id).String()] = true
+			}
 		}
 	}
 	// This only imports an already mined, independently verified settlement.
@@ -139,12 +249,54 @@ func (protocol rgb11STPProtocol) ImportChannelSettlement(p *Manager, tx *wire.Ms
 	_, err = runRGB11ManagedOperationWithManager(p, context.Background(), rgb11ManagedOperationReconcile,
 		func() (*rgb11Manager, error) { return p.stpRGB11Scope(owner) },
 		func(manager *rgb11Manager) (*RGB11ImportResult, error) {
-			return manager.importObservedRGB11ChannelTransfer(context.Background(), tx, pkg)
+			ctx := context.Background()
+			if spliceIn != nil {
+				manager.evidence = spliceIn
+				ctx = context.WithValue(ctx, rgb11CandidateFactsKey{}, spliceIn)
+			} else if len(shared) == 1 && shared[0] != nil {
+				manager.evidence = shared[0]
+			}
+			return manager.importObservedRGB11ChannelTransfer(ctx, tx, pkg)
 		})
 	if err != nil {
 		return err
 	}
-	return p.registerObservedRGB11ChannelPoolSources(context.Background(), owner, channel.RedeemScript, tx, pkg, evidence)
+	if err := p.registerObservedRGB11ChannelPoolSources(context.Background(), owner, channel.RedeemScript, tx, pkg, evidence); err != nil {
+		return err
+	}
+	if spliceIn != nil {
+		// The next strict settlement needs this splice and the witnesses
+		// already mined and validated in its exact history.
+		for _, id := range sortedRGB11EvidenceKeys(spliceWitnesses) {
+			status := spliceIn.statuses[id]
+			tip := spliceIn.observedTip
+			if status == nil || status.BlockHeight > tip.Height ||
+				(status.BlockHeight == tip.Height && status.BlockHash != tip.BlockHash) {
+				return errRGB11SpliceInPending
+			}
+			record := &stpRGBPaymentWitness{Tx: spliceIn.rawTxs[id], Mined: *status}
+			if !record.valid(id) {
+				return errRGB11SpliceInPending
+			}
+			if err := p.rememberSTPRGBPaymentWitness(spliceArchive, id, record); err != nil {
+				return err
+			}
+		}
+	}
+	if history != nil {
+		if spliceIn != nil {
+			for id := range history.ids {
+				if spliceWitnesses[id] {
+					delete(history.ids, id) // already archived by strict history above
+					continue
+				}
+				history.facts.rawTxs[id] = stpRGBRawFact{raw: spliceIn.rawTxs[id]}
+				history.facts.statuses[id] = stpRGBStatusFact{value: spliceIn.statuses[id]}
+			}
+		}
+		history.archive(p) // the original independent checks have all succeeded
+	}
+	return nil
 }
 
 func (p *Manager) stpRGB11SettlementOwner(channelID string) (*Channel, common.Wallet, error) {
@@ -201,11 +353,12 @@ func (p *Manager) confirmedRGB11ParentSpend(evidence rgb11wallet.BitcoinEvidence
 // neither breaks import nor resurrects an ancestor as a spendable balance.
 func (p *rgb11Manager) importObservedRGB11ChannelTransfer(ctx context.Context, tx *wire.MsgTx, pkg *rgb11wallet.ChannelPackage) (*RGB11ImportResult, error) {
 	return retryRGB11Projection(ctx, func() (*RGB11ImportResult, error) {
-		return p.importObservedRGB11ChannelTransferAttempt(ctx, tx, pkg)
+		return p.importObservedRGB11ChannelTransferAttempt(ctx, tx, pkg, "")
 	})
 }
 
-func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Context, tx *wire.MsgTx, pkg *rgb11wallet.ChannelPackage) (*RGB11ImportResult, error) {
+func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Context, tx *wire.MsgTx,
+	pkg *rgb11wallet.ChannelPackage, onlyRecipient string) (*RGB11ImportResult, error) {
 	if p == nil || p.projectionStore == nil || p.evidence == nil || p.wallet == nil || tx == nil || pkg == nil || len(pkg.Steps) == 0 {
 		return nil, ErrRGB11Inconsistent
 	}
@@ -245,17 +398,37 @@ func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Con
 	if err != nil {
 		return nil, err
 	}
-	receipts, err := rgb11wallet.ValidationReceiptsFromProjectionSnapshot(current.ProjectionRecords)
+	var knownFaults []rgb11wallet.ProofFault
+	if _, fromBlock := p.evidence.(*spliceBlockEvidence); fromBlock {
+		knownFaults = p.rgb11ScopeState().ProofFaults
+	}
+	local, err := rgb11wallet.SplitLocalProjection(current.ProjectionRecords, knownFaults...)
 	if err != nil {
 		return nil, err
 	}
-	previousProofs, err := rgb11wallet.ProofsFromProjectionSnapshot(current.ProjectionRecords)
+	if _, err := p.protectedRGB11DamagedOutputs(local); err != nil {
+		return nil, err
+	}
+	receipts, err := rgb11wallet.ValidationReceiptsFromProjectionSnapshot(local.Records)
 	if err != nil {
 		return nil, err
 	}
-	previousOutputs, err := rgb11wallet.OutputsFromProjectionSnapshot(current.ProjectionRecords)
+	previousProofs, err := rgb11wallet.ProofsFromProjectionSnapshot(local.Records)
 	if err != nil {
 		return nil, err
+	}
+	previousOutputs := local.Outputs
+	for _, input := range tx.TxIn {
+		if local.Points[input.PreviousOutPoint.String()] {
+			return nil, ErrRGB11Inconsistent
+		}
+	}
+	observedTxID := tx.TxHash()
+	for vout := range tx.TxOut {
+		out := wire.OutPoint{Hash: observedTxID, Index: uint32(vout)}
+		if local.Points[out.String()] {
+			return nil, ErrRGB11Inconsistent
+		}
 	}
 	byPoint := make(map[string]*rgb11wallet.AllocationProof)
 	for _, proof := range previousProofs {
@@ -282,6 +455,9 @@ func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Con
 		allocation := item.Allocation
 		point, err := wire.NewOutPointFromString(allocation.OutPoint)
 		if err != nil || point.Hash.String() != tx.TxID() {
+			continue
+		}
+		if onlyRecipient != "" && onlyRecipient != allocation.OutPoint {
 			continue
 		}
 		if uint64(point.Index) >= uint64(len(tx.TxOut)) {
@@ -338,11 +514,14 @@ func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Con
 		owned = append(owned, ownedAllocation{allocation, utxo, binding})
 		needed = append(needed, allocation)
 	}
+	if onlyRecipient != "" && len(owned) != 1 {
+		return nil, fmt.Errorf("expected exactly one verified RGB11 splice recipient allocation")
+	}
 	projectionReceipt, err := rgb11wallet.SelectHistoricalValidationReceipt(history, existing, needed)
 	if err != nil {
 		return nil, err
 	}
-	projectionRecords := current.ProjectionRecords
+	projectionRecords := local.Records
 	if existing != nil {
 		oldHash, err := existing.Hash()
 		if err != nil {
@@ -454,14 +633,36 @@ func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Con
 			return nil, err
 		}
 	}
+	projectionRecords, err = local.Merge(projectionRecords)
+	if err != nil {
+		return nil, err
+	}
 	candidate := *current
 	candidate.ProjectionRecords = projectionRecords
 	changed := !sameRGB11ProjectionRecords(current.ProjectionRecords, projectionRecords)
+	if !changed && onlyRecipient != "" && len(owned) == 1 {
+		if _, err := p.publishObservedSpliceReceipt(ctx, current, byPoint[onlyRecipient], tx, owned[0].utxo.Confirmations); err != nil {
+			return nil, rgb11ProjectionPublicationError(err)
+		}
+	}
 	if changed {
-		if _, err := p.applyRGB11CandidateSnapshot(ctx, current, &candidate); err != nil {
+		if _, fromBlock := p.evidence.(*spliceBlockEvidence); fromBlock {
+			if len(owned) != 1 || onlyRecipient == "" || owned[0].allocation.OutPoint != onlyRecipient {
+				return nil, ErrRGB11Inconsistent
+			}
+			if err := p.publishSpliceBlockReceipt(ctx, current, &candidate, projectionReceipt, contractFile,
+				&owned[0].allocation, owned[0].utxo.Confirmations, local.Faults); err != nil {
+				return nil, rgb11ProjectionPublicationError(err)
+			}
+		} else if _, err := p.applyRGB11CandidateSnapshot(ctx, current, &candidate); err != nil {
 			return nil, rgb11ProjectionPublicationError(err)
 		}
 		p.accountManagementOwner().NotifyAccountChanged()
+	} else if facts, ok := p.evidence.(*rgb11CandidateEvidence); ok && facts.spliceIn != nil {
+		// A retry can leave the projection unchanged while STP still advances.
+		if err := facts.checkSpliceInBranch(); err != nil {
+			return nil, err
+		}
 	}
 	return &RGB11ImportResult{ContractID: container.ContractID, SchemaID: container.SchemaID,
 		AssetName: last.Sources[0].AssetName, Receipt: projectionReceipt, Projected: len(replacements)}, nil

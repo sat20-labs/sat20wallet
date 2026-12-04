@@ -20,10 +20,9 @@ const closedChannelAssetRestoreWait = 30 * time.Second
 // A policy exists only for the private automatic path. It is not funding
 // authorization and never changes the behavior of explicit Expand callers.
 type closedChannelAssetRestorePolicy struct {
-	ctx        context.Context
-	wallet     common.Wallet
-	owner      *LocalActionPerformData
-	projection *rgb11Manager
+	ctx    context.Context
+	wallet common.Wallet
+	owner  *LocalActionPerformData
 }
 
 func closedChannelAssetWalletMatches(channel *Channel, w common.Wallet) bool {
@@ -54,19 +53,6 @@ func (policy *closedChannelAssetRestorePolicy) accepted(p *Manager, resv *Splici
 	return policy.ctx.Err()
 }
 
-// Use a separate captured account projection, never the live selection's RGB
-// overlay when deciding whether an apparently plain stub can be consumed.
-func (policy *closedChannelAssetRestorePolicy) output(p *Manager, point string) (*TxOutput, error) {
-	if policy.projection == nil {
-		scoped, err := p.newScopedRGB11Manager(localRGB11Account{WalletID: policy.wallet.GetId(), AccountIndex: policy.wallet.GetSubAccount(), Address: policy.wallet.GetAddress(), Wallet: policy.wallet})
-		if err != nil {
-			return nil, err
-		}
-		policy.projection = scoped
-	}
-	return policy.projection.getL1TxOutput(point)
-}
-
 func (policy *closedChannelAssetRestorePolicy) validateSource(p *Manager, resv *SplicingReservation, point string) error {
 	if err := policy.ctx.Err(); err != nil {
 		return err
@@ -78,12 +64,19 @@ func (policy *closedChannelAssetRestorePolicy) validateSource(p *Manager, resv *
 	if len(existing) != 1 || existing[0] != point {
 		return fmt.Errorf("exact asset output is no longer unspent")
 	}
-	closedRGB := resv.RGBEvidence != nil && len(resv.RGBEvidence.closedSourceFunding) != 0
+	protocol, err := STPAssetProtocolFor(&resv.AssetName.AssetName, STPOpExpand)
+	if err != nil {
+		return err
+	}
+	name := *resv.AssetName
+	retained := resv.ChannelEvidence.retainsClosedFunding()
 	var actual *TxOutput
-	if closedRGB {
-		actual, err = p.GetIndexerClient().GetTxOutput(point)
+	if local, ok := protocol.(stpClosedChannelSourceAdapter); ok {
+		actual, name, err = local.closedRestoreAssetOutput(p, policy.wallet, point, name, retained)
+	} else if retained {
+		return fmt.Errorf("unexpected private closed recovery source")
 	} else {
-		actual, err = policy.output(p, point)
+		actual, err = p.indexedRecoveryOutpoint(point)
 	}
 	if err != nil {
 		return err
@@ -91,22 +84,10 @@ func (policy *closedChannelAssetRestorePolicy) validateSource(p *Manager, resv *
 	if actual == nil || actual.OutPointStr != point || actual.Value() != resv.SplicingValue || !bytes.Equal(actual.OutValue.PkScript, resv.Channel.GetChannelPkScript()) {
 		return fmt.Errorf("exact asset output no longer matches its channel")
 	}
-	// AllowExpand verified the closed RGB amount from the captured proof.
-	// The ordinary wallet projection does not own this private carrier.
-	if closedRGB {
+	// AllowExpand already proved the retained private quantity. Its parent
+	// need not exist in the ordinary wallet projection.
+	if retained {
 		return policy.ctx.Err()
-	}
-	protocol, err := STPAssetProtocolFor(&resv.AssetName.AssetName, STPOpExpand)
-	if err != nil {
-		return err
-	}
-	name := *resv.AssetName
-	if name.Protocol == "rgb11" {
-		local, err := p.RGB11LocalAsset(&name.AssetName)
-		if err != nil {
-			return err
-		}
-		name.AssetName = *local
 	}
 	if err := protocol.VerifyInput(&name, actual); err != nil {
 		return err
@@ -153,8 +134,11 @@ func (policy *closedChannelAssetRestorePolicy) validateExistingStubs(p *Manager,
 	if len(seen) != 0 {
 		return fmt.Errorf("existing channel stub membership is incomplete")
 	}
+	if err := p.needProoflessRecoveryOutpoints(points); err != nil {
+		return err
+	}
 	for _, point := range points {
-		actual, err := policy.output(p, point)
+		actual, err := p.l1IndexerClient.GetTxOutput(point)
 		if err != nil {
 			return fmt.Errorf("cannot inspect existing channel stub %s: %w", point, err)
 		}
@@ -222,7 +206,7 @@ func (p *Manager) startClosedChannelAssetRestoreForWallet(ctx context.Context, w
 	if err != nil {
 		return 0, err
 	}
-	evidence, err := p.prepareSTPRGBExpansionEvidence(channel, asset, exactUTXO, request)
+	evidence, err := p.prepareChannelExpansionEvidence(channel, asset, exactUTXO, request)
 	if err != nil {
 		return 0, err
 	}
@@ -231,6 +215,10 @@ func (p *Manager) startClosedChannelAssetRestoreForWallet(ctx context.Context, w
 		return 0, fmt.Errorf("can't get ticker %s info", assetName)
 	}
 	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	observation, err := p.ObserveChannelExpansion(channel, asset, exactUTXO)
+	if err != nil {
 		return 0, err
 	}
 	channel.Mutex.Lock()
@@ -242,7 +230,7 @@ func (p *Manager) startClosedChannelAssetRestoreForWallet(ctx context.Context, w
 		return 0, err
 	}
 	policy := &closedChannelAssetRestorePolicy{ctx: ctx, wallet: captured, owner: owner}
-	_, _, childID, err = p.funderInitExpandingProcessWithRGBEvidenceAndPolicy(channel, asset, exactUTXO, "", nil, evidence, policy, tickerInfo, false)
+	_, _, childID, err = p.funderInitExpandWithPolicy(channel, asset, exactUTXO, "", nil, evidence, policy, tickerInfo, false, observation)
 	return childID, err
 }
 
@@ -447,7 +435,10 @@ func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w com
 	if owner == nil || intent.AssetExpectations == nil {
 		return "", "", fmt.Errorf("prior channel asset inventory is unknown; asset restoration remains pending")
 	}
-	summary := p.l1IndexerClient.GetAssetSummaryWithAddress(address)
+	summary, err := p.l1IndexerClient.getAssetSummary(address)
+	if err != nil {
+		return "", "", err
+	}
 	if summary == nil {
 		return "", "", fmt.Errorf("cannot read closed-channel asset inventory")
 	}
@@ -487,13 +478,13 @@ func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w com
 			seen[name] = true
 		}
 	}
-	// Recover RGB from the previous commitment before another expansion
-	// replaces that backup. BRC20 still precedes other indexed assets and BTC.
+	// Restore adapters that depend on the previous signed snapshot before
+	// another expansion replaces it. Account-based public assets come next.
 	priority := func(asset *indexer.AssetInfo) int {
 		if asset == nil {
 			return 4
 		}
-		if asset.Name.Protocol == "rgb11" {
+		if _, private := stpAssetProtocols.byName[asset.Name.Protocol].(stpClosedChannelSourceAdapter); private {
 			return 0
 		}
 		if indexer.IsPlainAsset(&asset.Name) {
@@ -533,7 +524,7 @@ func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w com
 			}
 		}
 		var outputs []*indexerwire.TxOutputInfo
-		if asset.Name.Protocol == "rgb11" {
+		if private, ok := stpAssetProtocols.byName[asset.Name.Protocol].(stpClosedChannelSourceAdapter); ok {
 			var accounted *Decimal
 			for _, output := range known {
 				amount, _ := output.GetAssetV2(&asset.Name)
@@ -543,7 +534,7 @@ func (p *Manager) nextClosedChannelAssetRestoreSource(ctx context.Context, w com
 			if accounted.Cmp(wanted) >= 0 {
 				continue
 			}
-			point, err := p.nextClosedRGBCarrier(w, channelID, height, intent.OldParentID, asset.Name, known)
+			point, err := private.nextClosedCarrier(p, w, channelID, height, intent.OldParentID, asset.Name, known)
 			if err != nil {
 				return "", "", err
 			}

@@ -218,6 +218,7 @@ export const useAccountManagementStore = defineStore('accountManagement', () => 
       case 'syncing': return 'accountManagement.readiness.syncing'
       case 'error': return 'accountManagement.readiness.error'
       case 'ready':
+        if (moduleIssues.value.some(item => item.error_code === 'MANUAL_REVIEW_REQUIRED')) return 'accountManagement.readiness.manualReviewRequired'
         if (moduleIssues.value.length) return 'accountManagement.readiness.moduleIssue'
         if (status.value.backup_state === 'pending') return 'accountManagement.readiness.backupPending'
         if (status.value.backup_state === 'uploading') return 'accountManagement.readiness.backupUploading'

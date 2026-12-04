@@ -164,13 +164,13 @@ func (p *Manager) rgb11TickerInfoFromLocalContract(name *indexer.AssetName) (*in
 	if err != nil || manager.projectionStore == nil {
 		return nil, indexer.ErrKeyNotFound
 	}
-	return rgb11TickerInfoFromProjection(manager.projectionStore, name)
+	return manager.rgb11TickerInfoFromProjection(name)
 }
 
 // This helper does not take wallet lifecycle locks. The caller owns a stable
 // scope or already holds the read gate, and no network call is performed.
-func rgb11TickerInfoFromProjection(store *rgb11wallet.ProjectionStore, name *indexer.AssetName) (*indexer.TickerInfo, error) {
-	contractID, raw, err := store.FindValidatedContractByAssetName(*name)
+func (p *rgb11Manager) rgb11TickerInfoFromProjection(name *indexer.AssetName) (*indexer.TickerInfo, error) {
+	contractID, raw, err := p.findLocalRGB11Contract(*name)
 	if err != nil {
 		return nil, err
 	}

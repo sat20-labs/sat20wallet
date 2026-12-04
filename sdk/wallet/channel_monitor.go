@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/wire"
+	indexer "github.com/sat20-labs/indexer/common"
 )
 
 func IsTimeout(t1, t2 int64) bool {
@@ -270,6 +271,8 @@ func (p *Manager) HandleChannelReservationStatus(sendTxInL1 bool) {
 			case RS_SPLICINGIN_BROADCASTED, RS_SPLICINGIN_CONFIRMED:
 				if !resv.NeedSendSplicingTx {
 					_ = p.HandleSplicingInStarted(resv)
+				} else if p.clientRGB11SpliceIn(resv) {
+					_ = p.HandleSplicingInConfirmed(resv) // this path reads the joint confirmation
 				} else {
 					txId := resv.SplicingTx.TxID()
 					if p.GetIndexerRPCClient().IsTxConfirmed(txId) {
@@ -278,6 +281,10 @@ func (p *Manager) HandleChannelReservationStatus(sendTxInL1 bool) {
 					}
 				}
 			case RS_SPLICINGOUT_BROADCASTED:
+				if !p.IsServerMode() && resv.AssetRecipientBound && splicingRecipientProtocol(resv.AssetName) != nil {
+					_ = p.HandleSplicingOutChannelReady(resv)
+					continue // the recipient path checks this exact signed transaction
+				}
 				txId := resv.SplicingTx.TxID()
 				if p.GetIndexerRPCClient().IsTxConfirmed(txId) {
 					Log.Infof("L1 Tx confirmed: %s", txId)
@@ -530,7 +537,7 @@ func (p *Manager) finalizeOpenChannelReady(resv *FundingReservation) error {
 		_ = p.serverNode.RPCClient().SendActionResultNfty(resv.LocalWallet(), resv.Id, RESV_TYPE_OPEN, 0, "")
 	}
 	resv.Status = RS_CLOSED
-	if err := p.SaveWalletReservation(resv); err != nil {
+	if err := p.saveReadyFunding(resv); err != nil {
 		return err
 	}
 	p.notifyChannelStatus(&ActionStatusEvent{
@@ -541,6 +548,18 @@ func (p *Manager) finalizeOpenChannelReady(resv *FundingReservation) error {
 	})
 	p.DelResvWithId(resv.Id)
 	return nil
+}
+
+func (p *Manager) saveReadyFunding(resv *FundingReservation) error {
+	if !savedFirstFunding(resv) {
+		return p.SaveWalletReservation(resv)
+	}
+	raw, err := EncodeToBytes(&resv.FundingDataInDB)
+	if err != nil {
+		return err
+	}
+	key := []byte(GetResvKey(RESV_TYPE_OPEN, resv.Id))
+	return p.utxoLockerL1.putWithProtectedInputs(key, raw, nil)
 }
 
 func (p *Manager) HandlePaymentStarted(resv *PaymentReservation) error {
@@ -611,7 +630,7 @@ func (p *Manager) HandleSplicingInStarted(resv *SplicingReservation) error {
 
 func (p *Manager) HandleSplicingInConfirmed(resv *SplicingReservation) error {
 	if len(resv.AssetProofs) != 0 {
-		if err := p.ImportSTPChannelSettlement(resv.SplicingTx, resv.AssetProofs); err != nil {
+		if err := p.importSTPSettlement(resv.SplicingTx, resv.AssetProofs, resv); err != nil {
 			return err
 		}
 	}
@@ -690,13 +709,34 @@ func (p *Manager) HandleSplicingOutDeAnchorConfirmed(resv *SplicingReservation) 
 }
 
 func (p *Manager) HandleSplicingOutChannelReady(resv *SplicingReservation) error {
-	if err := p.ImportSTPChannelSettlement(resv.SplicingTx, resv.AssetProofs); err != nil {
-		return err
-	}
-	Log.Infof("handleSplicingOutChannelReady channel ready: %s", resv.ChannelId)
-	resv.Status = RS_CLOSED
-	if err := p.SaveWalletReservation(resv); err != nil {
-		return err
+	importSettlement := func() error { return p.ImportSTPChannelSettlement(resv.SplicingTx, resv.AssetProofs) }
+	if recipient := splicingRecipientProtocol(resv.AssetName); recipient != nil && resv.AssetRecipientBound {
+		// Wait for the accepted recipient before importing the original
+		// channel settlement. Both that work and notifications run outside
+		// the adapter's final local branch gate.
+		if err := recipient.settleSpliceRecipient(p, resv, importSettlement, func(batch indexer.WriteBatch) error {
+			previous := resv.Status
+			resv.Status = RS_CLOSED
+			raw, err := EncodeToBytes(resv.GetStructInDB())
+			resv.Status = previous
+			if err != nil {
+				return err
+			}
+			return batch.Put([]byte(GetResvKey(resv.GetType(), resv.GetId())), raw)
+		}); err != nil {
+			return err
+		}
+		resv.Status = RS_CLOSED
+		Log.Infof("handleSplicingOutChannelReady channel ready: %s", resv.ChannelId)
+	} else {
+		if err := importSettlement(); err != nil {
+			return err
+		}
+		Log.Infof("handleSplicingOutChannelReady channel ready: %s", resv.ChannelId)
+		resv.Status = RS_CLOSED
+		if err := p.SaveWalletReservation(resv); err != nil {
+			return err
+		}
 	}
 	p.SendMessageToUpper(MSG_SPLICING_OUT, resv.ChannelId)
 	if resv.IsInitiator && resv.Channel != nil && resv.Channel.PeerRPC != nil {

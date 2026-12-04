@@ -21,11 +21,12 @@ type rgb11IssueContext struct {
 }
 
 type rgb11IssueEvidence struct {
-	baseTicker string
-	genesis    string
-	script     []byte
-	indexer    IndexerRPCClient
-	outputs    map[string]*rgb11wallet.BitcoinUTXO
+	baseTicker  string
+	genesis     string
+	script      []byte
+	indexer     IndexerRPCClient
+	outputs     map[string]*rgb11wallet.BitcoinUTXO
+	publication *rgb11CarrierPublication
 }
 
 func (e *rgb11IssueEvidence) GetGenesisHash() (string, error) {
@@ -112,8 +113,22 @@ func (p *rgb11Manager) prepareRGB11Issue(ctx context.Context, count int) (*rgb11
 }
 
 func (e *rgb11IssueEvidence) confirmOutputs(ctx context.Context, p *rgb11Manager) error {
+	provider := &indexerBitcoinEvidenceProvider{client: e.indexer, genesis: e.genesis}
+	var err error
+	e.publication, err = p.captureRGB11PublicationFrontier(provider)
+	if err != nil {
+		return err
+	}
+	points := sortedRGB11EvidenceKeys(e.outputs)
+	var liveBatch map[string]*rgb11wallet.BitcoinUTXO
+	if e.publication != nil {
+		liveBatch, err = provider.GetUTXOs(points)
+		if err != nil {
+			return err
+		}
+	}
 	checkpoint, _ := p.loadRGB11L1MonitorCheckpoint()
-	for _, point := range sortedRGB11EvidenceKeys(e.outputs) {
+	for _, point := range points {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -125,6 +140,14 @@ func (e *rgb11IssueEvidence) confirmOutputs(ctx context.Context, p *rgb11Manager
 		if out == nil || out.OutPointStr != point || out.Value() != expected.Value ||
 			!bytes.Equal(out.OutValue.PkScript, e.script) || len(out.Assets) != 0 {
 			return fmt.Errorf("%w: selected output %s changed or is not plain", ErrRGB11IssueUTXOUnavailable, point)
+		}
+		if e.publication != nil {
+			live := liveBatch[point]
+			if live == nil || live.OutPoint != point || live.Value != expected.Value ||
+				!bytes.Equal(live.PkScript, e.script) {
+				return fmt.Errorf("%w: issuance carrier %s no longer matches the pinned Bitcoin source",
+					ErrRGB11IssueUTXOUnavailable, point)
+			}
 		}
 		// Confirmation depth is display/availability metadata, not an
 		// issuance gate. An indexer mempool output has no indexed height.
@@ -156,5 +179,12 @@ func (p *rgb11Manager) commitRGB11Issue(ctx context.Context, current, candidate 
 	// Add only the new genesis. The background reconciler, not issuance,
 	// updates existing asset histories and their locks.
 	local := &rgb11ResolvedRecoveryProjection{preserveFaults: true, issueBaseTicker: issue.baseTicker, faults: p.rgb11ScopeState().ProofFaults}
-	return p.importRGB11ReservationSnapshotWithMutation(ctx, candidate, []*indexer.TickerInfo{info}, nil, &plan, ctx.Err, current, true, local, nil)
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return verifyRGB11PublicationPoint(&indexerBitcoinEvidenceProvider{client: issue.indexer, genesis: issue.genesis}, issue.publication)
+	}
+	return p.importRGB11ReservationSnapshotWithMutation(withRGB11PublicationFrontier(ctx, issue.publication),
+		candidate, []*indexer.TickerInfo{info}, nil, &plan, check, current, true, local, nil)
 }

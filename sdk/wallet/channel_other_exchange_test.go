@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -112,4 +113,98 @@ func TestPartialOtherRejected(t *testing.T) {
 	if _, err := encodeSTPOtherTransactions(sender); err == nil {
 		t.Fatal("partial recovery package was ready for revocation")
 	}
+}
+
+// The counterparty must receive the already authorized sweep before accepting
+// a revocation. Otherwise a server could publish its commitment while leaving
+// client assets locked behind a second signature that it can withhold.
+func encodeSTPOtherTransactions(channel *Channel) ([][]string, error) {
+	commitment := channel.LocalCommitment
+	// Every constructed Other needs its complete peer signatures. The signing
+	// journal is independent of whether the commitment carries asset proofs.
+	if !needsRecoveryExchange(channel, commitment) && !needsProofJournal(channel, commitment) {
+		return nil, nil
+	}
+	if commitment == nil || commitment.CommitTx == nil {
+		return nil, fmt.Errorf("missing channel local commitment")
+	}
+	result := make([][]string, len(commitment.Others))
+	for i, other := range commitment.Others {
+		txs, err := stpOtherTransactions(other)
+		if err != nil {
+			return nil, err
+		}
+		fetcher := txscript.NewMultiPrevOutFetcher(nil)
+		AddTxOutputsToPrevFetcher(fetcher, commitment.CommitTx)
+		for _, tx := range txs {
+			if tx == nil {
+				return nil, fmt.Errorf("nil channel other-sweep package transaction")
+			}
+			if err := VerifySignedTx(tx, fetcher); err != nil {
+				return nil, fmt.Errorf("channel other-sweep is not fully authorized: %w", err)
+			}
+			raw, err := EncodeMsgTx(tx)
+			if err != nil {
+				return nil, err
+			}
+			result[i] = append(result[i], raw)
+			AddTxOutputsToPrevFetcher(fetcher, tx)
+		}
+	}
+	return result, nil
+}
+
+func (p *Manager) acceptOtherTxs(channel *Channel, packages [][]string) error {
+	return p.acceptOtherTxsWithJournal(channel, packages, nil)
+}
+
+func (p *Manager) acceptOtherTxsWithJournal(channel *Channel, packages [][]string,
+	prepare func(*Channel) ([]byte, []byte, error)) error {
+	return p.acceptOtherTxsWithJournalView(channel, packages, prepare, nil)
+}
+
+func (p *Manager) acceptOtherTxsWithJournalView(channel *Channel, packages [][]string,
+	prepare func(*Channel) ([]byte, []byte, error), view stpAssetEvidenceView) error {
+	commitment := channel.RemoteCommitment
+	// Require the exact signed children independently constructed for this commitment.
+	if !needsRecoveryExchange(channel, commitment) && !needsProofJournal(channel, commitment) {
+		if len(packages) != 0 {
+			return fmt.Errorf("unexpected channel other-sweep package")
+		}
+		return nil
+	}
+	if commitment == nil || commitment.CommitTx == nil || len(packages) != len(commitment.Others) {
+		return fmt.Errorf("channel other-sweep package count differs from the verified commitment")
+	}
+	updated := make([]*CommitmentTx, len(packages))
+	for i, encoded := range packages {
+		other := commitment.Others[i]
+		expected, err := stpOtherTransactions(other)
+		if err != nil {
+			return err
+		}
+		if len(encoded) != len(expected) {
+			return fmt.Errorf("channel other-sweep chain length mismatch")
+		}
+		fetcher := txscript.NewMultiPrevOutFetcher(nil)
+		AddTxOutputsToPrevFetcher(fetcher, commitment.CommitTx)
+		verified := make([]*wire.MsgTx, len(encoded))
+		for j, raw := range encoded {
+			tx, err := DecodeMsgTx(raw)
+			if err != nil || expected[j] == nil || tx.TxHash() != expected[j].TxHash() {
+				return fmt.Errorf("channel other-sweep changed its independently built transaction")
+			}
+			if err := VerifySignedTx(tx, fetcher); err != nil {
+				return fmt.Errorf("channel other-sweep signature validation: %w", err)
+			}
+			verified[j] = tx
+			AddTxOutputsToPrevFetcher(fetcher, tx)
+		}
+		copy := *other
+		copy.PrevTxs = verified[:len(other.PrevTxs)]
+		copy.CommitTx = verified[len(other.PrevTxs)]
+		copy.NextTxs = verified[len(other.PrevTxs)+1:]
+		updated[i] = &copy
+	}
+	return p.publishSTPSweeps(channel, updated, prepare, view)
 }

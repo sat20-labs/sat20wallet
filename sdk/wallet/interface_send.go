@@ -20,7 +20,6 @@ import (
 
 	"github.com/sat20-labs/indexer/indexer/runes/runestone"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
-	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet/utils"
 )
 
@@ -577,7 +576,8 @@ func (p *Manager) SendAssets_SatsNet(destAddr string,
 // 发送资产到一个地址上
 func (p *Manager) sendAssets_SatsNet(destAddr string,
 	assetName string, amt string, memo []byte, autoAdjust bool) (*swire.MsgTx, error) {
-	if p.wallet == nil {
+	w := p.GetWallet()
+	if w == nil {
 		return nil, fmt.Errorf("wallet is not created/unlocked")
 	}
 	name := ParseAssetString(assetName)
@@ -599,7 +599,7 @@ func (p *Manager) sendAssets_SatsNet(destAddr string,
 		return nil, fmt.Errorf("invalid length of null data %d", len(memo))
 	}
 
-	address := p.wallet.GetAddress()
+	address := w.GetAddress()
 	outputs := p.l2IndexerClient.GetUtxoListWithTicker(address, name)
 	if len(outputs) == 0 {
 		Log.Errorf("no asset %s", assetName)
@@ -719,7 +719,7 @@ func (p *Manager) sendAssets_SatsNet(destAddr string,
 		return nil, err
 	}
 
-	changePkScript, err := GetP2TRpkScript(p.wallet.GetPaymentPubKey())
+	changePkScript, err := GetP2TRpkScript(w.GetPaymentPubKey())
 	if err != nil {
 		return nil, err
 	}
@@ -735,7 +735,7 @@ func (p *Manager) sendAssets_SatsNet(destAddr string,
 	}
 
 	// sign
-	tx, err = p.SignTx_SatsNet(tx, prevFetcher)
+	tx, err = SignTxWithWallet_SatsNet(w, tx, prevFetcher)
 	if err != nil {
 		Log.Errorf("SignTx_SatsNet failed. %v", err)
 		return nil, err
@@ -743,7 +743,7 @@ func (p *Manager) sendAssets_SatsNet(destAddr string,
 
 	PrintJsonTx_SatsNet(tx, "SendAssets_SatsNet")
 
-	_, err = p.BroadcastTx_SatsNet(tx)
+	_, err = p.broadcastTxSatsNetWithScopes(tx, p.satsNetWalletBroadcastScopes(w, tx, prevFetcher))
 	if err != nil {
 		Log.Errorf("BroadCastTx_SatsNet failed. %v", err)
 		return nil, err
@@ -925,8 +925,8 @@ func (p *Manager) SendAssetsV3_SatsNet(destAddr string,
 	return p.sendAssetsV3WithTicker_SatsNet(destAddr, assetName, amt, value, memo, nil)
 }
 
-// tickerInfo is optional and only reuses the L2 ticker verified by this RGB
-// withdrawal. Other callers still look it up through the original send path.
+// Reuse a ticker already verified by the calling asset policy. Other callers
+// still look it up through the original send path.
 func (p *Manager) sendAssetsV3WithTicker_SatsNet(destAddr string,
 	assetName string, amt string, value int64, memo []byte, tickerInfo *indexer.TickerInfo) (string, error) {
 	if p.wallet == nil {
@@ -938,7 +938,7 @@ func (p *Manager) sendAssetsV3WithTicker_SatsNet(destAddr string,
 	}
 	if tickerInfo == nil {
 		tickerInfo = p.getSendTickerInfo_SatsNet(name)
-	} else if name.Protocol != rgb11wallet.Protocol || tickerInfo.AssetName != *name || tickerInfo.N != 0 {
+	} else if tickerInfo.AssetName != *name || int(STPAssetBindingSat(GetAssetName(tickerInfo))) != tickerInfo.N {
 		return "", fmt.Errorf("can't get ticker %s info", assetName)
 	}
 	if tickerInfo == nil {
@@ -1896,6 +1896,9 @@ func (p *Manager) selectUtxosForBRC20WithHeight(utxomgr *UtxoMgr, excludedUtxoMa
 	feeRate int64, weightEstimate *utils.TxWeightEstimator,
 	excludeRecentBlock, inChannel bool, maxConfirmedInputHeight int) ([]*TxOutput, *InscribeResv, int64, error) {
 
+	if err := p.utxoLockerL1.Reload(utxomgr.GetAddress()); err != nil {
+		return nil, nil, 0, err
+	}
 	utxos := utxomgr.GetUtxoListWithTicker(assetName)
 	// 是否有恰好相同的transfer铭文
 	var selected []*TxOutput
@@ -2486,7 +2489,9 @@ func (p *Manager) SelectUtxosForGarbage(
 ) (*txscript.MultiPrevOutFetcher, []byte, int64, int64, int64, error) {
 
 	var changePkScript []byte
-	p.utxoLockerL1.Reload(address)
+	if err := p.utxoLockerL1.Reload(address); err != nil {
+		return nil, nil, 0, 0, 0, err
+	}
 
 	selected := make(map[string]*TxOutput)
 	localWeightEstimate := *weightEstimate
@@ -2655,7 +2660,9 @@ func (p *Manager) selectUtxosForPlainSatsWithHeight(
 		return nil, nil, 0, 0, 0, fmt.Errorf("no plain sats")
 	}
 	changePkScript := utxos[0].PkScript
-	p.utxoLockerL1.Reload(address)
+	if err := p.utxoLockerL1.Reload(address); err != nil {
+		return nil, nil, 0, 0, 0, err
+	}
 
 	selected := make(map[string]*indexerwire.TxOutputInfo)
 	localWeightEstimate := *weightEstimate
@@ -2834,7 +2841,9 @@ func (p *Manager) selectUtxosForAssetWithHeight(address string, excludedUtxoMap 
 	if len(utxos) == 0 {
 		return nil, nil, 0, fmt.Errorf(ERR_NO_ASSETS)
 	}
-	p.utxoLockerL1.Reload(address)
+	if err := p.utxoLockerL1.Reload(address); err != nil {
+		return nil, nil, 0, err
+	}
 
 	localWeightEstimate := *weightEstimate
 	// 先选满足条件的utxo
@@ -2967,6 +2976,9 @@ func (p *Manager) selectUtxosForFeeV3WithHeight(
 		return nil, feeValue, nil
 	}
 
+	if err := p.utxoLockerL1.Reload(utxoMgr.GetAddress()); err != nil {
+		return nil, 0, err
+	}
 	feeOutputs := utxoMgr.GetUtxoListWithTicker(&indexer.ASSET_PLAIN_SAT)
 	if len(feeOutputs) == 0 {
 		Log.Errorf("no plain sats")
@@ -3199,7 +3211,9 @@ func (p *Manager) SelectUtxosForFeeV2(
 	}
 
 	utxos := p.l1IndexerClient.GetUtxoListWithTicker(address, &indexer.ASSET_PLAIN_SAT)
-	p.utxoLockerL1.Reload(address)
+	if err := p.utxoLockerL1.Reload(address); err != nil {
+		return nil, err
+	}
 	if requiredValue == 0 {
 		requiredValue = MAX_FEE
 	}
@@ -3263,7 +3277,9 @@ func (p *Manager) SelectUtxosForFeeV2WithMgr(
 	}
 	address := utxoMgr.GetAddress()
 	utxos := utxoMgr.GetUtxoListWithTicker(&indexer.ASSET_PLAIN_SAT)
-	p.utxoLockerL1.Reload(address)
+	if err := p.utxoLockerL1.Reload(address); err != nil {
+		return nil, err
+	}
 	if requiredValue == 0 {
 		requiredValue = MAX_FEE
 	}
@@ -3439,7 +3455,9 @@ func (p *Manager) buildSendOrdxTxWithStubWithHeight(srcAddress string, excluded 
 	out := stubInfo.OutValue
 	prevFetcher.AddPrevOut(*outpoint, &out)
 
-	p.utxoLockerL1.Reload(address)
+	if err := p.utxoLockerL1.Reload(address); err != nil {
+		return nil, nil, 0, err
+	}
 	var changePkScript []byte
 	for _, u := range utxos {
 		if p.isL1SendInputProtected(u.OutPoint) {

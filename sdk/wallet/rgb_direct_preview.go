@@ -3,10 +3,12 @@ package wallet
 import (
 	"bytes"
 	"context"
-	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/btcsuite/btcd/btcutil/psbt"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
@@ -21,15 +23,20 @@ type rgb11DirectPreview struct {
 	change    []string
 	saved     bool
 	cancelled bool
+	send      *assetSendPreviewBinding
+	expires   time.Time
 }
 
-func (p *Manager) previewRGBDirectTransfer(ctx context.Context, request RGB11AddressSendRequest) (*RGBTransferView, error) {
+func (p *Manager) previewBoundRGBDirectTransfer(ctx context.Context, request RGB11AddressSendRequest, send *assetSendPreviewBinding) (*RGBTransferView, error) {
+	if send == nil {
+		return nil, ErrInvalidAssetSendPreview
+	}
 	return runRGB11ManagedOperation(p, ctx, rgb11ManagedOperationNew,
 		func(manager *rgb11Manager) (*RGBTransferView, error) {
 			if !p.rgb11ManagerIsRoot(manager) {
 				return nil, ErrRGB11TraditionalReceiveRequired
 			}
-			preview := &rgb11DirectPreview{manager: manager}
+			preview := &rgb11DirectPreview{manager: manager, send: send, expires: time.Now().Add(10 * time.Minute)}
 			manager.preview = preview
 			prepared, _, err := manager.PrepareConfiguredRGB11AddressTransfer(ctx, request, dkvsindexer.RecordVerificationOptions{})
 			if err != nil {
@@ -50,11 +57,18 @@ func (p *Manager) previewRGBDirectTransfer(ctx context.Context, request RGB11Add
 			p.mutex.RLock()
 			selected := p.status != nil && p.wallet != nil &&
 				p.status.CurrentWallet == manager.status.CurrentWallet &&
-				p.status.CurrentAccount == manager.status.CurrentAccount
+				p.status.CurrentAccount == manager.status.CurrentAccount &&
+				send.generation == p.accountGeneration
 			p.mutex.RUnlock()
 			if !selected {
 				return nil, ErrRGB11OperationScopeChanged
 			}
+			p.rgbDirectPreviews.Range(func(key, value any) bool {
+				if time.Now().After(value.(*rgb11DirectPreview).expires) {
+					p.rgbDirectPreviews.CompareAndDelete(key, value)
+				}
+				return true
+			})
 			p.rgbDirectPreviews.Store(prepared.State.TransferID, preview)
 			return &RGBTransferView{ID: prepared.State.TransferID, Status: "preview", TxID: prepared.TxID,
 				FeeSats: int64(fee), CanConfirm: true, CanCancel: true,
@@ -63,26 +77,51 @@ func (p *Manager) previewRGBDirectTransfer(ctx context.Context, request RGB11Add
 		})
 }
 
-func (p *Manager) confirmRGBDirectPreview(ctx context.Context, id string, preview *rgb11DirectPreview) (*RGBTransferView, error) {
-	preview.mu.Lock()
-	defer preview.mu.Unlock()
-	if preview.cancelled {
-		return nil, ErrRGB11OperationScopeChanged
+// Caller holds preview.mu. Only this local step holds the scope guard.
+func (p *Manager) adoptRGBDirectPreview(ctx context.Context, preview *rgb11DirectPreview) error {
+	if preview.cancelled || time.Now().After(preview.expires) {
+		return ErrRGB11OperationScopeChanged
 	}
 	manager := preview.manager
-	if !preview.saved {
+	if preview.saved {
+		return nil
+	}
+	{
 		// Preserve the existing local lifecycle/write gate, not another quote,
 		// account lookup, recipient lookup, chain query or input selection.
 		if !p.rgbManagedExecutionMu.TryRLock() {
-			return nil, ErrAccountManagedDataImportIncomplete
+			return ErrAccountManagedDataImportIncomplete
 		}
 		err := func() error {
 			defer p.rgbManagedExecutionMu.RUnlock()
+			p.rgbOperationMu.RLock()
+			defer p.rgbOperationMu.RUnlock()
+			p.mutex.RLock()
+			selected := p.status != nil && p.wallet != nil &&
+				p.status.CurrentWallet == manager.status.CurrentWallet &&
+				p.status.CurrentAccount == manager.status.CurrentAccount &&
+				(preview.send == nil || preview.send.generation == p.accountGeneration)
+			p.mutex.RUnlock()
+			if !selected {
+				return ErrRGB11OperationScopeChanged
+			}
 			if err := manager.checkRGB11Write(); err != nil {
 				return err
 			}
-			reservationID := preview.pending[0].ReservationID
-			if err := manager.utxoLockerL1.TryReserve(preview.inputs, sdkcommon.UtxoLockRGBPending, reservationID, sdkcommon.UtxoLockRGB); err != nil {
+			if len(preview.pending) == 0 || validateRGB11PendingTransaction(preview.pending[0]) != nil ||
+				!slices.Equal(preview.inputs, preview.pending[0].State.InputOutPoints) {
+				return ErrRGB11AssetPreservation
+			}
+			first := preview.pending[0]
+			reservationID := first.ReservationID
+			packet, err := psbt.NewFromRawBytes(bytes.NewReader(first.SignedPSBT), false)
+			if err != nil {
+				return err
+			}
+			if packet.UnsignedTx.TxID() != first.State.WitnessTxID {
+				return ErrRGB11AssetPreservation
+			}
+			if err := manager.reserveRGB11SpendInputs(packet, reservationID); err != nil {
 				return err
 			}
 			reserved := append([]string(nil), preview.inputs...)
@@ -108,6 +147,9 @@ func (p *Manager) confirmRGBDirectPreview(ctx context.Context, id string, previe
 			if err != nil {
 				return err
 			}
+			if err := manager.withBoundRGB11Spend(first, nil); err != nil {
+				return err
+			}
 			candidate := *current
 			for _, pending := range preview.pending {
 				candidate.ProjectionRecords, err = rgb.UpsertLocalPending(candidate.ProjectionRecords, pending)
@@ -119,25 +161,14 @@ func (p *Manager) confirmRGBDirectPreview(ctx context.Context, id string, previe
 				return err
 			}
 			committed, preview.saved = true, true
-			manager.accountManagementOwner().NotifyAccountChanged()
 			return nil
 		}()
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	// From here the exact candidate is recoverable. The established sender
-	// owns delivery, signing, broadcast-intent persistence and reconciliation.
-	_, err := manager.DeliverAndBroadcastConfiguredRGB11AddressTransfer(id)
-	if err != nil {
-		return nil, err
-	}
-	view, err := p.rgbCurrentTransfer(id)
-	if err == nil {
-		p.finishRGBLog(id, nil, view)
-	}
-	p.rgbDirectPreviews.Delete(id)
-	return view, err
+	manager.accountManagementOwner().NotifyAccountChanged()
+	return nil
 }
 
 func (p *Manager) clearRGBDirectPreviews() {

@@ -748,6 +748,250 @@ func TestRGB11DirectReservationResumesAfterSDKRestart(t *testing.T) {
 	}
 }
 
+func TestDirectBroadcastFork(t *testing.T) {
+	testDirectBroadcastFork(t, false)
+}
+
+func TestDirectLostReplyFork(t *testing.T) {
+	testDirectBroadcastFork(t, true)
+}
+
+func TestDirectUnsignedFork(t *testing.T) {
+	f := newRGB11DeliveredBroadcastFixture(t)
+	sender := f.manager
+	m := sender.rgbManager
+	id := f.transferIDs[0]
+	db := &reviewRGB11WritesDB{KVDB: sender.db}
+	store := setRGB11BroadcastTestStore(t, sender, db)
+	var intent *rgb11wallet.PendingTransfer
+	db.afterFlush = func() {
+		record, err := store.ReadPendingTransferRecord(id)
+		if err == nil && record.State.Status == rgb11StatusBroadcastAttempted {
+			intent = record
+			// Interrupt after the real journal commit and before signing.
+			m.scopeStates.setColdCarrierCheck(m.rgb11ScopeKey(), "syncing")
+		}
+	}
+	_, err := m.BroadcastRGB11AddressTransfer(id)
+	require.Error(t, err)
+	db.afterFlush = nil
+	m.scopeStates.setColdCarrierCheck(m.rgb11ScopeKey(), "")
+	require.NotNil(t, intent)
+	require.NoError(t, checkRGB11PendingTxInputs(intent, true))
+	require.False(t, rgb11PendingHasWitness(intent))
+	require.True(t, rgbDeliveryReady(intent))
+	owner, points, err := rgb11PendingReservationOutpoints([]*rgb11wallet.PendingTransfer{intent})
+	require.NoError(t, err)
+	require.NotEmpty(t, owner)
+	require.NotEmpty(t, points)
+	checkLeases := func() {
+		t.Helper()
+		locks := sender.utxoLockerL1.GetLockedUtxoList()
+		for _, point := range points {
+			require.NotNil(t, locks[point], point)
+			require.Equal(t, owner, locks[point].ReservationID)
+		}
+	}
+	checkLeases()
+
+	ctx := context.Background()
+	hashes := rgb11MonitorHashes("unsigned-", 10)
+	hashes[1] = "test-tip"
+	hashAt := func(height int64) (string, error) { return hashes[int(height)], nil }
+	old := RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}
+	checkpoint, err := buildRGB11L1MonitorCheckpoint(old, hashAt)
+	require.NoError(t, err)
+	require.NoError(t, m.saveRGB11L1MonitorCheckpoint(checkpoint))
+	next := RGB11L1ChainPoint{Height: 10, Hash: "unsigned-fork"}
+	hashes[10] = next.Hash
+	probe := &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: f.evidence}
+	m.evidence = probe
+
+	damaged := cloneRGB11BroadcastIntent(intent)
+	damaged.SignedTx = append(damaged.SignedTx, 0)
+	require.NoError(t, store.SavePendingTransferState(damaged))
+	require.ErrorIs(t, m.handleL1MonitorTick(ctx, next, hashAt, nil), errL1BranchRecoveryInProgress)
+	saved, err := m.loadRGB11L1MonitorCheckpoint()
+	require.NoError(t, err)
+	require.Equal(t, old, saved.Tip)
+	require.ErrorIs(t, m.requireRGB11CurrentL1Branch(), errL1BranchRecoveryInProgress)
+	checkLeases()
+
+	require.NoError(t, store.SavePendingTransferState(intent))
+	require.NoError(t, m.handleL1MonitorTick(ctx, next, hashAt, nil))
+	saved, err = m.loadRGB11L1MonitorCheckpoint()
+	require.NoError(t, err)
+	require.Equal(t, next, saved.Tip)
+	require.NoError(t, m.requireRGB11CurrentL1Branch())
+	require.Zero(t, probe.pairs[intent.State.WitnessTxID], "an unsigned intent needs no transaction observation")
+	require.Zero(t, probe.statusCalls)
+	require.Zero(t, probe.rawCalls)
+	stored, err := store.ReadPendingTransferRecord(id)
+	require.NoError(t, err)
+	require.Equal(t, intent, stored)
+	checkLeases()
+	f.evidence.mu.Lock()
+	broadcasts := f.evidence.broadcastCount
+	f.evidence.mu.Unlock()
+	require.Zero(t, broadcasts)
+}
+
+func testDirectBroadcastFork(t *testing.T, lostReply bool) {
+	t.Helper()
+	sender, recipient, imported, evidence, rpc := newRGB11GenericSendFixtureWithCarrier(t, 330)
+	ctx := context.Background()
+	m := sender.rgbManager
+	m.scopeStates.stopReconciliations()
+	accepted := newRGB11AcceptedEvidence(evidence, rpc)
+	m.evidence = accepted
+	carrier := rgb11GenericFixtureSource(t, sender, imported)
+	prepared, _, err := sender.PrepareConfiguredRGB11AddressTransfer(ctx, RGB11AddressSendRequest{
+		ReceiverAddress: recipient.wallet.GetAddress(), AssetName: imported.AssetName,
+		AmountRaw: "20000", FeeRate: 2, MinConfirmations: 1,
+	}, dkvsindexer.RecordVerificationOptions{})
+	require.NoError(t, err)
+	id := prepared.State.TransferID
+	phase := "broadcast"
+	var lost *controlledRGB11BroadcastEvidence
+	if lostReply {
+		lost = &controlledRGB11BroadcastEvidence{BitcoinEvidenceProvider: accepted, err: context.DeadlineExceeded}
+		m.evidence = lost
+		phase = rgb11StatusBroadcastAttempted
+	}
+	result, err := sender.DeliverAndBroadcastConfiguredRGB11AddressTransfer(id)
+	if lostReply {
+		require.ErrorIs(t, err, ErrRGB11BroadcastResultUnknown)
+		require.Equal(t, 1, lost.calls())
+	} else {
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.True(t, result.Broadcast)
+	}
+	pending, err := m.projectionStore.LoadPendingTransfer(id)
+	require.NoError(t, err)
+	require.Equal(t, phase, pending.State.Status)
+	require.Equal(t, "mailbox-committed", pending.State.AckStatus)
+	require.True(t, rgbDeliveryReady(pending))
+	require.True(t, rgb11PendingHasWitness(pending))
+	if lostReply {
+		// The backend could not report acceptance before the original call
+		// ended. The original signed bytes become visible through L1 evidence.
+		require.NoError(t, acceptRGB11FlowTx(evidence, rpc, pending.SignedTx, pending.State.WitnessTxID))
+	}
+	require.Greater(t, len(pending.State.InputOutPoints), 1, "fixture needs an actual fee lease")
+	locks := sender.utxoLockerL1.GetLockedUtxoList()
+	for _, point := range pending.State.InputOutPoints {
+		require.NotNil(t, locks[point], point)
+		require.Equal(t, pending.ReservationID, locks[point].ReservationID)
+		if point != carrier {
+			require.Empty(t, locks[point].ReservationPreviousReason)
+		}
+	}
+	change := rgb11PendingChangeOutpoints(pending)
+	require.Len(t, change, 1)
+	require.NotEmpty(t, pending.LocalObjectHash)
+	_, err = m.projectionStore.LoadValidationReceipt(pending.LocalObjectHash)
+	require.ErrorIs(t, err, indexer.ErrKeyNotFound, "fixture begins without a local change receipt")
+	_, err = m.projectionStore.LoadProof(change[0], imported.AssetName)
+	require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+
+	hashes := rgb11MonitorHashes("direct-", 10)
+	hashes[1] = "test-tip" // the seeded carrier and fee producer
+	hashAt := func(height int64) (string, error) { return hashes[int(height)], nil }
+	old := RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}
+	checkpoint, err := buildRGB11L1MonitorCheckpoint(old, hashAt)
+	require.NoError(t, err)
+	require.NoError(t, m.saveRGB11L1MonitorCheckpoint(checkpoint))
+	newTip := RGB11L1ChainPoint{Height: 10, Hash: fmt.Sprintf("%064x", 7331)}
+	hashes[10] = newTip.Hash
+	txid := pending.State.WitnessTxID
+	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{
+		TxID: txid, Confirmed: true, Confirmations: 1, BlockHeight: newTip.Height, BlockHash: newTip.Hash,
+	})
+	wrong := changedAccountSettlementWitness(t, pending.SignedTx, txid)
+	probe := &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: accepted}
+	m.evidence = probe
+	evidence.mu.Lock()
+	evidence.rawTx[txid] = wrong
+	for _, point := range pending.State.OutputOutPoints {
+		if utxo := evidence.utxos[point]; utxo != nil {
+			utxo.Confirmations = 1
+		}
+	}
+	evidence.mu.Unlock()
+	require.ErrorIs(t, m.handleL1MonitorTick(ctx, newTip, hashAt, nil), errL1BranchRecoveryInProgress)
+	saved, err := m.loadRGB11L1MonitorCheckpoint()
+	require.NoError(t, err)
+	require.Equal(t, old, saved.Tip)
+	stillPending, err := m.projectionStore.LoadPendingTransfer(id)
+	require.NoError(t, err)
+	require.Equal(t, phase, stillPending.State.Status)
+	require.Equal(t, pending.State.AckStatus, stillPending.State.AckStatus)
+	_, err = m.projectionStore.LoadValidationReceipt(pending.LocalObjectHash)
+	require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+	_, err = m.projectionStore.LoadProof(change[0], imported.AssetName)
+	require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+	locks = sender.utxoLockerL1.GetLockedUtxoList()
+	for _, point := range pending.State.InputOutPoints {
+		require.NotNil(t, locks[point], point)
+		require.Equal(t, pending.ReservationID, locks[point].ReservationID)
+	}
+	spent, unavailable := sender.utxoLockerL1.l1InputState(carrier)
+	require.False(t, spent)
+	require.True(t, unavailable)
+
+	evidence.mu.Lock()
+	evidence.rawTx[txid] = bytes.Clone(pending.SignedTx)
+	evidence.mu.Unlock()
+	require.NoError(t, m.handleL1MonitorTick(ctx, newTip, hashAt, nil))
+	saved, err = m.loadRGB11L1MonitorCheckpoint()
+	require.NoError(t, err)
+	require.Equal(t, newTip, saved.Tip)
+	settled, err := m.projectionStore.LoadPendingTransfer(id)
+	require.NoError(t, err)
+	require.Equal(t, "settled", settled.State.Status)
+	require.Equal(t, "mailbox-committed", settled.State.AckStatus)
+	require.Equal(t, 2, probe.pairs[txid], "reuse one paired observation per fork attempt")
+	proof, err := m.projectionStore.LoadProof(carrier, imported.AssetName)
+	require.NoError(t, err)
+	require.Equal(t, "spending", proof.Status)
+	locks = sender.utxoLockerL1.GetLockedUtxoList()
+	for _, point := range pending.State.InputOutPoints {
+		if lock := locks[point]; lock != nil {
+			require.NotEqual(t, pending.ReservationID, lock.ReservationID)
+		}
+		if point != carrier {
+			feeSpent, feeUnavailable := sender.utxoLockerL1.l1InputState(point)
+			require.False(t, feeSpent, "a plain fee input gets no RGB spend marker")
+			require.False(t, feeUnavailable, "the plain fee input had no other protection")
+		}
+	}
+	spent, unavailable = sender.utxoLockerL1.l1InputState(carrier)
+	require.True(t, spent)
+	require.True(t, unavailable)
+	changeProof, err := m.projectionStore.LoadProof(change[0], imported.AssetName)
+	require.NoError(t, err)
+	require.Equal(t, "settled", changeProof.Status)
+	require.EqualValues(t, 1, changeProof.Confirmations)
+	require.Equal(t, txid, changeProof.WitnessTxID)
+	receipt, err := m.projectionStore.LoadValidationReceipt(pending.LocalObjectHash)
+	require.NoError(t, err)
+	changeOutput, err := m.projectionStore.LoadOutput(change[0])
+	require.NoError(t, err)
+	allocation := rgb11ValidatedAllocationForProof(changeProof, receipt, changeOutput)
+	require.NotNil(t, allocation)
+	require.EqualValues(t, 30_000, allocation.Amount.Value.Uint64())
+	evidence.mu.Lock()
+	broadcasts := evidence.broadcastCount
+	evidence.mu.Unlock()
+	if lostReply {
+		require.Equal(t, 1, lost.calls())
+		require.Zero(t, broadcasts, "fork recovery does not replay the original submission")
+	} else {
+		require.Equal(t, 1, broadcasts)
+	}
+}
+
 // A fresh Direct intent binds its known mailbox policy before publication.
 // An offline prepared device must retain the same immutable recovery identity.
 func TestRGB11DirectPreparedMailboxPolicyMatchesDelivery(t *testing.T) {

@@ -40,11 +40,11 @@ func (p *Manager) CreateCommitTxWithOthers(whoseCommit int, channel *Channel, ke
 
 func (p *Manager) CreateCommitTx3(whoseCommit int, channel *Channel, keyRing *CommitmentKeyRing,
 	bootstrapKey *secp256k1.PublicKey, feeRate int64) (*wire.MsgTx, []*InscribeResv, []*InscribeResv, []*CommitmentTx, error) {
-	return p.createCommitTxWithRGBView(whoseCommit, channel, keyRing, bootstrapKey, feeRate, nil)
+	return p.createCommitTxWithAssetView(whoseCommit, channel, keyRing, bootstrapKey, feeRate, nil)
 }
 
-func (p *Manager) createCommitTxWithRGBView(whoseCommit int, channel *Channel, keyRing *CommitmentKeyRing,
-	bootstrapKey *secp256k1.PublicKey, feeRate int64, view *stpRGBEvidenceView) (*wire.MsgTx, []*InscribeResv, []*InscribeResv, []*CommitmentTx, error) {
+func (p *Manager) createCommitTxWithAssetView(whoseCommit int, channel *Channel, keyRing *CommitmentKeyRing,
+	bootstrapKey *secp256k1.PublicKey, feeRate int64, view stpAssetEvidenceView) (*wire.MsgTx, []*InscribeResv, []*InscribeResv, []*CommitmentTx, error) {
 	if view != nil {
 		if err := view.bindConstructedChannel(channel); err != nil {
 			return nil, nil, nil, nil, err
@@ -77,7 +77,7 @@ func (p *Manager) createCommitTxWithRGBView(whoseCommit int, channel *Channel, k
 		WitnessScript: delayScript.WitnessScriptToSign(), RevealKey: keyRing.GetRevealKey(),
 		KeyRing: keyRing, FeeRate: feeRate, Weight: &weightEstimate, ServerCommit: serverCommit,
 	}
-	assetPlans, err := p.planSTPCommitmentAssetsWithRGBView(assetReq, view)
+	assetPlans, err := p.planSTPCommitAssetsWithView(assetReq, view)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -154,14 +154,18 @@ func (p *Manager) createCommitTxWithRGBView(whoseCommit int, channel *Channel, k
 		commitTx.AddTxOut(txOut1)
 	}
 
-	// RGB writes the DBC output and changes the parent txid. Finalize it
-	// before deriving any recovery transaction from the parent outpoints.
+	// The adapter that commits to the parent's final output layout goes
+	// first, before any later adapter derives recovery from the outpoints.
+	var parentFinalizer string
 	for _, item := range assetPlans {
-		if item.protocol.Protocol() == "rgb11" {
+		if _, ownsParent := item.protocol.(stpCommitmentParentFinalizer); ownsParent {
+			if parentFinalizer != "" {
+				return nil, nil, nil, nil, fmt.Errorf("multiple protocols finalize the same commitment parent")
+			}
 			if err := item.protocol.CompleteRecovery(p, assetReq, item.plan); err != nil {
 				return nil, nil, nil, nil, err
 			}
-			break
+			parentFinalizer = item.protocol.Protocol()
 		}
 	}
 
@@ -171,7 +175,7 @@ func (p *Manager) createCommitTxWithRGBView(whoseCommit int, channel *Channel, k
 	var next []*InscribeResv
 	var others []*CommitmentTx
 	for _, item := range assetPlans {
-		if item.protocol.Protocol() != "rgb11" {
+		if item.protocol.Protocol() != parentFinalizer || parentFinalizer == "" {
 			if err := item.protocol.CompleteRecovery(p, assetReq, item.plan); err != nil {
 				return nil, nil, nil, nil, err
 			}
@@ -183,51 +187,52 @@ func (p *Manager) createCommitTxWithRGBView(whoseCommit int, channel *Channel, k
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	var rgbRecovery *CommitmentTx
+	var recoveryProtocol string
+	var recoveryAdapter stpServerAssetRecoveryAdapter
 	if serverCommit {
-		if len(proofs["rgb11"]) != 0 || len(channel.AssetFunding["rgb11"]) != 0 {
-			// RGB keeps its separately signed client recovery child in the
-			// RGB-only field; it must not sweep other protocols implicitly.
-			rgbRecovery, err = p.createRGBClientRecoveryWithView(channel, commitTx, assetPlans, recoveryFeeIndexes, proofs, feeRate, view)
-			if err != nil {
-				return nil, nil, nil, nil, err
-			}
-		} else {
-			// Pre-sign the client recovery version for this server parent.
-			// Its storage does not authorize adding it to the parent's local
-			// force-close broadcast; peer-confirmed recovery uses it later.
-			sweeps, err := p.createServerCommitmentOtherSweeps(channel, commitTx, assetPlans, recoveryFeeIndexes, keyRing.GetRevealKey(), feeRate)
-			if err != nil {
-				return nil, nil, nil, nil, err
-			}
-			others = append(others, sweeps...)
+		recoveryProtocol, recoveryAdapter, err = selectServerAssetRecovery(proofs)
+		if err != nil {
+			return nil, nil, nil, nil, err
 		}
+		sweeps, err := p.createServerCommitmentOtherSweeps(channel, commitTx, assetPlans, recoveryFeeIndexes,
+			keyRing.GetRevealKey(), feeRate)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if recoveryAdapter != nil {
+			for _, sweep := range sweeps {
+				if err := verifyServerRecoverySeparation(sweep, next, others); err != nil {
+					return nil, nil, nil, nil, err
+				}
+			}
+		}
+		others = append(others, sweeps...)
 	}
 	if err := verifySTPCommitmentAssets(assetReq, assetPlans); err != nil {
 		return nil, nil, nil, nil, err
 	}
-	if err := completeSTPRGBView(view); err != nil {
+	if err := completeSTPAssetView(view); err != nil {
 		return nil, nil, nil, nil, err
 	}
-	if serverCommit && len(proofs["rgb11"]) != 0 {
-		// Adopted private funding has no new Bitcoin splice package. Retain
-		// this independently verified fresh server branch as its journal in
-		// the same successful publication as the commitment sidecars below.
-		journal, err := initialSTPRGBChannelJournal(channel, proofs["rgb11"])
+	if recoveryAdapter != nil {
+		journal, err := recoveryAdapter.initialServerAssetJournal(channel, proofs[recoveryProtocol])
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
 		if len(journal) != 0 {
-			channel.AssetFunding["rgb11"] = journal
+			if channel.AssetFunding == nil {
+				channel.AssetFunding = make(map[string][]byte)
+			}
+			channel.AssetFunding[recoveryProtocol] = journal
 		}
 	}
 	if whoseCommit == 0 {
 		channel.LocalCommitment.AssetProofs = proofs
-		channel.LocalCommitment.RGBClientRecovery = rgbRecovery
+		channel.LocalCommitment.setAuxiliaryAssetRecovery(recoveryProtocol, nil)
 		channel.LocalCommitment.RecoveryFeeIndexes = append([]uint32(nil), recoveryFeeIndexes...)
 	} else {
 		channel.RemoteCommitment.AssetProofs = proofs
-		channel.RemoteCommitment.RGBClientRecovery = rgbRecovery
+		channel.RemoteCommitment.setAuxiliaryAssetRecovery(recoveryProtocol, nil)
 		channel.RemoteCommitment.RecoveryFeeIndexes = append([]uint32(nil), recoveryFeeIndexes...)
 	}
 
@@ -316,6 +321,9 @@ func (p *Manager) createServerCommitmentOtherSweeps(channel *Channel, commitTx *
 		feeOutputs = append(feeOutputs, plainFeeOutput)
 	}
 	for n, item := range assetPlans {
+		if _, private := item.protocol.(stpServerAssetRecoveryAdapter); private && len(protocolOutputs[n]) == 0 {
+			continue // no fixed-client inputs belonging to this adapter
+		}
 		plan, err := item.protocol.PrepareOtherSweep(p, STPAssetOtherSweepRequest{
 			ChannelAddress: channelAddr, CommitTx: commitTx, Outputs: protocolOutputs[n],
 			FeeInputs: feeOutputs, RevealKey: revealPrivKey, FeeRate: feeRate,
@@ -339,8 +347,11 @@ func (p *Manager) createServerCommitmentOtherSweeps(channel *Channel, commitTx *
 	if err != nil {
 		return nil, err
 	}
-	for _, item := range assetPlans {
+	for n, item := range assetPlans {
 		builder, ok := item.protocol.(STPAssetChannelProtocol)
+		if _, private := item.protocol.(stpServerAssetRecoveryAdapter); private && len(protocolOutputs[n]) == 0 {
+			continue // server-only private outputs are not client sweep inputs
+		}
 		if !ok || len(proofs[item.protocol.Protocol()]) == 0 {
 			continue
 		}
@@ -359,7 +370,7 @@ func (p *Manager) createServerCommitmentOtherSweeps(channel *Channel, commitTx *
 		if plan == nil {
 			return nil, fmt.Errorf("channel other-sweep returned no recovery plan")
 		}
-		if plan.NoRGB11Assets {
+		if plan.NoProtocolAssets {
 			continue
 		}
 		if plan.Tx == nil || len(plan.AssetProofs[item.protocol.Protocol()]) == 0 {

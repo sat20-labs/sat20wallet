@@ -181,7 +181,7 @@ func (protocol rgb11STPProtocol) CompleteRecovery(p *Manager, req STPAssetCommit
 		allocation.Index = index
 		assignments = append(assignments, rgb11wallet.ChannelAssignment{OutputIndex: uint32(index), Amount: *allocation.Amt.Clone()})
 	}
-	step, err := rgb11wallet.BuildChannelStep(context.Background(), state.Sources, req.Tx, uint32(dbc), assignments, state.Context, evidence)
+	step, err := protocol.buildCandidate(context.Background(), state.Sources, req.Tx, uint32(dbc), assignments, state.Context, evidence)
 	if err != nil {
 		return fmt.Errorf("build RGB11 commitment: %w", err)
 	}
@@ -282,7 +282,7 @@ func (protocol rgb11STPProtocol) BindSplice(p *Manager, req STPAssetSpliceReques
 	}
 	channelContext := rgb11wallet.ChannelContext{ChannelID: resv.Channel.ChannelId, Operation: string(req.Operation),
 		Height: uint64(resv.Channel.CommitHeight) + 1, Branch: "funding", Entropy: resv.Channel.AssetEntropy, BitcoinNetwork: GetChainParam().Name}
-	step, err := rgb11wallet.BuildChannelStep(context.Background(), sources, req.Tx, uint32(dbcIndex), assignments, channelContext, evidence)
+	step, err := protocol.buildCandidate(context.Background(), sources, req.Tx, uint32(dbcIndex), assignments, channelContext, evidence)
 	if err != nil {
 		return err
 	}
@@ -308,7 +308,7 @@ func (protocol rgb11STPProtocol) BindSplice(p *Manager, req STPAssetSpliceReques
 		if err != nil {
 			return err
 		}
-		resv.RGB11AnchorProof, err = protocol.view.namedFundingProof(p, resv.AssetName.AssetName, contract.ContractID, proof)
+		resv.AnchorAssetProof, err = protocol.view.namedFundingProof(p, resv.AssetName.AssetName, contract.ContractID, proof)
 		if err != nil {
 			return err
 		}
@@ -339,14 +339,21 @@ func (protocol rgb11STPProtocol) BindSplice(p *Manager, req STPAssetSpliceReques
 	return nil
 }
 
-func (protocol rgb11STPProtocol) VerifyChannelProof(p *Manager, channel *Channel, tx *wire.MsgTx, raw []byte, operation STPAssetOperation) ([]*TxOutput, error) {
+func (protocol rgb11STPProtocol) VerifyChannelProof(p *Manager, channel *Channel, tx *wire.MsgTx, raw []byte, _ STPAssetOperation) ([]*TxOutput, error) {
+	return protocol.verifyChannelProof(p, channel, tx, raw, nil)
+}
+
+func (protocol rgb11STPProtocol) verifyChannelProof(p *Manager, channel *Channel, tx *wire.MsgTx, raw []byte,
+	evidence rgb11wallet.BitcoinEvidenceProvider) ([]*TxOutput, error) {
 	pkg, err := rgb11wallet.DecodeChannelPackage(raw)
 	if err != nil {
 		return nil, err
 	}
-	evidence, err := protocol.evidence(p)
-	if err != nil {
-		return nil, err
+	if evidence == nil {
+		evidence, err = protocol.evidence(p)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if channel != nil {
 		if err := verifySTPRGB11PackageContext(channel, pkg); err != nil {
@@ -383,11 +390,11 @@ func (protocol rgb11STPProtocol) VerifyChannelProof(p *Manager, channel *Channel
 			return nil, err
 		}
 	}
-	report, err := rgb11wallet.ValidateChannelPackage(context.Background(), pkg, tx, evidence)
+	report, err := protocol.checkSpliceCandidate(pkg, tx, raw, evidence, false)
 	if err != nil {
 		return nil, err
 	}
-	if err := completeSTPRGBView(protocol.view); err != nil {
+	if err := completeSTPAssetView(protocol.view); err != nil {
 		return nil, err
 	}
 	outputs := make([]*TxOutput, len(tx.TxOut))
@@ -484,32 +491,6 @@ func (protocol rgb11STPProtocol) VerifyChannelJournalContext(p *Manager, channel
 		stored, exists := byPoint[funding.OutPoint]
 		if !exists || !sameSTPRGB11Funding(stored, funding) {
 			return fmt.Errorf("RGB11 journal lost its channel allocation")
-		}
-	}
-	return nil
-}
-
-func (rgb11STPProtocol) VerifyUndisclosedChannelInputs(p *Manager, tx *wire.MsgTx) error {
-	if p == nil || tx == nil {
-		return fmt.Errorf("missing RGB11 input verification context")
-	}
-	inputs := make(map[string]bool)
-	for _, input := range tx.TxIn {
-		inputs[input.PreviousOutPoint.String()] = true
-	}
-	for _, account := range p.localRGB11Accounts() {
-		manager, err := p.newScopedRGB11Manager(account)
-		if err != nil {
-			return err
-		}
-		proofs, err := manager.projectionStore.ListProofs()
-		if err != nil {
-			return err
-		}
-		for _, proof := range proofs {
-			if proof != nil && inputs[proof.OutPoint] {
-				return fmt.Errorf("known RGB11 carrier %s has no RGB11 channel proof", proof.OutPoint)
-			}
 		}
 	}
 	return nil
@@ -629,5 +610,5 @@ func (protocol rgb11STPProtocol) validateSTPRGBCommitmentJournal(channel *Channe
 	if err != nil || !bytes.Equal(roots, active) {
 		return fmt.Errorf("RGB commitment journal changed its active funding roots")
 	}
-	return completeSTPRGBView(protocol.view)
+	return completeSTPAssetView(protocol.view)
 }

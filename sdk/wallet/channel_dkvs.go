@@ -4,14 +4,23 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+
+	"github.com/sat20-labs/sat20wallet/sdk/common"
 )
 
 func (p *Manager) GetChannelFromDKVS(channelId string) (*Channel, error) {
-	if p.wallet == nil {
-		return nil, fmt.Errorf("wallet is not created/unlocked")
+	owner, err := p.captureWalletIdentity()
+	if err != nil {
+		return nil, err
 	}
+	return p.getChannelFromDKVSForWallet(channelId, owner)
+}
 
-	pubkey := p.wallet.GetPaymentPubKey().SerializeCompressed()
+func (p *Manager) getChannelFromDKVSForWallet(channelId string, owner common.Wallet) (*Channel, error) {
+	if owner == nil || owner.GetPaymentPubKey() == nil || p.l1IndexerClient == nil {
+		return nil, fmt.Errorf("wallet or channel backup indexer unavailable")
+	}
+	pubkey := owner.GetPaymentPubKey().SerializeCompressed()
 	key := GetChannelKey(channelId)
 	value, err := p.GetIndexerRPCClient().GetKV(pubkey, key)
 	if err != nil {
@@ -23,23 +32,21 @@ func (p *Manager) GetChannelFromDKVS(channelId string) (*Channel, error) {
 		}
 	}
 
-	if !bytes.Equal(value.PubKey, pubkey) {
+	if value == nil || !bytes.Equal(value.PubKey, pubkey) {
 		return nil, fmt.Errorf("invalid pubkey")
 	}
 	if value.Key != key {
 		return nil, fmt.Errorf("invalid key %s", value.Key)
 	}
 
-	sig := value.Signature
-	value.Signature = nil
-	msg, err := json.Marshal(value)
+	unsigned := *value
+	unsigned.Signature = nil
+	msg, err := json.Marshal(&unsigned)
 	if err != nil {
 		Log.Errorf("json.Marshal failed. %v", err)
 		return nil, err
 	}
-	value.Signature = sig
-
-	if err := VerifySignOfMessage(msg, sig, value.PubKey); err != nil {
+	if err := VerifySignOfMessage(msg, value.Signature, value.PubKey); err != nil {
 		Log.Errorf("verify signature of key %s failed, %v", value.Key, err)
 		return nil, err
 	}
@@ -54,19 +61,31 @@ func (p *Manager) GetChannelFromDKVS(channelId string) (*Channel, error) {
 		Log.Errorf("DecodeFromBytes failed. %v", err)
 		return nil, err
 	}
-	if ok, _ := newChannel.CheckDataWithCleanup(); !ok {
-		Log.Errorf("channel %s is modified", newChannel.ChannelId)
-		return nil, fmt.Errorf("channel %s CheckData failed", newChannel.ChannelId)
+	if newChannel.ChannelId != channelId || newChannel.LocalCommitment == nil || newChannel.RemoteCommitment == nil ||
+		newChannel.LocalChanCfg.PaymentKey == nil || !newChannel.LocalChanCfg.PaymentKey.IsEqual(owner.GetPaymentPubKey()) ||
+		newChannel.RemoteChanCfg.PaymentKey == nil {
+		return nil, fmt.Errorf("channel backup does not belong to the captured account")
+	}
+	expected, err := GetP2WSHaddress(pubkey, newChannel.RemoteChanCfg.PaymentKey.SerializeCompressed())
+	if err != nil || expected != channelId {
+		return nil, fmt.Errorf("channel backup does not match its payment-key pair")
+	}
+	if err := checkStoredChannelData(&newChannel); err != nil {
+		return nil, err
 	}
 
-	return NewChannel(&newChannel, p), nil
+	// NewChannel may persist a recovered wallet binding. Backup preparation
+	// must remain detached until all validation and the compare-and-swap pass.
+	return newPeerSnapshotChannel(&newChannel, p, owner.Clone()), nil
 }
 
 func (p *Manager) CleanChannelData(channelId string) error {
+	if err := p.DeleteChannelInDB(channelId); err != nil {
+		return err
+	}
 	if c := p.GetChannel(channelId); c != nil {
 		p.DisableChannel(c)
 	}
-	p.DeleteChannelInDB(channelId)
 
 	for k, v := range p.GetPaymentReservations() {
 		if v.ChannelId == channelId {

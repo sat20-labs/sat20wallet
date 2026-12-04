@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"math/big"
 	"strings"
@@ -235,9 +234,14 @@ func TestRGBPrecisionSeparationLaunchPoolInitAndRestore(t *testing.T) {
 			t.Cleanup(func() { _ = db.Close() })
 			manager := &precisionSeparationLaunchManager{database: db, wallet: fixture.wallet}
 			static := rgb11LaunchTestContent()
-			static.AssetName, static.BindingSat, static.RGBPrecision = fixture.registeredName, 0, precision
-			hash := sha256.Sum256(fixture.source.Consignment)
-			static.RGBGenesisHash, static.RGBSourcePoint = hex.EncodeToString(hash[:]), fixture.source.OutPoint
+			static.AssetName, static.BindingSat = fixture.registeredName, 0
+			source, err := wire.NewOutPointFromString(fixture.source.OutPoint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			static.AssetDependencies = map[string][]byte{rgb11wallet.Protocol: (rgb11LaunchPoolIdentity{
+				precision: precision, genesisHash: sha256.Sum256(fixture.source.Consignment), source: *source,
+			}).encode()}
 			if err := static.CheckContent(); err != nil {
 				t.Fatal(err)
 			}
@@ -252,9 +256,9 @@ func TestRGBPrecisionSeparationLaunchPoolInitAndRestore(t *testing.T) {
 			if err := runtime.InitFromContent(content, manager, reservation); err != nil {
 				t.Fatal(err)
 			}
-			if runtime.N != 0 || runtime.Divisibility != precision || runtime.RGBPrecision != precision || runtime.GetAssetNameV2().N != 0 ||
-				!runtime.rgb11MetadataInitialized {
-				t.Fatalf("new LaunchPool mixed binding and precision: N=%d runtime=%d static=%d", runtime.N, runtime.Divisibility, runtime.RGBPrecision)
+			if runtime.N != 0 || runtime.Divisibility != precision || runtime.launchPoolAssetPrecision() != precision || runtime.GetAssetNameV2().N != 0 ||
+				!runtime.publicAssetMetadataInitialized {
+				t.Fatalf("new LaunchPool mixed binding and precision: N=%d runtime=%d static=%d", runtime.N, runtime.Divisibility, runtime.launchPoolAssetPrecision())
 			}
 			if err := runtime.applyRGB11PublicMetadata(&rgb11PublicMetadata{Precision: precision + 1}); err == nil {
 				t.Fatal("fixed LaunchPool precision, including true zero, was treated as unknown")
@@ -272,7 +276,7 @@ func TestRGBPrecisionSeparationLaunchPoolInitAndRestore(t *testing.T) {
 			if err := restored.InitFromDB(manager, reservation); err != nil {
 				t.Fatal(err)
 			}
-			if restored.N != 0 || restored.Divisibility != precision || restored.RGBPrecision != precision || !restored.rgb11MetadataInitialized ||
+			if restored.N != 0 || restored.Divisibility != precision || restored.launchPoolAssetPrecision() != precision || !restored.publicAssetMetadataInitialized ||
 				!bytes.Equal(root, restored.CalcRuntimeMerkleRoot()) {
 				t.Fatal("new-format LaunchPool restore changed binding, precision or runtime root")
 			}
@@ -284,9 +288,9 @@ func TestRGBPrecisionSeparationLaunchPoolInitAndRestore(t *testing.T) {
 			if err := DecodeFromBytes(encoded, &unknown.LaunchPoolContractRunTimeInDB); err != nil {
 				t.Fatal(err)
 			}
-			unknown.RGBPrecision, unknown.RGBGenesisHash, unknown.RGBSourcePoint = 0, "", ""
+			unknown.AssetDependencies = nil
 			reservation.contract = &unknown
-			if err := unknown.InitFromDB(manager, reservation); err == nil || unknown.rgb11MetadataInitialized {
+			if err := unknown.InitFromDB(manager, reservation); err == nil || unknown.publicAssetMetadataInitialized {
 				t.Fatal("missing fixed RGB identity was accepted as known zero precision")
 			}
 		})

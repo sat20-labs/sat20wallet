@@ -229,7 +229,13 @@ func (p *Manager) AnchorOutputsActive() (bool, error) {
 	if p.l2IndexerClient == nil {
 		return false, fmt.Errorf("L2 indexer is not configured")
 	}
-	height := p.l2IndexerClient.GetBestHeight()
+	return anchorOutputsAt(params, p.l2IndexerClient.GetBestHeight())
+}
+
+func anchorOutputsAt(params *chaincfg.Params, height int64) (bool, error) {
+	if params.POSV2Height <= 0 {
+		return false, nil
+	}
 	if height < 0 || height >= int64(^uint32(0)>>1) {
 		return false, fmt.Errorf("cannot determine Anchor target height: %d", height)
 	}

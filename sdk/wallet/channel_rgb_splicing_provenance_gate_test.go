@@ -48,7 +48,7 @@ func TestSTPRGBSplicingProvenanceRejectsWrongParentAndContext(t *testing.T) {
 			before := append([]byte(nil), inventory...)
 			// No DB/network client exists. A changed scope condition that skips this
 			// RGB branch cannot satisfy the exact local error below by querying later.
-			_, err = (&Manager{}).PrepareSTPRGBSplicingReservationEvidence(resv, []byte("true-rgb-splice-"+mode))
+			_, err = (&Manager{}).PrepChannelSpliceEvidence(resv, []byte("true-rgb-splice-"+mode))
 			want := "stored RGB obligation changed its canonical parent"
 			if mode == "context" {
 				want = "stored RGB obligation changed its captured channel context"

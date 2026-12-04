@@ -73,12 +73,10 @@ func (p *Manager) CoBatchSendAssetsV3FromAddress(localWallet common.Wallet, dest
 			localWallet = channel.LocalWallet()
 		}
 	}
-	if name.Protocol == "rgb11" {
-		md, err := json.Marshal(wwire.RemoteSignMoreData{Action: action, MoreData: memo})
-		if err != nil {
-			return "", 0, err
-		}
-		return p.SendRGB11FromChannel(localWallet, dest, assetNameStr, feeRate, channelId, reason, md, payFeeByLocalAddress, true)
+	if adapter := assetCoSendAdapter(name); adapter != nil {
+		return adapter.sendChannelAsset(p, stpAssetCoSendRequest{wallet: localWallet, destinations: dest,
+			name: assetNameStr, channel: channelId, reason: reason, action: action, feeRate: feeRate,
+			memo: memo, payFeeLocally: payFeeByLocalAddress, excludeRecent: true})
 	}
 	witness, peerPubKey, err := p.channelWitness(localWallet, channelId)
 	if err != nil {
@@ -178,15 +176,10 @@ func (p *Manager) CoBatchSendV4(localWallet common.Wallet, dest []*SendAssetInfo
 	if feeRate == 0 {
 		feeRate = p.GetFeeRate()
 	}
-	if asset.Protocol == "rgb11" {
-		if sendDeAnchorTx {
-			return "", 0, ErrRGB11STPUnavailable
-		}
-		md, err := json.Marshal(wwire.RemoteSignMoreData{Action: action, MoreData: memo})
-		if err != nil {
-			return "", 0, err
-		}
-		return p.SendRGB11FromChannel(localWallet, dest, assetNameStr, feeRate, channelId, reason, md, payFeeByCurrentAddress, excludeRecentBlock)
+	if adapter := assetCoSendAdapter(asset); adapter != nil {
+		return adapter.sendChannelAsset(p, stpAssetCoSendRequest{wallet: localWallet, destinations: dest,
+			name: assetNameStr, channel: channelId, reason: reason, action: action, feeRate: feeRate,
+			memo: memo, payFeeLocally: payFeeByCurrentAddress, excludeRecent: excludeRecentBlock, descend: sendDeAnchorTx})
 	}
 
 	excluded := make(map[string]bool)

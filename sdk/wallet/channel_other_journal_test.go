@@ -65,7 +65,7 @@ func newOtherJournalFixture(t *testing.T, localRecord bool, halfSigned ...bool) 
 		t.Fatal("NewKVDB failed")
 	}
 	t.Cleanup(func() { _ = f.db.Close() })
-	f.manager = &Manager{db: f.db}
+	f.manager = &Manager{db: f.db, utxoLockerL1: NewUtxoLocker(f.db, nil, L1_NETWORK_BITCOIN)}
 	channel.ChannelId, channel.CommitHeight, channel.Status = "other-journal-channel", 7, CS_READY
 	channel.AssetEntropy[0] = 3
 	channel.AssetFunding = map[string][]byte{"other-journal-test": []byte("inventory")}
@@ -132,6 +132,10 @@ func newOtherJournalFixture(t *testing.T, localRecord bool, halfSigned ...bool) 
 			t.Fatal(err)
 		}
 	}
+	// Durable journals now go through the same atomic Locker batch as
+	// production. Count only the operation under test, not fixture seeding.
+	f.db.operations, f.db.commits = 0, 0
+
 	return f
 }
 
@@ -158,7 +162,7 @@ func (f *otherJournalFixture) reopen(t *testing.T) *ChannelInDB {
 		t.Fatal("reopen NewKVDB failed")
 	}
 	f.db.failOperation, f.db.failFlush, f.db.beforeFlush = 0, false, nil
-	f.manager = &Manager{db: f.db}
+	f.manager = &Manager{db: f.db, utxoLockerL1: NewUtxoLocker(f.db, nil, L1_NETWORK_BITCOIN)}
 	raw, err := f.db.Read([]byte(GetChannelKey(f.channel.ChannelId)))
 	if err != nil {
 		t.Fatal(err)

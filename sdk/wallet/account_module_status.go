@@ -19,6 +19,8 @@ type AccountModuleStatus struct {
 	LastErrorCode string `json:"last_error_code,omitempty"`
 }
 
+const accountManualReviewRequired = "MANUAL_REVIEW_REQUIRED"
+
 func (p *Manager) listAccountLocal(accountID string) ([]*accountLocalKV, error) {
 	var values []*accountLocalKV
 	err := p.db.BatchRead(accountLocalPrefix(accountID), false, func(key, encoded []byte) error {
@@ -179,8 +181,14 @@ func (p *Manager) fillAccountStatus(status *AccountManagementStatus, loadOutbox 
 			}
 		case value.Restoring:
 			module.BackupState, module.WriteAllowed, module.LastErrorCode = "restoring", false, "RESTORE_INCOMPLETE"
+		case hasRGB11ManualReview(value):
+			module.BackupState, module.LastErrorCode = "conflict", accountManualReviewRequired
+			module.WriteAllowed = module.WriteAllowed && !value.Conflict
 		case value.Conflict:
 			module.BackupState, module.WriteAllowed = "conflict", false
+			if value.LastError != "" && value.LastErrorCode != "" {
+				module.LastErrorCode = value.LastErrorCode
+			}
 		case module.LastError != "" || module.LastErrorCode != "":
 			module.BackupState = "error"
 		}

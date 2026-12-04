@@ -90,18 +90,21 @@ func TestSDKPWARealRegtestRGBExpand(t *testing.T) {
 	inventory, err := rgb11.EncodeChannelInventory([]rgb11.ChannelFunding{funding})
 	require.NoError(t, err)
 	asset := &wallet.AssetName{AssetName: *name}
-	channel.Mutex.Lock()
 	err = manager.AcceptSTPChannelFunding(channel, asset, []*wallet.TxOutput{carrier},
 		map[string][]byte{rgb11.Protocol: inventory}, entropy)
-	channel.Mutex.Unlock()
 	require.NoError(t, err)
 	proof, err := rgb11.EncodeChannelPackage(&rgb11.ChannelPackage{Version: 1,
 		Funding: []rgb11.ChannelFunding{source}, Steps: []rgb11.ChannelStep{*step}})
 	require.NoError(t, err)
-	require.NoError(t, manager.ImportSTPChannelSettlement(tx, map[string][]byte{rgb11.Protocol: proof}))
-	anchorID, expanded, _, err := manager.ExpandChannel(channel.ChannelId, name.String(), funding.OutPoint, "", nil)
+	anchorID, expanded, reservationID, err := manager.ExpandChannel(channel.ChannelId, name.String(), funding.OutPoint, "", nil)
 	require.NoError(t, err)
 	require.Equal(t, "10", expanded)
+	require.Positive(t, reservationID)
+	committed, err := manager.LoadChannelInDB(channel.ChannelId)
+	require.NoError(t, err)
+	require.NotNil(t, committed)
+	require.Equal(t, height+1, committed.CommitHeight, "the exact expansion commitment must already be durable")
+	require.NoError(t, manager.ImportSTPChannelSettlement(tx, map[string][]byte{rgb11.Protocol: proof}))
 	hash, err := chainhash.NewHashFromStr(anchorID)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {

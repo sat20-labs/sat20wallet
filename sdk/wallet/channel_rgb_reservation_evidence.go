@@ -14,21 +14,25 @@ import (
 
 var errSTPRGBEvidenceMissing = errors.New("RGB reservation evidence is missing or unavailable")
 
-// STPRGBReservationEvidence belongs only to one runtime reservation phase.
+// stpRGBReservationEvidence belongs only to one runtime reservation phase.
 // Query preparation fills these private facts before the business channel lock;
 // consumers do not perform network reads or persist these observations.
 // A later protocol message must refresh mutable chain observations.
-type STPRGBReservationEvidence struct {
-	channelID   string
-	network     string
-	height      uint64
-	entropy     [32]byte
-	rawTxs      map[string]stpRGBRawFact
-	statuses    map[string]stpRGBStatusFact
-	outspends   map[string]stpRGBOutspendFact
-	utxos       map[string]stpRGBUTXOFact
-	tip         *rgb11wallet.BitcoinTip
-	genesisHash string
+type stpRGBReservationEvidence struct {
+	channelID          string
+	network            string
+	height             uint64
+	entropy            [32]byte
+	rawTxs             map[string]stpRGBRawFact
+	statuses           map[string]stpRGBStatusFact
+	outspends          map[string]stpRGBOutspendFact
+	utxos              map[string]stpRGBUTXOFact
+	tip                *rgb11wallet.BitcoinTip
+	genesisHash        string
+	archiveGeneration  uint64 // captured before observing Bitcoin or local history
+	archiveBound       bool
+	admissionWitnesses map[string]bool // immutable candidate IDs; written only after signing/admission
+	localHistory       map[string]bool // only witnesses discovered from the already stored channel
 
 	// One synchronous operation owns these local construction observations.
 	// They are not shared with another reservation or persisted on restart.
@@ -63,10 +67,28 @@ type STPRGBReservationEvidence struct {
 	// runtime-only, never a second inventory or a persisted channel field.
 	closedSourceFunding []byte
 	closedSourceBackup  []byte
+	acceptedSource      *stpAcceptedFunding // validated, exact external channel carrier
 
 	// Verified immutable name record and its exact RGB funding asset.
 	fundingName     *stpRGBFundingName
 	peerFundingHash [32]byte
+	ownSplice       *ownSpliceMaterial
+}
+
+var _ stpChannelReservationState = (*stpRGBReservationEvidence)(nil)
+
+func (f *stpRGBReservationEvidence) reservationView() stpAssetEvidenceView {
+	if f == nil {
+		return nil
+	}
+	return f.useView()
+}
+
+func (f *stpRGBReservationEvidence) cloneReservationState() stpChannelReservationState {
+	if f == nil {
+		return nil
+	}
+	return f.Clone()
 }
 
 type stpRGBFundingName struct {
@@ -92,8 +114,8 @@ type stpRGBUTXOFact struct {
 	err   error
 }
 
-func newSTPRGBReservationEvidence() *STPRGBReservationEvidence {
-	return &STPRGBReservationEvidence{rawTxs: make(map[string]stpRGBRawFact), statuses: make(map[string]stpRGBStatusFact),
+func newSTPRGBReservationEvidence() *stpRGBReservationEvidence {
+	return &stpRGBReservationEvidence{rawTxs: make(map[string]stpRGBRawFact), statuses: make(map[string]stpRGBStatusFact),
 		outspends: make(map[string]stpRGBOutspendFact), utxos: make(map[string]stpRGBUTXOFact)}
 }
 
@@ -102,13 +124,13 @@ func newSTPRGBReservationEvidence() *STPRGBReservationEvidence {
 // embedded prepared witness after a resolver error. Its caller MUST also check
 // complete() before signing, persisting or releasing an authorization.
 type stpRGBEvidenceView struct {
-	facts    *STPRGBReservationEvidence
+	facts    *stpRGBReservationEvidence
 	prepared map[string][]byte
 	missing  error
 	context  rgb11wallet.ChannelContext
 }
 
-func (f *STPRGBReservationEvidence) newView() *stpRGBEvidenceView {
+func (f *stpRGBReservationEvidence) newView() *stpRGBEvidenceView {
 	v := &stpRGBEvidenceView{facts: f, prepared: make(map[string][]byte)}
 	if f != nil {
 		v.context = rgb11wallet.ChannelContext{ChannelID: f.channelID, BitcoinNetwork: f.network, Height: f.height, Entropy: f.entropy}
@@ -133,6 +155,18 @@ func (v *stpRGBEvidenceView) unavailable(kind, key string) error {
 func (v *stpRGBEvidenceView) complete() error {
 	if v == nil || v.facts == nil {
 		return errSTPRGBEvidenceMissing
+	}
+	if v.facts.archiveBound && v.facts.manager != nil && (v.facts.manager.stpArchive.rewinding.Load() || v.facts.archiveGeneration != v.facts.manager.stpArchive.generation.Load()) {
+		return fmt.Errorf("%w: channel proof was prepared before a Bitcoin reorg; retry", errSTPRGBEvidenceMissing)
+	}
+	// A reused peer splice must not cross an already recorded Core fork
+	// before the archive rewind advances its generation. This is the
+	// same local branch gate used by the funding-input signer.
+	if f := v.facts; f.reservation != nil && f.reservation.NeedSendSplicingTx &&
+		f.peerFundingHash != ([32]byte{}) && f.manager != nil && f.manager.IsServerMode() {
+		if err := f.manager.requireCoreL1Branch(); err != nil {
+			return err
+		}
 	}
 	if v.facts.missing != nil {
 		return v.facts.missing
@@ -178,6 +212,11 @@ func (v *stpRGBEvidenceView) GetRawTx(id string) ([]byte, error) {
 		}
 		if raw, local := v.prepared[id]; local {
 			return append([]byte(nil), raw...), nil
+		}
+		if v.facts.localHistory[id] {
+			// The prepared-history validator still checks the embedded
+			// transaction, anchor and seals. This asserts no chain status.
+			return nil, errSTPRGBEvidenceMissing
 		}
 	}
 	return nil, v.unavailable("transaction", id)
@@ -238,7 +277,7 @@ func (*stpRGBEvidenceView) Broadcast([]byte) (string, error) {
 
 // useView is only called while the existing operation's channel/reservation
 // exclusion is held. A missing observation remains sticky for that operation.
-func (f *STPRGBReservationEvidence) useView() *stpRGBEvidenceView {
+func (f *stpRGBReservationEvidence) useView() *stpRGBEvidenceView {
 	if f == nil {
 		return nil
 	}
@@ -252,7 +291,7 @@ func (f *STPRGBReservationEvidence) useView() *stpRGBEvidenceView {
 	return f.active
 }
 
-func (f *STPRGBReservationEvidence) bindConstructedChannel(channel *Channel) error {
+func (f *stpRGBReservationEvidence) bindConstructedChannel(channel *Channel) error {
 	if f == nil || channel == nil || channel.ChannelId != f.channelID || uint64(channel.CommitHeight)+1 != f.height {
 		return fmt.Errorf("RGB construction changed its captured channel context")
 	}
@@ -266,6 +305,13 @@ func (f *STPRGBReservationEvidence) bindConstructedChannel(channel *Channel) err
 	return nil
 }
 
+func (v *stpRGBEvidenceView) fixedFundingEntropy() [32]byte {
+	if v != nil && v.facts != nil && v.facts.acceptedSource != nil {
+		return v.facts.acceptedSource.Entropy
+	}
+	return [32]byte{}
+}
+
 func (v *stpRGBEvidenceView) bindConstructedChannel(channel *Channel) error {
 	if v == nil || v.facts == nil {
 		return errSTPRGBEvidenceMissing
@@ -273,7 +319,20 @@ func (v *stpRGBEvidenceView) bindConstructedChannel(channel *Channel) error {
 	return v.facts.bindConstructedChannel(channel)
 }
 
-func (f *STPRGBReservationEvidence) oldRemoteView(channel *Channel) (*stpRGBEvidenceView, error) {
+// Only select the historical reservation view when the proof adapter on that
+// exact old commitment actually needs it.
+func (f *stpRGBReservationEvidence) oldObligationView(channel *Channel) (stpAssetEvidenceView, error) {
+	if channel == nil || !hasSTPRGBClientRecoveryContext(channel, channel.RemoteCommitment) {
+		return nil, nil
+	}
+	view, err := f.oldRemoteView(channel)
+	if err != nil {
+		return nil, err
+	}
+	return view, nil
+}
+
+func (f *stpRGBReservationEvidence) oldRemoteView(channel *Channel) (*stpRGBEvidenceView, error) {
 	if f == nil || channel == nil || channel.RemoteCommitment == nil {
 		return nil, errSTPRGBEvidenceMissing
 	}
@@ -298,7 +357,7 @@ func (f *STPRGBReservationEvidence) oldRemoteView(channel *Channel) (*stpRGBEvid
 
 // Clone isolates mutable construction/missing state for an independently
 // rebuilt detached reservation. No query result or witness byte is aliased.
-func (f *STPRGBReservationEvidence) Clone() *STPRGBReservationEvidence {
+func (f *stpRGBReservationEvidence) Clone() *stpRGBReservationEvidence {
 	if f == nil {
 		return nil
 	}
@@ -350,6 +409,14 @@ func (f *STPRGBReservationEvidence) Clone() *STPRGBReservationEvidence {
 	copy.reservationFunding = append([]byte(nil), f.reservationFunding...)
 	copy.closedSourceFunding = append([]byte(nil), f.closedSourceFunding...)
 	copy.closedSourceBackup = append([]byte(nil), f.closedSourceBackup...)
+	if f.acceptedSource != nil {
+		record := *f.acceptedSource
+		record.Script = bytes.Clone(record.Script)
+		record.Inventory = bytes.Clone(record.Inventory)
+		copy.acceptedSource = &record
+	}
+
+	copy.ownSplice = f.ownSplice.clone()
 	copy.active = nil
 	if f.active != nil {
 		copy.active = copy.useView()
@@ -361,7 +428,7 @@ func (f *STPRGBReservationEvidence) Clone() *STPRGBReservationEvidence {
 
 // ValidateForChannel is local-only and must run immediately after acquiring
 // the original business lock, before modifying channel or reservation state.
-func (f *STPRGBReservationEvidence) ValidateForChannel(channel *Channel, request []byte) error {
+func (f *stpRGBReservationEvidence) ValidateForChannel(channel *Channel, request []byte) error {
 	if f == nil {
 		return nil
 	}

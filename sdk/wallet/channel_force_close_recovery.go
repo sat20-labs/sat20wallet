@@ -1,12 +1,14 @@
 package wallet
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
 
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
+	swire "github.com/sat20-labs/satoshinet/wire"
 )
 
 func needsWithdrawalFacts(channel *Channel) bool {
@@ -39,11 +41,40 @@ func usesRecoveryClose(resv *ClosingReservation) bool {
 	if len(resv.AssetProofs) != 0 || len(resv.Channel.AssetFunding) != 0 {
 		return true
 	}
-	if indexedChannel(resv.Channel) || needsRecoveryExchange(resv.Channel, resv.Channel.RemoteCommitment) || needsRecoveryExchange(resv.Channel, resv.Channel.LocalCommitment) {
+	channel := resv.Channel
+	if indexedChannel(channel) || needsRecoveryExchange(channel, channel.LocalCommitment) {
 		return true
 	}
-	return resv.Channel.LocalCommitment != nil && len(resv.Channel.LocalCommitment.AssetProofs) != 0 ||
-		resv.Channel.RemoteCommitment != nil && len(resv.Channel.RemoteCommitment.AssetProofs) != 0
+	if firstPlainPeerSweep(channel) {
+		// This sweep is only for the client's explicit withdrawal. Neither
+		// side's ordinary close has an automatic recovery obligation for it.
+		return false
+	}
+	return needsRecoveryExchange(channel, channel.RemoteCommitment)
+}
+
+func firstPlainPeerSweep(channel *Channel) bool {
+	if !channel.IsInitiator || channel.CommitHeight != 0 || len(channel.FundingUtxos) != 0 ||
+		len(channel.AssetFunding) != 0 || len(channel.ClosingAssetProofs) != 0 || needsRecoveryExchange(channel, channel.LocalCommitment) {
+		return false
+	}
+	remote := channel.RemoteCommitment
+	if remote == nil || remote.CommitTx == nil || len(remote.Others) != 1 || len(remote.PrevTxs) != 0 || len(remote.NextTxs) != 0 ||
+		len(remote.AssetProofs) != 0 || len(remote.RecoveryProofs) != 0 || remote.hasAuxiliaryAssetRecovery() {
+		return false
+	}
+	sweep := remote.Others[0]
+	if sweep == nil || sweep.CommitTx == nil || len(sweep.CommitTx.TxIn) != 1 || len(sweep.CommitTx.TxOut) != 1 ||
+		len(sweep.PrevTxs) != 0 || len(sweep.NextTxs) != 0 || len(sweep.AssetProofs) != 0 || len(sweep.RecoveryProofs) != 0 || sweep.DeAnchorTx != nil {
+		return false
+	}
+	input := sweep.CommitTx.TxIn[0]
+	parent := remote.CommitTx
+	if input == nil || input.PreviousOutPoint.Hash != parent.TxHash() || uint64(input.PreviousOutPoint.Index) >= uint64(len(parent.TxOut)) {
+		return false
+	}
+	previous := parent.TxOut[input.PreviousOutPoint.Index]
+	return previous != nil && bytes.Equal(previous.PkScript, channel.GetChannelPkScript())
 }
 
 // persistForceCloseLocked freezes the signed Bitcoin package, proof and
@@ -128,17 +159,19 @@ func (p *Manager) persistForceCloseLocked(resv *ClosingReservation, next Closing
 	if err := batch.Put(key, reservationRaw); err != nil {
 		return err
 	}
+	var retiredClaims []string
 	if status == CS_CLOSED_FORCELY {
 		preparedKey := stpPreparedRecoveryKey(resv.Channel)
 		if _, err := p.db.Read(preparedKey); err == nil {
 			if err := batch.Delete(preparedKey); err != nil {
 				return err
 			}
+			retiredClaims = append(retiredClaims, string(preparedKey))
 		} else if !errors.Is(err, indexer.ErrKeyNotFound) {
 			return err
 		}
 	}
-	if err := batch.Flush(); err != nil {
+	if err := p.flushChannelInputClaims(batch, GetChannelKey(candidate.ChannelId), &candidate, retiredClaims...); err != nil {
 		return err
 	}
 	// In-memory state is published only after both durable values committed.
@@ -330,17 +363,9 @@ func (p *Manager) importPeerCloseMainLocked(resv *ClosingReservation, actual *wi
 		return fmt.Errorf("peer channel force-close commitment changed")
 	}
 	if remote.DeAnchorTx != nil {
-		rpc := p.GetIndexerRPCClient_SatsNet()
-		if rpc == nil || !rpc.IsTxConfirmed(remote.DeAnchorTx.TxID()) {
-			return fmt.Errorf("peer channel force-close descending transaction is awaiting confirmation")
-		}
-		raw, err := rpc.GetRawTx(remote.DeAnchorTx.TxID())
+		confirmed, err := p.readConfirmedPeerBurn(remote.DeAnchorTx.TxID())
 		if err != nil {
 			return err
-		}
-		confirmed, err := DecodeMsgTx_SatsNet(raw)
-		if err != nil || confirmed.TxID() != remote.DeAnchorTx.TxID() {
-			return fmt.Errorf("peer channel force-close descending transaction is unavailable")
 		}
 		next := resv.ClosingDataInDB
 		next.DeAnchorTx = confirmed
@@ -349,6 +374,22 @@ func (p *Manager) importPeerCloseMainLocked(resv *ClosingReservation, actual *wi
 		}
 	}
 	return p.ImportSTPChannelSettlement(actual, remote.AssetProofs)
+}
+
+func (p *Manager) readConfirmedPeerBurn(id string) (*swire.MsgTx, error) {
+	rpc := p.GetIndexerRPCClient_SatsNet()
+	if rpc == nil || !rpc.IsTxConfirmed(id) {
+		return nil, fmt.Errorf("peer channel force-close descending transaction is awaiting confirmation")
+	}
+	raw, err := rpc.GetRawTx(id)
+	if err != nil {
+		return nil, err
+	}
+	confirmed, err := DecodeMsgTx_SatsNet(raw)
+	if err != nil || confirmed.TxID() != id {
+		return nil, fmt.Errorf("peer channel force-close descending transaction is unavailable")
+	}
+	return confirmed, nil
 }
 
 // Old observations may already contain Others, including an earlier broadcast

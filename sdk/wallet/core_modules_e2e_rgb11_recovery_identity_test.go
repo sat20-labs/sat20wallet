@@ -3,15 +3,19 @@ package wallet
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
-	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	indexer "github.com/sat20-labs/indexer/common"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
@@ -312,8 +316,27 @@ func coreRGB11BatchColdRestoreE2E(t *testing.T, cfg coreE2EConfig,
 	coreRequire(t, "issue multi-output batch asset", err)
 	_, err = sender.EnableConfiguredRGB11AddressReceive(RGB11ReceiveCapabilityOptions{})
 	coreRequire(t, "publish batch sender receive capability", err)
-	_, err = receiver.EnableConfiguredRGB11AddressReceive(RGB11ReceiveCapabilityOptions{})
-	coreRequire(t, "publish batch receiver capability", err)
+	from, err := sender.RootAccountID()
+	coreRequire(t, "read batch sender root", err)
+	to, err := receiver.RootAccountID()
+	coreRequire(t, "read batch receiver root", err)
+	coreID, err := accountServiceCoreNodeID(receiver.rootMessageNode(receiver.GetWallet()))
+	coreRequire(t, "read the batch receiver's current Core", err)
+	verify := dkvsindexer.RecordVerificationOptions{}
+	address := receiver.GetWallet().GetAddress()
+	endpoint, binding, err := sender.resolveRGBGroupBinding(address, verify)
+	coreRequire(t, "verify batch receiver binding from the sender", err)
+	coreAssert(t, from != to && binding.AccountID == to && binding.CoreNodeID == coreID,
+		"batch receiver is not an independent root at the fixture Core")
+	if binding.Capabilities&rgbGroupService == 0 {
+		// Restored roots can retain the previous signed descriptor.
+		coreRequire(t, "publish batch capability with the existing Core binding", receiver.BindAccountToCurrentCoreNode())
+		endpoint, binding, err = sender.resolveRGBGroupBinding(address, verify)
+		coreRequire(t, "read back the updated receiver binding from the sender", err)
+	}
+	coreAssert(t, endpoint.MailboxID == to && binding.CoreNodeID == coreID &&
+		binding.Capabilities&rgbGroupService != 0,
+		"batch receiver has no verified group binding at its Core")
 	tickerInfo := coreFindRGB11ContractInfo(t, sender, issued.ContractID)
 	assetName := issued.AssetName
 	destinations := []*SendAssetInfo{
@@ -330,39 +353,84 @@ func coreRGB11BatchColdRestoreE2E(t *testing.T, cfg coreE2EConfig,
 		"two committed Core mailbox outputs did not produce one signed transaction")
 	raw, err := chain.GetRawTx(txid)
 	coreRequire(t, "read the one original batch transaction", err)
+	tx, err := decodeRGB11BroadcastTx(raw)
+	coreRequire(t, "decode the one original signed batch transaction", err)
+	status, err := chain.GetTxStatus(txid)
+	coreRequire(t, "verify original batch in the Bitcoin mempool before receiver resumes", err)
+	coreAssert(t, tx.TxID() == txid && tx.HasWitness() && status != nil && status.InMempool && !status.Confirmed,
+		"offline recipient did not leave a complete signed batch in the mempool")
+
+	senderState, err := sender.GetRGB11State()
+	coreRequire(t, "read current batch output identities", err)
+	current := make(map[string]*rgb11wallet.TransferState)
+	currentIDs := make(map[string]bool)
+	ids := make([]string, len(destinations))
+	vouts := make([]uint32, len(destinations))
+	var groupID, proofHash, receiptKey, receiptHash string
+	for _, transfer := range senderState.Transfers {
+		if transfer == nil || transfer.Direction != "send" || transfer.Asset.Name != issued.AssetName {
+			continue
+		}
+		coreAssert(t, transfer.TransferID != "" && !currentIDs[transfer.TransferID],
+			"batch output omitted or duplicated its transfer identity")
+		committed, loadErr := sender.rgbManager.projectionStore.LoadPendingTransfer(transfer.TransferID)
+		coreRequire(t, "read Core receipt for sender batch output", loadErr)
+		coreAssert(t, committed != nil && rgbDeliveryReady(committed) && rgb11PendingHasWitness(committed) &&
+			bytes.Equal(committed.SignedTx, raw),
+			"batch output lost its committed mailbox receipt or the exact signed witness")
+		state := &committed.State
+		coreAssert(t, state.TransportMode == rgbGroupTransport && state.SenderAccountID == from &&
+			state.ReceiverAccountID == to && state.AddressMessageID != "" && state.ConsignmentHash != "" &&
+			state.DeliveryRecordKey != "" && state.DeliveryRecordHash != "" && state.WitnessTxID == txid &&
+			state.AckStatus == "mailbox-committed" && !state.DeliveryAcknowledged && state.AckRecordKey == "",
+			"batch child is missing its Core-only delivery identity")
+		vout := state.RecipientVout
+		coreAssert(t, vout > 0 && uint64(vout) <= uint64(len(ids)) && uint64(vout) < uint64(len(tx.TxOut)),
+			"batch child has an unexpected signed output index")
+		point := fmt.Sprintf("%s:%d", txid, vout)
+		coreAssert(t, ids[vout-1] == "" && len(state.OutputOutPoints) > 0 && state.OutputOutPoints[0] == point &&
+			tx.TxOut[vout].Value == rgb11CarrierValue && bytes.Equal(tx.TxOut[vout].PkScript, endpoint.PkScript) &&
+			state.Asset.Amount.Cmp(destinations[vout-1].AssetAmt) == 0,
+			"batch child does not bind its distinct signed recipient output and amount")
+		if groupID == "" {
+			groupID, proofHash, receiptKey, receiptHash = state.AddressMessageID, state.ConsignmentHash,
+				state.DeliveryRecordKey, state.DeliveryRecordHash
+		}
+		coreAssert(t, groupID == state.AddressMessageID && proofHash == state.ConsignmentHash &&
+			receiptKey == state.DeliveryRecordKey && receiptHash == state.DeliveryRecordHash,
+			"one group must share the same committed Core message key and hash across both children")
+		ids[vout-1], vouts[vout-1] = transfer.TransferID, vout
+		current[transfer.TransferID], currentIDs[transfer.TransferID] = state, true
+	}
+	coreAssert(t, len(current) == len(destinations), "batch omitted a durable sender output")
+
+	messageIDs := map[string]bool{groupID: true}
+	for _, child := range ids {
+		id, err := rgb11AddressMessageID(child)
+		coreRequire(t, "derive the original child message identity", err)
+		messageIDs[id] = true
+	}
+	envelope := coreReadRGBBatchGroup(t, receiver, from, to, groupID, txid, ids, vouts, messageIDs)
+	coreAssert(t, envelope.Record.Key == receiptKey, "Core stored the group under a different receipt key")
+	hash := sha256.Sum256(envelope.Record.Value)
+	coreAssert(t, hex.EncodeToString(hash[:]) == receiptHash, "Core stored different signed envelope bytes")
+	localReceipt := accountMessageView(envelope)
+	coreAssert(t, localReceipt != nil, "cannot bind local receive rows to the verified Core record")
+
 	coreRequire(t, "bring batch receiver online after broadcast", receiver.StartDKVSSync())
 	coreSynchronizeRestoredAccount(t, receiver)
 
-	// Require a durable and distinct Core receipt and wallet ACK per output.
-	// Replaying the recipient wallet must never start a second broadcast.
+	// Each child must be verified before confirmation. The group generates
+	// one Core receipt and the receiver persists both children without an ACK.
 	var staged []*rgb11wallet.TransferState
 	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		result, syncErr := receiver.SyncConfiguredRGB11AddressMailbox(context.Background(),
 			dkvsindexer.RecordVerificationOptions{})
-		coreRequire(t, "accept CoreNode batch consignments and persist ACKs", syncErr)
-		senderState, err := sender.GetRGB11State()
-		coreRequire(t, "read current batch output identities", err)
-		current := make(map[string]*rgb11wallet.TransferState)
-		currentIDs := make(map[string]bool)
-		for _, transfer := range senderState.Transfers {
-			if transfer != nil && transfer.Direction == "send" && transfer.Asset.Name == issued.AssetName {
-				coreAssert(t, transfer.TransferID != "" && transfer.WitnessTxID != "" && transfer.ConsignmentHash != "",
-					"current batch output omitted its transfer identity")
-				coreAssert(t, !currentIDs[transfer.TransferID], "current batch has duplicate output identities")
-				committed, loadErr := sender.rgbManager.projectionStore.LoadPendingTransfer(transfer.TransferID)
-				coreRequire(t, "read Core receipt for sender batch output", loadErr)
-				coreAssert(t, committed != nil && rgbDeliveryReady(committed) &&
-					committed.State.DeliveryRecordKey != "" && committed.State.DeliveryRecordHash != "" &&
-					committed.State.WitnessTxID == txid && rgb11PendingHasWitness(committed) &&
-					bytes.Equal(committed.SignedTx, raw),
-					"batch output lost its committed mailbox receipt or the exact signed witness")
-				current[transfer.TransferID], currentIDs[transfer.TransferID] = transfer, true
-			}
-		}
+		coreRequire(t, "verify and persist the CoreNode batch group", syncErr)
 		coreAssertRGB11MailboxErrors(t, receiver, currentIDs, result)
 		state, err := receiver.GetRGB11State()
-		coreRequire(t, "read exact receiver batch ACK states", err)
+		coreRequire(t, "read exact receiver batch states", err)
 		staged = nil
 		seen := make(map[string]bool)
 		for _, transfer := range state.Transfers {
@@ -376,16 +444,21 @@ func coreRGB11BatchColdRestoreE2E(t *testing.T, cfg coreE2EConfig,
 			coreAssert(t, !seen[transfer.TransferID], "batch output has duplicate receive lifecycles")
 			seen[transfer.TransferID] = true
 			coreAssert(t, transfer.Asset.Name == issued.AssetName && transfer.WitnessTxID == expected.WitnessTxID &&
-				transfer.ConsignmentHash == expected.ConsignmentHash && len(expected.OutputOutPoints) > 0 &&
+				transfer.ConsignmentHash == proofHash && transfer.Asset.Amount.Cmp(&expected.Asset.Amount) == 0 &&
+				transfer.RecipientVout == expected.RecipientVout && transfer.TransportMode == rgbGroupTransport &&
+				transfer.AddressMessageID == groupID && transfer.BatchID == groupID &&
+				transfer.BatchSize == len(ids) && slices.Equal(transfer.BatchTransferIDs, ids) &&
+				transfer.SenderAccountID == from && transfer.ReceiverAccountID == to &&
+				transfer.DeliveryRecordKey == receiptKey && transfer.DeliveryRecordHash == localReceipt.Receipt.Hash &&
+				!transfer.DeliveryAcknowledged && transfer.AckRecordKey == "" &&
 				len(transfer.OutputOutPoints) == 1 && transfer.OutputOutPoints[0] == expected.OutputOutPoints[0],
-				"receiver batch ACK is not bound to its exact sender output")
-			if transfer.DeliveryAcknowledged && transfer.AckStatus == "ack-sent" {
+				"receiver batch state is not bound to its exact group and sender output")
+			if transfer.Status == "pending" && transfer.AckStatus == "persisted" {
 				staged = append(staged, transfer)
 			}
 		}
-		coreAssert(t, len(current) <= len(destinations) && len(staged) <= len(destinations),
-			"batch produced extra send or receive output lifecycles")
-		if len(current) == len(destinations) && len(staged) == len(destinations) {
+		coreAssert(t, len(staged) <= len(destinations), "batch produced extra receive output lifecycles")
+		if len(staged) == len(destinations) {
 			break
 		}
 		coreAssert(t, chain.broadcastCount() == beforeBroadcast+1,
@@ -393,11 +466,13 @@ func coreRGB11BatchColdRestoreE2E(t *testing.T, cfg coreE2EConfig,
 		time.Sleep(100 * time.Millisecond)
 	}
 	coreAssert(t, len(staged) == len(destinations),
-		"receiver did not persist one exact ACK per batch output before the bounded wait")
+		"receiver did not verify and persist both unconfirmed outputs before the bounded wait")
 	for _, transfer := range staged {
-		coreAssert(t, transfer.WitnessTxID == txid,
-			"receiver ACK lifecycle was not bound to the returned full batch transaction")
 		coreAssertRGB11DirectMempoolRecovery(t, receiver, &RGB11PreparedTransfer{State: transfer, TxID: txid})
+	}
+	for _, reply := range coreReadBatchMailbox(t, sender, to, from) {
+		coreAssert(t, reply.Payload.Kind != AccountMessageKindRGB11ACK || !messageIDs[reply.Payload.ApplicationID],
+			"the recipient sent a wallet ACK for the group or a group child")
 	}
 	coreAssert(t, chain.broadcastCount() == beforeBroadcast+1,
 		"receiving or backing up the batch repeated its original broadcast")
@@ -422,7 +497,7 @@ func coreRGB11BatchColdRestoreE2E(t *testing.T, cfg coreE2EConfig,
 	recoveredBalance, err := coldReceiver.GetRGB11AssetBalance(&issued.AssetName)
 	coreRequire(t, "read cold-restored batch allocation", err)
 	coreAssert(t, recoveredBalance != nil && recoveredBalance.Value.Uint64() == 300,
-		"cold restore lost or duplicated the two acknowledged batch outputs")
+		"cold restore lost or duplicated the two verified batch outputs")
 
 	beforeRespend := chain.broadcastCount()
 	coreSendRGB11AddressAmountAndSettle(t, chain, coldReceiver, sender,
@@ -436,6 +511,60 @@ func coreRGB11BatchColdRestoreE2E(t *testing.T, cfg coreE2EConfig,
 		"cold-restored batch allocations could not be spent through the real send path")
 	coreSuspendRGBDevice(t, coldReceiver)
 	coreSuspendRGBDevice(t, sender)
+}
+
+func coreReadRGBBatchGroup(t *testing.T, receiver *Manager, from, to, groupID, txid string,
+	ids []string, vouts []uint32, messageIDs map[string]bool) *AccountDirectMessage {
+	t.Helper()
+	var group *AccountDirectMessage
+	for _, message := range coreReadBatchMailbox(t, receiver, from, to) {
+		item := accountMessageView(message)
+		coreAssert(t, item != nil, "authenticated batch mailbox record could not be decoded")
+		switch item.Kind {
+		case rgbGroupKind:
+			body, err := decodeRGBGroupEnvelope(item)
+			coreRequire(t, "verify authenticated Core group envelope", err)
+			if body.tx.TxID() != txid {
+				continue
+			}
+			coreAssert(t, group == nil && item.ID == groupID && slices.Equal(body.vouts, vouts),
+				"expected exactly one Core group envelope with the signed batch outputs")
+			for i, vout := range body.vouts {
+				coreAssert(t, ids[i] == rgb11BatchRecipientID(body.nativeID, vout-1),
+					"group envelope does not contain the original child transfer identity")
+			}
+			group = message
+		case AccountMessageKindRGB11Consignment:
+			coreAssert(t, !messageIDs[item.ID], "Core stored a separate legacy envelope for a group child")
+		}
+	}
+	coreAssert(t, group != nil, "verified Core mailbox is missing the batch group")
+	return group
+}
+
+// Read the current Core directory without advancing either wallet's worker.
+func coreReadBatchMailbox(t *testing.T, manager *Manager, from, to string) []*AccountDirectMessage {
+	t.Helper()
+	root, err := manager.accountManagementRootWallet()
+	coreRequire(t, "read batch mailbox root", err)
+	client, err := manager.ensureDKVSManager().primaryClient()
+	coreRequire(t, "read batch mailbox Core client", err)
+	prefix, err := mailboxPrefix(to, "msg")
+	coreRequire(t, "derive the exact Core mailbox scope", err)
+	ctx, cancel := context.WithTimeout(t.Context(), dkvsUnmanagedReadTimeout)
+	defer cancel()
+	records, err := client.readCurrentDirectory(ctx, prefix)
+	coreRequire(t, "read current signed batch mailbox records from Core", err)
+	var messages []*AccountDirectMessage
+	for _, record := range records {
+		if !strings.HasPrefix(record.Key, prefix+"/"+from+"/") {
+			continue
+		}
+		message, err := decodeWalletDirectRecord(root, record)
+		coreRequire(t, "authenticate the batch mailbox message", err)
+		messages = append(messages, message)
+	}
+	return messages
 }
 
 func coreRGB11SelfSendColdRestoreE2E(t *testing.T, cfg coreE2EConfig,

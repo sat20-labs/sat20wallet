@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
 
 	indexer "github.com/sat20-labs/indexer/common"
+	"github.com/sat20-labs/rgb11/consensus"
 	coreconsignment "github.com/sat20-labs/rgb11/consignment"
 	"github.com/sat20-labs/rgb11/schemas"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
@@ -35,12 +37,27 @@ type ProjectionStore struct {
 	locker       Locker
 	mu           sync.RWMutex
 	scope        string
+	assetChange  func(string)
 }
 
 type ProjectionReplacement struct {
 	Output *indexer.TxOutput
 	Asset  *indexer.AssetInfo
 	Proof  *AllocationProof
+}
+
+// SetAssetChangeHook is installed before the store is exposed to other users.
+// Snapshot imports staged in an external batch notify at that batch's commit.
+func (s *ProjectionStore) SetAssetChangeHook(notify func(string)) { s.assetChange = notify }
+
+func (s *ProjectionStore) notifyAssetChange(err *error) {
+	if *err != nil || s.assetChange == nil {
+		return
+	}
+	s.mu.RLock()
+	scope := s.scope
+	s.mu.RUnlock()
+	s.assetChange(scope)
 }
 
 func (s *ProjectionStore) SetScope(scope string) error {
@@ -273,16 +290,29 @@ func (s *ProjectionStore) StageDeleteLocalMetadata(batch indexer.WriteBatch) err
 }
 
 func (s *ProjectionStore) SaveLocalMetadata(name string, value []byte) error {
-	if s == nil || s.db == nil || len(value) == 0 {
-		return ErrWalletScope
-	}
-	key, err := s.localMetadataKey(name)
+	key, err := s.localMetadataWriteKey(name, value)
 	if err != nil {
 		return err
 	}
 	// Local cursors never enter the portable RGB recovery snapshot. A single
 	// KVDB.Write is atomic and must not advance its backup generation.
 	return s.db.Write(key, append([]byte(nil), value...))
+}
+
+// StageLocalMetadata stores a device-local cursor in the caller's atomic batch.
+func (s *ProjectionStore) StageLocalMetadata(batch indexer.WriteBatch, name string, value []byte) error {
+	key, err := s.localMetadataWriteKey(name, value)
+	if err != nil {
+		return err
+	}
+	return batch.Put(key, append([]byte(nil), value...))
+}
+
+func (s *ProjectionStore) localMetadataWriteKey(name string, value []byte) ([]byte, error) {
+	if s == nil || s.db == nil || len(value) == 0 {
+		return nil, ErrWalletScope
+	}
+	return s.localMetadataKey(name)
 }
 
 func (s *ProjectionStore) LoadLocalMetadata(name string) ([]byte, error) {
@@ -516,11 +546,30 @@ func (s *ProjectionStore) FindValidatedContractByAssetName(name indexer.AssetNam
 // including contracts without owned outputs. Unlike a cold ticker rebuild it
 // does not decode each nonempty receipt’s full consignment on a wallet refresh.
 func (s *ProjectionStore) ListKnownAssetNames() ([]indexer.AssetName, error) {
+	identities, err := s.ListKnownAssetIdentities()
+	if err != nil {
+		return nil, err
+	}
+	result := make([]indexer.AssetName, 0, len(identities))
+	for _, identity := range identities {
+		result = append(result, identity.Name)
+	}
+	return result, nil
+}
+
+type KnownAssetIdentity struct {
+	Name       indexer.AssetName
+	ContractID consensus.ContractID
+}
+
+// ListKnownAssetIdentities returns only identity metadata from this scope's
+// validated receipt index. It never loads balance, lock or transfer state.
+func (s *ProjectionStore) ListKnownAssetIdentities() ([]KnownAssetIdentity, error) {
 	prefix, err := s.scopedPrefix("validation-")
 	if err != nil {
 		return nil, err
 	}
-	names := make(map[indexer.AssetName]string)
+	names := make(map[indexer.AssetName]consensus.ContractID)
 	err = s.db.BatchRead(prefix, false, func(key, raw []byte) error {
 		hash := string(key[len(prefix):])
 		var receipt ValidationReceipt
@@ -557,11 +606,15 @@ func (s *ProjectionStore) ListKnownAssetNames() ([]indexer.AssetName, error) {
 				return err
 			}
 		}
-		id, err := RGB11ContractIDHex(receipt.ContractID)
+		id, err := consensus.ParseContractID(receipt.ContractID)
 		if err != nil {
-			return err
+			hexID, err := consensus.IDFromHex(receipt.ContractID)
+			if err != nil {
+				return err
+			}
+			id = consensus.ContractID(hexID)
 		}
-		if previous := names[name]; previous != "" && previous != id {
+		if previous, exists := names[name]; exists && previous != id {
 			return dkvsindexer.ErrWriteConflict
 		}
 		names[name] = id
@@ -570,11 +623,11 @@ func (s *ProjectionStore) ListKnownAssetNames() ([]indexer.AssetName, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := make([]indexer.AssetName, 0, len(names))
-	for name := range names {
-		result = append(result, name)
+	result := make([]KnownAssetIdentity, 0, len(names))
+	for name, id := range names {
+		result = append(result, KnownAssetIdentity{Name: name, ContractID: id})
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].String() < result[j].String() })
+	sort.Slice(result, func(i, j int) bool { return result[i].Name.String() < result[j].Name.String() })
 	return result, nil
 }
 
@@ -716,7 +769,8 @@ func (s *ProjectionStore) SavePendingTransfer(pending *PendingTransfer) error {
 
 // SavePendingTransfers atomically persists every recipient state belonging to
 // one Bitcoin batch before any relay record can be published.
-func (s *ProjectionStore) SavePendingTransfers(pendingList []*PendingTransfer) error {
+func (s *ProjectionStore) SavePendingTransfers(pendingList []*PendingTransfer) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if len(pendingList) == 0 {
 		return ErrValidationReceipt
 	}
@@ -784,7 +838,10 @@ func (s *ProjectionStore) SavePendingTransfers(pendingList []*PendingTransfer) e
 	return batch.Flush()
 }
 
-func (s *ProjectionStore) LoadPendingTransfer(transferID string) (*PendingTransfer, error) {
+// ReadPendingTransferRecord is the private journal, without a common
+// reservation overlay or object reads. Use it under the outer reservation
+// read gate to compare the two stores before an irreversible action.
+func (s *ProjectionStore) ReadPendingTransferRecord(transferID string) (*PendingTransfer, error) {
 	key, err := s.pendingKey(transferID)
 	if err != nil {
 		return nil, err
@@ -797,6 +854,17 @@ func (s *ProjectionStore) LoadPendingTransfer(transferID string) (*PendingTransf
 	if err := decode(raw, &pending); err != nil {
 		return nil, err
 	}
+	if pending.State.TransferID != transferID {
+		return nil, ErrInvalidProof
+	}
+	return &pending, nil
+}
+
+func (s *ProjectionStore) LoadPendingTransfer(transferID string) (*PendingTransfer, error) {
+	pending, err := s.ReadPendingTransferRecord(transferID)
+	if err != nil {
+		return nil, err
+	}
 	if err := pending.LoadPreservedChanges(s.LoadObject); err != nil {
 		return nil, err
 	}
@@ -805,7 +873,32 @@ func (s *ProjectionStore) LoadPendingTransfer(transferID string) (*PendingTransf
 		return nil, err
 	}
 	pending.State = *state
-	return &pending, nil
+	return pending, nil
+}
+
+// CompareReservationState compares the private and common DB encodings by
+// normalizing both with the RGB codec. Phase-only disagreements do not change
+// the immutable witness identity; neither phase can then authorize a spend.
+func CompareReservationState(observed, common *TransferState) (identical, phaseOnly bool, err error) {
+	if observed == nil || common == nil {
+		return false, false, ErrRGB11Inconsistent
+	}
+	want, err := encode(observed)
+	if err != nil {
+		return false, false, err
+	}
+	got, err := encode(common)
+	if err != nil {
+		return false, false, err
+	}
+	if bytes.Equal(want, got) {
+		return true, false, nil
+	}
+	phase := *common
+	phase.Status, phase.AckStatus = observed.Status, observed.AckStatus
+	phase.RejectReason, phase.RejectedOpouts = observed.RejectReason, observed.RejectedOpouts
+	got, err = encode(&phase)
+	return false, err == nil && bytes.Equal(want, got), err
 }
 
 func (s *ProjectionStore) SavePendingTransferState(pending *PendingTransfer) error {
@@ -827,7 +920,8 @@ func (s *ProjectionStore) CompareAndSavePendingTransferStates(expected, pendingL
 	return s.savePendingTransferStates(pendingList, expected)
 }
 
-func (s *ProjectionStore) savePendingTransferStates(pendingList, expected []*PendingTransfer) error {
+func (s *ProjectionStore) savePendingTransferStates(pendingList, expected []*PendingTransfer) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if len(pendingList) == 0 {
 		return ErrValidationReceipt
 	}
@@ -911,7 +1005,8 @@ func (s *ProjectionStore) flushCompared(batch indexer.WriteBatch, expected map[s
 // bytes after every recipient sharing the Bitcoin transaction has settled.
 // The content-addressed object remains immutable history and may be the only
 // validated consumer or exact retry body available after recovery.
-func (s *ProjectionStore) CompactSettledRecipientConsignments(transferIDs []string) error {
+func (s *ProjectionStore) CompactSettledRecipientConsignments(transferIDs []string) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if len(transferIDs) == 0 {
 		return ErrValidationReceipt
 	}
@@ -957,7 +1052,8 @@ func (s *ProjectionStore) CompactSettledRecipientConsignments(transferIDs []stri
 // CompactRejectedTransfers drops unbroadcast transaction and consignment
 // payloads after a terminal batch refusal while retaining the small lifecycle
 // record for UI/history. RGB carrier history is never deleted by this method.
-func (s *ProjectionStore) CompactRejectedTransfers(transferIDs []string) error {
+func (s *ProjectionStore) CompactRejectedTransfers(transferIDs []string) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if len(transferIDs) == 0 {
 		return ErrValidationReceipt
 	}
@@ -1120,7 +1216,8 @@ func (s *ProjectionStore) objectReferences() (map[string]struct{}, error) {
 
 // SaveTransferState persists lifecycle history which has no sender-side
 // private PSBT payload, such as an incoming transfer accepted by this wallet.
-func (s *ProjectionStore) SaveTransferState(state *TransferState) error {
+func (s *ProjectionStore) SaveTransferState(state *TransferState) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if state == nil || state.TransferID == "" || state.Direction == "" || state.Status == "" {
 		return ErrValidationReceipt
 	}
@@ -1137,7 +1234,8 @@ func (s *ProjectionStore) SaveTransferState(state *TransferState) error {
 
 // CompareAndSaveTransferState applies a network result only to the receive
 // record observed before the request. It does not change the record encoding.
-func (s *ProjectionStore) CompareAndSaveTransferState(expected, state *TransferState) error {
+func (s *ProjectionStore) CompareAndSaveTransferState(expected, state *TransferState) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if expected == nil || state == nil || expected.TransferID != state.TransferID {
 		return ErrValidationReceipt
 	}
@@ -1257,7 +1355,8 @@ func (s *ProjectionStore) ListTransfers() ([]*TransferState, error) {
 // one KVDB batch. The outpoint is locked first, so any storage failure is
 // fail-safe: it may leave an extra lock but can never expose an unlocked RGB
 // carrier without its proof.
-func (s *ProjectionStore) CommitProjection(output *indexer.TxOutput, asset *indexer.AssetInfo, proof *AllocationProof) error {
+func (s *ProjectionStore) CommitProjection(output *indexer.TxOutput, asset *indexer.AssetInfo, proof *AllocationProof) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if s == nil || s.db == nil || s.locker == nil || output == nil || asset == nil || proof == nil {
 		return ErrProjectionMismatch
 	}
@@ -1373,19 +1472,37 @@ func (s *ProjectionStore) LoadProof(outpoint string, name indexer.AssetName) (*A
 	return &proof, nil
 }
 
+// ListProofsAtOutpoint observes only this carrier's sidecars. Callers that
+// also inspect its output/receipts must hold their reservation read gate.
+func (s *ProjectionStore) ListProofsAtOutpoint(outpoint string) (map[indexer.AssetName]*AllocationProof, error) {
+	if outpoint == "" {
+		return nil, ErrInvalidProof
+	}
+	prefix, err := s.scopedPrefix("proof-" + outpoint + "-")
+	if err != nil {
+		return nil, err
+	}
+	proofs := make(map[indexer.AssetName]*AllocationProof)
+	err = s.db.BatchRead(prefix, false, func(key, raw []byte) error {
+		proof := new(AllocationProof)
+		if err := decode(raw, proof); err != nil {
+			return err
+		}
+		if proof.OutPoint != outpoint || !IsCanonicalAssetName(proof.AssetName) ||
+			string(key) != string(prefix)+proof.AssetName.String() || proofs[proof.AssetName] != nil {
+			return ErrInvalidProof
+		}
+		proofs[proof.AssetName] = proof
+		return nil
+	})
+	return proofs, err
+}
+
 // SaveProofState updates chain-derived lifecycle fields only. Consensus-bound
 // proof identity is checked against the currently stored sidecar.
-func (s *ProjectionStore) SaveProofState(proof *AllocationProof) error {
+func (s *ProjectionStore) SaveProofState(proof *AllocationProof) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if proof == nil {
-		return ErrInvalidProof
-	}
-	current, err := s.LoadProof(proof.OutPoint, proof.AssetName)
-	if err != nil {
-		return err
-	}
-	if current.OperationID != proof.OperationID || current.AssignmentType != proof.AssignmentType ||
-		current.AssignmentIndex != proof.AssignmentIndex || current.ConsignmentHash != proof.ConsignmentHash ||
-		current.ValidationHash != proof.ValidationHash || !bytes.Equal(current.SealDisclosure, proof.SealDisclosure) {
 		return ErrInvalidProof
 	}
 	encoded, err := encode(proof)
@@ -1402,6 +1519,28 @@ func (s *ProjectionStore) SaveProofState(proof *AllocationProof) error {
 	}
 	defer batch.Close()
 	if err := batch.Put(key, encoded); err != nil {
+		return err
+	}
+	check := func(indexer.WriteBatch) (func(bool), error) {
+		current, err := s.LoadProof(proof.OutPoint, proof.AssetName)
+		if err != nil {
+			return nil, err
+		}
+		if current.OutPoint != proof.OutPoint || current.AssetName != proof.AssetName ||
+			current.OperationID != proof.OperationID || current.AssignmentType != proof.AssignmentType ||
+			current.AssignmentIndex != proof.AssignmentIndex || current.ConsignmentHash != proof.ConsignmentHash ||
+			current.ValidationHash != proof.ValidationHash || current.StateClass != proof.StateClass ||
+			!bytes.Equal(current.StateData, proof.StateData) || current.SealCommitment != proof.SealCommitment ||
+			!bytes.Equal(current.SealDisclosure, proof.SealDisclosure) || current.WitnessTxID != proof.WitnessTxID ||
+			!reflect.DeepEqual(current.CarrierBinding, proof.CarrierBinding) {
+			return nil, ErrInvalidProof
+		}
+		return nil, nil
+	}
+	if committer, ok := batch.(ReservationCommitBatch); ok {
+		return committer.FlushWith(check)
+	}
+	if _, err := check(batch); err != nil {
 		return err
 	}
 	return batch.Flush()
@@ -1478,7 +1617,8 @@ func (s *ProjectionStore) prepareProjectionReplacements(replacements []Projectio
 // StageProjections stores locally validated transaction outputs without
 // deleting the consumed carriers. The consumed proofs remain as rollback data
 // until Bitcoin evidence confirms which transaction state is active.
-func (s *ProjectionStore) StageProjections(replacements []ProjectionReplacement) error {
+func (s *ProjectionStore) StageProjections(replacements []ProjectionReplacement) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	outputs, proofs, err := s.prepareProjectionReplacements(replacements)
 	if err != nil {
 		return err
@@ -1517,10 +1657,45 @@ func (s *ProjectionStore) StageProjections(replacements []ProjectionReplacement)
 	return batch.Flush()
 }
 
+// StageDeleteCarrierProjection removes a fully validated carrier's output and
+// its exact sidecars. Settled change records arrive with the carrier's private
+// disclosures removed. The caller validates and commits them with the lock.
+func (s *ProjectionStore) StageDeleteCarrierProjection(batch indexer.WriteBatch, output *indexer.TxOutput,
+	changes []*PendingTransfer) error {
+	key, err := s.outputKey(output.OutPointStr)
+	if err != nil {
+		return err
+	}
+	for _, asset := range output.Assets {
+		key, err := s.proofKey(output.OutPointStr, asset.Name)
+		if err != nil {
+			return err
+		}
+		if err := batch.Delete(key); err != nil {
+			return err
+		}
+	}
+	for _, pending := range changes {
+		pendingKey, err := s.pendingKey(pending.State.TransferID)
+		if err != nil {
+			return err
+		}
+		raw, err := encode(pending)
+		if err != nil {
+			return err
+		}
+		if err := batch.Put(pendingKey, raw); err != nil {
+			return err
+		}
+	}
+	return batch.Delete(key)
+}
+
 // DeleteProjections removes derived outputs while retaining validation
 // history. It is used to roll a staged mempool transition back after eviction
 // or a chain reorganization.
-func (s *ProjectionStore) DeleteProjections(outpoints []string) error {
+func (s *ProjectionStore) DeleteProjections(outpoints []string) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if s == nil || s.db == nil {
 		return ErrProjectionMismatch
 	}
@@ -1569,7 +1744,8 @@ func (s *ProjectionStore) DeleteProjections(outpoints []string) error {
 // ReplaceProjections atomically switches consumed carriers to locally
 // validated change allocations. Every replacement is locked and receipt-
 // checked before the write batch can delete any old projection.
-func (s *ProjectionStore) ReplaceProjections(consumedOutpoints []string, replacements []ProjectionReplacement) error {
+func (s *ProjectionStore) ReplaceProjections(consumedOutpoints []string, replacements []ProjectionReplacement) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if s == nil || s.db == nil || s.locker == nil || len(consumedOutpoints) == 0 {
 		return ErrProjectionMismatch
 	}

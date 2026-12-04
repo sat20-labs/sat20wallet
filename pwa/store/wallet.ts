@@ -430,7 +430,10 @@ export const useWalletStore = defineStore('wallet', () => {
   }
 
   const setLocked = (value: boolean) => {
-    if (value) setWalletSessionUnlocked(false)
+    if (value) {
+      walletManager.clearSettingsUTXORelease()
+      setWalletSessionUnlocked(false)
+    }
     walletStorage.setRuntimeLocked(value)
     locked.value = value
   }

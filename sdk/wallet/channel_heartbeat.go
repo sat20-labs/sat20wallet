@@ -43,6 +43,11 @@ func (p *Manager) validateClosedReopenExistingFunding(channelID string, selected
 	if selected == nil || selected.OutPointStr == "" {
 		return nil, closedChannelFundingApprovalRequired(channelID)
 	}
+	if protected, err := p.utxoLockerL1.inputRequiresProtocolProof(selected.OutPointStr); err != nil {
+		return nil, err
+	} else if protected {
+		return nil, fmt.Errorf("selected channel funding %s is a protected asset carrier", selected.OutPointStr)
+	}
 	existing, err := p.l1IndexerClient.GetExistingUtxos([]string{selected.OutPointStr})
 	if err != nil {
 		return nil, fmt.Errorf("cannot revalidate channel funding availability: %w", err)
@@ -177,6 +182,9 @@ func (p *Manager) runChannelHeartbeatTick(contexts ...context.Context) {
 	ctx := context.Background()
 	if len(contexts) != 0 && contexts[0] != nil {
 		ctx = contexts[0]
+	}
+	if p.stpArchive.repairPending.Swap(false) {
+		p.startSTPChannelMaterialRestore()
 	}
 	p.channelIdentityMu.RLock()
 	p.mutex.RLock()

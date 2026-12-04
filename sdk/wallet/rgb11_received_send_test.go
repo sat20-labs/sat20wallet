@@ -194,8 +194,13 @@ func TestRGB11ReceivedFullSend(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if state.ConsistencyStatus != "ok" || len(state.Proofs) != 1 || state.Proofs[0].Status != "spending" || len(state.Outputs) != 1 || len(state.Transfers) != 2 || len(state.Assets) != 0 {
-					t.Fatal("settled full-send projection changed")
+				if state.ConsistencyStatus != "ok" || len(state.Proofs) != 1 ||
+					state.Proofs[0].OutPoint != source || state.Proofs[0].Status != "spending" || len(state.Transfers) != 2 {
+					t.Fatal("settled full send lost its historical proof or transfer lifecycle")
+				}
+				if len(state.Outputs) != 0 || len(state.Assets) != 0 ||
+					len(state.AvailableAssets) != 0 || len(state.PendingAssets) != 0 {
+					t.Fatal("a fully consumed carrier must not appear as a current or frozen holding")
 				}
 				for _, transfer := range state.Transfers {
 					if transfer.Status != "settled" {

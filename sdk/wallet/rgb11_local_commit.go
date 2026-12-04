@@ -47,5 +47,26 @@ func (s *rgb11SnapshotReservations) StageReservationMetadata(batch indexer.Write
 	if !s.localMutation {
 		return nil, nil
 	}
-	return s.manager.StageReservationMetadata(batch, scope)
+	finish, err := s.manager.StageReservationMetadata(batch, scope)
+	if err != nil || finish == nil || !s.depositHandoff {
+		return finish, err
+	}
+	s.finishDepositMetadata = finish
+	return func(committed bool) {
+		if !committed {
+			// This also covers errors before the deposit completion
+			// callback has acquired its local protection locks.
+			s.completeDepositMetadata(false)
+		}
+		// On success the deposit completion releases Status/Locker before
+		// notifying account observers or allowing another catalog commit.
+	}, nil
+}
+
+func (s *rgb11SnapshotReservations) completeDepositMetadata(committed bool) {
+	if s.finishDepositMetadata != nil {
+		finish := s.finishDepositMetadata
+		s.finishDepositMetadata = nil
+		finish(committed)
+	}
 }

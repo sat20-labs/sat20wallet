@@ -382,3 +382,32 @@ func TestRestoredPeerChannelUsesWalletAndServerNodeIDs(t *testing.T) {
 		t.Fatal("account payment key was accepted as wallet node id")
 	}
 }
+
+func TestPeerNewGenerationDoesNotBypassCorruptReadyJournal(t *testing.T) {
+	manager, local := newChannelSyncTestState(t)
+	if err := manager.SaveChannelInDB(&local.ChannelInDB); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := manager.db.Read([]byte(GetChannelKey(local.ChannelId)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var peer ChannelInDB
+	if err := DecodeFromBytes(raw, &peer); err != nil {
+		t.Fatal(err)
+	}
+	peer.FundingTime++
+	peer.CommitHeight++
+	owner := local.LocalWallet()
+	badKey := stpCommitmentKey(local, "remote")
+	if err := manager.db.Write(badKey, []byte("corrupt prior remote journal")); err != nil {
+		t.Fatal(err)
+	}
+	candidate := &Channel{ChannelInDB: peer, manager: manager, localWallet: owner}
+	if err := manager.replaceChannelFromPeer(candidate, owner); !errors.Is(err, errInvalidSTPReadyJournal) {
+		t.Fatalf("higher peer generation bypassed damaged local signing state: %v", err)
+	}
+	if manager.GetChannel(local.ChannelId) != local || local.CommitHeight >= candidate.CommitHeight {
+		t.Fatal("failed synchronization exposed the replacement channel")
+	}
+}

@@ -22,6 +22,8 @@ import (
 	"github.com/sat20-labs/satoshinet/anchortx/nativeproof"
 )
 
+// Public Go transport selectors. NodeClient maps them to the shared
+// preparation stages before signing and sending an action notification.
 const RGB11DepositPrepareAction = "rgb11-contract-deposit"
 const RGB11DepositPeerPrepareAction = "rgb11-contract-deposit-peer"
 const RGB11ContractDepositVersion = 1
@@ -122,6 +124,45 @@ func (p *Manager) prepareRGB11ContractDeposit(ctx context.Context, contract Cont
 	return p.prepareRGB11DepositWithBinding(ctx, contract, recipient, assetName, amount, feeRate, owner, directPeer, nil)
 }
 
+type rgb11LaunchInputClaim struct {
+	point string
+	asset indexer.AssetName
+	value *Decimal
+}
+
+// Only the issuing Core's fixed installation may spend the source protected
+// by the launch journal. A normal deposit, even into the same pool, does not
+// carry this authorization.
+func (p *rgb11Manager) rgb11LaunchInstallationClaim(pool *LaunchPoolContractRunTime,
+	recipient string, asset indexer.AssetName, amount *Decimal) (*rgb11LaunchInputClaim, error) {
+	issuer := p.wallet.GetPaymentPubKey().SerializeCompressed()
+	if !pool.IsInitiator() || pool.HasRun != 0 || recipient != pool.Address() ||
+		!bytes.Equal(pool.LocalPubKey, issuer) || amount.Cmp(pool.launchAssetAmount(pool.MaxSupply)) != 0 {
+		return nil, fmt.Errorf("RGB11 launchpool installation does not match owner, destination or full supply")
+	}
+	identity, err := pool.rgb11LaunchPoolIdentity()
+	if err != nil {
+		return nil, err
+	}
+	point := identity.source.String()
+	raw, err := p.db.Read(rgb11LaunchPoolKey("source", point))
+	if err != nil {
+		return nil, fmt.Errorf("read RGB11 launchpool installation source: %w", err)
+	}
+	var record rgb11LaunchPoolGenesis
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return nil, err
+	}
+	if err := record.validate(); err != nil {
+		return nil, err
+	}
+	if record.Owner != hex.EncodeToString(issuer) || record.Contract.Content() != pool.LaunchPoolContract.Content() ||
+		record.Source.Outpoint != point || record.Source.Assets[0].Name != asset || amount.Precision != identity.precision {
+		return nil, fmt.Errorf("RGB11 launchpool installation does not match the durable issuance source")
+	}
+	return &rgb11LaunchInputClaim{point: point, asset: asset, value: amount.Clone()}, nil
+}
+
 func (p *Manager) prepareRGB11DepositWithBinding(ctx context.Context, contract ContractRuntime, recipient,
 	assetName, amount string, feeRate int64, owner common.Wallet, directPeer bool,
 	binding *rgb11VerifiedChainAsset) (*RGB11ContractDeposit, error) {
@@ -205,6 +246,14 @@ func (p *Manager) prepareRGB11DepositWithBinding(ctx context.Context, contract C
 			expiry := time.Now().Add(24 * time.Hour).Unix()
 			invoice := invoicing.Invoice{Contract: &contractID, Beneficiary: beneficiary, Expiry: &expiry,
 				Assignment: &invoicing.InvoiceState{Kind: invoicing.StateAmount, Amount: invoicing.Amount(value.Value.Uint64())}}
+			if pool, launch := contract.(*LaunchPoolContractRunTime); directPeer && launch {
+				claim, err := rgb.rgb11LaunchInstallationClaim(pool, recipient, *local, value)
+				if err != nil {
+					return nil, err
+				}
+				rgb.launchInputClaim = claim
+				defer func() { rgb.launchInputClaim = nil }()
+			}
 			rgb.rgb11DepositMemo = memo
 			defer func() { rgb.rgb11DepositMemo = nil }()
 			prepared, err := rgb.prepareRGB11TransferForEndpoints(ctx, RGB11SendRequest{Invoice: invoice.String(), FeeRate: feeRate, MinConfirmations: 1}, false, nil)
@@ -459,7 +508,7 @@ func (p *Manager) ReceiveRGB11ContractDeposit(ctx context.Context, contract Cont
 	if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 		return err
 	}
-	return p.GetDB().Write(key, raw)
+	return p.utxoLockerL1.putWithProtectedInputs(key, raw, map[string]struct{}{point.String(): {}})
 }
 
 // The prepared receipt never authorizes minting. Resolve the final Bitcoin
@@ -547,6 +596,10 @@ func (p *Manager) HasRGB11DepositMaterial(contractURL, outpoint string) (bool, e
 
 func (p *Manager) loadRGB11ContractDeposit(contractURL, outpoint string) (*RGB11ContractDeposit, error) {
 	raw, err := p.GetDB().Read(rgb11DepositKey("receive", outpoint))
+	return decodeRGB11ContractDepositRecord(contractURL, outpoint, raw, err)
+}
+
+func decodeRGB11ContractDepositRecord(contractURL, outpoint string, raw []byte, err error) (*RGB11ContractDeposit, error) {
 	if errors.Is(err, indexer.ErrKeyNotFound) {
 		return nil, ErrRGB11ContractInputNotFound
 	}
@@ -566,7 +619,14 @@ func (p *Manager) loadRGB11ContractDeposit(contractURL, outpoint string) (*RGB11
 }
 
 func (p *Manager) MaterializeRGB11ContractInput(ctx context.Context, contract ContractRuntime, outpoint string) (*RGB11ContractInput, error) {
-	deposit, err := p.loadRGB11ContractDeposit(contract.URL(), outpoint)
+	return p.materializeRGB11ContractInput(ctx, contract, outpoint, nil, nil)
+}
+
+func (p *Manager) materializeRGB11ContractInput(ctx context.Context, contract ContractRuntime, outpoint string,
+	data *InvokeDataInBlock, invoke *InvokeTx) (*RGB11ContractInput, error) {
+	key := rgb11DepositKey("receive", outpoint)
+	raw, err := p.GetDB().Read(key)
+	deposit, err := decodeRGB11ContractDepositRecord(contract.URL(), outpoint, raw, err)
 	if err != nil {
 		return nil, err
 	}
@@ -574,8 +634,17 @@ func (p *Manager) MaterializeRGB11ContractInput(ctx context.Context, contract Co
 	if err != nil {
 		return nil, err
 	}
-	if err := validateObservedRGB11Deposit(scope.evidence, deposit, true); err != nil {
-		return nil, err
+	var handoff *rgb11DepositHandoff
+	if data != nil && data.LiveL1Block != nil && p.IsServerMode() {
+		handoff, err = scope.proveRGB11DepositHandoff(ctx, contract, deposit, key, raw, data, invoke)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if handoff == nil {
+		if err := validateObservedRGB11Deposit(scope.evidence, deposit, true); err != nil {
+			return nil, err
+		}
 	}
 	if p.l2IndexerClient == nil {
 		return nil, fmt.Errorf("RGB11 deposit mapping lookup unavailable")
@@ -585,6 +654,9 @@ func (p *Manager) MaterializeRGB11ContractInput(ctx context.Context, contract Co
 	case errors.Is(err, indexer.ErrKeyNotFound):
 		// Only an explicitly absent mapping permits new admission. Current
 		// source, ownership and co-asset checks remain mandatory here.
+		if handoff != nil {
+			ctx = context.WithValue(ctx, rgb11DepositHandoffKey{}, handoff)
+		}
 		if err := p.RegisterRGB11SettlementSource(ctx, contract.GetRuntimeBase().GetLocalWallet(), contract.Address(), deposit.Source); err != nil {
 			return nil, err
 		}
@@ -597,6 +669,11 @@ func (p *Manager) MaterializeRGB11ContractInput(ctx context.Context, contract Co
 		// not change that fact and must not recreate spendable inventory.
 		if err := p.validateRGB11DepositHistory(ctx, contract, deposit.Source, locator.AnchorTxId); err != nil {
 			return nil, err
+		}
+		if handoff != nil {
+			if err := handoff.stageMappedEffect(ctx, scope); err != nil {
+				return nil, err
+			}
 		}
 	}
 	local, err := p.RGB11LocalAsset(contract.GetAssetName())
@@ -667,21 +744,4 @@ func (p *Manager) confirmedPoolSpender(evidence rgb11wallet.BitcoinEvidenceProvi
 		return "", fmt.Errorf("historical RGB11 pool source consumer differs from its signed withdrawal")
 	}
 	return candidate, nil
-}
-
-// RGB11ContractInputProtected guards generic Bitcoin fee selection even
-// before a derived RGB wallet projection or transient UTXO lock is rebuilt.
-// A storage error must be treated as protected by the caller.
-func (p *Manager) RGB11ContractInputProtected(outpoint string) (bool, error) {
-	_, err := p.GetDB().Read(rgb11DepositKey("receive", outpoint))
-	if errors.Is(err, indexer.ErrKeyNotFound) {
-		_, err = p.GetDB().Read(rgb11LaunchPoolKey("source", outpoint))
-		if errors.Is(err, indexer.ErrKeyNotFound) {
-			return false, nil
-		}
-	}
-	if err != nil {
-		return true, err
-	}
-	return true, nil
 }

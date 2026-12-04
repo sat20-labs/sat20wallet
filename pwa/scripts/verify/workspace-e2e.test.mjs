@@ -40,11 +40,21 @@ test('stage commands contain one Go test verb before their flags and package', (
 })
 
 test('default catalog contains only real local-chain entry points', () => {
-  assert.equal(stageCatalog.length, 9)
+  assert.equal(stageCatalog.length, 11)
   assert.ok(stageCatalog.every(stage => stage.tests.every(name => name.startsWith('TestSDKPWARealRegtest'))))
   assert.ok(selectStages(['pwa-canonical'])[0].tests.includes('TestSDKPWARealRegtestAssetContextStabilityBrowser'))
   assert.throws(() => selectStages(['indexer-silentpay']), /unknown stage/)
   assert.throws(() => selectStages(['transcend-stp']), /unknown stage/)
+})
+
+test('offline RGB display acceptance selects just the real offline browser case', () => {
+  const [group] = buildGroups(selectStages(['pwa-rgb-offline-balance']))
+  assert.equal(group.id, 'rgb11-offline-display')
+  assert.deepEqual(group.steps.map(step => [step.id, step.purpose]), [
+    ['TestSDKPWARealRegtestNodeReadiness', 'prerequisite'],
+    ['TestSDKPWARealRegtestFreshAccountPreparation', 'prerequisite'],
+    ['TestSDKPWARealRegtestRGBOfflineBalanceBrowser', 'case'],
+  ])
 })
 
 test('only shared setup errors stop later independent groups', () => {
@@ -353,7 +363,7 @@ test('plan subprocess expands prerequisites without contacting services or requi
   const groups = buildGroups(pwaStages)
   assert.deepEqual(groups.map(group => [group.id, group.selectedTests.length]), [
     ['wallet-and-dapp', 3], ['account-recovery-and-renewal', 1], ['bitcoin-assets', 8],
-    ['rgb11-onchain', 3], ['satoshinet-and-btc-channel', 7], ['pos-v2', 1],
+    ['rgb11-onchain', 3], ['rgb11-offline-display', 1], ['satoshinet-and-btc-channel', 7], ['pos-v2', 1],
     ['rgb11-cross-layer', 2], ['btc-mining', 1], ['guardian-2of3', 1],
   ])
   assert.deepEqual(groups.flatMap(group => group.selectedTests).sort(), pwaStages.flatMap(stage => stage.tests).sort())

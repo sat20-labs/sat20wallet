@@ -89,7 +89,7 @@ import SubWalletSelector from '@/components/wallet/SubWalletSelector.vue'
 import CopyButton from '@/components/common/CopyButton.vue'
 import ReceiveQRCode from '@/components/wallet/ReceiveQRCode.vue'
 import { useChannelStore, useWalletStore, useL1Store } from '@/store'
-import { useUnifiedAssets, useL2Assets } from '@/composables'
+import { useL1Assets, useL2Assets } from '@/composables'
 import { useAssetOperations } from '@/composables/useAssetOperations'
 import { useRouter, useRoute } from 'vue-router'
 import { useToast } from '@/components/ui/toast-new'
@@ -140,7 +140,7 @@ const isL1AssetsActive = computed(() => selectTab.value === 'l1')
 const isL2AssetsActive = computed(() => selectTab.value === 'l2')
 const isChannelActive = computed(() => selectTab.value === 'channel')
 const assetQueriesReady = ref(false)
-const { refreshL1Assets } = useUnifiedAssets({
+const { refreshL1Assets } = useL1Assets({
   enabled: computed(() => assetQueriesReady.value && isL1AssetsActive.value),
 })
 const { refreshL2Assets } = useL2Assets({
@@ -342,7 +342,9 @@ const channelCallback = async (e: any, value?: unknown) => {
       break
     case 'utxounlockedorlocked':
       msg = t('pwaUi.home.utxoChanged')
-      await channelHandler()
+      // This event only changes SatoshiNet balances; outside Bitcoin
+      // funding is unchanged and does not need another overview request.
+      await channelStore.getCurrentChannel()
       await refreshL2Assets()
       break
     default:

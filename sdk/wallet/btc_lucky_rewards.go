@@ -28,7 +28,7 @@ type BTCLuckyReward struct {
 	FundingUtxo      string `json:"fundingUtxo"`
 	Amount           int64  `json:"amount"`
 	ReceivingAddress string `json:"receivingAddress"`
-	ReceivedAmount   int64  `json:"receivedAmount"`
+	ReceivedAmount   int64  `json:"receivedAmount,omitempty"`
 	Confirmations    uint64 `json:"confirmations"`
 	Maturity         uint64 `json:"maturity"`
 	AnchorTxID       string `json:"anchorTxId,omitempty"`
@@ -69,24 +69,6 @@ func newLuckyPublicChannel(core []byte) (luckyPublicChannel, error) {
 		return luckyPublicChannel{}, err
 	}
 	return luckyPublicChannel{address: address, witness: witness, script: script, core: core, bootstrap: bootstrap}, nil
-}
-
-func luckyChannelForService(info *btclucky.InfoResponse) (luckyPublicChannel, error) {
-	if info == nil || info.Service.PublicChannelAddress == "" || info.Service.ServiceCorePubKey == "" {
-		return luckyPublicChannel{}, fmt.Errorf("BTC lucky indexer has no bound public channel")
-	}
-	core, err := hex.DecodeString(info.Service.ServiceCorePubKey)
-	if err != nil {
-		return luckyPublicChannel{}, fmt.Errorf("invalid BTC lucky service Core identity")
-	}
-	public, err := newLuckyPublicChannel(core)
-	if err != nil {
-		return luckyPublicChannel{}, err
-	}
-	if public.address != info.Service.PublicChannelAddress {
-		return luckyPublicChannel{}, fmt.Errorf("BTC lucky service address does not match Core and Bootstrap")
-	}
-	return public, nil
 }
 
 func (p *Manager) btcLuckyAscendData(utxo string) (*sindexer.AscendData, error) {
@@ -256,9 +238,9 @@ func (p *IndexerClient) getBTCLuckyBlocks(address string, start, limit int) (*si
 	return resp.Data, nil
 }
 
-func scanBTCLuckyPending(l1 IndexerRPCClient, tip channelChainTip, public luckyPublicChannel, maturity uint64,
+func scanBTCLuckyPending(l1 IndexerRPCClient, tip channelChainTip, address string, script []byte, maturity uint64,
 	payment []byte, skip map[string]bool) ([]BTCLuckyReward, error) {
-	points, err := coinbaseCandidates(l1, public.address)
+	points, err := coinbaseCandidates(l1, address)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +249,7 @@ func scanBTCLuckyPending(l1 IndexerRPCClient, tip channelChainTip, public luckyP
 		if skip[point] || !strings.HasSuffix(point, ":0") {
 			continue
 		}
-		reward, err := inspectBTCLuckyReward(l1, point, public.script, payment)
+		reward, err := inspectBTCLuckyReward(l1, point, script, payment)
 		var malformed invalidBTCLuckyCoinbase
 		if errors.Is(err, errNotBTCLuckyReward) || errors.As(err, &malformed) {
 			continue
@@ -284,11 +266,6 @@ func scanBTCLuckyPending(l1 IndexerRPCClient, tip channelChainTip, public luckyP
 		if reward.Confirmations >= maturity {
 			reward.Status = "settling"
 		}
-		payouts, err := sindexer.BTCLuckyPayoutOutputs(reward.Amount, reward.payment, public.core, public.bootstrap, GetChainParam_SatsNet())
-		if err != nil {
-			return nil, err
-		}
-		reward.ReceivedAmount = payouts[0].Value
 		rewards = append(rewards, *reward)
 	}
 	return rewards, nil

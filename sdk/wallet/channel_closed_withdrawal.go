@@ -7,6 +7,7 @@ import (
 
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	swire "github.com/sat20-labs/satoshinet/wire"
 )
 
 // WithdrawClosedChannel is an explicit client choice, not the default reaction
@@ -53,7 +54,11 @@ func (p *Manager) withdrawClosedChannelExactParent(channelID, expectedParentID s
 		return 0, err
 	}
 	remote := stored.RemoteCommitment
-	if !stored.IsInitiator || stored.ChannelId != channelID || stored.LocalWalletId != w.GetId() || stored.LocalChanCfg.WalletId != w.GetSubAccount() || stored.LocalChanCfg.PaymentKey == nil || !stored.LocalChanCfg.PaymentKey.IsEqual(w.GetPaymentPubKey()) || remote == nil || remote.CommitTx == nil || len(remote.Others) == 0 && !closedWithdrawalHasRGB(&stored) {
+	plan, err := inspectClosedWithdrawal(&stored)
+	if err != nil {
+		return 0, err
+	}
+	if !stored.IsInitiator || stored.ChannelId != channelID || stored.LocalWalletId != w.GetId() || stored.LocalChanCfg.WalletId != w.GetSubAccount() || stored.LocalChanCfg.PaymentKey == nil || !stored.LocalChanCfg.PaymentKey.IsEqual(w.GetPaymentPubKey()) || remote == nil || remote.CommitTx == nil || len(remote.Others) == 0 && plan.adapter == nil {
 		return 0, fmt.Errorf("this account has no stored server Other recovery package")
 	}
 	parentID := remote.CommitTx.TxID()
@@ -134,6 +139,19 @@ func (p *Manager) withdrawClosedChannelExactParent(channelID, expectedParentID s
 	height, err := p.GetIndexerRPCClient().GetTxHeight(parentID)
 	if err != nil || height <= 0 {
 		return 0, fmt.Errorf("confirmed server main height is unavailable: %v", err)
+	}
+	if firstPlainPeerSweep(channel) {
+		if remote.DeAnchorTx == nil {
+			return 0, fmt.Errorf("first server commitment has no paired descending transaction")
+		}
+		burn, err := p.readConfirmedPeerBurn(remote.DeAnchorTx.TxID())
+		if err != nil {
+			return 0, err
+		}
+		if err := verifyFirstPlainBurn(channel, parentID, burn); err != nil {
+			return 0, err
+		}
+		material.DeAnchorTx = burn
 	}
 	owner, intent, err := p.ensureClosedChannelIntent(w, channelID, parentID, "withdraw")
 	if err != nil {
@@ -318,7 +336,7 @@ func (p *Manager) persistClosedWithdrawal(owner *LocalActionPerformData, intent 
 		err = batch.Put([]byte(GetChannelKey(intent.ChannelID)), channelRaw)
 	}
 	if err == nil {
-		err = batch.Flush()
+		err = p.flushChannelInputClaims(batch, GetChannelKey(intent.ChannelID), &nextChannel)
 	}
 	if err != nil {
 		owner.Unlock()
@@ -423,7 +441,7 @@ func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) er
 	}
 	var expected *ClosingDataInDB
 	if confirmedPackage {
-		expected, err = p.prepareIndexedClosedWithdrawal(resv.Channel, canonical, intent, true)
+		expected, err = p.prepareClosedWithdrawalCandidate(resv.Channel, canonical, intent, true)
 	} else {
 		expected, err = p.prepareClosedWithdrawal(resv.Channel, canonical, intent)
 	}
@@ -433,7 +451,12 @@ func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) er
 	if !equalSTPBitcoinChain(expected.PreTxs, stored.PreTxs) || !equalSTPBitcoinTx(expected.CloseTx, stored.CloseTx) || !equalSTPAssetProofs(expected.AssetProofs, stored.AssetProofs) {
 		return fmt.Errorf("closed withdrawal durable bytes differ from the stored authorized package")
 	}
-	if expected.DeAnchorTx == nil || stored.DeAnchorTx == nil {
+	if firstPlainPeerSweep(resv.Channel) {
+		// The explicit withdrawal saved the confirmed burn with its child.
+		if err := verifyFirstPlainBurn(resv.Channel, canonical.TxID(), stored.DeAnchorTx); err != nil {
+			return err
+		}
+	} else if expected.DeAnchorTx == nil || stored.DeAnchorTx == nil {
 		if expected.DeAnchorTx != nil || stored.DeAnchorTx != nil {
 			return fmt.Errorf("closed withdrawal durable paired burn changed")
 		}
@@ -516,21 +539,34 @@ func (p *Manager) prepareClosedWithdrawal(channel *Channel, parent *wire.MsgTx, 
 	if len(contexts) == 1 && contexts[0] != nil {
 		context = contexts[0]
 	}
-	if channel == nil || parent == nil {
+	return p.prepareClosedWithdrawalCandidate(channel, parent, context, false)
+}
+
+func (p *Manager) prepareClosedWithdrawalCandidate(channel *Channel, parent *wire.MsgTx, context *closedChannelIntent, indexedComplete bool) (*ClosingDataInDB, error) {
+	if channel == nil || parent == nil || context == nil {
 		return nil, fmt.Errorf("missing closed withdrawal context")
 	}
-	if closedWithdrawalHasRGB(&channel.ChannelInDB) {
+	plan, err := inspectClosedWithdrawal(&channel.ChannelInDB)
+	if err != nil {
+		return nil, err
+	}
+	if plan.adapter != nil {
+		if indexedComplete {
+			return nil, fmt.Errorf("indexed completion cannot consume a private recovery branch")
+		}
 		pending := context.Choice == "withdraw" && context.Step == "withdraw_pending" &&
 			context.ChannelID == channel.ChannelId && context.OldParentID == parent.TxID()
-		txs, deanchor, _, err := p.prepareRGBClosedWithdrawal(channel, parent, pending)
-		if err != nil {
-			return nil, err
-		}
-		return &ClosingDataInDB{CloseTx: parent.Copy(), PreTxs: txs,
-			AssetProofs: cloneSTPAssetProofs(channel.RemoteCommitment.RGBClientRecovery.AssetProofs), DeAnchorTx: deanchor}, nil
+		return plan.adapter.prepareClosedWithdrawalMaterial(p, channel, parent, pending)
+	}
+	channel, err = plan.publicChannel(p, channel)
+	if err != nil {
+		return nil, err
 	}
 	if closedWithdrawalUsesInputFacts(&channel.ChannelInDB) || context.InputFacts != nil {
-		return p.prepareIndexedClosedWithdrawal(channel, parent, context, false)
+		return p.prepareIndexedClosedWithdrawal(channel, parent, context, indexedComplete)
+	}
+	if indexedComplete {
+		return nil, fmt.Errorf("indexed completion has no authorized input facts")
 	}
 	// A channel adapter needs its actual validation/completion path. An empty
 	// sidecar or a fully signed Bitcoin transaction cannot bypass this guard.
@@ -541,7 +577,41 @@ func (p *Manager) prepareClosedWithdrawal(channel *Channel, parent *wire.MsgTx, 
 	if err != nil {
 		return nil, err
 	}
+	if len(plan.history) != 0 {
+		for _, other := range channel.RemoteCommitment.Others {
+			if other == nil || len(other.AssetProofs) != 0 || len(other.RecoveryProofs) != 0 || other.DeAnchorTx != nil {
+				return nil, fmt.Errorf("ordinary withdrawal cannot consume another protocol's recovery package")
+			}
+		}
+		var points []string
+		for _, tx := range txs[1:] {
+			for _, input := range tx.TxIn {
+				if input == nil {
+					return nil, fmt.Errorf("missing ordinary withdrawal input")
+				}
+				points = append(points, input.PreviousOutPoint.String())
+			}
+		}
+		if err := p.needProoflessRecoveryOutpoints(points); err != nil {
+			return nil, err
+		}
+	}
 	return &ClosingDataInDB{CloseTx: parent.Copy(), PreTxs: txs}, nil
+}
+
+func verifyFirstPlainBurn(channel *Channel, parentID string, burn *swire.MsgTx) error {
+	stored := channel.RemoteCommitment.DeAnchorTx
+	if burn == nil || stored == nil || burn.TxID() != stored.TxID() {
+		return fmt.Errorf("first server commitment has no exact confirmed descending transaction")
+	}
+	expected, previous, err := CreateClosingDeAnchorTx(channel, parentID, nil)
+	if err != nil || burn.TxID() != expected.TxID() {
+		return fmt.Errorf("descending transaction differs from the first server close")
+	}
+	if err := VerifySignedTx_SatsNet(burn, previous); err != nil {
+		return fmt.Errorf("first server close descending transaction is not fully signed: %w", err)
+	}
+	return nil
 }
 
 // All dependencies are already confirmed before this hook. Legacy C2 has no
@@ -557,17 +627,32 @@ func (p *Manager) completeClosedWithdrawal(resv *ClosingReservation, contexts ..
 	if resv == nil || resv.Channel == nil {
 		return fmt.Errorf("missing closed withdrawal completion context")
 	}
-	if closedWithdrawalHasRGB(&resv.Channel.ChannelInDB) {
-		return p.completeRGBClosedWithdrawal(resv)
+	plan, err := inspectClosedWithdrawal(&resv.Channel.ChannelInDB)
+	if err != nil {
+		return err
 	}
-	if closedWithdrawalUsesInputFacts(&resv.Channel.ChannelInDB) || context != nil && context.InputFacts != nil {
+	if plan.adapter != nil {
+		return plan.adapter.completeClosedWithdrawalMaterial(p, resv)
+	}
+	channel, err := plan.publicChannel(p, resv.Channel)
+	if err != nil {
+		return err
+	}
+	if closedWithdrawalUsesInputFacts(&channel.ChannelInDB) || context != nil && context.InputFacts != nil {
 		if context == nil || context.InputFacts == nil {
 			return fmt.Errorf("closed withdrawal has no validated input facts")
 		}
-		_, err := p.prepareIndexedClosedWithdrawal(resv.Channel, resv.CloseTx, context, true)
+		_, err := p.prepareIndexedClosedWithdrawal(channel, resv.CloseTx, context, true)
 		return err
 	}
-	if len(resv.AssetProofs) != 0 || resv.DeAnchorTx != nil {
+	if len(resv.AssetProofs) != 0 {
+		return fmt.Errorf("closed withdrawal has unsupported channel completion material")
+	}
+	if firstPlainPeerSweep(channel) {
+		if resv.DeAnchorTx == nil {
+			return fmt.Errorf("first server close withdrawal has no confirmed descending transaction")
+		}
+	} else if resv.DeAnchorTx != nil {
 		return fmt.Errorf("closed withdrawal has unsupported channel completion material")
 	}
 	return nil

@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -21,6 +22,15 @@ type rgb11BatchRequestFailure struct{ err error }
 
 func (e *rgb11BatchRequestFailure) Error() string { return e.err.Error() }
 func (e *rgb11BatchRequestFailure) Unwrap() error { return e.err }
+
+// Only structurally verified batches can return these exact-row failures.
+type rgb11UnavailableUTXORows struct {
+	points map[string]error
+	first  error
+}
+
+func (e *rgb11UnavailableUTXORows) Error() string { return e.first.Error() }
+func (e *rgb11UnavailableUTXORows) Unwrap() error { return e.first }
 
 type rgb11BitcoinBatchRPC interface {
 	GetBitcoinUTXOStatuses([]string) (map[string]*indexerwire.BitcoinUTXOStatus, error)
@@ -90,10 +100,14 @@ func readRGB11Batch[T any](keys []string, keyOf func(*T) string,
 }
 
 func (p *IndexerClient) GetBitcoinUTXOStatuses(points []string) (map[string]*indexerwire.BitcoinUTXOStatus, error) {
+	return p.bitcoinUTXOStatusesCtx(nil, points)
+}
+
+func (p *IndexerClient) bitcoinUTXOStatusesCtx(ctx context.Context, points []string) (map[string]*indexerwire.BitcoinUTXOStatus, error) {
 	return readRGB11Batch(points, func(item *indexerwire.BitcoinUTXOStatus) string { return item.Outpoint },
 		func(chunk []string) ([]*indexerwire.BitcoinUTXOStatus, error) {
 			var result indexerwire.BitcoinUTXOStatusResp
-			err := p.postBitcoinEvidence("/v3/bitcoin/utxos/status", &indexerwire.BitcoinOutpointsReq{Outpoints: chunk}, &result)
+			err := p.postBitcoinEvidenceCtx(ctx, "/v3/bitcoin/utxos/status", &indexerwire.BitcoinOutpointsReq{Outpoints: chunk}, &result)
 			return result.Data, err
 		})
 }
@@ -134,6 +148,28 @@ func (p *IndexerClient) GetBitcoinTxEvidence(ids []string) (map[string]*indexerw
 		})
 }
 
+// The fork path uses the already pinned source. A split or unavailable
+// response cannot supply a different witness for the observed confirmation.
+func (p *indexerBitcoinEvidenceProvider) readRGB11TxPair(id string) (*rgb11wallet.BitcoinTxStatus, []byte) {
+	reader, ok := p.client.(interface {
+		GetBitcoinTxEvidence([]string) (map[string]*indexerwire.BitcoinTxEvidence, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	rows, err := reader.GetBitcoinTxEvidence([]string{id})
+	row := rows[id]
+	if err != nil || len(rows) != 1 || row == nil || row.Error != "" || row.TxID != id || !row.Exists {
+		return nil, nil
+	}
+	raw, err := hex.DecodeString(row.RawTx)
+	if err != nil || len(raw) == 0 {
+		return nil, nil
+	}
+	return &rgb11wallet.BitcoinTxStatus{TxID: id, Confirmed: row.Confirmed, InMempool: row.InMempool,
+		BlockHeight: row.BlockHeight, BlockHash: row.BlockHash, Confirmations: row.Confirmations}, raw
+}
+
 func (p *IndexerClient) GetBitcoinOutpointEvidence(points []string) (map[string]*indexerwire.BitcoinOutpointEvidence, error) {
 	return readRGB11Batch(points, func(item *indexerwire.BitcoinOutpointEvidence) string { return item.Outpoint },
 		func(chunk []string) ([]*indexerwire.BitcoinOutpointEvidence, error) {
@@ -169,11 +205,28 @@ func decodeRGB11BatchUTXO(point string, status *indexerwire.BitcoinUTXOStatus) (
 // per-row service errors; an unavailable row is not an observation of absence.
 // A malformed or incomplete batch has no usable rows.
 func (p *indexerBitcoinEvidenceProvider) GetUTXOs(points []string) (map[string]*rgb11wallet.BitcoinUTXO, error) {
+	return p.getUTXOsCtx(nil, points)
+}
+
+func (p *indexerBitcoinEvidenceProvider) getUTXOsCtx(ctx context.Context, points []string) (map[string]*rgb11wallet.BitcoinUTXO, error) {
 	client, ok := p.bitcoinBatchRPC()
 	if !ok {
 		return nil, errRGB11BulkUnsupported
 	}
-	items, err := client.GetBitcoinUTXOStatuses(points)
+	read := func(source rgb11BitcoinBatchRPC) (map[string]*indexerwire.BitcoinUTXOStatus, error) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if supported, ok := source.(interface {
+				bitcoinUTXOStatusesCtx(context.Context, []string) (map[string]*indexerwire.BitcoinUTXOStatus, error)
+			}); ok {
+				return supported.bitcoinUTXOStatusesCtx(ctx, points)
+			}
+		}
+		return source.GetBitcoinUTXOStatuses(points)
+	}
+	items, err := read(client)
 	// Ordinary send historically retries on a backend failover. Re-read
 	// the whole list from its selected endpoint, never blend results. STP
 	// instead uses the pinned client directly for all evidence batches.
@@ -182,7 +235,7 @@ func (p *indexerBitcoinEvidenceProvider) GetUTXOs(points []string) (map[string]*
 		errors.As(err, &requestErr) && shouldSwitchIndexer(requestErr.err) {
 		if next := manager.selector(); next != nil {
 			if bulk, supported := next.(rgb11BitcoinBatchRPC); supported {
-				items, err = bulk.GetBitcoinUTXOStatuses(points)
+				items, err = read(bulk)
 			} else {
 				return nil, errRGB11BulkUnsupported
 			}
@@ -192,19 +245,23 @@ func (p *indexerBitcoinEvidenceProvider) GetUTXOs(points []string) (map[string]*
 		return nil, err
 	}
 	out := make(map[string]*rgb11wallet.BitcoinUTXO, len(items))
-	var unavailable error
+	unavailable := &rgb11UnavailableUTXORows{points: make(map[string]error)}
 	for _, point := range points {
 		fact, err := decodeRGB11BatchUTXO(point, items[point])
 		if err != nil {
 			return nil, err
 		}
 		if fact.err != nil {
-			if unavailable == nil {
-				unavailable = fact.err
+			unavailable.points[point] = fact.err
+			if unavailable.first == nil {
+				unavailable.first = fact.err
 			}
 			continue
 		}
 		out[point] = fact.value
 	}
-	return out, unavailable
+	if unavailable.first != nil {
+		return out, unavailable
+	}
+	return out, nil
 }

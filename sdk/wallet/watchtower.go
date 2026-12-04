@@ -140,36 +140,33 @@ func (p *WatchTower) HasBroadcastedCommitTx(commitTxId string) bool {
 
 // 只有撤销的commitTx才需要发给watchTower
 func (p *WatchTower) AddCommitTx(channel *Channel, commitTx *wire.MsgTx, signedPunishTx []*wire.MsgTx) error {
-	return p.addCommitTxWithRGBView(channel, commitTx, signedPunishTx, nil)
+	return p.addCommitTxWithAssetView(channel, commitTx, signedPunishTx, nil)
 }
 
-func (p *WatchTower) addCommitTxWithRGBView(channel *Channel, commitTx *wire.MsgTx, signedPunishTx []*wire.MsgTx, view *stpRGBEvidenceView) error {
+func (p *WatchTower) addCommitTxWithAssetView(channel *Channel, commitTx *wire.MsgTx, signedPunishTx []*wire.MsgTx, view stpAssetEvidenceView) error {
 	if channel == nil || commitTx == nil || len(signedPunishTx) == 0 {
 		return fmt.Errorf("at least one signed punish transaction is required")
 	}
 
 	txId := commitTx.TxID()
-	proofs, err := p.rgb11PunishProofsWithRGBView(channel, commitTx, signedPunishTx, view)
+	proofs, err := p.buildPunishAssetProofsWithView(channel, commitTx, signedPunishTx, view)
 	if err != nil {
 		return err
 	}
-	if err := completeSTPRGBView(view); err != nil {
+	if err := completeSTPAssetView(view); err != nil {
 		return err
 	}
-	if len(proofs) != 0 {
-		err = saveRGB11PunishRecord(p.manager.db, &rgb11PunishRecord{Version: 1, ChannelID: channel.ChannelId,
-			CommitTxID: txId, Transactions: cloneSTPBitcoinChain(signedPunishTx), Proofs: proofs})
-	} else {
-		err = savePunishTx(p.manager.db, channel, txId, signedPunishTx)
-	}
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	err = saveSTPPunishRecord(p.manager.db, &stpPunishRecord{Version: 1, ChannelID: channel.ChannelId,
+		CommitTxID: txId, Transactions: cloneSTPBitcoinChain(signedPunishTx), Proofs: proofs},
+		func(before, after *stpPunishRecord) bool { return plainPunishRetry(channel, commitTx, before, after) })
 	if err != nil {
 		Log.Errorf("savePunishTx %s-%s failed. %v", channel.ChannelId, txId, err)
 		return err
 	}
 	Log.Infof("save punishTx %s for commitTx %s", signedPunishTx[len(signedPunishTx)-1].TxID(), txId)
 
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
 	p.commitMap[txId] = channel.ChannelId
 
 	// TODO 如果是客户端模式，为了降低存储空间，可能就不保存utxo相关数据

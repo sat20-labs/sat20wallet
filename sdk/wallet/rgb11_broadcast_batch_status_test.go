@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,8 @@ const (
 	rgb11VisibilityTx    = "/v3/bitcoin/tx/status/batch"
 	rgb11VisibilitySend  = "/v3/bitcoin/tx/broadcast"
 	rgb11VisibilityTxOut = "/v3/utxo/info/"
+	rgb11VisibilityTip   = "/v3/bitcoin/tip"
+	rgb11VisibilityHash  = "/btc/block/blockhash/"
 )
 
 func (e *rgb11VisibilityFixtureHTTP) SendGetRequest(url *URL) ([]byte, error) {
@@ -42,6 +45,24 @@ func (e *rgb11VisibilityFixtureHTTP) SendGetRequest(url *URL) ([]byte, error) {
 	path := strings.TrimPrefix(url.Path, "/fixture")
 	e.calls = append(e.calls, path)
 	switch {
+	case path == rgb11VisibilityTip:
+		tip, err := e.chain.GetTip()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(indexerwire.BitcoinTipResp{
+			Data: &indexerwire.BitcoinTip{Height: tip.Height, BlockHash: tip.BlockHash},
+		})
+	case strings.HasPrefix(path, rgb11VisibilityHash):
+		height, err := strconv.Atoi(strings.TrimPrefix(path, rgb11VisibilityHash))
+		if err != nil {
+			return nil, err
+		}
+		hash, err := (&coreE2EL1Indexer{chain: e.chain}).GetBlockHash(height)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(indexerwire.BlockHashResp{Data: hash})
 	case strings.HasPrefix(path, rgb11VisibilityTxOut):
 		output, err := (&coreE2EL1Indexer{chain: e.chain}).GetTxOutput(strings.TrimPrefix(path, rgb11VisibilityTxOut))
 		if err != nil {

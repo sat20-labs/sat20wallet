@@ -6,6 +6,7 @@ import (
 	"errors"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -193,6 +194,12 @@ func (f *rgb11ConflictFixture) assertImmutable(t *testing.T) {
 func TestRGB11ConflictCandidateConfirmed(t *testing.T) {
 	f := newRGB11ConflictFixture(t, false)
 	f.publish(t, true)
+	rival := f.rival.TxHash().String()
+	blockHash := strings.Repeat("a", 64)
+	seedAccountSettlementFrontier(t, f.sender, l1CarrierPoint{Height: 1, Hash: blockHash})
+	f.sender.rgbManager.evidence = &accountSettlementChain{rgb11AddressEvidence: f.evidence,
+		tip: rgb11wallet.BitcoinTip{Height: 1, BlockHash: blockHash}}
+	f.evidence.setStatus(rival, rgb11wallet.BitcoinTxStatus{TxID: rival, Confirmed: true, Confirmations: 1, BlockHeight: 1, BlockHash: blockHash})
 	result, err := f.sender.RefreshRGB11State(context.Background())
 	if !errors.Is(err, ErrRGB11Inconsistent) || result == nil || result.Conflicted != 1 || !reflect.DeepEqual(result.Inconsistent, []string{f.carrier}) {
 		t.Fatalf("confirmed conflict not published correctly: result=%+v err=%v", result, err)
@@ -202,7 +209,13 @@ func TestRGB11ConflictCandidateConfirmed(t *testing.T) {
 	}
 	proof, err := f.sender.rgbManager.projectionStore.LoadProof(f.carrier, f.asset)
 	if err != nil || proof.Status != "inconsistent" {
-		t.Fatal("spent carrier not quarantined")
+		t.Fatal("confirmed Bitcoin spend without RGB evidence was treated as an RGB transfer")
+	}
+	if spent, unavailable := f.sender.utxoLockerL1.l1InputState(f.carrier); !spent || !unavailable {
+		t.Fatal("the exact confirmed Bitcoin input was not durably excluded")
+	}
+	if amount, err := f.sender.GetRGB11AssetBalance(&f.asset); err != nil || amount.Sign() != 0 || f.evidence.broadcastCount != 0 {
+		t.Fatalf("Bitcoin-only confirmation created asset balance or triggered a broadcast: %v", err)
 	}
 	if f.sender.GetRGB11ConsistencyStatus() != "broken" {
 		t.Fatal("consistency overwritten")

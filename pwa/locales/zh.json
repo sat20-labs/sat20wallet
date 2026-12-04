@@ -638,6 +638,8 @@
     "noAssets": "此{title}中没有资产。"
   },
   "balanceSummary": {
+    "localAssetsUnavailable": "暂时无法读取本机资产",
+    "cachedPublicBalance": "上次已知的公开比特币余额",
     "totalBalance": "总余额",
     "available": "可用",
     "unavailable": "不可用",
@@ -1038,6 +1040,7 @@
     "transferId": "转账 ID",
     "txId": "比特币交易 ID",
     "availableAmount": "可用",
+    "lockedAmount": "已锁定",
     "maxSendAmount": "最多可转 {amount}",
     "maxSendUnavailable": "暂无法获取可转数量",
     "pendingAmount": "待确认",
@@ -1235,6 +1238,8 @@
     "startNewRequest": "保留旧记录并填写新请求"
   },
   "assetOperationDialog": {
+    "sendPreviewUnavailable": "未能生成可确认的交易预览，请重新预览。",
+    "sendPending": "发送已保存。请到操作日志查看进度或继续原单，不要重新发送。",
     "reviewChain": "链",
     "reviewNetwork": "网络",
     "reviewFeeRate": "费率",
@@ -1274,7 +1279,7 @@
     "domainName": "名称",
     "resolvedAddress": "解析地址",
     "fixedFee": "固定手续费",
-    "withdrawalFeeInfo": "提取需支付：服务费 2000 sats + 矿工费（预计 300 sats，随网络变化）",
+    "withdrawalFeeInfo": "提取需支付服务费和矿工费；实际费用以本次请求和网络为准。",
     "lockExpandTitle": "扩展通道容量",
     "lockExpandDescription": "当前通道无法锁定所请求的数量。是否付费扩展通道容量后继续？",
     "lockExpandAsset": "资产",
@@ -1286,7 +1291,7 @@
     "lockExpandProcessing": "扩容中...",
     "lockExpandSubmitted": "锁定并扩容已提交，等待预留操作确认完成。",
     "lockExpandSubmittedWithId": "锁定并扩容已提交，等待预留操作 {id} 完成。",
-    "unlockNotice": "⚠️ BTC 解锁提示：从通道解锁 BTC 到聪网时，需要预留 3000 sats，用于可能的单边退出（承诺交易费用）。",
+    "unlockNotice": "使用最大金额时会预留 {sats} sats，以备单边退出所需的承诺交易费用。",
     "currentBalance": "当前余额"
   },
   "receiveQRcode": {
@@ -1371,9 +1376,17 @@
     "confirmSaved": "我已保存"
   },
   "utxoManager": {
+    "verificationPending": "历史输出：待核验",
     "networkScope": "网络范围锁记录（{network}），并非所有记录都属于当前账户。",
-    "rgbReadOnly": "此处仅查看 RGB 保护锁，包括预留的手续费输入。关联转账仅导航至钱包，不执行任何操作。",
+    "rgbReadOnly": "这里只能解除已核实属于当前账户的锁。独立的预留或保护仍可能生效。",
+    "reviewRelease": "审核解除",
+    "releaseDetails": "解除账户 {account} 在 {chain} 上的 {reason} 锁？\n{point}",
+    "releaseRisk": "只解除这一把本地锁，不能撤回交易。",
+    "releaseRGBRisk": "确认后，此 UTXO 绑定的 RGB 资产将从本钱包永久丢失。",
+    "releaseIndependent": "仍有独立保护，解除这把锁不会让该输出变得可花费。",
+    "releaseSuccess": "已解除选中的锁。",
     "currentScope": "可关联当前账户",
+    "damaged": "证明损坏，已冻结",
     "unknownScope": "账户归属未确定",
     "readOnly": "仅查看",
     "relatedTransfer": "到钱包查看转账",
@@ -1519,6 +1532,7 @@
       "backupUploading": "账户备份正在上传；本机业务已可用。",
       "cleanup": "正在清理已确认的同步请求；本机业务已可用。",
       "moduleIssue": "一个账户模块需要处理；其他模块仍按各自状态运行。",
+      "manualReviewRequired": "一项钱包变更需要人工核对。记录和预留已保留，请先核对交易状态，不要重复发送。",
       "readFailed": "无法读取账户状态；相关新业务暂不可用。",
       "databaseFailed": "本地数据库保存失败，账户恢复和同步已暂停。请先关闭钱包，检查并释放设备存储空间后重新启动。不要删除钱包或网站数据。",
       "retryFailed": "无法请求账户同步重试；请检查网络后再试。",
@@ -2185,6 +2199,7 @@
       "switchFailed": "网络切换失败"
     },
     "assetActions": {
+      "depositSubmitted": "充值已提交",
       "spliceIn": "通道扩容成功",
       "submittingSpliceIn": "正在提交 Splicing in…",
       "spliceInSubmitted": "请求已经受理，后续自动跟进。",
@@ -2436,6 +2451,7 @@
     "noPsbt": "没有可解析的 PSBT 数据。",
     "parsePsbtError": "PSBT 解析失败",
     "retrieveDetailsFailed": "获取交易详情失败。",
+    "l1StatusUnknown": "已显示本地已知资产。请连接比特币索引器核验输入后再签名。",
     "outputCountMismatch": "交易输出数量不一致",
     "outputValueMismatch": "交易输出金额不一致",
     "parsingError": "解析错误",

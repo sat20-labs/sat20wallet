@@ -17,6 +17,9 @@ type Channel struct {
 	manager     *Manager
 	localWallet common.Wallet
 	Mutex       sync.RWMutex
+
+	evidenceRuntimeMu sync.Mutex
+	evidenceRuntime   map[string]stpChannelEvidenceRuntime
 }
 
 func newPeerSnapshotChannel(c *ChannelInDB, mgr *Manager, localWallet common.Wallet) *Channel {

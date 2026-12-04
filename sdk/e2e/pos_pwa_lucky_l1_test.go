@@ -32,7 +32,6 @@ const posPWALuckyTestnet4Bits = uint32(0x1d00ffff)
 type posPWALuckyL1 struct {
 	mu                   sync.Mutex
 	publicChannelAddress string
-	serviceCorePubKey    string
 	sequence             uint64
 	template             *btclucky.BlockTemplate
 	templateBytes        []byte
@@ -59,8 +58,7 @@ func newPOSPWALuckyL1(t *testing.T, bootstrap string, parents map[string]string)
 		return f
 	}
 	sort.Strings(cores)
-	f.serviceCorePubKey = cores[0]
-	keys := []string{bootstrap, f.serviceCorePubKey}
+	keys := []string{bootstrap, cores[0]}
 	sort.Strings(keys)
 	first, err := hex.DecodeString(keys[0])
 	require.NoError(t, err)
@@ -89,7 +87,7 @@ func (f *posPWALuckyL1) serveHTTP(w http.ResponseWriter, r *http.Request, path s
 		defer f.mu.Unlock()
 		posPWAL1JSON(w, btclucky.APIResponse[map[string]any]{Code: 0, Msg: "ok", Data: map[string]any{
 			"foundBlocks":   append([]btclucky.FoundBlockRecord{}, f.found...),
-			"service":       map[string]any{"publicChannelAddress": f.publicChannelAddress, "serviceCorePubKey": f.serviceCorePubKey, "coinbaseMaturity": 100, "btcHeight": height},
+			"service":       map[string]any{"publicChannelAddress": f.publicChannelAddress, "coinbaseMaturity": 100, "btcHeight": height},
 			"templateCount": f.sequence, "evidence": "independently verified proof of work on fake L1",
 		}})
 		return true

@@ -25,9 +25,11 @@ func (p *Manager) accountLocalForKey(accountID, key string) (*accountLocalKV, er
 // A request ACK confirms only its own frozen local count. It never imports
 // business data, installs a receive cursor, or creates a write grant.
 func (p *Manager) finishAccountKVACK(client *SatsNetDKVSClient, entry *DKVSBatchOutboxEntry) error {
+	p.rgbReservationMu.RLock()
 	p.mutex.Lock()
 	err := p.finishAccountKVACKLocked(client, entry)
 	p.mutex.Unlock()
+	p.rgbReservationMu.RUnlock()
 	if err == nil && p.dkvs != nil {
 		p.dkvs.notifyStatusCallback()
 	}
@@ -63,6 +65,29 @@ func (p *Manager) finishAccountKVACKLocked(client *SatsNetDKVSClient, entry *DKV
 		return fmt.Errorf("account ACK has no captured local version")
 	}
 	deleted := dkvsindexer.IsTombstone(record.Flags)
+	if deleted && value.Provider == rgb11AccountManagedProviderID {
+		if hasRGB11ManualReview(value) {
+			return nil // a verified ACK is not a business decision
+		}
+		if value.Deleted && value.Generation == entry.OriginGeneration {
+			if held, err := p.spliceModuleHeld(value.Provider, value.Scope); err != nil {
+				return err
+			} else if held {
+				// The transport has already durably acknowledged these exact
+				// bytes. Keep the acknowledged outbox entry for local-only
+				// cleanup after B's receipt, never replay its remote write.
+				return errRGBSpliceCatalogHeld
+			}
+			disputed, err := p.disputedRGB11ModuleDeletion(value.Provider, value.Scope)
+			if err != nil {
+				return err
+			}
+			if disputed {
+				retainDisputedRGB11Module(value)
+				return p.writeAccountLocal(nil, value)
+			}
+		}
+	}
 	// A reimport can supersede an already frozen delete. Its older ACK still
 	// advances that receipt, but cannot change the live deletion bit or value.
 	if value.Generation == entry.OriginGeneration && deleted != value.Deleted ||
@@ -83,7 +108,7 @@ func (p *Manager) finishAccountKVACKLocked(client *SatsNetDKVSClient, entry *DKV
 	if value.Confirmed < entry.OriginGeneration {
 		value.Confirmed = entry.OriginGeneration
 	}
-	if value.Generation == entry.OriginGeneration {
+	if value.Generation == entry.OriginGeneration && !hasRGB11ManualReview(value) {
 		value.LastError = ""
 		// An older receipt cannot resolve a conflict against a newer remote
 		// baseline that has already been verified locally.

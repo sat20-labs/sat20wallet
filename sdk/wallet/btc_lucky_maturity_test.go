@@ -3,7 +3,6 @@ package wallet
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -180,7 +179,7 @@ func luckySettlementFixture(t *testing.T) (*Manager, luckyPublicChannel, *luckyS
 		}
 		require.NoError(t, json.NewEncoder(w).Encode(btclucky.APIResponse[*btclucky.InfoResponse]{Data: &btclucky.InfoResponse{
 			Service: btclucky.TemplateServiceStatus{Enabled: true, CoinbaseMaturity: 10,
-				PublicChannelAddress: public.address, ServiceCorePubKey: hex.EncodeToString(public.core)},
+				PublicChannelAddress: public.address},
 		}}))
 	}))
 	t.Cleanup(service.Close)

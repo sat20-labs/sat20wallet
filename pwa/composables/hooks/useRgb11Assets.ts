@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/vue-query'
 import { storeToRefs } from 'pinia'
 import walletManager from '@/utils/sat20'
 import { useGlobalStore, useRGB11Store, useWalletStore } from '@/store'
+import { useAccountManagementStore } from '@/store/accountManagement'
 import { parseRGB11AssetName, type RGBView, type RGBAssetView } from '@/utils/walletViews'
 
 interface UseAssetQueryOptions {
@@ -23,6 +24,7 @@ export const useRgb11Assets = (options: UseAssetQueryOptions = {}) => {
   const rgb11Store = useRGB11Store()
   const { walletId, accountIndex, network, address } = storeToRefs(walletStore)
   const { env } = storeToRefs(globalStore)
+  const { rgb11WriteAllowed } = storeToRefs(useAccountManagementStore())
 
   const queryEnabled = computed(() => {
     const enabled = options.enabled
@@ -32,6 +34,7 @@ export const useRgb11Assets = (options: UseAssetQueryOptions = {}) => {
 
   const stateQuery = useQuery({
     queryKey: ['rgb11-state', walletId, accountIndex, network, address, env],
+    networkMode: 'always', // getRGB11View reads the wallet's local records, including while offline.
     queryFn: async (): Promise<RGBView> => {
       const [err, result] = await walletManager.getRGB11View()
       if (err) throw err
@@ -39,12 +42,15 @@ export const useRgb11Assets = (options: UseAssetQueryOptions = {}) => {
       return result
     },
     enabled: computed(() => queryEnabled.value && !!walletId.value && !!address.value),
+    staleTime: 0,
   })
 
   watch(
     () => stateQuery.data.value,
     (state) => {
-      if (!state) return
+      if (!state || state.lock_scope.network !== network.value ||
+        String(state.lock_scope.wallet_id) !== String(walletId.value) ||
+        state.lock_scope.account_index !== Number(accountIndex.value)) return
       rgb11Store.setState(state)
     },
     { deep: true, immediate: true }
@@ -58,14 +64,16 @@ export const useRgb11Assets = (options: UseAssetQueryOptions = {}) => {
     { immediate: true }
   )
 
-  const handleWalletDataUpdated = () => {
+  const refetchLocalState = () => {
     if (queryEnabled.value && walletId.value && address.value) {
       void stateQuery.refetch()
     }
   }
-  window.addEventListener('sat20:wallet-data-updated', handleWalletDataUpdated)
+  watch([walletId, accountIndex, network, address, env], () => rgb11Store.reset(), { flush: 'sync' })
+  window.addEventListener('sat20:l1-assets-updated', refetchLocalState)
+  watch(rgb11WriteAllowed, refetchLocalState)
   onScopeDispose(() => {
-    window.removeEventListener('sat20:wallet-data-updated', handleWalletDataUpdated)
+    window.removeEventListener('sat20:l1-assets-updated', refetchLocalState)
   })
 
   return {

@@ -16,9 +16,9 @@ func TestRGB11TowerRetryRestart(t *testing.T) {
 	// while its canonical chain receipt is not yet usable. The real importer
 	// must reject it and retain the complete recovery package for diagnosis.
 	proof := []byte("unavailable RGB11 canonical receipt")
-	record := &rgb11PunishRecord{Version: 1, ChannelID: f.channel.ChannelId, CommitTxID: commit.TxID(),
+	record := &stpPunishRecord{Version: 1, ChannelID: f.channel.ChannelId, CommitTxID: commit.TxID(),
 		Transactions: []*wire.MsgTx{punish}, Proofs: map[string]map[string][]byte{punish.TxID(): {"rgb11": proof}}}
-	if err := saveRGB11PunishRecord(f.db, record); err != nil {
+	if err := saveSTPPunishRecord(f.db, record); err != nil {
 		t.Fatal(err)
 	}
 	tower := newWatchTower(f.manager, false)
@@ -34,7 +34,7 @@ func TestRGB11TowerRetryRestart(t *testing.T) {
 	if !tower.HasCommitTx(commit.TxID()) || !tower.HasBroadcastedCommitTx(commit.TxID()) {
 		t.Fatal("watchtower lost durable RGB11 punishment or retry intent")
 	}
-	loaded, err := loadRGB11PunishRecord(f.db, f.channel.ChannelId, commit.TxID())
+	loaded, err := loadSTPPunishRecord(f.db, f.channel.ChannelId, commit.TxID())
 	if err != nil || loaded == nil || !bytes.Equal(loaded.Proofs[punish.TxID()]["rgb11"], proof) ||
 		!equalSTPBitcoinChain(record.Transactions, loaded.Transactions) {
 		t.Fatalf("RGB11 package changed across reopen: %v", err)
@@ -53,15 +53,15 @@ func TestRGB11TowerRetryRestart(t *testing.T) {
 	if !tower.HasCommitTx(commit.TxID()) || !tower.HasBroadcastedCommitTx(commit.TxID()) {
 		t.Fatal("failed RGB11 import removed the recovery task")
 	}
-	if _, err := loadRGB11PunishRecord(f.db, f.channel.ChannelId, commit.TxID()); err != nil {
+	if _, err := loadSTPPunishRecord(f.db, f.channel.ChannelId, commit.TxID()); err != nil {
 		t.Fatal(err)
 	}
 	mutated := *record
 	mutated.Proofs = map[string]map[string][]byte{punish.TxID(): {"rgb11": []byte("replacement")}}
-	if err := saveRGB11PunishRecord(f.db, &mutated); err == nil {
+	if err := saveSTPPunishRecord(f.db, &mutated); err == nil {
 		t.Fatal("a different proof overwrote the RGB11 punishment package")
 	}
-	loaded, err = loadRGB11PunishRecord(f.db, f.channel.ChannelId, commit.TxID())
+	loaded, err = loadSTPPunishRecord(f.db, f.channel.ChannelId, commit.TxID())
 	if err != nil || !bytes.Equal(loaded.Proofs[punish.TxID()]["rgb11"], proof) {
 		t.Fatal("rejected replacement changed durable evidence")
 	}
@@ -70,9 +70,9 @@ func TestRGB11TowerRetryRestart(t *testing.T) {
 func TestRGB11TowerAtomicCleanup(t *testing.T) {
 	f := newRecoveryFixture(t)
 	commit, punish := f.channel.RemoteCommitment.CommitTx, minimalPersistedCommitmentTx(92)
-	record := &rgb11PunishRecord{Version: 1, ChannelID: f.channel.ChannelId, CommitTxID: commit.TxID(),
+	record := &stpPunishRecord{Version: 1, ChannelID: f.channel.ChannelId, CommitTxID: commit.TxID(),
 		Transactions: []*wire.MsgTx{punish}, Proofs: map[string]map[string][]byte{punish.TxID(): {"rgb11": []byte("receipt")}}}
-	if err := saveRGB11PunishRecord(f.db, record); err != nil {
+	if err := saveSTPPunishRecord(f.db, record); err != nil {
 		t.Fatal(err)
 	}
 	if err := saveBroadcastedCommitTx(f.db, commit.TxID()); err != nil {
@@ -102,5 +102,28 @@ func TestRGB11TowerAtomicCleanup(t *testing.T) {
 		if _, err := f.db.Read([]byte(key)); !errors.Is(err, indexer.ErrKeyNotFound) {
 			t.Fatalf("cleanup retained %s: %v", key, err)
 		}
+	}
+}
+
+func TestWatchtowerDoesNotDropOrOverwriteCorruptDependency(t *testing.T) {
+	f := newRecoveryFixture(t)
+	commit, punish := f.channel.RemoteCommitment.CommitTx, minimalPersistedCommitmentTx(93)
+	key := []byte(GetPunishTxKey(f.channel.ChannelId, commit.TxID()))
+	corrupt := []byte("corrupted punishment dependency envelope")
+	if err := f.db.Write(key, corrupt); err != nil {
+		t.Fatal(err)
+	}
+	tower := newWatchTower(f.manager, false)
+	if err := tower.importPunishmentAssets(f.channel.ChannelId, commit.TxID()); err == nil {
+		t.Fatal("invalid record was mistaken for a proof-free punishment")
+	}
+	if err := saveSTPPunishRecord(f.db, &stpPunishRecord{
+		Version: 1, ChannelID: f.channel.ChannelId, CommitTxID: commit.TxID(),
+		Transactions: []*wire.MsgTx{punish},
+	}); err == nil {
+		t.Fatal("plain punishment overwrote invalid durable evidence")
+	}
+	if got, err := f.db.Read(key); err != nil || !bytes.Equal(got, corrupt) {
+		t.Fatalf("the original evidence was changed: %v", err)
 	}
 }

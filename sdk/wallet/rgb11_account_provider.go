@@ -154,7 +154,14 @@ func (p *rgb11AccountManagedDataProvider) Validate(catalog AccountManagedDataCat
 
 func (p *rgb11AccountManagedDataProvider) Import(catalog AccountManagedDataCatalog,
 	payloads []AccountManagedDataPayload) error {
+	return p.importSelected(catalog, payloads, nil)
+}
 
+func (p *rgb11AccountManagedDataProvider) importSelected(catalog AccountManagedDataCatalog,
+	payloads []AccountManagedDataPayload, settlement *rgb11AccountSettlement) error {
+	if settlement != nil && (len(catalog.Scopes) != 1 || catalog.Scopes[0].ID() != settlement.scope) {
+		return rgb11ManualConflict("", "", "")
+	}
 	if err := p.Validate(catalog, payloads); err != nil {
 		return err
 	}
@@ -225,7 +232,7 @@ func (p *rgb11AccountManagedDataProvider) Import(catalog AccountManagedDataCatal
 				// This authenticated remote apply is already represented by the
 				// account profile, rather than a new local business mutation.
 				applied.snapshot, err = mgr.applyRGB11Recovery(previous.snapshot, target, false,
-					&rgb11ImportSwap{from: previous, to: applied})
+					&rgb11ImportSwap{from: previous, to: applied}, settlement)
 				return err
 			},
 			rollback: func() error {
@@ -236,13 +243,13 @@ func (p *rgb11AccountManagedDataProvider) Import(catalog AccountManagedDataCatal
 					&rgb11ImportSwap{from: applied, to: previous, undo: true}); err != nil {
 					return err
 				}
-				mgr.scheduleRGB11ChainReconciliation(false)
+				mgr.scheduleRGB11ChainReconciliation()
 				return nil
 			},
 			commit: func() {
 				// The selected snapshot and all derived locks/caches have already
 				// committed atomically; schedule only a fresh chain-evidence pass.
-				mgr.scheduleRGB11ChainReconciliation(false)
+				mgr.scheduleRGB11ChainReconciliation()
 			},
 		})
 	}

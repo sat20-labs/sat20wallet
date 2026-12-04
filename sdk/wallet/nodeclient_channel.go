@@ -18,12 +18,24 @@ func (e channelOpenRejectedError) Error() string        { return string(e) }
 func (e channelOpenRejectedError) Is(target error) bool { return target == errChannelProtocolRejected }
 
 func (p *NodeClient) postChannelProtocolReq(path string, req any, resp any, op string) error {
+	return p.postChannelProtocolBefore(path, req, resp, op, nil)
+}
+
+func (p *NodeClient) postChannelProtocolBefore(path string, req any, resp any, op string, before func() error) error {
 	buff, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
 
+	if before != nil && (p == nil || p.RESTClient == nil || p.Http == nil) {
+		return fmt.Errorf("peer transport is unavailable")
+	}
 	url := p.GetUrl(path)
+	if before != nil {
+		if err := before(); err != nil {
+			return err
+		}
+	}
 	rsp, err := p.Http.SendPostRequest(url, buff)
 	if err != nil {
 		Log.Errorf("SendPostRequest %v failed. %v", url, err)

@@ -94,6 +94,7 @@ func TestChannelOverviewSharesExpansionInventory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expectedAddress, address)
 	channel.ChannelId, channel.Address, channel.Status = address, address, CS_READY
+	channel.IsInitiator = true
 	m.channelMap = map[string]*Channel{address: channel}
 
 	plain := fmt.Sprintf("%064x:0", 1)
@@ -129,6 +130,8 @@ func TestChannelOverviewSharesExpansionInventory(t *testing.T) {
 	require.Equal(t, address, view.Address)
 	require.Equal(t, "active", view.State)
 	require.Len(t, view.OutsideAssets, 3)
+	require.Len(t, view.AddressAssets, 3)
+	require.True(t, view.CanReviewExpand)
 	rgb, err := view.OutsideAssets.Find(&f.source.AssetName)
 	require.NoError(t, err)
 	require.Equal(t, f.source.Amount.String(), rgb.Amount.String())
@@ -162,6 +165,7 @@ func TestChannelOverviewSharesExpansionInventory(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, view.OutsideAssets, "a valid empty inventory must be distinct from a missing view")
 	require.Empty(t, view.OutsideAssets, "a lone standalone Ordinal must not enable expansion")
+	require.False(t, view.CanReviewExpand)
 
 	delete(transport.outputs, ordinal)
 	batches := len(transport.batches)
@@ -189,7 +193,7 @@ func TestExpansionBatchIndexReadFailoverDoesNotHideIncompleteResponse(t *testing
 			first := &IndexerClient{RESTClient: &RESTClient{Http: primary}}
 			second := &IndexerClient{RESTClient: &RESTClient{Http: backup}}
 			manager := &IndexerRPCClientMgr{active: first, indexers: []IndexerRPCClient{first, second}}
-			outputs, err := manager.getTxOutputs([]string{point})
+			outputs, err := manager.getIndexedTxOutputs([]string{point})
 			require.Len(t, primary.batches, 1)
 			if tc.fallback {
 				require.NoError(t, err)

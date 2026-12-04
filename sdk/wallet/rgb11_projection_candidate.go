@@ -25,13 +25,25 @@ import (
 )
 
 type rgb11ResolvedRecoveryProjection struct {
-	issueBaseTicker string // optional final check under the ticker-write lock
-	preserveFaults  bool   // additive publication does not reclassify existing proofs
-	snapshot        *RGB11WalletSnapshot
-	lockReasons     map[string]string
-	tickerInfos     []*indexer.TickerInfo
-	checkEvidence   func() error
-	faults          []rgb11wallet.ProofFault
+	issueBaseTicker   string // optional final check under the ticker-write lock
+	pinSpliceBranch   bool   // forced Core receipt disposition must stay on the consumed branch
+	preserveFaults    bool   // additive publication does not reclassify existing proofs
+	snapshot          *RGB11WalletSnapshot
+	lockReasons       map[string]string
+	confirmedSpends   map[string]int64
+	forkCommit        *rgb11ForkCommit          // commit the scoped checkpoint with exact client spends
+	spendBlocks       map[string]l1CarrierPoint // only network-derived retirements
+	clientSpends      map[string]l1CarrierPoint // locally signed, observed consumers
+	ownSpendCarriers  map[string]bool           // raw vout, receipt, and local script jointly checked
+	spendObservation  l1CarrierPoint
+	recoveryEpoch     uint64
+	localObservation  bool
+	publication       *rgb11CarrierPublication
+	spliceReanchors   map[string]rgbSpliceReanchor
+	directAllocations map[string][32]byte // authenticated Direct receipt, indexed by exact outpoint
+	tickerInfos       []*indexer.TickerInfo
+	checkEvidence     func() error
+	faults            []rgb11wallet.ProofFault
 }
 
 var errRGB11SpenderUnknown = errors.New("unidentified spender")
@@ -48,6 +60,7 @@ type rgb11RecoveryProofCandidate struct {
 	producerStatus  *rgb11wallet.BitcoinTxStatus
 	currentStatus   string
 	confirmations   int64
+	bitcoinSpentAt  l1CarrierPoint // exact BTC input; does not prove an RGB transition
 	prepared        bool
 	outspend        *rgb11wallet.BitcoinOutspend
 	activeOperation bool
@@ -58,10 +71,20 @@ type rgb11RecoveryProofCandidate struct {
 // outspends, so the candidate rechecks these exact dependencies before publish.
 type rgb11CandidateEvidence struct {
 	rgb11wallet.BitcoinEvidenceProvider
-	utxos     map[string]*rgb11wallet.BitcoinUTXO
-	statuses  map[string]*rgb11wallet.BitcoinTxStatus
-	outspends map[string]*rgb11wallet.BitcoinOutspend
-	rawTxs    map[string][]byte
+	utxos             map[string]*rgb11wallet.BitcoinUTXO
+	statuses          map[string]*rgb11wallet.BitcoinTxStatus
+	outspends         map[string]*rgb11wallet.BitcoinOutspend
+	spliceAbsent      map[string]bool
+	skipSpliceAbsence bool
+	rawTxs            map[string][]byte
+	observedTip       *rgb11wallet.BitcoinTip
+	pairedTx          bool
+	spliceIn          *rgb11SpliceInEvidence
+}
+
+type rgb11SpliceInEvidence struct {
+	txid    string
+	sources map[string]indexer.AssetName
 }
 
 func newRGB11CandidateEvidence(provider rgb11wallet.BitcoinEvidenceProvider) *rgb11CandidateEvidence {
@@ -72,6 +95,14 @@ func newRGB11CandidateEvidence(provider rgb11wallet.BitcoinEvidenceProvider) *rg
 		outspends:               make(map[string]*rgb11wallet.BitcoinOutspend),
 		rawTxs:                  make(map[string][]byte),
 	}
+}
+
+func (e *rgb11CandidateEvidence) GetTip() (*rgb11wallet.BitcoinTip, error) {
+	if e.observedTip != nil {
+		tip := *e.observedTip
+		return &tip, nil
+	}
+	return e.BitcoinEvidenceProvider.GetTip()
 }
 
 func (e *rgb11CandidateEvidence) GetUTXO(outpoint string) (*rgb11wallet.BitcoinUTXO, error) {
@@ -87,6 +118,9 @@ func (e *rgb11CandidateEvidence) GetUTXO(outpoint string) (*rgb11wallet.BitcoinU
 }
 
 func (e *rgb11CandidateEvidence) GetTxStatus(txid string) (*rgb11wallet.BitcoinTxStatus, error) {
+	if e.pairedTx {
+		e.loadTxPair(txid)
+	}
 	if value, ok := e.statuses[txid]; ok {
 		if value == nil {
 			return nil, nil
@@ -131,14 +165,47 @@ func (e *rgb11CandidateEvidence) GetOutspend(outpoint string) (*rgb11wallet.Bitc
 // Reuse transaction bytes only within this candidate. Core authenticates their
 // txid-bound data; mutable status and unspentness are rechecked before publish.
 func (e *rgb11CandidateEvidence) GetRawTx(txid string) ([]byte, error) {
+	if e.pairedTx {
+		e.loadTxPair(txid)
+	}
 	if raw, ok := e.rawTxs[txid]; ok {
 		return append([]byte(nil), raw...), nil
+	}
+	if e.pairedTx {
+		return nil, indexer.ErrKeyNotFound
 	}
 	raw, err := e.BitcoinEvidenceProvider.GetRawTx(txid)
 	if err == nil {
 		e.rawTxs[txid] = append([]byte(nil), raw...)
 	}
 	return raw, err
+}
+
+type rgb11TxPairSource interface {
+	readRGB11TxPair(string) (*rgb11wallet.BitcoinTxStatus, []byte)
+}
+
+func (e *rgb11CandidateEvidence) loadTxPair(id string) {
+	if _, seen := e.statuses[id]; seen {
+		return
+	}
+	e.statuses[id] = nil // an unknown pair is still one observation
+	source, ok := e.BitcoinEvidenceProvider.(rgb11TxPairSource)
+	if !ok {
+		return
+	}
+	status, raw := source.readRGB11TxPair(id)
+	if !validRGB11ObservedTxStatus(status, id) || (!status.Confirmed && !status.InMempool) {
+		return
+	}
+	var tx wire.MsgTx
+	reader := bytes.NewReader(raw)
+	if tx.Deserialize(reader) != nil || reader.Len() != 0 || tx.TxID() != id {
+		return
+	}
+	copyStatus := *status
+	e.statuses[id] = &copyStatus
+	e.rawTxs[id] = bytes.Clone(raw)
 }
 
 // Read the old height from the same Bitcoin source used by the RGB wallet.
@@ -152,14 +219,75 @@ func (p *indexerBitcoinEvidenceProvider) canonicalRGB11Tip(tip rgb11wallet.Bitco
 	return err == nil && header != nil && header.Height == tip.Height && header.Hash == tip.BlockHash && header.Confirmations > 0
 }
 
+// Only a forced reconciliation holds this constraint. Allow an extension
+// only when the already pinned evidence provider proves the accepted hash
+// is still on its own branch at that height.
+func checkRGB11RecoveryAnchor(ctx context.Context, provider rgb11wallet.BitcoinEvidenceProvider, tip rgb11wallet.BitcoinTip) error {
+	anchor, required := ctx.Value(rgb11RecoveryAnchorKey{}).(RGB11L1ChainPoint)
+	if !required {
+		return nil
+	}
+	if anchor.Height < 0 || anchor.Hash == "" || tip.Height < anchor.Height || tip.BlockHash == "" {
+		return fmt.Errorf("%w: Bitcoin evidence is behind its accepted RGB recovery anchor", ErrRGB11Inconsistent)
+	}
+	hash := tip.BlockHash
+	if tip.Height > anchor.Height {
+		source, ok := provider.(*indexerBitcoinEvidenceProvider)
+		if !ok {
+			return fmt.Errorf("%w: cannot verify extended RGB recovery chain on its pinned source", ErrRGB11Inconsistent)
+		}
+		var err error
+		hash, err = source.blockHashAt(anchor.Height)
+		if err != nil {
+			return fmt.Errorf("verify RGB recovery anchor at %d: %w", anchor.Height, err)
+		}
+	}
+	if hash != anchor.Hash {
+		return fmt.Errorf("%w: Bitcoin evidence does not include accepted RGB recovery anchor %d:%s",
+			ErrRGB11Inconsistent, anchor.Height, anchor.Hash)
+	}
+	return nil
+}
+
 // A dependency can change with the tip (for example its confirmation count).
 // RPC failures remain distinct and must never be converted to a tip retry.
 type rgb11EvidenceChange struct{ error }
+
+var errSpliceAbsenceChanged = errors.New("Bitcoin splice absence changed before publication")
+
+type deferSpliceAbsenceKey struct{}
+
+func (e *rgb11CandidateEvidence) spliceTxAbsent(txid string) bool {
+	if e.skipSpliceAbsence {
+		return false
+	}
+	if e.spliceAbsent[txid] {
+		return true
+	}
+	source, ok := e.BitcoinEvidenceProvider.(spliceStatusReader)
+	if !ok {
+		return false
+	}
+	absent, err := source.spliceTxAbsent(txid)
+	if !absent || err != nil {
+		return false
+	}
+	if e.spliceAbsent == nil {
+		e.spliceAbsent = make(map[string]bool)
+	}
+	e.spliceAbsent[txid] = true
+	return true
+}
 
 func (e *rgb11CandidateEvidence) verifyStable(ctx context.Context) error {
 	for _, outpoint := range sortedRGB11EvidenceKeys(e.outspends) {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if e.spliceIn != nil {
+			if _, exact := e.spliceIn.sources[outpoint]; exact {
+				continue // the signed, mined transaction contains this exact input
+			}
 		}
 		value, err := e.BitcoinEvidenceProvider.GetOutspend(outpoint)
 		if err != nil {
@@ -181,7 +309,23 @@ func (e *rgb11CandidateEvidence) verifyStable(ctx context.Context) error {
 			return rgb11EvidenceChange{fmt.Errorf("Bitcoin UTXO %s changed while resolving RGB11 candidate", outpoint)}
 		}
 	}
+	for _, txid := range sortedRGB11EvidenceKeys(e.spliceAbsent) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		source := e.BitcoinEvidenceProvider.(spliceStatusReader)
+		absent, err := source.spliceTxAbsent(txid)
+		if err != nil || !absent {
+			return fmt.Errorf("%w: %s (%v)", errSpliceAbsenceChanged, txid, err)
+		}
+	}
 	for _, txid := range sortedRGB11EvidenceKeys(e.statuses) {
+		if e.spliceIn != nil && e.spliceIn.txid == txid {
+			continue // raw and confirmation came from the same node observation
+		}
+		if e.spliceAbsent[txid] && e.statuses[txid] != nil && !e.statuses[txid].Confirmed && !e.statuses[txid].InMempool {
+			continue // the same absence was rechecked with the strict wire decoder
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -192,6 +336,28 @@ func (e *rgb11CandidateEvidence) verifyStable(ctx context.Context) error {
 		if !reflect.DeepEqual(e.statuses[txid], value) {
 			return rgb11EvidenceChange{fmt.Errorf("Bitcoin transaction status %s changed while resolving RGB11 candidate", txid)}
 		}
+	}
+	if e.spliceIn != nil {
+		return e.checkSpliceInBranch()
+	}
+	return nil
+}
+
+func (e *rgb11CandidateEvidence) checkSpliceInBranch() error {
+	source, ok := e.BitcoinEvidenceProvider.(*indexerBitcoinEvidenceProvider)
+	status, tip := e.statuses[e.spliceIn.txid], e.observedTip
+	if !ok || source.client == nil || status == nil || tip == nil || status.BlockHeight > tip.Height {
+		return errRGB11SpliceInPending
+	}
+	hash, err := source.blockHashAt(status.BlockHeight)
+	if err != nil || hash != status.BlockHash {
+		return errRGB11SpliceInPending
+	}
+	if status.BlockHeight != tip.Height {
+		hash, err = source.blockHashAt(tip.Height)
+	}
+	if err != nil || hash != tip.BlockHash {
+		return errRGB11SpliceInPending
 	}
 	return nil
 }
@@ -236,6 +402,12 @@ func (p *rgb11Manager) rgb11SnapshotLockPlan(current, candidate *RGB11WalletSnap
 	if err != nil {
 		return plan, err
 	}
+	if len(nextView.DamagedCarriers) != 0 {
+		plan.DamagedCarriers = make(map[string]bool, len(nextView.DamagedCarriers))
+		for point := range nextView.DamagedCarriers {
+			plan.DamagedCarriers[point] = true
+		}
+	}
 	frozen, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(oldView.Frozen)
 	if err != nil {
 		return plan, err
@@ -264,6 +436,30 @@ func (p *rgb11Manager) rgb11SnapshotLockPlan(current, candidate *RGB11WalletSnap
 	oldWork.ProjectionRecords = oldView.Records
 	nextWork.ProjectionRecords = nextView.Records
 	current, candidate = &oldWork, &nextWork
+	before, err := rgb11wallet.ProofsFromProjectionSnapshot(current.ProjectionRecords)
+	if err != nil {
+		return plan, err
+	}
+	after, err := rgb11wallet.ProofsFromProjectionSnapshot(candidate.ProjectionRecords)
+	if err != nil {
+		return plan, err
+	}
+	// Journal an actual newly verified assignment, not a change of proof
+	// phase or receipt bookkeeping. A prior Settings release cannot follow
+	// the old physical point into a genuinely new protection.
+	known := make(map[string]bool, len(before))
+	for _, proof := range before {
+		known[rgb11LockerAssignmentKey(proof)] = true
+	}
+	for _, proof := range after {
+		identity := rgb11LockerAssignmentKey(proof)
+		if plan.Reasons[proof.OutPoint] != "" && !known[identity] {
+			if plan.NewAssignments == nil {
+				plan.NewAssignments = make(map[string][][32]byte)
+			}
+			plan.NewAssignments[proof.OutPoint] = append(plan.NewAssignments[proof.OutPoint], sha256.Sum256([]byte(identity)))
+		}
+	}
 	oldPending, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(current.ProjectionRecords)
 	if err != nil {
 		return plan, err
@@ -303,10 +499,7 @@ func (p *rgb11Manager) rgb11SnapshotLockPlan(current, candidate *RGB11WalletSnap
 		}
 	}
 
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(candidate.ProjectionRecords)
-	if err != nil {
-		return plan, err
-	}
+	proofs := after
 	proofOutpoints := make(map[string]struct{}, len(proofs))
 	proofsByOutpoint := make(map[string][]*rgb11wallet.AllocationProof, len(proofs))
 	for _, proof := range proofs {
@@ -475,6 +668,11 @@ func (p *rgb11Manager) rgb11SnapshotLockPlan(current, candidate *RGB11WalletSnap
 		}
 	}
 	return plan, nil
+}
+
+func rgb11LockerAssignmentKey(proof *rgb11wallet.AllocationProof) string {
+	return fmt.Sprintf("%s/%s/%s/%d/%d/%s", proof.OutPoint, proof.AssetName.String(),
+		proof.OperationID, proof.AssignmentType, proof.AssignmentIndex, proof.SealCommitment)
 }
 
 func rgb11ProofMatchesValidatedAllocation(proof *rgb11wallet.AllocationProof,
@@ -689,7 +887,7 @@ func (p *rgb11Manager) resolveRGB11RecoveryProjection(ctx context.Context,
 }
 
 func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11WalletSnapshot,
-	expandedReceipts []string, faults []rgb11wallet.ProofFault) (*rgb11ResolvedRecoveryProjection, error) {
+	expandedReceipts []string, faults []rgb11wallet.ProofFault) (_ *rgb11ResolvedRecoveryProjection, retErr error) {
 	if p == nil || p.rgbManager == nil ||
 		p.rgbManager.projectionStore == nil || snapshot == nil {
 		return nil, ErrRGB11Inconsistent
@@ -699,6 +897,10 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	epoch, captured := ctx.Value(rgb11RecoveryEpochKey{}).(uint64)
+	if !captured {
+		epoch = p.accountManagementOwner().l1CarrierReorgEpoch.Load()
 	}
 	// A genuinely empty RGB scope has no Bitcoin facts to resolve. Check the
 	// live scope too: an empty candidate must not bypass validation of local
@@ -728,12 +930,32 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		return nil, ErrRGB11Inconsistent
 	}
 	projectionRecords := snapshot.ProjectionRecords
-	evidence := newRGB11CandidateEvidence(p.rgbManager.evidence)
+	evidence := rgb11TrackedCandidateFacts(ctx)
+	if evidence == nil {
+		evidence = newRGB11CandidateEvidence(p.rgbManager.evidence)
+	}
+	evidence.skipSpliceAbsence, _ = ctx.Value(deferSpliceAbsenceKey{}).(bool)
+	settlement, _ := ctx.Value(rgb11AccountSettlementKey{}).(*rgb11AccountSettlement)
+	publicationView, err := p.captureRGB11PublicationView(evidence.BitcoinEvidenceProvider)
+	if err != nil {
+		return nil, err // local durable cursor I/O, not a conflict verdict
+	}
+	// From here until returning the candidate, errors are from proof or
+	// chain resolution, not reservation/account DB commit. For an already
+	// known two-device disagreement, any precommit verification failure
+	// leaves both versions and their protections for manual review.
+	defer func() { retErr = rgb11SettlementUncertainty(ctx, settlement, retErr) }()
 	before, err := evidence.GetTip()
 	if err != nil || before == nil || before.Height < 0 || before.BlockHash == "" {
-		return nil, fmt.Errorf("read RGB11 projection starting tip: %w", errRGB11ProjectionEvidence(err))
+		return nil, rgb11SettlementUncertainty(ctx, settlement, fmt.Errorf("read RGB11 projection starting tip: %w", errRGB11ProjectionEvidence(err)))
 	}
 	expectedTip := *before
+	if settlement != nil && (p.requireRGB11CurrentL1Branch() != nil || !settlement.check(evidence.BitcoinEvidenceProvider, expectedTip)) {
+		return nil, rgb11ManualConflict("", "", "")
+	}
+	if err := checkRGB11RecoveryAnchor(ctx, evidence.BitcoinEvidenceProvider, expectedTip); err != nil {
+		return nil, err
+	}
 
 	// Derive confirmed conflicts for both local refresh and cold imports.
 	// The same tracker covers every actual Bitcoin input, including fee inputs.
@@ -979,8 +1201,11 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		}
 		return nil
 	}
+	var spliceReanchors map[string]rgbSpliceReanchor
+	_, forced := ctx.Value(rgb11RecoveryAnchorKey{}).(RGB11L1ChainPoint)
+	var pinSpliceBranch bool
 	validateRawCarrier := func(proof *rgb11wallet.AllocationProof, output *indexer.TxOutput,
-		txid string, preparedOutput *rgb11wallet.BitcoinUTXO) error {
+		txid string, preparedOutput *rgb11wallet.BitcoinUTXO, status *rgb11wallet.BitcoinTxStatus) error {
 		if preparedOutput != nil {
 			if preparedOutput.OutPoint != proof.OutPoint || output == nil ||
 				output.OutValue.Value != preparedOutput.Value ||
@@ -1001,6 +1226,32 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		parsed, err := wire.NewOutPointFromString(proof.OutPoint)
 		if err != nil || parsed == nil || uint64(parsed.Index) >= uint64(len(tx.TxOut)) || output == nil {
 			return fmt.Errorf("RGB11 allocation %s transaction output is invalid", proof.OutPoint)
+		}
+		if status != nil && (status.Confirmed || status.InMempool) && proof.WitnessTxID == txid {
+			archive, err := p.matchArchivedSpliceWitness(proof, rawTx, status)
+			if err != nil {
+				return err
+			}
+			if archive != nil && status.Confirmed && !status.InMempool && status.Confirmations > 0 {
+				mined := l1CarrierPoint{Height: status.BlockHeight, Hash: status.BlockHash}
+				if mined.Height <= 0 || !mined.valid() {
+					return errSpliceRemineUnverified
+				}
+				change := rgbSpliceReanchor{archive: archive, mined: mined, witness: tx.WitnessHash().String()}
+				if p.accountManagementOwner().IsServerMode() {
+					change.core, _ = ctx.Value(rgb11SpliceRecipientFrontierKey{}).(*rgb11RecoveryFrontier)
+				}
+				matched, err := p.matchSpliceRemine(proof.OutPoint, change)
+				if err != nil {
+					return err
+				}
+				if matched {
+					if spliceReanchors == nil {
+						spliceReanchors = make(map[string]rgbSpliceReanchor)
+					}
+					spliceReanchors[proof.OutPoint] = change
+				}
+			}
 		}
 		actual := tx.TxOut[parsed.Index]
 		utxo := &rgb11wallet.BitcoinUTXO{
@@ -1146,15 +1397,49 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		if txidErr != nil {
 			return nil, txidErr
 		}
+		_, sharedOutspend := evidence.outspends[proof.OutPoint]
+		_, sharedStatus := evidence.statuses[producerTxID]
+		deferDisplaced := func(spendErr error) (*rgb11RecoveryProofCandidate, error) {
+			displaced, reappeared, err := p.hasDisplacedSplice(proof)
+			if err != nil || !displaced {
+				return nil, err
+			}
+			pinSpliceBranch = forced && p.accountManagementOwner().IsServerMode()
+			state := "valid" // immutable proof, currently unverified/pending
+			if proof.Status == "orphaned" && proof.Confirmations == 0 {
+				state = "orphaned" // unavailable already; this error proves nothing new
+			} else if !reappeared && bitcoinOutputIsAbsent(spendErr) && evidence.spliceTxAbsent(producerTxID) {
+				state = "orphaned"
+			}
+			if !sharedOutspend {
+				delete(evidence.outspends, proof.OutPoint)
+			}
+			if !sharedStatus {
+				delete(evidence.statuses, producerTxID)
+			}
+			// Revocation of the old anchor withholds this exact receipt; it
+			// does not prove a spend, release custody, or stop another scope.
+			return &rgb11RecoveryProofCandidate{proof: proof, producerTxID: producerTxID,
+				currentStatus: state, activeOperation: activeInputs[proof.OutPoint]}, nil
+		}
 		outspend, spendErr := evidence.GetOutspend(proof.OutPoint)
 		if spendErr != nil || outspend == nil {
-			return nil, fmt.Errorf("read RGB11 allocation spend %s: %w", proof.OutPoint,
-				errRGB11ProjectionEvidence(spendErr))
+			if held, err := deferDisplaced(spendErr); held != nil || err != nil {
+				return held, err
+			}
+			return nil, fmt.Errorf("read RGB11 allocation spend %s: %w", proof.OutPoint, errRGB11ProjectionEvidence(spendErr))
 		}
 		status, statusErr := evidence.GetTxStatus(producerTxID)
 		if statusErr != nil || !validRGB11ObservedTxStatus(status, producerTxID) {
-			return nil, fmt.Errorf("read RGB11 allocation producer %s status: %w", producerTxID,
-				errRGB11ProjectionEvidence(statusErr))
+			if held, err := deferDisplaced(nil); held != nil || err != nil {
+				return held, err
+			}
+			return nil, fmt.Errorf("read RGB11 allocation producer %s status: %w", producerTxID, errRGB11ProjectionEvidence(statusErr))
+		}
+		if !status.Confirmed && !status.InMempool {
+			if held, err := deferDisplaced(nil); held != nil || err != nil {
+				return held, err
+			}
 		}
 		state := &rgb11RecoveryProofCandidate{
 			proof: proof, producerTxID: producerTxID, producerStatus: status,
@@ -1187,7 +1472,19 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 				storedHash != authenticatedHash || proof.ValidationHash != storedHash {
 				return nil, rgb11wallet.ErrValidationReceipt
 			}
-			if err := validateRawCarrier(proof, output, producerTxID, nil); err != nil {
+			if err := validateRawCarrier(proof, output, producerTxID, nil, status); err != nil {
+				if errors.Is(err, errSpliceRemineUnverified) {
+					// We know the original receipt, but an indexer may
+					// see another block before the wallet accepts it.
+					// Retain custody and pending display, never credit it.
+					state.currentStatus = "valid"
+					if proof.Status == "orphaned" {
+						state.currentStatus = "orphaned"
+					}
+					pinSpliceBranch = forced && p.accountManagementOwner().IsServerMode()
+					state.producerStatus, state.outspend = nil, nil
+					return state, nil
+				}
 				return nil, err
 			}
 			if outspend.Spent {
@@ -1257,6 +1554,9 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 						return nil, fmt.Errorf("RGB11 allocation %s has no exact confirmed raw spender", proof.OutPoint)
 					}
 					// This is unavailable ownership, not proof of irreversible burn.
+					if spenderStatus.BlockHeight <= expectedTip.Height {
+						state.bitcoinSpentAt = l1CarrierPoint{Height: spenderStatus.BlockHeight, Hash: spenderStatus.BlockHash}
+					}
 					state.currentStatus, state.confirmations = "inconsistent", status.Confirmations
 					return state, nil
 				}
@@ -1363,7 +1663,7 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 			if preparedOutput == nil {
 				return nil, fmt.Errorf("RGB11 allocation %s prepared output is missing", proof.OutPoint)
 			}
-			if err := validateRawCarrier(proof, output, producerTxID, preparedOutput); err != nil {
+			if err := validateRawCarrier(proof, output, producerTxID, preparedOutput, nil); err != nil {
 				return nil, err
 			}
 			state.currentStatus = "orphaned"
@@ -1374,7 +1674,7 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 	for _, proof := range orderedProofs {
 		state, err := checkProof(proof)
 		if err != nil {
-			return nil, &rgb11CarrierFault{fault: rgb11wallet.ProofFault{OutPoint: proof.OutPoint, AssetName: proof.AssetName, Cause: err}}
+			return nil, rgb11SettlementUncertainty(ctx, settlement, &rgb11CarrierFault{fault: rgb11wallet.ProofFault{OutPoint: proof.OutPoint, AssetName: proof.AssetName, Cause: err}})
 		}
 		proofStates[proof.OutPoint+"|"+proof.AssetName.String()] = state
 	}
@@ -1522,6 +1822,32 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 
 	updates := make([]rgb11wallet.SnapshotProofUpdate, 0, len(proofs))
 	lockReasons := make(map[string]string, len(proofs))
+	confirmedSpends := make(map[string]int64)
+	spendBlocks := make(map[string]l1CarrierPoint)
+	clientSpends := make(map[string]l1CarrierPoint)
+	settledWitnesses := make(map[string]*rgb11wallet.PendingTransfer)
+	if !p.accountManagementOwner().IsServerMode() {
+		for _, journal := range journals {
+			settledWitnesses[journal.State.TransferID] = journal
+		}
+		for _, state := range transfers {
+			journal := settledWitnesses[state.TransferID]
+			status := evidence.statuses[state.WitnessTxID]
+			if journal == nil || state.Direction != "send" || state.Status != "settled" ||
+				status == nil || !status.Confirmed || status.InMempool || status.Confirmations <= 0 ||
+				status.BlockHeight <= 0 || status.BlockHeight > expectedTip.Height ||
+				len(journal.SignedTx) == 0 || !bytes.Equal(evidence.rawTxs[state.WitnessTxID], journal.SignedTx) {
+				continue
+			}
+			block := l1CarrierPoint{Height: status.BlockHeight, Hash: status.BlockHash}
+			if block.valid() {
+				for _, point := range state.InputOutPoints {
+					clientSpends[point] = block
+				}
+			}
+		}
+	}
+	ownSpendCarriers := make(map[string]bool)
 	for _, proof := range proofs {
 		state := proofStates[proof.OutPoint+"|"+proof.AssetName.String()]
 		if state == nil {
@@ -1531,6 +1857,25 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 			OutPoint: proof.OutPoint, AssetName: proof.AssetName,
 			Status: state.currentStatus, Confirmations: state.confirmations,
 		})
+		if state.bitcoinSpentAt.Height > 0 && !state.activeOperation {
+			confirmedSpends[proof.OutPoint] = state.bitcoinSpentAt.Height
+			spendBlocks[proof.OutPoint] = state.bitcoinSpentAt
+			ownSpendCarriers[proof.OutPoint] = p.ownsRGB11DamagedCarrier(proof.CarrierBinding)
+			continue
+		}
+		if state.currentStatus == "spending" && !state.activeOperation && state.outspend != nil {
+			if spentBy := evidence.statuses[state.outspend.SpendingTx]; spentBy != nil && spentBy.Confirmed && spentBy.BlockHeight > 0 {
+				confirmedSpends[proof.OutPoint] = spentBy.BlockHeight
+				spendBlocks[proof.OutPoint] = l1CarrierPoint{Height: spentBy.BlockHeight, Hash: spentBy.BlockHash}
+				ownSpendCarriers[proof.OutPoint] = p.ownsRGB11DamagedCarrier(proof.CarrierBinding)
+				if splice := evidence.spliceIn; splice != nil && state.outspend.SpendingTx == splice.txid &&
+					splice.sources[proof.OutPoint] == proof.AssetName && ownSpendCarriers[proof.OutPoint] &&
+					txscript.IsPayToTaproot(proof.CarrierBinding.ActualPkScript) {
+					clientSpends[proof.OutPoint] = spendBlocks[proof.OutPoint]
+				}
+				continue
+			}
+		}
 		reason := sdkcommon.UtxoLockRGBPending
 		current := *proof
 		current.Status = state.currentStatus
@@ -1572,6 +1917,9 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		if err != nil || tip == nil {
 			return errRGB11ProjectionEvidence(err)
 		}
+		if err := checkRGB11RecoveryAnchor(ctx, evidence.BitcoinEvidenceProvider, *tip); err != nil {
+			return err
+		}
 		if *tip == expectedTip {
 			return nil
 		}
@@ -1584,10 +1932,39 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		return ErrRGB11Inconsistent
 	}
 	if err := checkTip(); err != nil {
-		return nil, fmt.Errorf("RGB11 chain tip changed while building projection: %w", err)
+		return nil, rgb11SettlementUncertainty(ctx, settlement, fmt.Errorf("RGB11 chain tip changed while building projection: %w", err))
 	}
+	if settlement != nil {
+		journals, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(resolved.ProjectionRecords)
+		if err != nil {
+			return nil, err
+		}
+		found := false
+		for _, pending := range journals {
+			if pending.State.TransferID == settlement.transferID && pending.State.WitnessTxID == settlement.txid &&
+				pending.State.Status == "settled" && bytes.Equal(pending.SignedTx, settlement.raw) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, rgb11ManualConflict("", "", "")
+		}
+	}
+	var publication *rgb11CarrierPublication
+	if publicationView != nil && len(lockReasons) != 0 && len(proofs) != 0 {
+		// Only a real projected RGB carrier needs this shared consumption
+		// baseline. Invoice-only reservations and empty imports are not it.
+		publication, err = newRGB11CarrierPublication(publicationView, before)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &rgb11ResolvedRecoveryProjection{
-		snapshot: &resolved, lockReasons: lockReasons, tickerInfos: tickerInfos,
+		snapshot: &resolved, lockReasons: lockReasons, confirmedSpends: confirmedSpends, tickerInfos: tickerInfos, publication: publication,
+		spendBlocks: spendBlocks, clientSpends: clientSpends, spendObservation: l1CarrierPoint{Height: expectedTip.Height, Hash: expectedTip.BlockHash}, recoveryEpoch: epoch,
+		ownSpendCarriers: ownSpendCarriers, spliceReanchors: spliceReanchors, pinSpliceBranch: pinSpliceBranch,
 		checkEvidence: func() error {
 			// A different RGB consumer can prove a carrier spent without proving
 			// this journal's fee inputs spent. Retire its owner only while its own
@@ -1603,7 +1980,7 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 				}
 				if err != nil || !validRGB11ObservedTxStatus(status, state.WitnessTxID) ||
 					!status.Confirmed || status.Confirmations < required {
-					return fmt.Errorf("%w: settled RGB11 journal witness is not confirmed", ErrRGB11Inconsistent)
+					return rgb11SettlementUncertainty(ctx, settlement, fmt.Errorf("%w: settled RGB11 journal witness is not confirmed", ErrRGB11Inconsistent))
 				}
 			}
 			if err := evidence.verifyStable(ctx); err != nil {
@@ -1613,7 +1990,11 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 						return errRGB11TipAdvanced
 					}
 				}
-				return fmt.Errorf("Bitcoin evidence changed while building RGB11 projection: %w", err)
+				return rgb11SettlementUncertainty(ctx, settlement, fmt.Errorf("Bitcoin evidence changed while building RGB11 projection: %w", err))
+			}
+			if settlement != nil && (p.requireRGB11CurrentL1Branch() != nil ||
+				!settlement.check(evidence.BitcoinEvidenceProvider, expectedTip)) {
+				return rgb11ManualConflict("", "", "")
 			}
 			// The resolver's after-tip read precedes local lock-plan calculation
 			// and batch staging. Recheck at the publication boundary so a block
@@ -1621,7 +2002,7 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 			// projection even when the exact UTXO/outspend/status dependencies
 			// happen to remain unchanged.
 			if err := checkTip(); err != nil {
-				return fmt.Errorf("RGB11 chain tip changed before projection commit: %w", err)
+				return rgb11SettlementUncertainty(ctx, settlement, fmt.Errorf("RGB11 chain tip changed before projection commit: %w", err))
 			}
 			return nil
 		},

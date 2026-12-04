@@ -62,7 +62,7 @@
             selectedTab === 'advanced'
               ? 'bg-zinc-700/30 text-primary/80 border-zinc-600'
               : 'bg-transparent text-muted-foreground  border-zinc-700/50 hover:bg-zinc-700/50'
-          ]" :disabled="!isBitcoinChain || props.assetKey?.includes('runes')"
+          ]" :disabled="!isBitcoinChain || props.advancedSend === false"
             @click="selectedTab = 'advanced'">
             {{ $t('assetOperationDialog.advancedSend') }}
           </button>
@@ -90,7 +90,9 @@
               <Label :for="fieldId + '-address'">{{ $t('assetOperationDialog.address') }}</Label>
               <Input :id="fieldId + '-address'" :model-value="address" type="text" :placeholder="$t('assetOperationDialog.enterAddress')"
                 class="h-12 bg-zinc-800" @update:modelValue="handleAddressUpdate" />
-              <!-- 域名解析失败错误提示 -->
+              <p v-if="isPreparingSend" role="status" class="text-sm text-muted-foreground">{{ $t('loading') }}</p>
+        <p v-if="sendPreviewError" role="alert" class="text-sm text-red-400">{{ sendPreviewError }}</p>
+        <!-- 域名解析失败错误提示 -->
               <div v-if="resolvedInfo && resolvedInfo.isDomain && !resolvedInfo.resolvedAddress"
                 class="text-sm text-red-400 flex items-center gap-2">
                 <Icon icon="lucide:alert-circle" class="w-4 h-4" />
@@ -107,7 +109,7 @@
 
       <DialogFooter v-if="dialogStage === 'form' && selectedTab === 'normal'">
         <Button class="w-full h-11 mb-2"
-          :disabled="!!sendAmountError || (needsAddress && (!address || (resolvedInfo && resolvedInfo.isDomain && !resolvedInfo.resolvedAddress)))"
+          :disabled="isPreparingSend || !!sendAmountError || (needsAddress && (!address || (resolvedInfo && resolvedInfo.isDomain && !resolvedInfo.resolvedAddress)))"
           @click="confirmOperation">
           {{ $t('assetOperationDialog.confirm') }}
         </Button>
@@ -151,6 +153,10 @@
         <div v-if="review && review.totalSpend !== null" class="border-t border-border pt-3"><dt class="text-xs text-muted-foreground">{{ $t('assetOperationDialog.reviewTotalSpend') }}</dt><dd class="font-semibold tabular-nums">{{ review.totalSpend }} sats</dd></div>
       </dl>
 
+      <p v-if="review?.warning === 'recipient_carrier'" class="text-xs text-amber-400">
+        {{ $t('rgb11Transfer.carrierWarning') }}
+      </p>
+
       <!-- 显示域名和地址信息 -->
       <div v-if="!isResolving && resolvedInfo && resolvedInfo.isDomain && resolvedInfo.resolvedAddress"
         class="mt-4 p-3 bg-zinc-800 rounded-lg border border-zinc-700">
@@ -175,29 +181,17 @@
         </div>
       </div>
 
-      <div v-if="!isResolving && props.operationType === 'splicing_out'"
-        class="flex items-center justify-between text-sm mt-2">
-        <span class="text-zinc-300">{{ $t('assetOperationDialog.fixedFee') }}:</span>
-        <span class="text-primary font-semibold">2000 sats</span>
+      <div v-if="!isResolving && serviceFeeSats !== undefined" class="flex items-center justify-between gap-3 text-sm">
+        <span class="text-zinc-300">{{ $t('assetOperationDialog.fixedFee') }}</span>
+        <span class="font-semibold">{{ serviceFeeSats }} sats</span>
       </div>
 
-      <!-- 新增：显示提取费用提示 -->
-      <div v-if="!isResolving && props.operationType === 'withdraw'"
-        class="mt-4 p-3 bg-blue-900/20 rounded-lg border border-blue-700">
-        <div class="text-sm text-blue-400 flex items-start gap-2">
-          <Icon icon="lucide:info" class="w-4 h-4 mt-0.5 flex-shrink-0" />
-          <span>{{ $t('assetOperationDialog.withdrawalFeeInfo') }}</span>
-        </div>
-      </div>
-
-      <!-- 新增：显示解锁提示（仅针对BTC资产） -->
-      <div v-if="!isResolving && props.operationType === 'unlock' && isBTCAsset"
-        class="mt-4 p-3 bg-yellow-900/20 rounded-lg border border-yellow-700">
-        <div class="text-sm text-yellow-400 flex items-start gap-2">
-          <Icon icon="lucide:alert-triangle" class="w-4 h-4 mt-0.5 flex-shrink-0" />
-          <span>{{ $t('assetOperationDialog.unlockNotice') }}</span>
-        </div>
-      </div>
+      <p v-if="!isResolving && withdrawalFeeNotice" class="text-sm text-blue-400">
+        {{ $t('assetOperationDialog.withdrawalFeeInfo') }}
+      </p>
+      <p v-if="!isResolving && exitReserveSats" class="text-sm text-amber-400">
+        {{ $t('assetOperationDialog.unlockNotice', { sats: exitReserveSats }) }}
+      </p>
 
       <DialogFooter class="sticky bottom-0 grid grid-cols-2 gap-2 border-t border-border bg-background py-3">
         <Button variant="outline" class="min-h-11" @click="cancelReview" :disabled="isResolving">{{ $t('assetOperationDialog.cancel')
@@ -215,7 +209,7 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 const { t } = useI18n()
-import { computed, ref, watch, toRefs, nextTick, useId } from 'vue'
+import { computed, ref, watch, toRefs, nextTick, useId, onBeforeUnmount } from 'vue'
 import { storeToRefs } from 'pinia'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -235,9 +229,16 @@ interface Props {
   amount: string
   address: string
   maxAmount?: string | number
+  suggestedMaxAmount?: string | number
   amountPrecision?: number
   networkFee?: string
   totalSpend?: string
+  serviceFeeSats?: string
+  exitReserveSats?: string
+  withdrawalFeeNotice?: boolean
+  advancedSend?: boolean
+  prepareSend?: (address: string, asset: string, amount: string, feeRate: string) => Promise<{ previewId?: string, feeSats?: string, warning?: string }>
+  discardSendPreview?: (previewId: string) => void
   assetType?: string
   assetTicker?: string
   assetKey?: string
@@ -273,22 +274,29 @@ const { btcFeeRate, network } = storeToRefs(walletStore)
 const review = ref<Readonly<{
   fingerprint: string, amount: string, unit: string, address: string,
   chain: string, network: string, feeRate: string | null,
-  networkFee: string | null, totalSpend: string | null
+  networkFee: string | null, totalSpend: string | null, previewId?: string, warning?: string
 }> | null>(null)
+const isPreparingSend = ref(false)
+const sendPreviewError = ref('')
 let reviewAttempt = 0
 let submitted = false
 const reviewFingerprint = (address = props.address) => JSON.stringify([
   props.amount, address, props.assetKey, props.assetType, props.assetTicker,
   props.amountPrecision, props.operationType, props.chain, network.value, btcFeeRate.value,
-  props.networkFee, props.totalSpend,
+  props.networkFee, props.totalSpend, props.serviceFeeSats, props.exitReserveSats, props.withdrawalFeeNotice,
   globalStore.env, walletStore.rootAccountId, walletStore.walletId, walletStore.accountIndex, walletStore.address,
 ])
 const cancelReview = () => {
   reviewAttempt++
+  const previewId = review.value?.previewId
   review.value = null
+  sendPreviewError.value = ''
   dialogStage.value = 'form'
+  if (previewId) props.discardSendPreview?.(previewId)
 }
+onBeforeUnmount(cancelReview)
 watch(reviewFingerprint, () => {
+  sendPreviewError.value = ''
   if (review.value) cancelReview()
 }, { flush: 'sync' })
 watch(isOpen, () => {
@@ -332,7 +340,7 @@ const needsBtcFeeRate = computed(() => {
 const emit = defineEmits<{
   'update:amount': [value: string]
   'update:address': [value: string]
-  'confirm': []
+  'confirm': [previewId?: string]
 }>()
 
 const handleAmountUpdate = (value: string | number) => {
@@ -371,11 +379,11 @@ const resolveAddress = async (input: string) => {
 
 // Native amounts are always sats. Unknown token precision remains fail-closed.
 const nativeSats = computed(() => props.assetKey === '::' && props.assetType === '*')
-const preciseAmount = computed(() => props.operationType === 'send' || props.assetKey?.startsWith('rgb11:'))
+const preciseAmount = computed(() => props.operationType === 'send' || props.amountPrecision !== undefined)
 const sendAmountError = computed(() => preciseAmount.value ? validateSendAmount(props.amount, nativeSats.value ? 0 : props.amountPrecision, props.maxAmount) : null)
 
 const confirmOperation = async () => {
-  if (sendAmountError.value || isResolving.value) return
+  if (sendAmountError.value || isResolving.value || isPreparingSend.value) return
   const attempt = ++reviewAttempt
   const fingerprint = reviewFingerprint()
   if (needsAddress.value && (!props.address || !network.value)) return
@@ -405,15 +413,37 @@ const confirmOperation = async () => {
   if (sendAmountError.value) return
   if (preciseAmount.value) {
     if (!props.address) return
+    let prepared: { previewId?: string, feeSats?: string, warning?: string } = {}
+    const reviewedFingerprint = reviewFingerprint()
+    if (props.operationType === 'send' && isBitcoinChain.value && props.prepareSend && props.assetKey) {
+      isPreparingSend.value = true
+      sendPreviewError.value = ''
+      try {
+        prepared = await props.prepareSend(props.address, props.assetKey, props.amount, String(btcFeeRate.value))
+      } catch (error) {
+        if (attempt === reviewAttempt && isOpen.value && reviewedFingerprint === reviewFingerprint()) {
+          sendPreviewError.value = error instanceof Error ? error.message : String(error)
+        }
+        return
+      } finally {
+        isPreparingSend.value = false
+      }
+    }
+    if (attempt !== reviewAttempt || !isOpen.value || reviewedFingerprint !== reviewFingerprint()) {
+      if (prepared.previewId) props.discardSendPreview?.(prepared.previewId)
+      return
+    }
     review.value = Object.freeze({
-      fingerprint: reviewFingerprint(), amount: props.amount,
+      fingerprint: reviewedFingerprint, amount: props.amount,
       unit: nativeSats.value ? 'sats' : getAssetDisplayName(),
       address: props.address,
       chain: operationChain.value,
       network: String(network.value),
       feeRate: needsBtcFeeRate.value ? String(btcFeeRate.value) : null,
-      networkFee: props.networkFee ?? null,
+      networkFee: prepared.feeSats || props.networkFee || null,
       totalSpend: props.totalSpend ?? null,
+      previewId: prepared.previewId || undefined,
+      warning: prepared.warning || undefined,
     })
   }
   dialogStage.value = 'confirm'
@@ -426,27 +456,16 @@ const handleConfirm = () => {
     return
   }
   submitted = true
-  console.log('handleConfirm called'); // 调试日志
-  emit('confirm')
+  const previewId = review.value?.previewId
+  review.value = null // ownership passes to the submit handler, not the close watcher
+  emit('confirm', previewId)
   isOpen.value = false
 }
 
 // 设置最大值
 const setMaxAmount = () => {
-  console.log('maxAmount', maxAmount.value);
-
-  if (maxAmount.value) {
-    let calculatedAmount = String(maxAmount.value)
-
-    // 如果是 unlock 操作且是BTC资产，需要减去 3000 sats 的预留费用
-    if (props.operationType === 'unlock' && isBTCAsset.value) {
-      const maxAmountNum = parseFloat(String(maxAmount.value))
-      const reservedAmount = 3000
-      calculatedAmount = Math.max(0, maxAmountNum - reservedAmount).toString()
-    }
-
-    emit('update:amount', calculatedAmount) // 将计算后的最大值传递给父组件
-  }
+  const suggested = props.suggestedMaxAmount ?? maxAmount.value
+  if (suggested !== undefined) emit('update:amount', String(suggested))
 }
 
 // 获取资产图标
@@ -491,10 +510,10 @@ const getAssetType = () => {
 
 // 格式化资产金额
 const formatAssetAmount = () => {
-  if (maxAmount.value) {
+  if (maxAmount.value != null && maxAmount.value !== '') {
     return maxAmount.value
   }
-  return '0'
+  return props.assetKey?.startsWith('rgb11:') ? '—' : '0'
 }
 
 // 获取操作提示

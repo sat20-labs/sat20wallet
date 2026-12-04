@@ -133,6 +133,8 @@ func (p *Manager) accountSyncResult(labels ...string) func(error) {
 }
 
 func (p *Manager) finishLocalAccountACKs(client *SatsNetDKVSClient) error {
+	p.rgbReservationMu.RLock()
+	defer p.rgbReservationMu.RUnlock()
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	return p.finishReadyAccountACKsLocked()

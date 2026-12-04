@@ -492,10 +492,26 @@ func coreAssertRGB11DirectMempoolRecovery(t *testing.T, receiver *Manager,
 			receive = row
 		}
 	}
-	coreAssert(t, receive != nil && receive.AddressMode && receive.TransportMode == RGB11AddressTransport &&
+	coreAssert(t, receive != nil && receive.AddressMode &&
 		receive.WitnessTxID == txID && receive.ConsignmentHash == hash && receive.Status == "pending" &&
-		receive.ReceiveRequestID != "" && receive.DeliveryAcknowledged && receive.AckStatus == "ack-sent",
-		"backed-up Direct receive lost its pending payment or ACK identity")
+		receive.ReceiveRequestID != "", "backed-up Direct receive lost its pending payment identity")
+	if expected := prepared.State; expected.TransportMode == rgbGroupTransport {
+		coreAssert(t, receive.TransportMode == rgbGroupTransport && receive.AckStatus == "persisted" &&
+			!receive.DeliveryAcknowledged && receive.AckRecordKey == "" &&
+			receive.AddressMessageID != "" && receive.AddressMessageID == expected.AddressMessageID &&
+			receive.DeliveryRecordKey != "" && receive.DeliveryRecordKey == expected.DeliveryRecordKey &&
+			receive.DeliveryRecordHash != "" && receive.DeliveryRecordHash == expected.DeliveryRecordHash &&
+			receive.BatchID == expected.BatchID && receive.BatchSize == expected.BatchSize &&
+			slices.Equal(receive.BatchTransferIDs, expected.BatchTransferIDs) &&
+			receive.SenderAccountID == expected.SenderAccountID && receive.ReceiverAccountID == expected.ReceiverAccountID &&
+			receive.ReceiveRequestID == expected.ReceiveRequestID && receive.RecipientVout == expected.RecipientVout &&
+			slices.Equal(receive.OutputOutPoints, expected.OutputOutPoints),
+			"backed-up group child lost the exact local receive or Core delivery identity")
+	} else {
+		coreAssert(t, receive.TransportMode == RGB11AddressTransport &&
+			receive.DeliveryAcknowledged && receive.AckStatus == "ack-sent",
+			"backed-up Direct receive lost its wallet ACK identity")
+	}
 	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(snapshot.ProjectionRecords)
 	coreRequire(t, "read backed-up Direct receive proofs", err)
 	matches := 0

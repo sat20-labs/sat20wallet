@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
 	"strconv"
@@ -53,8 +54,9 @@ type RGB11TransferReservation struct {
 
 var _ Reservation = (*RGB11TransferReservation)(nil)
 
-func (r *RGB11TransferReservation) GetType() string    { return RESV_TYPE_RGB11 }
-func (r *RGB11TransferReservation) GetStructInDB() any { return r }
+func (r *RGB11TransferReservation) hideReservationPayload() bool { return true }
+func (r *RGB11TransferReservation) GetType() string              { return RESV_TYPE_RGB11 }
+func (r *RGB11TransferReservation) GetStructInDB() any           { return r }
 
 func rgb11TransferResvID(scope, identity string) int64 {
 	hash := sha256.Sum256([]byte("rgb11-resv:" + scope + ":" + identity))
@@ -473,6 +475,12 @@ func (p *rgb11Manager) stageRGB11Reservation(batch indexer.WriteBatch, scope str
 }
 
 func (p *rgb11Manager) loadRGB11Reservations() ([]*RGB11TransferReservation, error) {
+	return p.readRGB11Reservations(nil)
+}
+
+// When provided, sendRows captures the exact common send preimages from the
+// same read, rather than reconstructing Gob bytes from the decoded value.
+func (p *rgb11Manager) readRGB11Reservations(sendRows map[int64][]byte) ([]*RGB11TransferReservation, error) {
 	scope := p.rgb11ScopeKey()
 	result := make([]*RGB11TransferReservation, 0)
 	err := p.db.BatchRead([]byte(GetDBKeyPrefix()+DB_KEY_RESV+RESV_TYPE_RGB11+"-"), false, func(key, raw []byte) error {
@@ -487,6 +495,9 @@ func (p *rgb11Manager) loadRGB11Reservations() ([]*RGB11TransferReservation, err
 			return ErrRGB11Inconsistent
 		}
 		result = append(result, &resv)
+		if sendRows != nil && strings.HasPrefix(resv.Identity, "send:") {
+			sendRows[resv.Id] = bytes.Clone(raw)
+		}
 		return nil
 	})
 	sort.Slice(result, func(i, j int) bool {
@@ -546,17 +557,16 @@ func (p *rgb11Manager) rgb11ReservationViews() ([]*rgb11wallet.RGB11Reservation,
 	// creation, rollback and snapshot-import commits take the write side.
 	release := p.beginRGB11ReservationRead()
 	defer release()
-	return p.rgb11ReservationViewsUnlocked()
-}
-
-// rgb11ReservationViewsUnlocked reads a coherent reservation generation when
-// the caller already holds beginRGB11ReservationRead. Keeping the unlocked
-// form avoids recursively acquiring RWMutex.RLock while a writer is queued.
-func (p *rgb11Manager) rgb11ReservationViewsUnlocked() ([]*rgb11wallet.RGB11Reservation, error) {
 	reservations, err := p.loadRGB11Reservations()
 	if err != nil {
 		return nil, err
 	}
+	return p.rgb11ReservationViewsUnlocked(reservations)
+}
+
+// The caller holds the reservation gate and supplies the same local rows
+// used for lock associations. Do not scan the reservation table twice.
+func (p *rgb11Manager) rgb11ReservationViewsUnlocked(reservations []*RGB11TransferReservation) ([]*rgb11wallet.RGB11Reservation, error) {
 	byRequest := make(map[string]*RGB11TransferReservation, len(reservations))
 	for _, reservation := range reservations {
 		if reservation.RequestID == "" {
@@ -700,10 +710,12 @@ func (p *rgb11Manager) rgb11ReceiveReservationUsed(requestID string) (bool, erro
 // Snapshot state is built only from the validated incoming records. This
 // prevents stale pre-restore resv state from leaking into the new generation.
 type rgb11SnapshotReservations struct {
-	localMutation bool
-	manager       *rgb11Manager
-	requests      []*corewallet.ReceiveRequest
-	records       map[int64]*RGB11TransferReservation
+	localMutation         bool
+	depositHandoff        bool
+	finishDepositMetadata func(bool) // actual Manager write-lock ownership, when staged
+	manager               *rgb11Manager
+	requests              []*corewallet.ReceiveRequest
+	records               map[int64]*RGB11TransferReservation
 }
 
 func (s *rgb11SnapshotReservations) StageReservation(batch indexer.WriteBatch, scope string, value any) (func(), error) {
@@ -771,7 +783,8 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 		}
 	}
 	stage := &rgb11SnapshotReservations{manager: p, records: make(map[int64]*RGB11TransferReservation),
-		localMutation: localMutation && expected != nil && rgb11SnapshotChanged(expected, snapshot)}
+		localMutation:  localMutation && expected != nil && rgb11SnapshotChanged(expected, snapshot),
+		depositHandoff: rgb11DepositHandoffFrom(ctx) != nil}
 	for _, record := range snapshot.EngineRecords {
 		request, err := corewallet.DecodeReceiveRequest(record.Value)
 		if err != nil {
@@ -779,9 +792,14 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 		}
 		stage.requests = append(stage.requests, request)
 	}
-	old, err := p.loadRGB11Reservations()
+	old, guard, err := p.readRGB11SnapshotGuard(expected, snapshot)
 	if err != nil {
 		return err
+	}
+	var retainedProjection map[string][]byte
+	var retainedLocks map[string]*LockedUtxo
+	if guard != nil {
+		retainedProjection, retainedLocks = guard.projection, guard.locks
 	}
 	batch, err := rgb11wallet.NewReservationWriteBatch(p.db, p.rgb11ScopeKey(), stage)
 	if err != nil {
@@ -789,6 +807,10 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 	}
 	defer batch.Close()
 	for _, r := range old {
+		if guard != nil && guard.common[r.Id] != nil {
+			stage.records[r.Id] = r // keep the existing durable and RAM reservation
+			continue
+		}
 		if err := batch.Delete([]byte(GetResvKey(RESV_TYPE_RGB11, r.Id))); err != nil {
 			return err
 		}
@@ -797,17 +819,21 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 		return err
 	}
 	if local != nil {
-		if err := p.projectionStore.StageLocalProjection(batch, snapshot.ProjectionRecords, expected.ProjectionRecords, local.faults); err != nil {
-			return err
-		}
-	} else if err := p.projectionStore.StageSnapshotImport(batch, snapshot.ProjectionRecords); err != nil {
+		err = p.projectionStore.StageLocalProjection(batch, snapshot.ProjectionRecords, expected.ProjectionRecords, local.faults, retainedProjection)
+	} else {
+		err = p.projectionStore.StageSnapshotImport(batch, snapshot.ProjectionRecords, retainedProjection)
+	}
+	if errors.Is(err, rgb11wallet.ErrLocalSnapshotChanged) {
+		return errRGB11StaleLocal
+	}
+	if err != nil {
 		return err
 	}
 	committer, ok := batch.(rgb11wallet.ReservationCommitBatch)
 	if !ok {
 		return fmt.Errorf("RGB11 wallet batch does not support atomic publication")
 	}
-	if (lockPlan != nil || len(lockReasons) != 0) && p.utxoLockerL1 == nil {
+	if (lockPlan != nil || len(lockReasons) != 0 || len(retainedLocks) != 0) && p.utxoLockerL1 == nil {
 		return fmt.Errorf("RGB11 carrier locker is unavailable")
 	}
 	// Recheck only the evidence this candidate used, after the full local batch
@@ -851,6 +877,7 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 			}
 		}
 	}
+	var reanchored map[string]rgbSpliceReanchor
 	if err := committer.FlushWith(func(batch indexer.WriteBatch) (func(bool), error) {
 		// Remote evidence was checked without a local lock. Reject an old
 		// candidate if another local commit completed while it was in flight.
@@ -884,28 +911,194 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 				return nil, errRGB11StaleLocal
 			}
 		}
+		if guard != nil {
+			if err := guard.check(p); err != nil {
+				return nil, err
+			}
+		}
+		if p.utxoLockerL1 != nil {
+			if err := p.utxoLockerL1.checkPinnedRGB11Projection(expected, snapshot); err != nil {
+				return nil, err
+			}
+		}
 		var finishLocks func(bool)
+		publication := rgb11PublishFrontierFromCtx(ctx)
+		handoff := rgb11DepositHandoffFrom(ctx)
+		keepInventory := false
+		var releaseCatalog func()
+		if handoff != nil {
+			if lockPlan != nil || publication != nil || local == nil ||
+				p.rgb11ScopeKey() != handoff.scope || retainedLocks[handoff.outpoint] != nil {
+				return nil, ErrRGB11Inconsistent
+			}
+			// The receive path already uses inventory -> Locker. Do not
+			// reverse that order, and never hold either lock over evidence.
+			owner := p.accountManagementOwner()
+			if stage.finishDepositMetadata == nil {
+				// When ReservationMetadata was staged, it already holds the
+				// same Manager write lock. The no-mutation path still needs
+				// the read side through local status publication.
+				owner.mutex.RLock()
+				releaseCatalog = owner.mutex.RUnlock
+			}
+			rgb11ChannelInventoryMu.Lock()
+			defer func() {
+				if !keepInventory {
+					rgb11ChannelInventoryMu.Unlock()
+					if releaseCatalog != nil {
+						releaseCatalog()
+					}
+				}
+			}()
+			key, raw, err := p.accountManagementOwner().prepareRGB11ChannelSourceLocked(handoff.sourceMaterial)
+			if err != nil {
+				return nil, err
+			}
+			if err := batch.Put(key, raw); err != nil {
+				return nil, err
+			}
+		}
+		var recovery *rgb11RecoveryFrontier
+		if ctx != nil {
+			recovery, _ = ctx.Value(rgb11RecoveryFrontierKey{}).(*rgb11RecoveryFrontier)
+		}
+		var lockPublication *rgb11LockPublication
+		if publication != nil {
+			lockPublication = &rgb11LockPublication{}
+		}
 		if lockPlan != nil {
 			var err error
 			plan := *lockPlan
 			plan.importSwap = swap
-			finishLocks, err = p.utxoLockerL1.stageRGB11LockPlan(batch, plan)
+			plan.retained = retainedLocks
+			if recovery != nil && len(recovery.spliceReanchors) != 0 {
+				if len(plan.spliceUnspent) != 0 {
+					plan.spliceUnspent = maps.Clone(plan.spliceUnspent)
+				}
+				for point, exact := range recovery.spliceReanchors {
+					if exact.core != nil {
+						if plan.spliceUnspent == nil {
+							plan.spliceUnspent = make(map[string]bool)
+						}
+						plan.spliceUnspent[point] = true
+					}
+				}
+			}
+			if guard != nil {
+				owners := make(map[string]struct{}, len(plan.ReplacedOwners))
+				for owner := range plan.ReplacedOwners {
+					if !guard.owners[owner] {
+						owners[owner] = struct{}{}
+					}
+				}
+				plan.ReplacedOwners = owners
+			}
+			finishLocks, err = p.utxoLockerL1.stageRGB11LockPlanForPublish(batch, plan, lockPublication)
 			if err != nil {
 				return nil, err
 			}
-		} else if len(lockReasons) != 0 {
+		} else if len(lockReasons) != 0 || len(retainedLocks) != 0 {
 			var err error
-			finishLocks, err = p.utxoLockerL1.stageRGB11LockReasons(batch, lockReasons)
+			var allocations map[string][32]byte
+			if local != nil {
+				allocations = local.directAllocations
+			}
+			finishLocks, err = p.utxoLockerL1.stageRGB11LockReasonsForDeposit(batch, lockReasons, allocations, lockPublication, handoff, retainedLocks)
 			if err != nil {
 				return nil, err
 			}
 		}
+		var releaseFrontier func(bool)
+		var coreRepairs map[string]coreSpliceTrack
+		var forkCommit *rgb11ForkCommit
+		if local != nil {
+			forkCommit = local.forkCommit
+		}
+		owner := p.accountManagementOwner()
+		repairCore := swap != nil && swap.undo && owner.IsServerMode() && len(swap.from.spliceReanchors) != 0
+		if lockPublication == nil || !lockPublication.newCarrier {
+			publication = nil
+		}
+		if handoff != nil {
+			var err error
+			releaseFrontier, err = handoff.stageFrontier(p, batch, true)
+			if err != nil {
+				finishLocks(false) // the exact receive check keeps Locker held through Flush
+				return nil, err
+			}
+			keepInventory = true
+		} else if forkCommit != nil || publication != nil || recovery != nil || repairCore {
+			var err error
+			if forkCommit != nil {
+				releaseFrontier, err = p.stageRGB11ForkCommit(batch, forkCommit)
+			} else {
+				releaseFrontier, err = p.stageRGB11CommitFrontier(batch, publication, recovery)
+			}
+			if err != nil {
+				if finishLocks != nil {
+					finishLocks(false)
+				}
+				return nil, err
+			}
+		}
+		if repairCore {
+			var err error
+			coreRepairs, err = owner.stageCoreSpliceRepairs(batch, swap.from.spliceReanchors)
+			if err != nil {
+				releaseFrontier(false)
+				if finishLocks != nil {
+					finishLocks(false)
+				}
+				return nil, err
+			}
+		}
+		if recovery != nil && len(recovery.spliceReanchors) != 0 {
+			if err := p.stageSpliceReanchors(batch, recovery.spliceReanchors); err != nil {
+				if releaseFrontier != nil {
+					releaseFrontier(false)
+				}
+				if finishLocks != nil {
+					finishLocks(false)
+				}
+				return nil, err
+			}
+			reanchored = recovery.spliceReanchors
+		}
 		return func(committed bool) {
+			if committed && len(coreRepairs) != 0 {
+				owner.updateCoreSpliceTracks(coreRepairs, "")
+			}
+			if forkCommit != nil && finishLocks != nil {
+				finishLocks(committed) // expose the exact spend in RAM before lifting the scope gate
+				finishLocks = nil
+			}
+			if releaseFrontier != nil {
+				releaseFrontier(committed)
+			}
 			if finishLocks != nil {
 				finishLocks(committed)
 			}
+			if handoff != nil {
+				rgb11ChannelInventoryMu.Unlock()
+				if releaseCatalog != nil {
+					releaseCatalog()
+				}
+				stage.completeDepositMetadata(committed)
+			}
 			if !committed {
 				return
+			}
+			if len(retainedLocks) != 0 {
+				p.updateRGB11ScopeState(func(state *rgb11ScopeBackupState) {
+					points := make(map[string]bool, len(state.ReservationConflicts)+len(retainedLocks))
+					for point, disputed := range state.ReservationConflicts {
+						points[point] = disputed
+					}
+					for point := range retainedLocks {
+						points[point] = true
+					}
+					state.ReservationConflicts = points
+				})
 			}
 			if swap != nil {
 				// The reservation write gate still covers the matched generation,
@@ -933,9 +1126,29 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 					owner.DelResvWithId(oldReservation.Id)
 				}
 			}
+			if forkCommit == nil {
+				p.invalidateL1AssetView()
+			}
 		}, nil
 	}); err != nil {
 		return err
+	}
+	// The combined projection and archive write succeeded. A durable End
+	// may have arrived after this worker's startup scan, while the older
+	// inclusion could not retire it. Notify the existing local worker after
+	// commit, without RPC or DB I/O in a completion callback.
+	owner := p.accountManagementOwner()
+	for point := range reanchored {
+		owner.noteSpliceHoldEnd(point)
+	}
+	if swap != nil {
+		if swap.undo && !owner.IsServerMode() {
+			for point, exact := range swap.from.spliceReanchors {
+				owner.rgbSpliceRepairs.Store(point, &l1SpliceWitness{mined: exact.mined, wtxid: exact.witness})
+			}
+		} else if !swap.undo {
+			swap.to.spliceReanchors = reanchored
+		}
 	}
 	return nil
 }

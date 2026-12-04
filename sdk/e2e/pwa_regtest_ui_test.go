@@ -44,6 +44,10 @@ func TestSDKPWARealRegtestRGBBrowser(t *testing.T) {
 	runSDKPWARealRegtestBrowser(t, "rgb")
 }
 
+func TestSDKPWARealRegtestRGBOfflineBalanceBrowser(t *testing.T) {
+	runSDKPWARealRegtestBrowser(t, "rgb-offline-balance")
+}
+
 func TestSDKPWARealRegtestRGBIFAInflationBrowser(t *testing.T) {
 	runSDKPWARealRegtestBrowser(t, "rgb-ifa-inflation")
 }
@@ -531,6 +535,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 	}
 	var rgbSender, rgbReceiver map[string]string
 	var directSender, directReceiver map[string]string
+	rgbOffline := feature == "rgb-offline-balance"
 	rgbManual := feature == "rgb" || feature == "rgb-ifa-inflation"
 	rgbDirect := feature == "rgb" || feature == "rgb-address"
 	if rgbManual || rgbDirect {
@@ -538,6 +543,61 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 			_, err := manager.RecoverAccountManagementFromRootMnemonic(ctx, seeds[[]string{"ordinary-1", "ordinary-2"}[i]], "regtest-acceptance-only")
 			require.NoError(t, err, "synchronize existing RGB account scopes before selecting acceptance actors")
 		}
+	}
+	if rgbOffline {
+		// One genuinely fresh issuer and real Bitcoin funding. Offline
+		// display acceptance does not need proxy, another wallet, or a send.
+		require.Empty(t, os.Getenv("SAT20_REAL_SATOSHINET_ATTACH"), "fund only the runner-owned regtest chain")
+		_, err := ordinary1.RecoverAccountManagementFromRootMnemonic(ctx, seeds["ordinary-1"], "regtest-acceptance-only")
+		require.NoError(t, err)
+		rgbSender = sdkPWARegtestSyntheticIdentity(t, fmt.Sprintf("pwa-rgb-offline-%d", time.Now().UnixNano()))
+		// Readiness split mature white sats for account 0. Account 1 was
+		// used as a mining sink; its raw coinbases are not plain funding.
+		require.NoError(t, ordinary1.SwitchAccount(0))
+		const piece, count, rate = int64(1_000_000), 3, 2
+		payer := ordinary1.GetWallet().GetAddress()
+		rpc, ok := ordinary1.GetIndexerRPCClient().(*wallet.IndexerRPCClientMgr)
+		require.True(t, ok)
+		confirmedPlain := make(map[string]bool)
+		var available int64
+		for _, out := range rpc.GetUtxoListWithTicker(payer, &indexercommon.ASSET_PLAIN_SAT) {
+			if out == nil || len(out.Assets) != 0 || ordinary1.IsLocked(payer, out.OutPoint) {
+				continue
+			}
+			status, err := rpc.GetBitcoinUTXOStatus(out.OutPoint)
+			require.NoError(t, err)
+			if status != nil && status.Unspent && status.Confirmations > 0 && status.Value == out.Value &&
+				status.PkScript == hex.EncodeToString(out.PkScript) {
+				confirmedPlain[out.OutPoint] = true
+				available += out.Value
+			}
+		}
+		require.Greater(t, available, piece*count+int64(5000), "fund the new issuer from confirmed, unlocked white sats plus fees")
+		payment, _, err := ordinary1.BatchSendAssets(rgbSender["address"], indexercommon.ASSET_PLAIN_SAT.String(),
+			strconv.FormatInt(piece, 10), count, rate, nil)
+		require.NoError(t, err)
+		require.NotNil(t, payment)
+		for _, input := range payment.TxIn {
+			require.True(t, confirmedPlain[input.PreviousOutPoint.String()], "RGB offline fixture used an unchecked funding input")
+		}
+		txid := payment.TxID()
+		confirmSDKPWARegtestL1SDKTransaction(t, ordinary1, txid, mine)
+		outputs := rpc.GetUtxoListWithTicker(rgbSender["address"], &indexercommon.ASSET_PLAIN_SAT)
+		require.Len(t, outputs, count)
+		received := make(map[string]bool, count)
+		for _, out := range outputs {
+			require.NotNil(t, out)
+			require.True(t, strings.HasPrefix(out.OutPoint, txid+":"))
+			require.Equal(t, piece, out.Value)
+			require.Empty(t, out.Assets)
+			status, err := rpc.GetBitcoinUTXOStatus(out.OutPoint)
+			require.NoError(t, err)
+			require.NotNil(t, status)
+			require.True(t, status.Unspent)
+			require.Positive(t, status.Confirmations)
+			received[out.OutPoint] = true
+		}
+		require.Len(t, received, count)
 	}
 	if rgbManual {
 		// Keep old account-0 intents intact. Independent RGB journeys use
@@ -898,6 +958,8 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		}
 		if rgbManual {
 			fixture["walletFixture"].(map[string]any)["rgbWallets"] = map[string]any{"sender": rgbSender, "recipient": rgbReceiver}
+		} else if rgbOffline {
+			fixture["walletFixture"].(map[string]any)["rgbWallets"] = map[string]any{"sender": rgbSender}
 		}
 		if rgbDirect {
 			fixture["walletFixture"].(map[string]any)["directWallets"] = map[string]any{"sender": directSender, "recipient": directReceiver}
@@ -1184,6 +1246,9 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		if feature == "rgb-ifa-inflation" {
 			cases = []string{ifa}
 		}
+		if rgbOffline {
+			cases = []string{"RGB PWA: local NIA balance survives an unavailable public Bitcoin summary"}
+		}
 		if feature == "rgb-cross-layer" {
 			cases = []string{
 				"RGB PWA: first Deposit registers and deploys Transcend after fee approval, then round trips",
@@ -1345,6 +1410,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 			"DApp PWA: authorized Bitcoin PSBT signing preserves exact outputs without broadcasting",
 			"DApp PWA: separately authorized broadcast confirms the same signed transaction exactly once",
 			"DApp PWA: switching subaccounts and locking invalidate pending signatures",
+			"DApp PWA: private UTXO Settings never expose release, signature or broadcast",
 		}
 		if feature == "dapp-resume" {
 			cases = cases[7:]

@@ -94,18 +94,19 @@ func legacyFixtureRGB11Field(typ, field string) bool {
 	case "ChannelInDB":
 		return field == "AssetFunding" || field == "AssetEntropy" || field == "ClosingAssetProofs" || field == "FundingParents" || field == "FundingPrevouts"
 	case "ChannelCommitmentV1":
-		return field == "AssetProofs" || field == "RecoveryProofs" || field == "RecoveryFeeIndexes" || field == "RGBClientRecovery"
+		return field == "AssetProofs" || field == "RecoveryProofs" || field == "RecoveryFeeIndexes" || field == "AuxiliaryRecovery"
 	case "CommitmentTx":
 		return field == "AssetProofs" || field == "RecoveryProofs"
 	case "ClosingDataInDB":
 		return field == "AssetProofs"
 	case "SplicingDataInDB":
-		return field == "AssetFunding" || field == "AssetProofs" || field == "AssetEntropy" || field == "RGB11AnchorProof"
+		return field == "AssetFunding" || field == "AssetProofs" || field == "AssetEntropy" ||
+			field == "AnchorAssetProof" || field == "AssetRecipientBound"
 	}
 	return false
 }
 
-// RGBClientRecovery did not exist in the pinned legacy schema. Classifying
+// AuxiliaryRecovery did not exist in the pinned legacy schema. Classifying
 // that additive field must not make a nonnil old-asset value invisible to the
 // semantic oracle: the same explicit isolation guard is used by every legacy
 // channel custody-state assertion and the negative control.
@@ -114,7 +115,7 @@ func legacyFixtureRGBRecoveryIsolation(c *ChannelInDB) error {
 		return fmt.Errorf("missing legacy channel")
 	}
 	for _, commitment := range []*ChannelCommitment{c.LocalCommitment, c.RemoteCommitment} {
-		if commitment != nil && commitment.RGBClientRecovery != nil {
+		if commitment != nil && commitment.AuxiliaryRecovery["rgb11"] != nil {
 			return fmt.Errorf("legacy commitment acquired RGB-only client recovery state")
 		}
 	}

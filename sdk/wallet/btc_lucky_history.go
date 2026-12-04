@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sat20-labs/indexer/share/btclucky"
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 	"golang.org/x/sync/singleflight"
 )
@@ -38,7 +39,8 @@ type btcLuckyHistoryView struct {
 type btcLuckyPendingView struct {
 	scope      string
 	configured bool
-	public     luckyPublicChannel
+	address    string
+	script     []byte
 	maturity   uint64
 	tip        channelChainTip
 	rewards    []BTCLuckyReward
@@ -257,16 +259,17 @@ func (p *Manager) refreshBTCLuckyPending(view btcLuckyPendingView, confirmed []s
 		if err != nil {
 			return view, err
 		}
-		if info.Service.PublicChannelAddress != "" || info.Service.ServiceCorePubKey != "" {
-			view.public, err = luckyChannelForService(info)
+		if address := info.Service.PublicChannelAddress; address != "" {
+			view.script, err = btclucky.CoinbasePkScript(address, GetChainParam())
 			if err != nil {
 				return view, err
 			}
+			view.address = address
 			view.maturity = info.Service.CoinbaseMaturity
 		}
 		view.configured = true
 	}
-	if view.public.address == "" {
+	if view.address == "" {
 		return view, nil
 	}
 	l1, _ := btcLuckyIndexerWithContext(ctx, source)
@@ -287,7 +290,7 @@ func (p *Manager) refreshBTCLuckyPending(view btcLuckyPendingView, confirmed []s
 	for _, item := range confirmed {
 		skip[item.FundingUtxo] = true
 	}
-	rewards, err := scanBTCLuckyPending(l1, tip, view.public, view.maturity, payment, skip)
+	rewards, err := scanBTCLuckyPending(l1, tip, view.address, view.script, view.maturity, payment, skip)
 	if err != nil {
 		return view, err
 	}

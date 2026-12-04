@@ -92,14 +92,17 @@ type SplicingDataInDB struct {
 	FeeChange      int64 // 聪数量
 	StubIsSet      bool  // 是否设置了stub utxo
 	DestAddr       string
+	// Set locally only after the asset adapter durably protected the exact
+	// destination. Older or inbound peer reservations have no such claim.
+	AssetRecipientBound bool
 
-	SplicingTx        *wire.MsgTx
-	AssetFunding      map[string][]byte
-	AssetProofs       map[string][]byte
-	AssetEntropy      [32]byte
-	RGB11AnchorProof []byte
-	AnchorTx          *swire.MsgTx // or deanchorTx
-	PreTxs            []*wire.MsgTx
+	SplicingTx       *wire.MsgTx
+	AssetFunding     map[string][]byte
+	AssetProofs      map[string][]byte
+	AssetEntropy     [32]byte
+	AnchorAssetProof []byte
+	AnchorTx         *swire.MsgTx // or deanchorTx
+	PreTxs           []*wire.MsgTx
 
 	RecoverAscended         bool
 	RecoveredAnchorTxId     string

@@ -1,14 +1,8 @@
 import type { Chain } from '@/types/index'
 
 export interface RGBSendRequest {
-  recipients: RGBRecipient[]
+  invoices: string[]
   fee_rate: number
-}
-
-export interface RGBRecipient {
-  destination: string
-  asset: string
-  amount: string
 }
 
 export interface RGBInvoiceRequest {
@@ -111,6 +105,8 @@ export interface RGBLockView {
   chain: 'btc' | 'satsnet'
   scope: 'current' | 'unknown'
   reason: string
+  damaged?: boolean
+  verification_pending?: boolean
   locked_time: number
   value?: number
   assets?: AssetAmount[]

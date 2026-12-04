@@ -105,11 +105,22 @@ type nativeUIDevice struct {
 	db       indexercommon.KVDB
 	http     *nativeUIHTTP
 	password string
+	startL1  bool
 }
 
 func newNativeUIDevice(t *testing.T, cfg *sdkcommon.Config, mnemonic string) *nativeUIDevice {
 	t.Helper()
-	d := &nativeUIDevice{t: t, cfg: cfg, dir: t.TempDir(), password: accountReviewPassword,
+	return newNativeUIDeviceWithRuntime(t, cfg, mnemonic, false)
+}
+
+func newNativeUIRGBDevice(t *testing.T, cfg *sdkcommon.Config, mnemonic string) *nativeUIDevice {
+	t.Helper()
+	return newNativeUIDeviceWithRuntime(t, cfg, mnemonic, true)
+}
+
+func newNativeUIDeviceWithRuntime(t *testing.T, cfg *sdkcommon.Config, mnemonic string, startL1 bool) *nativeUIDevice {
+	t.Helper()
+	d := &nativeUIDevice{t: t, cfg: cfg, dir: t.TempDir(), password: accountReviewPassword, startL1: startL1,
 		http: &nativeUIHTTP{inner: wallet.NewHTTPClient()}}
 	d.open(t)
 	t.Cleanup(d.close)
@@ -155,6 +166,11 @@ func (d *nativeUIDevice) open(t *testing.T) {
 	}
 	if e := d.cfg.IndexerL2; e != nil {
 		d.mgr.SetIndexerHttpClient_SatsNet(wallet.NewIndexerClient(e.Scheme, e.Host, e.Proxy, d.http))
+	}
+	if d.startL1 {
+		// Like the browser, restore the real runtime on every new Manager
+		// instance. Reopen still closes the old manager and physical DB.
+		d.mgr.Start()
 	}
 }
 func (d *nativeUIDevice) close() {

@@ -33,13 +33,13 @@ func diagnoseUnsupportedHistoricalRGBMetadataRestore(t *testing.T) {
 			// Reconstruct the old on-disk runtime interpretation without changing
 			// the metadata record. Loading must preserve its authenticated root.
 			p.N, p.Divisibility = precision, precision
-			p.rgb11MetadataInitialized = false
+			p.publicAssetMetadataInitialized = false
 			oldRoot := CalcContractRuntimeBaseMerkleRoot(&p.ContractRuntimeBase)
-			if err := p.restoreRGB11PublicMetadata(); err != nil {
+			if err := p.restorePublicAssetMetadata(); err != nil {
 				t.Fatal(err)
 			}
-			if p.N != 0 || p.Divisibility != precision || !p.rgb11MetadataInitialized || p.GetAssetNameV2().N != 0 {
-				t.Errorf("restored RGB binding/precision/known state is wrong: N=%d precision=%d known=%t", p.N, p.Divisibility, p.rgb11MetadataInitialized)
+			if p.N != 0 || p.Divisibility != precision || !p.publicAssetMetadataInitialized || p.GetAssetNameV2().N != 0 {
+				t.Errorf("restored RGB binding/precision/known state is wrong: N=%d precision=%d known=%t", p.N, p.Divisibility, p.publicAssetMetadataInitialized)
 			}
 			if !bytes.Equal(oldRoot, CalcContractRuntimeBaseMerkleRoot(&p.ContractRuntimeBase)) {
 				t.Error("reading historical RGB metadata changed the authenticated runtime root")
@@ -55,10 +55,10 @@ func diagnoseUnsupportedHistoricalRGBMetadataRestore(t *testing.T) {
 	}
 	t.Run("unknown-stays-unknown", func(t *testing.T) {
 		p := precisionSeparationRuntime(t)
-		if err := p.restoreRGB11PublicMetadata(); err != nil {
+		if err := p.restorePublicAssetMetadata(); err != nil {
 			t.Fatal(err)
 		}
-		if p.rgb11MetadataInitialized {
+		if p.publicAssetMetadataInitialized {
 			t.Fatal("missing metadata was invented as known zero precision")
 		}
 	})
@@ -70,7 +70,7 @@ func diagnoseUnsupportedHistoricalRGBMetadataRestore(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := CalcContractRuntimeBaseMerkleRoot(&p.ContractRuntimeBase)
-		if err := p.restoreRGB11PublicMetadata(); err != nil {
+		if err := p.restorePublicAssetMetadata(); err != nil {
 			t.Fatalf("legacy protocol read RGB11 metadata: %v", err)
 		}
 		if p.N != 100 || p.Divisibility != 0 || !bytes.Equal(before, CalcContractRuntimeBaseMerkleRoot(&p.ContractRuntimeBase)) {

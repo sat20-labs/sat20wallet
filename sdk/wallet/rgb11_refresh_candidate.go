@@ -89,7 +89,7 @@ func rgb11ReceiveLocalTransferID(request *corewallet.ReceiveRequest,
 func (p *rgb11Manager) validateRGB11ReceiptHistory(ctx context.Context, raw []byte,
 	validator *rgb11wallet.RGB11ConsensusValidator, existing *rgb11wallet.ValidationReceipt) (*rgb11wallet.HistoricalValidation, error) {
 	if existing == nil {
-		return validator.ValidateHistoricalConsignmentReport(ctx, raw, p.rgbManager.evidence)
+		return validator.ValidateHistoricalConsignmentReport(ctx, raw, p.rgb11CandidateFactSource(ctx))
 	}
 	// A receipt for this same consignment may already contain another local
 	// allocation. Reveal its seal only while revalidating the original history.
@@ -101,7 +101,7 @@ func (p *rgb11Manager) validateRGB11ReceiptHistory(ctx context.Context, raw []by
 		}
 		reveals.Reveals = append(reveals.Reveals, seal)
 	}
-	return reveals.ValidateHistoricalConsignmentReport(ctx, raw, p.rgbManager.evidence)
+	return reveals.ValidateHistoricalConsignmentReport(ctx, raw, p.rgb11CandidateFactSource(ctx))
 }
 
 // buildRGB11AcceptedConsignmentCandidate performs core/current validation and
@@ -187,7 +187,7 @@ func (p *rgb11Manager) buildRGB11AcceptedConsignmentCandidateWithID(ctx context.
 	if direct != nil {
 		receipt, history, outputs = direct.prepared.Receipt, direct.history, direct.prepared.Outputs
 	} else {
-		receipt, err = rgb11wallet.ValidateWith(ctx, validator, raw, p.rgbManager.evidence)
+		receipt, err = rgb11wallet.ValidateWith(ctx, validator, raw, p.rgb11CandidateFactSource(ctx))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("validate current accepted RGB11 consignment: %w", err)
 		}
@@ -205,7 +205,8 @@ func (p *rgb11Manager) buildRGB11AcceptedConsignmentCandidateWithID(ctx context.
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	matched, err := p.matchRGB11ReceiveAllocation(receipt, request, invoice, outputs, expectedTxID, expectedVout)
+	matched, err := p.matchRGB11ReceiveAllocation(receipt, request, invoice, outputs, expectedTxID, expectedVout,
+		p.rgb11CandidateFactSource(ctx))
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -225,7 +226,7 @@ func (p *rgb11Manager) buildRGB11AcceptedConsignmentCandidateWithID(ctx context.
 		return nil, nil, nil, fmt.Errorf("load existing accepted RGB11 receipts: %w", err)
 	}
 	existingReceipt := receipts[receipt.ConsignmentHash]
-	if history == nil || existingReceipt != nil {
+	if history == nil || existingReceipt != nil && (direct == nil || !direct.group) {
 		history, err = p.validateRGB11ReceiptHistory(ctx, raw, validator, existingReceipt)
 	}
 	if err != nil || history == nil || history.MaterialReceipt == nil {
@@ -281,7 +282,8 @@ func (p *rgb11Manager) buildRGB11AcceptedConsignmentCandidateWithID(ctx context.
 		// older carrier producer. TransferState below retains the transition ID.
 		WitnessTxID: allocationOutpointTxID(allocation.OutPoint), Status: "valid", CarrierBinding: matched.Binding,
 	}
-	if outputs != nil {
+	mined := outputs != nil && !direct.mempool
+	if mined {
 		proof.Status = "settled"
 		proof.Confirmations = matched.UTXO.Confirmations
 	}
@@ -320,7 +322,7 @@ func (p *rgb11Manager) buildRGB11AcceptedConsignmentCandidateWithID(ctx context.
 		AckRecordKey: request.AckKey, RelayDurability: "LOCAL_ONLY", RelayExpiry: expiry,
 		TransportMode: transportMode,
 	}
-	if outputs != nil {
+	if mined {
 		state.Status = "settled"
 	}
 	if previousState != nil {
@@ -330,7 +332,7 @@ func (p *rgb11Manager) buildRGB11AcceptedConsignmentCandidateWithID(ctx context.
 			return nil, nil, nil, ErrRGB11InvoiceMismatch
 		}
 		if previousState.Status == "pending" || previousState.Status == "settled" {
-			status, err := p.rgb11ReceiveWitnessStatus(state)
+			status, err := p.rgb11ReceiveWitnessStatus(ctx, state)
 			if err != nil || !validRGB11ObservedTxStatus(status, state.WitnessTxID) ||
 				(!status.Confirmed && !status.InMempool) {
 				return nil, nil, nil, fmt.Errorf("resolve repeated RGB11 receive witness: %w",
@@ -343,6 +345,9 @@ func (p *rgb11Manager) buildRGB11AcceptedConsignmentCandidateWithID(ctx context.
 		}
 		// New witness evidence advances the receive lifecycle, but cannot undo
 		// an ACK already sent for this same validated transfer and request.
+		if previousState.TransportMode == rgbGroupTransport {
+			state.AckStatus = "persisted"
+		}
 		if previousState.AckStatus == "ack-sent" {
 			state.AckStatus = previousState.AckStatus
 			Log.Infof("RGB receive ACK preserved: manager=%d transfer_tag=%s previous_ack=ack-sent candidate_ack=accepted result_ack=ack-sent previous_status=%s candidate_status=%s",
@@ -356,6 +361,9 @@ func (p *rgb11Manager) buildRGB11AcceptedConsignmentCandidateWithID(ctx context.
 		// distinguish nil from an allocated empty slice, and the immutable
 		// transfer comparison intentionally uses that encoded identity.
 		state.BatchTransferIDs, state.InputOutPoints = previousState.BatchTransferIDs, previousState.InputOutPoints
+		if previousState.TransportMode == rgbGroupTransport {
+			state.BatchID, state.BatchSize, state.RecipientVout = previousState.BatchID, previousState.BatchSize, previousState.RecipientVout
+		}
 		if previousState.AddressMode {
 			state.AddressMode, state.AddressMessageID = true, previousState.AddressMessageID
 			state.SenderAccountID, state.ReceiverAccountID = previousState.SenderAccountID, previousState.ReceiverAccountID
@@ -395,7 +403,7 @@ func (p *rgb11Manager) buildRGB11AcceptedConsignmentCandidateWithID(ctx context.
 
 func (p *rgb11Manager) buildRGB11PreparedReceiveCandidate(ctx context.Context,
 	snapshot *RGB11WalletSnapshot, requestID string, raw []byte, expectedTxID string,
-	expectedVout *uint32, localTransferID string) (*RGB11WalletSnapshot,
+	expectedVout *uint32, localTransferID string, groupProof ...*rgb11wallet.PreparedValidation) (*RGB11WalletSnapshot,
 	*rgb11wallet.ValidationReceipt, error) {
 	if p == nil || snapshot == nil || p.rgbManager == nil || p.rgbManager.evidence == nil || len(raw) == 0 {
 		return nil, nil, ErrRGB11Inconsistent
@@ -432,9 +440,18 @@ func (p *rgb11Manager) buildRGB11PreparedReceiveCandidate(ctx context.Context,
 	default:
 		return nil, nil, ErrRGB11InvoiceMismatch
 	}
-	prepared, err := rgb11wallet.ValidatePreparedWith(ctx, validator, raw, p.rgbManager.evidence)
-	if err != nil {
-		return nil, nil, err
+	var prepared *rgb11wallet.PreparedValidation
+	if len(groupProof) == 0 {
+		prepared, err = rgb11wallet.ValidatePreparedWith(ctx, validator, raw, p.rgb11CandidateFactSource(ctx))
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		prepared = groupProof[0]
+		if invoice.Beneficiary.Kind != invoicing.BeneficiaryWitnessVout || prepared == nil || prepared.Receipt == nil ||
+			prepared.Receipt.ConsignmentHash != rgbGroupProofHash(raw) || len(prepared.WitnessTxIDs) != 1 {
+			return nil, nil, ErrRGB11InvoiceMismatch
+		}
 	}
 	receipt := prepared.Receipt
 	if invoice.Contract != nil && invoice.Contract.String() != receipt.ContractID {
@@ -460,7 +477,7 @@ func (p *rgb11Manager) buildRGB11PreparedReceiveCandidate(ctx context.Context,
 		matchTxID, matchVout = actualTxID, expectedVout
 	}
 	matched, err := p.matchRGB11ReceiveAllocation(receipt, request, invoice,
-		prepared.Outputs, matchTxID, matchVout)
+		prepared.Outputs, matchTxID, matchVout, p.rgb11CandidateFactSource(ctx))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -704,18 +721,18 @@ func (p *rgb11Manager) addRGB11Change(ctx context.Context, projectionRecords []r
 			continue
 		}
 		producerTxID := allocationOutpointTxID(allocation.OutPoint)
-		status, statusErr := p.rgbManager.evidence.GetTxStatus(producerTxID)
+		status, statusErr := p.rgb11CandidateFactSource(ctx).GetTxStatus(producerTxID)
 		if statusErr != nil || !validRGB11ObservedTxStatus(status, producerTxID) ||
 			(!status.Confirmed && !status.InMempool) {
 			return nil, fmt.Errorf("RGB11 local change %s producer status is unknown: %w",
 				allocation.OutPoint, errRGB11ProjectionEvidence(statusErr))
 		}
-		outspend, spendErr := p.rgbManager.evidence.GetOutspend(allocation.OutPoint)
+		outspend, spendErr := p.rgb11CandidateFactSource(ctx).GetOutspend(allocation.OutPoint)
 		if spendErr != nil || outspend == nil || outspend.Spent || outspend.SpendingTx != "" {
 			return nil, fmt.Errorf("RGB11 local change %s is not positively unspent: %w",
 				allocation.OutPoint, errRGB11ProjectionEvidence(spendErr))
 		}
-		utxo, utxoErr := p.rgbManager.evidence.GetUTXO(allocation.OutPoint)
+		utxo, utxoErr := p.rgb11CandidateFactSource(ctx).GetUTXO(allocation.OutPoint)
 		if utxoErr != nil || utxo == nil || utxo.OutPoint != allocation.OutPoint {
 			return nil, fmt.Errorf("resolve current RGB11 change %s: %w",
 				allocation.OutPoint, errRGB11ProjectionEvidence(utxoErr))
@@ -770,8 +787,8 @@ func (p *rgb11Manager) addRGB11Change(ctx context.Context, projectionRecords []r
 	)
 }
 
-func (p *rgb11Manager) rgb11ReceiveWitnessStatus(state *rgb11wallet.TransferState) (*rgb11wallet.BitcoinTxStatus, error) {
-	status, err := p.rgbManager.evidence.GetTxStatus(state.WitnessTxID)
+func (p *rgb11Manager) rgb11ReceiveWitnessStatus(ctx context.Context, state *rgb11wallet.TransferState) (*rgb11wallet.BitcoinTxStatus, error) {
+	status, err := p.rgb11CandidateFactSource(ctx).GetTxStatus(state.WitnessTxID)
 	if err != nil || status != nil && (status.InMempool || status.Confirmed) {
 		return status, err
 	}
@@ -781,7 +798,7 @@ func (p *rgb11Manager) rgb11ReceiveWitnessStatus(state *rgb11wallet.TransferStat
 		if allocationOutpointTxID(outpoint) != state.WitnessTxID {
 			continue
 		}
-		utxo, err := p.rgbManager.evidence.GetUTXO(outpoint)
+		utxo, err := p.rgb11CandidateFactSource(ctx).GetUTXO(outpoint)
 		if err != nil {
 			return nil, err
 		}
@@ -795,7 +812,7 @@ func (p *rgb11Manager) rgb11ReceiveWitnessStatus(state *rgb11wallet.TransferStat
 }
 
 func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
-	current *RGB11WalletSnapshot, now int64) (*RGB11WalletSnapshot, *RGB11RefreshResult, error) {
+	current *RGB11WalletSnapshot, now int64, history ...map[string]bool) (*RGB11WalletSnapshot, *RGB11RefreshResult, error) {
 	if p == nil || current == nil || p.rgbManager == nil || p.rgbManager.evidence == nil {
 		return nil, nil, ErrRGB11Inconsistent
 	}
@@ -820,47 +837,49 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 		pendingByID[pending.State.TransferID] = pending
 	}
 
-	// Expire only unused receive reservations. The existing request and key
-	// remain durable history; only the reservation row leaves this candidate.
-	requests := make(map[string]*corewallet.ReceiveRequest)
-	for _, record := range candidate.EngineRecords {
-		if !bytes.HasPrefix([]byte(record.Key), []byte("wallet/receive/")) {
-			continue
+	if observed, _ := ctx.Value(rgb11ChainObservationKey{}).(bool); !observed {
+		// Expire only unused receive reservations. The existing request and key
+		// remain durable history; only the reservation row leaves this candidate.
+		requests := make(map[string]*corewallet.ReceiveRequest)
+		for _, record := range candidate.EngineRecords {
+			if !bytes.HasPrefix([]byte(record.Key), []byte("wallet/receive/")) {
+				continue
+			}
+			request, decodeErr := corewallet.DecodeReceiveRequest(record.Value)
+			if decodeErr != nil || request == nil || record.Key != "wallet/receive/"+request.RequestID {
+				return nil, nil, corewallet.ErrInvalidReceive
+			}
+			requests[request.RequestID] = request
 		}
-		request, decodeErr := corewallet.DecodeReceiveRequest(record.Value)
-		if decodeErr != nil || request == nil || record.Key != "wallet/receive/"+request.RequestID {
-			return nil, nil, corewallet.ErrInvalidReceive
+		usedRequests := make(map[string]bool)
+		for _, state := range transfers {
+			if state.Direction == "receive" && state.ReceiveRequestID != "" {
+				usedRequests[state.ReceiveRequestID] = true
+			}
 		}
-		requests[request.RequestID] = request
-	}
-	usedRequests := make(map[string]bool)
-	for _, state := range transfers {
-		if state.Direction == "receive" && state.ReceiveRequestID != "" {
-			usedRequests[state.ReceiveRequestID] = true
-		}
-	}
-	receiveReservations, err := rgb11wallet.ReceiveReservationsFromProjectionSnapshot(candidate.ProjectionRecords)
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, reservation := range receiveReservations {
-		if reservation.Expiry == 0 || reservation.Expiry > now {
-			continue
-		}
-		request := requests[reservation.RequestID]
-		if request == nil {
-			return nil, nil, fmt.Errorf("%w: receive reservation has no request", ErrRGB11Inconsistent)
-		}
-		used := usedRequests[reservation.RequestID] || request.Status != corewallet.ReceivePrepared ||
-			request.TransferID != "" || request.WitnessTxID != ""
-		if used {
-			continue
-		}
-		candidate.ProjectionRecords, err = rgb11wallet.RemoveLocalKeys(
-			candidate.ProjectionRecords, "receive-reservation-"+reservation.RequestID,
-		)
+		receiveReservations, err := rgb11wallet.ReceiveReservationsFromProjectionSnapshot(candidate.ProjectionRecords)
 		if err != nil {
 			return nil, nil, err
+		}
+		for _, reservation := range receiveReservations {
+			if reservation.Expiry == 0 || reservation.Expiry > now {
+				continue
+			}
+			request := requests[reservation.RequestID]
+			if request == nil {
+				return nil, nil, fmt.Errorf("%w: receive reservation has no request", ErrRGB11Inconsistent)
+			}
+			used := usedRequests[reservation.RequestID] || request.Status != corewallet.ReceivePrepared ||
+				request.TransferID != "" || request.WitnessTxID != ""
+			if used {
+				continue
+			}
+			candidate.ProjectionRecords, err = rgb11wallet.RemoveLocalKeys(
+				candidate.ProjectionRecords, "receive-reservation-"+reservation.RequestID,
+			)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 
@@ -869,8 +888,11 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 			return nil, nil, err
 		}
 		if state.Direction == "receive" {
+			if len(history) != 0 && history[0][state.TransferID] {
+				continue
+			}
 			if state.Status == "rejected" {
-				status, statusErr := p.rgbManager.evidence.GetTxStatus(state.WitnessTxID)
+				status, statusErr := p.rgb11CandidateFactSource(ctx).GetTxStatus(state.WitnessTxID)
 				if statusErr != nil {
 					return nil, nil, fmt.Errorf("RGB11 rejected receive %s status is unknown: %w", state.TransferID, statusErr)
 				}
@@ -908,7 +930,7 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 					return nil, nil, err
 				}
 			}
-			status, statusErr := p.rgb11ReceiveWitnessStatus(state)
+			status, statusErr := p.rgb11ReceiveWitnessStatus(ctx, state)
 			if statusErr != nil {
 				return nil, nil, fmt.Errorf("RGB11 receive %s witness status is unknown: %w", state.TransferID, statusErr)
 			}
@@ -946,7 +968,7 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 		if err := validateRGB11PendingTransaction(pending); err != nil {
 			return nil, nil, err
 		}
-		status, statusErr := p.rgbManager.evidence.GetTxStatus(state.WitnessTxID)
+		status, statusErr := p.rgb11CandidateFactSource(ctx).GetTxStatus(state.WitnessTxID)
 		visible := statusErr == nil && status != nil && status.TxID == state.WitnessTxID &&
 			(status.InMempool || status.Confirmed)
 		if !visible && statusErr == nil {
@@ -954,7 +976,7 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 				if allocationOutpointTxID(outpoint) != state.WitnessTxID {
 					continue
 				}
-				utxo, utxoErr := p.rgbManager.evidence.GetUTXO(outpoint)
+				utxo, utxoErr := p.rgb11CandidateFactSource(ctx).GetUTXO(outpoint)
 				if utxoErr != nil {
 					continue
 				}
@@ -970,7 +992,7 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 		// A lagging outspend/output index must not hide an exact confirmed witness.
 		// Reuse the existing raw transaction and input identity verification once.
 		if !visible && statusErr == nil && len(state.InputOutPoints) > 0 {
-			if verified, ok := verifyRGB11ExpectedSpend(p.rgbManager.evidence, state.InputOutPoints[0], state.WitnessTxID); ok {
+			if verified, ok := verifyRGB11ExpectedSpend(p.rgb11CandidateFactSource(ctx), state.InputOutPoints[0], state.WitnessTxID); ok {
 				status, visible = verified, true
 			}
 		}
@@ -1009,7 +1031,7 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 		allInputsUnspent := true
 		unknownSpend := false
 		for _, outpoint := range state.InputOutPoints {
-			spend, spendErr := p.rgbManager.evidence.GetOutspend(outpoint)
+			spend, spendErr := p.rgb11CandidateFactSource(ctx).GetOutspend(outpoint)
 			if spendErr != nil || spend == nil {
 				unknownSpend = true
 				allInputsUnspent = false
@@ -1020,7 +1042,7 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 			}
 			allInputsUnspent = false
 			if spend.SpendingTx == state.WitnessTxID {
-				if verified, ok := verifyRGB11ExpectedSpend(p.rgbManager.evidence, outpoint, state.WitnessTxID); ok {
+				if verified, ok := verifyRGB11ExpectedSpend(p.rgb11CandidateFactSource(ctx), outpoint, state.WitnessTxID); ok {
 					status, visible = verified, true
 				}
 				unknownSpend = !visible
@@ -1051,7 +1073,7 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 		if allInputsUnspent && !unknownSpend && state.Status == "settled" {
 			positiveParents := true
 			for _, outpoint := range state.InputOutPoints {
-				utxo, utxoErr := p.rgbManager.evidence.GetUTXO(outpoint)
+				utxo, utxoErr := p.rgb11CandidateFactSource(ctx).GetUTXO(outpoint)
 				if utxoErr != nil || utxo == nil || utxo.Confirmations <= 0 {
 					positiveParents = false
 					break

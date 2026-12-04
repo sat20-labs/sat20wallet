@@ -208,8 +208,12 @@ func (p *Manager) prepareBindingOnNode(root common.Wallet, store *dkvsStore, nod
 	if err != nil {
 		return nil, err
 	}
+	capabilities := accountServiceCapabilityRGB11Direct
+	if !p.IsServerMode() {
+		capabilities |= rgbGroupService
+	}
 	value, err := dkvsindexer.EncodeAccountServiceDescriptor(dkvsindexer.AccountServiceDescriptor{
-		AccountID: accountID, CoreNodeID: coreID, Capabilities: accountServiceCapabilityRGB11Direct,
+		AccountID: accountID, CoreNodeID: coreID, Capabilities: capabilities,
 	})
 	if err != nil {
 		return nil, err
@@ -611,7 +615,7 @@ func (m *dkvsManager) sendWalletMessageOnNode(sender common.Wallet, applicationI
 		if existing.Recipient != recipientAccount || existing.Kind != kind {
 			return nil, fmt.Errorf("message application id already used")
 		}
-		retrySequence := kind == AccountMessageKindRGB11ACK || kind == AccountMessageKindRGB11Consignment
+		retrySequence := kind == AccountMessageKindRGB11ACK || kind == AccountMessageKindRGB11Consignment || kind == rgbGroupKind
 		return p.sendPersistedWalletMessage(sender, existing, node, requireCommit, retrySequence)
 	}
 	internal, ok := sender.(*InternalWallet)

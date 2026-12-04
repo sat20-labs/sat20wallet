@@ -112,6 +112,17 @@ func (p *Manager) flushDKVSOutbox(client *SatsNetDKVSClient, store *dkvsReplicaS
 	var blockedErr error
 	filtered := entries[:0]
 	for _, entry := range entries {
+		if retired, err := p.retireStaleAccountTombstone(store, entry); err != nil {
+			if errors.Is(err, errAccountDBWrite) || errors.Is(err, ErrAccountDBStopped) {
+				return false, err
+			}
+			if !errors.Is(err, errModuleTombstoneUnverified) && !errors.Is(err, ErrRGB11ConflictNeedsReview) && blockedErr == nil {
+				blockedErr = err
+			}
+			continue
+		} else if retired {
+			continue
+		}
 		if accountSendCanRebase(entry) {
 			if err := store.DiscardOutbox(entry); err != nil {
 				return false, err
@@ -200,13 +211,23 @@ func (p *Manager) flushDKVSOutbox(client *SatsNetDKVSClient, store *dkvsReplicaS
 			_ = store.UpdateOutboxState(entry, DKVSOutboxConflict, err)
 			return submitted, err
 		}
+		knownUnsubmitted := entry.State == DKVSOutboxPending && entry.Attempts == 0
 		if err := store.UpdateOutboxState(entry, DKVSOutboxInflight, nil); err != nil {
 			// The signed request is still durable. A local write failure must
 			// not crash the runtime or authorize a replacement request.
 			return submitted, &DKVSRequestPendingError{RequestID: entry.RequestID, Cause: err}
 		}
-		result, err := client.submitDKVSBatch(mutations, entry.EndpointID, entry.RequestID, entry.Authorization, entry)
+		result, err := client.submitDKVSBatch(mutations, entry.EndpointID, entry.RequestID, entry.Authorization, entry, knownUnsubmitted)
 		if err != nil {
+			if deferred := accountTombstoneWireDeferral(err); deferred != nil {
+				if markErr := finishTombstoneWireDeferral(store, entry, deferred); markErr != nil {
+					return submitted, markErr
+				}
+				if !errors.Is(deferred, errModuleTombstoneSuperseded) {
+					dkvsOutboxBlockDependencies(blocked, dependencies)
+				}
+				continue
+			}
 			err = p.accountAutopaySubmissionFailure(mutations, err)
 			if errors.Is(err, ErrAccountAutopayFundingRequired) {
 				state := DKVSOutboxPending

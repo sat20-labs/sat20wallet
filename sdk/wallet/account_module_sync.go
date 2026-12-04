@@ -11,7 +11,17 @@ import (
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
-func (p *Manager) accountModuleFailure(entry account.ManagedEntry, cause error, remote *dkvsValue) error {
+func hasRGB11ManualReview(value *accountLocalKV) bool {
+	return value != nil && value.Provider == rgb11AccountManagedProviderID &&
+		value.LastErrorCode == accountManualReviewRequired
+}
+
+func hasAccountCatalogManualRemoval(value *accountLocalKV) bool {
+	return value != nil && value.Provider == "wallets" && value.Scope == AccountManagedDataGlobalScope &&
+		value.Conflict && value.LastErrorCode == accountManualReviewRequired
+}
+
+func (p *Manager) accountModuleFailure(entry account.ManagedEntry, cause error, remote *dkvsValue, exact ...*rgb11AccountSettlement) error {
 	if errors.Is(cause, errAccountDBWrite) {
 		// The import marker already survives. Do not write another failure
 		// record to a database that has just refused its local commit.
@@ -22,6 +32,11 @@ func (p *Manager) accountModuleFailure(entry account.ManagedEntry, cause error, 
 	}
 	if isDKVSNetworkFailure(cause) {
 		return cause
+	}
+	if errors.Is(cause, errRGBSpliceCatalogHeld) {
+		// The verified directory/ciphertext remains a retryable input.
+		// An on-chain wait is not a manual conflict or a new baseline.
+		return &accountModuleError{provider: entry.Provider, scope: entry.Scope, cause: cause}
 	}
 	err := func() error {
 		p.mutex.Lock()
@@ -41,8 +56,24 @@ func (p *Manager) accountModuleFailure(entry account.ManagedEntry, cause error, 
 			value = &accountLocalKV{Version: 1, AccountID: p.accountProfile.AccountID, Network: p.cfg.Chain,
 				Provider: entry.Provider, Scope: entry.Scope, Key: entry.Key, Codec: entry.Codec}
 		}
-		value.LastError = cause.Error()
+		// A bookkeeping/transport/verification failure is not a business
+		// decision. Keep the original peer record and the specific manual
+		// instructions until a verifiable selected import actually commits.
+		if hasRGB11ManualReview(value) || hasAccountCatalogManualRemoval(value) {
+			return nil
+		}
+		value.LastError, value.LastErrorCode = cause.Error(), ""
 		value.Conflict = errors.Is(cause, dkvsindexer.ErrWriteConflict)
+		if entry.Provider == rgb11AccountManagedProviderID &&
+			(errors.Is(cause, ErrRGB11ConflictNeedsReview) || (len(exact) == 1 && exact[0] != nil)) {
+			value.Conflict, value.LastErrorCode = true, accountManualReviewRequired
+			if !errors.Is(cause, ErrRGB11ConflictNeedsReview) {
+				value.LastError = rgb11ManualConflict("", "", "").Error()
+			}
+		}
+		if entry.Provider == "wallets" && errors.Is(cause, ErrRGB11ConflictNeedsReview) {
+			value.Conflict, value.LastErrorCode, value.Restoring = true, accountManualReviewRequired, false
+		}
 		if value.Conflict && remote != nil {
 			value.ConflictValue = bytes.Clone(remote.Value)
 		}
@@ -55,7 +86,7 @@ func (p *Manager) accountModuleFailure(entry account.ManagedEntry, cause error, 
 }
 
 func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog AccountManagedDataCatalog,
-	value *accountLocalKV, remote *dkvsValue, encoded, payload []byte, pending bool) error {
+	value *accountLocalKV, remote *dkvsValue, encoded, payload []byte, pending bool, settlement ...*rgb11AccountSettlement) error {
 	// Wait for existing RGB actions before applying account data. A waiting
 	// import also prevents new actions from entering the module.
 	applied := false
@@ -72,9 +103,10 @@ func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog Account
 			}
 		}()
 	}
+	destructiveCatalog := false
 	if entry.Provider == "wallets" {
-		repaired, merged, err := p.keepAccountSilentPay(value.AccountID, payload)
-		if err != nil {
+		repaired, merged, err := p.prepareAccountWalletImport(value.AccountID, payload, &destructiveCatalog)
+		if err != nil && (!destructiveCatalog || !errors.Is(err, ErrRGB11ConflictNeedsReview)) {
 			return err
 		}
 		if merged != nil {
@@ -102,6 +134,17 @@ func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog Account
 	if live == nil {
 		live = value
 	}
+	exactSettlement := len(settlement) == 1 && settlement[0] != nil
+	priorGeneration := live.Generation
+	if exactSettlement || destructiveCatalog {
+		// Do not put the chosen bytes in a generic Restoring row before
+		// the exact chain check. A restart must not resume the candidate
+		// through ordinary recovery without the scoped witness constraint.
+		// Destructive catalog updates likewise use their atomic wallet batch
+		// first; an isolated deletion must not create a global Restoring row.
+		next := *live
+		live = &next
+	}
 	if pending && live.Generation == live.Confirmed {
 		if live.Generation == ^uint64(0) {
 			p.mutex.Unlock()
@@ -117,24 +160,34 @@ func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog Account
 	} else {
 		live.Baseline = nil
 	}
-	err = p.writeAccountLocal(nil, live)
+	if !exactSettlement && !destructiveCatalog {
+		err = p.writeAccountLocal(nil, live)
+	}
 	p.mutex.Unlock()
 	if err != nil {
 		return err
 	}
-	if err := p.importAccountPayload(entry, catalog, payload); err != nil {
+	if err := p.importAccountPayload(entry, catalog, payload, settlement...); err != nil {
 		return err
 	}
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	current, err := p.readAccountLocal(value.AccountID, entry.Provider, entry.Scope)
-	if err != nil || current == nil {
+	if err != nil {
 		return err
 	}
-	if current.Generation != live.Generation {
+	if exactSettlement || destructiveCatalog {
+		// The selected business rows already committed under its atomic local
+		// CAS. Only now record the selected account generation.
+		if current != nil && current.Generation != priorGeneration {
+			return errAccountSnapshotChanged
+		}
+		current = live
+	} else if current == nil || current.Generation != live.Generation {
 		return errAccountSnapshotChanged
 	}
 	current.Restoring, current.Conflict, current.LastError = false, false, ""
+	current.LastErrorCode = ""
 	current.ConflictValue = nil
 	if !pending {
 		current.Confirmed = current.Generation
@@ -146,9 +199,9 @@ func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog Account
 
 func (p *Manager) syncAccountImport(store *dkvsStore, snapshot *accountManagementSyncSnapshot,
 	entry account.ManagedEntry, catalog AccountManagedDataCatalog, value *accountLocalKV,
-	remote *dkvsValue, encoded, payload []byte, pending bool) error {
-	if err := p.importAccountValue(entry, catalog, value, remote, encoded, payload, pending); err != nil {
-		return p.accountModuleFailure(entry, err, remote)
+	remote *dkvsValue, encoded, payload []byte, pending bool, settlement ...*rgb11AccountSettlement) error {
+	if err := p.importAccountValue(entry, catalog, value, remote, encoded, payload, pending, settlement...); err != nil {
+		return p.accountModuleFailure(entry, err, remote, settlement...)
 	}
 	if entry.Provider != "wallets" {
 		return nil
@@ -253,6 +306,17 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 	if value != nil && value.Deleted {
 		return nil
 	}
+	manualReview := hasRGB11ManualReview(value)
+	if hasAccountCatalogManualRemoval(value) && (remote == nil || fresh) {
+		// Do not turn the locally retained wallet into a remote overwrite
+		// based only on a disappeared/expired copy of the conflicting input.
+		return p.accountModuleFailure(entry, ErrRGB11ConflictNeedsReview, nil)
+	}
+	// A disappeared/reverted backup is not evidence that the other device's
+	// transaction was cancelled. Do not quietly republish the local choice.
+	if manualReview && (remote == nil || fresh || value.Restoring || value.Generation == 0) {
+		return p.accountModuleFailure(entry, rgb11ManualConflict("", "", ""), nil)
+	}
 	if reused && !fresh && len(snapshot.pending) == 0 && !snapshot.profile.InitialBackupPending &&
 		sameConfirmedAccountRecord(value, remote, &snapshot.profile) && value.Codec == entry.Codec && store.watchCovers(entry.Key) {
 		// The installed record is already the confirmed business version.
@@ -310,7 +374,7 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 	}
 	// A clean local module needs no Export. Only that changed remote module is
 	// imported; other scopes are not included in its provider catalog.
-	if !fresh && value.Generation == value.Confirmed && len(value.Value) != 0 {
+	if !manualReview && !fresh && value.Generation == value.Confirmed && len(value.Value) != 0 {
 		localPayload, err := openAccountPayload(snapshot.secret, value.AccountID, snapshot.network, entry, value.Value)
 		if err != nil {
 			return p.accountModuleFailure(entry, err, remote)
@@ -349,19 +413,33 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		defer zeroBytes(basePayload)
 	}
 	if remote != nil && bytes.Equal(localPayload, remotePayload) {
+		if manualReview {
+			// DKVS equivalence by itself is not a wallet settlement receipt.
+			return p.accountModuleFailure(entry, rgb11ManualConflict("", "", ""), nil)
+		}
 		captured, err := p.captureAccountValue(value.AccountID, entry.Provider, entry.Scope, entry.Key, entry.Codec, remote.Value, value.Generation)
 		if err != nil {
 			return err
 		}
 		return p.confirmAccountValue(store, snapshot, captured, remote)
 	}
+	if manualReview && bytes.Equal(remotePayload, basePayload) {
+		return p.accountModuleFailure(entry, rgb11ManualConflict("", "", ""), nil)
+	}
 	if !fresh && remote != nil && !bytes.Equal(remotePayload, basePayload) {
-		if len(newWallets) == 0 && bytes.Equal(localPayload, basePayload) {
+		if !manualReview && len(newWallets) == 0 && bytes.Equal(localPayload, basePayload) {
 			return p.syncAccountImport(store, snapshot, entry, catalog, value, remote, remote.Value, remotePayload, false)
 		}
 		var merged []byte
+		var settlement *rgb11AccountSettlement
 		if entry.Provider == "wallets" {
 			merged, err = mergeAccountWalletPayload(basePayload, localPayload, remotePayload, newWallets)
+		} else if rgb, ok := p.accountProvider(entry.Provider).(*rgb11AccountManagedDataProvider); ok {
+			selected, catalogErr := accountScopeCatalog(catalog, entry.Scope)
+			if catalogErr != nil {
+				return catalogErr
+			}
+			merged, settlement, err = rgb.mergeConfirmedWitness(selected, entry.Scope, localPayload, remotePayload)
 		} else if merger, ok := p.accountProvider(entry.Provider).(AccountDataMerger); ok {
 			selected, catalogErr := accountScopeCatalog(catalog, entry.Scope)
 			if catalogErr != nil {
@@ -388,6 +466,12 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 			return p.accountModuleFailure(entry, err, remote)
 		}
 		defer zeroBytes(merged)
+		if entry.Provider == rgb11AccountManagedProviderID && bytes.Equal(merged, remotePayload) {
+			// The RGB merger verified the exact already-confirmed remote
+			// witness. Import that existing generation; do not re-seal or
+			// publish a paid CAS for unchanged business data.
+			return p.syncAccountImport(store, snapshot, entry, catalog, value, remote, remote.Value, remotePayload, false, settlement)
+		}
 		encoded, err := sealAccountPayload(snapshot.secret, value.AccountID, snapshot.network, entry, merged)
 		if err != nil {
 			return p.accountModuleFailure(entry, err, remote)
@@ -395,8 +479,8 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		if entry.Provider == "wallets" {
 			return p.syncAccountImport(store, snapshot, entry, catalog, value, remote, encoded, merged, true)
 		}
-		if err := p.importAccountValue(entry, catalog, value, remote, encoded, merged, true); err != nil {
-			return p.accountModuleFailure(entry, err, remote)
+		if err := p.importAccountValue(entry, catalog, value, remote, encoded, merged, true, settlement); err != nil {
+			return p.accountModuleFailure(entry, err, remote, settlement)
 		}
 		localPayload = merged
 	}
@@ -475,7 +559,7 @@ func (p *Manager) syncAccountModulesFromWatch(ctx context.Context, view *account
 			if err = p.stopAccountDB(err); accountSyncInterrupted(err) {
 				return err
 			}
-			if entry.Provider == "wallets" && needsRestore {
+			if entry.Provider == "wallets" && needsRestore && !errors.Is(err, errRGBSpliceCatalogHeld) {
 				return err
 			}
 			failedKeys[entry.Key] = true

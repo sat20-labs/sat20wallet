@@ -1,8 +1,10 @@
 package wallet
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	indexer "github.com/sat20-labs/indexer/common"
@@ -12,6 +14,10 @@ import (
 // A shared SilentPay address remains enabled when an older wallet snapshot
 // omits its opt-in. Keep the subaccount rows needed to scan that address.
 func (p *Manager) keepAccountSilentPay(accountID string, payload []byte) ([]byte, []byte, error) {
+	return p.prepareAccountWalletImport(accountID, payload, nil)
+}
+
+func (p *Manager) prepareAccountWalletImport(accountID string, payload []byte, destructive *bool) ([]byte, []byte, error) {
 	state, err := account.DecodeManagedState(payload)
 	if err != nil {
 		return nil, nil, err
@@ -34,13 +40,26 @@ func (p *Manager) keepAccountSilentPay(accountID string, payload []byte) ([]byte
 			changed = true
 		}
 	}
+	ranges := p.accountCatalogRemovalRanges(state)
+	if destructive != nil {
+		*destructive = len(ranges) != 0
+	}
+	blocked, err := p.accountManualCatalogRemovals(ranges)
+	if err != nil {
+		p.mutex.RUnlock()
+		return nil, nil, err
+	}
+	var manual error
+	if len(blocked) != 0 {
+		manual = ErrRGB11ConflictNeedsReview
+	}
 	var secret []byte
 	if changed {
 		secret = slices.Clone(p.accountSecret)
 	}
 	p.mutex.RUnlock()
 	if !changed {
-		return nil, nil, nil
+		return nil, nil, manual
 	}
 	defer zeroBytes(secret)
 	repaired, err := account.EncodeManagedState(state)
@@ -52,7 +71,7 @@ func (p *Manager) keepAccountSilentPay(accountID string, payload []byte) ([]byte
 		zeroBytes(repaired)
 		return nil, nil, err
 	}
-	return encoded, repaired, nil
+	return encoded, repaired, manual
 }
 
 func mergeWalletSilentPay(wallet *account.ManagedWallet, info *WalletInfo) bool {
@@ -155,6 +174,58 @@ func managedWalletCatalogChanged(old, next map[int64]*WalletInfo) bool {
 	return false
 }
 
+type accountCatalogRemoval struct {
+	walletID       int64
+	keep, previous int
+}
+
+func (p *Manager) accountCatalogRemovalRanges(state account.ManagedState) map[string]accountCatalogRemoval {
+	removed := make(map[string]accountCatalogRemoval)
+	for _, next := range state.Wallets {
+		old := p.walletInfoByFingerprintLocked(next.Fingerprint)
+		if old == nil || old.Wallet == nil {
+			continue
+		}
+		keep := 0
+		if !next.Deleted {
+			keep = max(int(next.AccountCount), 1)
+		}
+		if keep < max(old.Accounts, 1) {
+			removed[next.Fingerprint] = accountCatalogRemoval{walletID: old.Id, keep: keep, previous: max(old.Accounts, 1)}
+		}
+	}
+	return removed
+}
+
+func (p *Manager) accountManualCatalogRemovals(removed map[string]accountCatalogRemoval) (map[int64]bool, error) {
+	blocked := make(map[int64]bool)
+	if len(removed) == 0 {
+		return blocked, nil
+	}
+	rows, err := p.listAccountLocal(p.accountProfile.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if !hasRGB11ManualReview(row) {
+			continue
+		}
+		parts := strings.Split(row.Scope, "/")
+		if len(parts) != 3 {
+			return nil, ErrRGB11ConflictNeedsReview
+		}
+		removal, removing := removed[parts[1]]
+		if !removing {
+			continue
+		}
+		index, err := strconv.ParseUint(parts[2], 10, 32)
+		if err != nil || index >= uint64(removal.keep) {
+			blocked[removal.walletID] = true
+		}
+	}
+	return blocked, nil
+}
+
 // Prepare wallet keys and serialization outside the short publication gate.
 // A module-local restoring marker, written by the caller first, owns resumption.
 func (p *Manager) importAccountWallets(state account.ManagedState) error {
@@ -210,6 +281,7 @@ func (p *Manager) importAccountWallets(state account.ManagedState) error {
 		puts[info.Id] = encoded
 	}
 	var notifyCatalog func()
+	var manualRemoval, spliceRemoval bool
 	err := p.withAccountLocalState(false, func() error {
 		p.rgbReservationMu.Lock()
 		defer p.rgbReservationMu.Unlock()
@@ -218,6 +290,63 @@ func (p *Manager) importAccountWallets(state account.ManagedState) error {
 		if p.accountGeneration != generation || p.accountProfile == nil ||
 			p.accountProfile.RootFingerprint != state.RootFingerprint {
 			return errAccountSnapshotChanged
+		}
+		removals := p.accountCatalogRemovalRanges(state)
+		blocked, err := p.accountManualCatalogRemovals(removals)
+		if err != nil {
+			return err
+		}
+		keys, err := p.protectRGB11CatalogScopes(removals, blocked)
+		if err != nil {
+			return err
+		}
+		if len(blocked) != 0 {
+			manualRemoval = true
+			for id := range blocked {
+				delete(puts, id)
+				wallets[id] = p.walletInfoMap[id]
+			}
+			deletes = slices.DeleteFunc(deletes, func(info *WalletInfo) bool { return blocked[info.Id] })
+			if len(puts) == 0 && len(deletes) == 0 {
+				return ErrRGB11ConflictNeedsReview
+			}
+		}
+		if len(removals) != 0 {
+			held, err := p.spliceCatalogHolds(removals)
+			if err != nil {
+				return err
+			}
+			retained := make(map[int64]bool)
+			for fingerprint, removal := range removals {
+				keep := int(held[fingerprint])
+				if blocked[removal.walletID] || keep <= removal.keep {
+					continue
+				}
+				spliceRemoval = true
+				id := removal.walletID
+				old := p.walletInfoMap[id]
+				if removal.keep == 0 {
+					wallets[id] = old
+					retained[id] = true
+					continue
+				}
+				next := wallets[id]
+				// Only restore the needed contiguous suffix; retain the
+				// authenticated update to all other wallet metadata.
+				next.Accounts = keep
+				for i := uint32(removal.keep); i < uint32(keep); i++ {
+					next.AccountNames[i], next.AccountDIDs[i] = old.AccountNames[i], old.AccountDIDs[i]
+					if old.SPEnabled[i] {
+						next.SPEnabled[i] = true
+					}
+				}
+				encoded, err := EncodeToBytes(&next.WalletInDB)
+				if err != nil {
+					return err
+				}
+				puts[id] = encoded
+			}
+			deletes = slices.DeleteFunc(deletes, func(info *WalletInfo) bool { return retained[info.Id] })
 		}
 		status := cloneStatusForAccountRestore(p.status)
 		if status == nil {
@@ -260,7 +389,7 @@ func (p *Manager) importAccountWallets(state account.ManagedState) error {
 		if err := batch.Put([]byte(DB_KEY_STATUS), encodedStatus); err != nil {
 			return accountDBWriteError(err)
 		}
-		finish, err := p.stageWalletRemoval(accountRemovalBatch{batch}, deletes)
+		finish, err := p.stageWalletRemoval(accountRemovalBatch{batch}, deletes, keys)
 		if err != nil {
 			return err
 		}
@@ -299,7 +428,22 @@ func (p *Manager) importAccountWallets(state account.ManagedState) error {
 	// Rebind the existing selected scope before dependent providers import.
 	// No transport is performed and no Manager mutex spans these operations.
 	if err := p.rgbManager.selectRGB11Scope(); err != nil {
+		if manualRemoval {
+			return errors.Join(ErrRGB11ConflictNeedsReview, err)
+		}
 		return err
 	}
-	return p.rgbManager.rebuildRGB11Locks()
+	if err := p.rgbManager.rebuildRGB11Locks(); err != nil {
+		if manualRemoval {
+			return errors.Join(ErrRGB11ConflictNeedsReview, err)
+		}
+		return err
+	}
+	if manualRemoval {
+		return ErrRGB11ConflictNeedsReview
+	}
+	if spliceRemoval {
+		return errRGBSpliceCatalogHeld
+	}
+	return nil
 }

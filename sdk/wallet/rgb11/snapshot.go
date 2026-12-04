@@ -8,8 +8,11 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
+	"github.com/sat20-labs/rgb11/consensus"
 	coreconsignment "github.com/sat20-labs/rgb11/consignment"
 	corewallet "github.com/sat20-labs/rgb11/wallet"
 )
@@ -291,6 +294,25 @@ func (s *ProjectionStore) ReadLocalRecords() ([]SnapshotRecord, error) {
 	return records, nil
 }
 
+// ReadLocalPendingRecords reads only this scope's private transfer journals.
+func (s *ProjectionStore) ReadLocalPendingRecords() ([]SnapshotRecord, error) {
+	prefix, err := s.snapshotPrefix()
+	if err != nil {
+		return nil, err
+	}
+	pendingPrefix := append(bytes.Clone(prefix), []byte("pending-")...)
+	var records []SnapshotRecord
+	err = s.db.BatchRead(pendingPrefix, false, func(key, value []byte) error {
+		if !bytes.HasPrefix(key, pendingPrefix) {
+			return ErrValidationReceipt
+		}
+		records = append(records, SnapshotRecord{Key: string(key[len(prefix):]), Value: bytes.Clone(value)})
+		return nil
+	})
+	sort.Slice(records, func(i, j int) bool { return records[i].Key < records[j].Key })
+	return records, err
+}
+
 func normalizeSnapshotRows(records []SnapshotRecord) ([]SnapshotRecord, error) {
 	records = cloneRecoveryRecords(records)
 
@@ -326,7 +348,25 @@ func normalizeSnapshotRows(records []SnapshotRecord) ([]SnapshotRecord, error) {
 	return records, nil
 }
 
-func (s *ProjectionStore) ImportSnapshot(records []SnapshotRecord) error {
+// SamePendingSnapshotRecord ignores only the snapshot's redundant inline
+// consignment copies, which rehydration restores from content-addressed data.
+func SamePendingSnapshotRecord(left, right SnapshotRecord) (bool, error) {
+	if left.Key != right.Key || !strings.HasPrefix(left.Key, "pending-") || len(right.Value) == 0 {
+		return false, nil
+	}
+	a, err := normalizeSnapshotRows([]SnapshotRecord{left})
+	if err != nil {
+		return false, err
+	}
+	b, err := normalizeSnapshotRows([]SnapshotRecord{right})
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(a[0].Value, b[0].Value), nil
+}
+
+func (s *ProjectionStore) ImportSnapshot(records []SnapshotRecord) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if s == nil || s.reservations != nil {
 		return ErrRGB11Inconsistent
 	}
@@ -343,7 +383,7 @@ func (s *ProjectionStore) ImportSnapshot(records []SnapshotRecord) error {
 
 // StageSnapshotImport validates and stages a scope replacement in the caller's
 // shared wallet transaction. The caller owns Flush and Close.
-func (s *ProjectionStore) StageSnapshotImport(batch indexer.WriteBatch, records []SnapshotRecord) error {
+func (s *ProjectionStore) StageSnapshotImport(batch indexer.WriteBatch, records []SnapshotRecord, retained ...map[string][]byte) error {
 	if err := s.ValidateSnapshot(records); err != nil {
 		return err
 	}
@@ -355,7 +395,7 @@ func (s *ProjectionStore) StageSnapshotImport(batch indexer.WriteBatch, records 
 	if err != nil {
 		return err
 	}
-	return stageSnapshotRecords(s.db, batch, prefix, records)
+	return stageSnapshotRecords(s.db, batch, prefix, records, retained...)
 }
 
 func (s *ProjectionStore) ValidateSnapshot(records []SnapshotRecord) error {
@@ -363,6 +403,10 @@ func (s *ProjectionStore) ValidateSnapshot(records []SnapshotRecord) error {
 }
 
 func validateProjectionSnapshot(records []SnapshotRecord) error {
+	return validateProjectionRecords(records, false)
+}
+
+func validateProjectionRecords(records []SnapshotRecord, local bool) error {
 	objects := make(map[string][]byte)
 	receipts := make(map[string]*ValidationReceipt)
 	outputs := make(map[string]*indexer.TxOutput)
@@ -563,7 +607,7 @@ func validateProjectionSnapshot(records []SnapshotRecord) error {
 				break
 			}
 		}
-		if !matched {
+		if !matched || local && !localStoredProofBindingValid(proof, output, receipt) {
 			return ErrInvalidProof
 		}
 	}
@@ -776,8 +820,12 @@ func (s *EngineStore) StageSnapshotImport(batch indexer.WriteBatch, records []Sn
 
 // Stage only the byte differences. Keep reservation rebuilding in the original
 // atomic batch even when the engine/projection record itself is unchanged.
-func stageSnapshotRecords(database indexer.KVDB, batch indexer.WriteBatch, prefix []byte, records []SnapshotRecord) error {
+func stageSnapshotRecords(database indexer.KVDB, batch indexer.WriteBatch, prefix []byte, records []SnapshotRecord, retained ...map[string][]byte) error {
 	existing := make(map[string][]byte)
+	var preserved map[string][]byte
+	if len(retained) != 0 {
+		preserved = retained[0]
+	}
 	if err := database.BatchRead(prefix, false, func(key, value []byte) error {
 		existing[string(key)] = append([]byte(nil), value...)
 		return nil
@@ -788,6 +836,12 @@ func stageSnapshotRecords(database indexer.KVDB, batch indexer.WriteBatch, prefi
 		key := append(append([]byte(nil), prefix...), []byte(record.Key)...)
 		previous, found := existing[string(key)]
 		delete(existing, string(key))
+		if want, protected := preserved[record.Key]; protected {
+			if !found || !bytes.Equal(previous, want) {
+				return ErrLocalSnapshotChanged
+			}
+			continue // leave the raw journal and its coupled common row untouched
+		}
 		if found && bytes.Equal(previous, record.Value) {
 			if reservations, ok := batch.(*reservationBatch); ok {
 				if err := reservations.stageReservation(key, record.Value); err != nil {
@@ -801,6 +855,9 @@ func stageSnapshotRecords(database indexer.KVDB, batch indexer.WriteBatch, prefi
 		}
 	}
 	for key := range existing {
+		if _, protected := preserved[strings.TrimPrefix(key, string(prefix))]; protected {
+			return ErrLocalSnapshotChanged
+		}
 		if err := batch.Delete([]byte(key)); err != nil {
 			return err
 		}
@@ -889,11 +946,20 @@ func (f ProofFault) Error() string {
 func (f ProofFault) Unwrap() error { return f.Cause }
 
 type LocalProjection struct {
-	Records  []SnapshotRecord
-	Frozen   []SnapshotRecord
-	Points   map[string]bool
-	Requests map[string]bool
-	Faults   []ProofFault
+	Records []SnapshotRecord
+	Frozen  []SnapshotRecord
+	// Decoded outputs come from the same classified snapshot, never a second
+	// strict read over bad rows. A damaged body supplies no amount or script.
+	Outputs         map[string]*indexer.TxOutput
+	DamagedOutputs  map[string]bool
+	DamagedCarriers map[string]*CarrierBinding
+	// Retain read-only facts about frozen rows without treating the frozen
+	// output body alone as a current balance or an active carrier.
+	SpendingOutputs map[string]bool
+	FrozenAmounts   map[string]map[indexer.AssetName]*CarrierBinding
+	Points          map[string]bool
+	Requests        map[string]bool
+	Faults          []ProofFault
 }
 
 func localProofFault(point string, name indexer.AssetName, cause error) (ProofFault, error) {
@@ -904,6 +970,69 @@ func localProofFault(point string, name indexer.AssetName, cause error) (ProofFa
 	return ProofFault{OutPoint: point, AssetName: name, Cause: cause}, nil
 }
 
+// Local rows contain a resolved carrier binding and execution state. Portable
+// recovery packages are independently validated before they are made local.
+func localStoredProofBindingValid(p *AllocationProof, output *indexer.TxOutput, receipt *ValidationReceipt) bool {
+	point, err := wire.NewOutPointFromString(p.OutPoint)
+	if err != nil || point == nil || point.String() != p.OutPoint ||
+		(p.WitnessTxID != "" && p.WitnessTxID != point.Hash.String()) ||
+		!IsCanonicalAssetName(p.AssetName) || p.Confirmations < 0 {
+		return false
+	}
+	switch p.Status {
+	case "valid", "settled", "spending", "inconsistent", "orphaned":
+	default:
+		return false
+	}
+	commitment := consensus.TaggedHash(consensus.SecretSealCommitmentTag, p.SealDisclosure)
+	binding := p.CarrierBinding
+	if p.SealCommitment != hex.EncodeToString(commitment[:]) || binding == nil ||
+		binding.OutPoint != p.OutPoint || binding.LogicalAddress == "" || len(binding.ActualPkScript) == 0 ||
+		!bytes.Equal(binding.ActualPkScript, output.OutValue.PkScript) {
+		return false
+	}
+	if txscript.IsPayToTaproot(binding.ActualPkScript) {
+		if !bytes.Equal(binding.ActualOutputKey, binding.ActualPkScript[2:]) {
+			return false
+		}
+	} else if len(binding.ActualOutputKey) != 0 {
+		return false
+	}
+	matches := 0
+	for _, allocation := range receipt.Allocations {
+		if allocation.OutPoint != p.OutPoint || allocation.AssetName != p.AssetName ||
+			allocation.OperationID != p.OperationID || allocation.AssignmentType != p.AssignmentType ||
+			allocation.AssignmentIndex != p.AssignmentIndex || allocation.StateClass != p.StateClass ||
+			!bytes.Equal(allocation.StateData, p.StateData) || !bytes.Equal(allocation.SealDisclosure, p.SealDisclosure) {
+			continue
+		}
+		method := allocation.CommitmentMethod
+		if method == "" {
+			method = "genesis"
+		}
+		if method != binding.CommitmentMethod || !bytes.Equal(allocation.TapretRoot, binding.TapretRoot) ||
+			!bytes.Equal(allocation.TapretProof, binding.TapretProof) {
+			return false
+		}
+		if method == "tapret1st" {
+			if !bytes.Equal(allocation.CarrierInternalKey, binding.InternalPubKey) ||
+				len(binding.InternalPubKey) != 32 || len(binding.TapretRoot) != 32 || len(binding.ActualOutputKey) != 32 {
+				return false
+			}
+			internal, err := btcec.ParsePubKey(append([]byte{0x02}, binding.InternalPubKey...))
+			if err != nil {
+				return false
+			}
+			script, err := txscript.PayToTaprootScript(txscript.ComputeTaprootOutputKey(internal, binding.TapretRoot))
+			if err != nil || !bytes.Equal(script, binding.ActualPkScript) {
+				return false
+			}
+		}
+		matches++
+	}
+	return matches == 1
+}
+
 func localProofValid(p *AllocationProof, output *indexer.TxOutput, receipts map[string]*ValidationReceipt) bool {
 	r := receipts[p.ConsignmentHash]
 	if output == nil || r == nil {
@@ -911,7 +1040,7 @@ func localProofValid(p *AllocationProof, output *indexer.TxOutput, receipts map[
 	}
 	amount := output.GetAsset(&p.AssetName)
 	hash, err := r.Hash()
-	if amount == nil || err != nil || hash != p.ValidationHash {
+	if amount == nil || err != nil || hash != p.ValidationHash || !localStoredProofBindingValid(p, output, r) {
 		return false
 	}
 	for _, a := range r.Allocations {
@@ -925,32 +1054,159 @@ func localProofValid(p *AllocationProof, output *indexer.TxOutput, receipts map[
 	return false
 }
 
-// SplitLocalProjection is deliberately separate from snapshot validation. Only
-// a canonical key plus an independently readable output can locate a fault.
-// Every other record is still validated; no malformed bytes are thrown away.
+// SplitLocalProjection is deliberately separate from strict snapshot validation.
+// Bad output/receipt rows are preserved only when independently located by
+// matching proof and immutable material in this same scope.
 func SplitLocalProjection(records []SnapshotRecord, extra ...ProofFault) (*LocalProjection, error) {
-	// Preserve the exact accepted healthy/historical semantics of the strict
-	// snapshot validator. Canonical fault attribution is needed only on failure.
-	strictErr := validateProjectionSnapshot(records)
+	v := &LocalProjection{
+		Points: make(map[string]bool), Requests: make(map[string]bool),
+		Outputs: make(map[string]*indexer.TxOutput), DamagedOutputs: make(map[string]bool),
+		DamagedCarriers: make(map[string]*CarrierBinding),
+	}
+	strictErr := validateProjectionRecords(records, true)
 	if strictErr == nil && len(extra) == 0 {
-		return &LocalProjection{Records: cloneRecoveryRecords(records), Points: make(map[string]bool), Requests: make(map[string]bool)}, nil
+		var err error
+		v.Outputs, err = OutputsFromProjectionSnapshot(records)
+		v.Records = cloneRecoveryRecords(records)
+		return v, err
 	}
-	outputs, err := OutputsFromProjectionSnapshot(records)
-	if err != nil {
-		return nil, err
+	receipts := make(map[string]*ValidationReceipt)
+	objects := make(map[string][]byte)
+	damagedReceipts := make(map[string]bool)
+	proofs := make(map[string]*AllocationProof)
+	seen := make(map[string]bool)
+	for _, record := range records {
+		if seen[record.Key] {
+			return nil, ErrValidationReceipt
+		}
+		seen[record.Key] = true
+		switch {
+		case strings.HasPrefix(record.Key, "output-"):
+			point := strings.TrimPrefix(record.Key, "output-")
+			key, err := wire.NewOutPointFromString(point)
+			if err != nil || key.String() != point {
+				return nil, ErrProjectionMismatch
+			}
+			var output indexer.TxOutput
+			if decode(record.Value, &output) != nil || output.OutPointStr != point {
+				v.DamagedOutputs[point] = true
+			} else {
+				v.Outputs[point] = output.Clone()
+			}
+		case strings.HasPrefix(record.Key, "object-"):
+			hash := strings.TrimPrefix(record.Key, "object-")
+			if got := sha256.Sum256(record.Value); hex.EncodeToString(got[:]) != hash {
+				return nil, ErrValidationReceipt
+			}
+			objects[hash] = record.Value
+		case strings.HasPrefix(record.Key, "validation-"):
+			hash := strings.TrimPrefix(record.Key, "validation-")
+			var receipt ValidationReceipt
+			if decode(record.Value, &receipt) != nil || receipt.validate(hash) != nil {
+				damagedReceipts[hash] = true
+			} else {
+				receipts[hash] = &receipt
+			}
+		case strings.HasPrefix(record.Key, "proof-"):
+			var proof AllocationProof
+			if decode(record.Value, &proof) == nil && IsCanonicalAssetName(proof.AssetName) &&
+				record.Key == "proof-"+proof.OutPoint+"-"+proof.AssetName.String() {
+				proofs[record.Key] = &proof
+			}
+		}
 	}
-	receipts, err := ValidationReceiptsFromProjectionSnapshot(records)
-	if err != nil {
-		return nil, err
-	}
-	v := &LocalProjection{Points: make(map[string]bool), Requests: make(map[string]bool)}
 	keys := make(map[string]ProofFault)
-	for point, output := range outputs {
+	for point, output := range v.Outputs {
 		for _, asset := range output.Assets {
 			if asset.Name.Protocol == Protocol {
 				keys["proof-"+point+"-"+asset.Name.String()] = ProofFault{OutPoint: point, AssetName: asset.Name}
 			}
 		}
+	}
+	// Output bytes cannot tell us which allocations were on the carrier.
+	// A separate key-bound proof with an exact validated receipt can. The
+	// expected script below is used only to authenticate proof identity;
+	// no synthetic TxOutput is ever added to the spend or display view.
+	attributedOutputs := make(map[string]bool)
+	for key, proof := range proofs {
+		if !v.DamagedOutputs[proof.OutPoint] {
+			continue
+		}
+		receipt := receipts[proof.ConsignmentHash]
+		if receipt == nil || proof.CarrierBinding == nil {
+			continue
+		}
+		hash, err := receipt.Hash()
+		bindingOutput := &indexer.TxOutput{}
+		bindingOutput.OutValue.PkScript = proof.CarrierBinding.ActualPkScript
+		if err == nil && hash == proof.ValidationHash && localStoredProofBindingValid(proof, bindingOutput, receipt) {
+			keys[key] = ProofFault{OutPoint: proof.OutPoint, AssetName: proof.AssetName}
+			attributedOutputs[proof.OutPoint] = true
+			v.DamagedCarriers[proof.OutPoint] = proof.CarrierBinding
+		}
+	}
+	for point := range v.DamagedOutputs {
+		if !attributedOutputs[point] {
+			return nil, ErrProjectionMismatch
+		}
+	}
+	// Receipt faults may be scoped only by an independent local proof and
+	// its original content-addressed consignment. Collect *every* matching
+	// proof and journal reference, not all carriers of the same asset.
+	damagedNames := make(map[string]bool)
+	healthyNames := make(map[string]bool)
+	for _, receipt := range receipts {
+		id, err := RGB11ContractIDHex(receipt.ContractID)
+		if err != nil {
+			return nil, ErrValidationReceipt
+		}
+		healthyNames[id] = true
+	}
+	for hash := range damagedReceipts {
+		raw := objects[hash]
+		if len(raw) == 0 {
+			return nil, ErrValidationReceipt
+		}
+		container, err := coreconsignment.Decode(raw)
+		if err != nil || container == nil {
+			return nil, ErrValidationReceipt
+		}
+		name, err := ContractAssetKeyFromContainer(container, "")
+		if err != nil {
+			return nil, ErrValidationReceipt
+		}
+		id, err := RGB11ContractIDHex(container.ContractID)
+		if err != nil {
+			return nil, ErrValidationReceipt
+		}
+		attributed := false
+		for key, proof := range proofs {
+			if proof.ConsignmentHash != hash {
+				continue
+			}
+			output := v.Outputs[proof.OutPoint]
+			expectedName := name
+			if proof.AssignmentType != 4000 {
+				expectedName.Type = "control"
+			}
+			binding := proof.CarrierBinding
+			if _, ok := keys[key]; !ok || output == nil || proof.AssetName != expectedName ||
+				binding == nil || binding.OutPoint != proof.OutPoint ||
+				!bytes.Equal(binding.ActualPkScript, output.OutValue.PkScript) {
+				return nil, ErrValidationReceipt
+			}
+			seal := consensus.TaggedHash(consensus.SecretSealCommitmentTag, proof.SealDisclosure)
+			if hex.EncodeToString(seal[:]) != proof.SealCommitment ||
+				!isHashHex(proof.ValidationHash) || !isHashHex(proof.OperationID) {
+				return nil, ErrValidationReceipt
+			}
+			v.DamagedCarriers[proof.OutPoint] = proof.CarrierBinding
+			attributed = true
+		}
+		if !attributed {
+			return nil, ErrValidationReceipt
+		}
+		damagedNames[id] = true
 	}
 	add := func(f ProofFault) error {
 		f, err := localProofFault(f.OutPoint, f.AssetName, f.Cause)
@@ -972,12 +1228,8 @@ func SplitLocalProjection(records []SnapshotRecord, extra ...ProofFault) (*Local
 			return nil, err
 		}
 	}
-	seen := make(map[string]bool)
+	verifiedProofs := make(map[string]*AllocationProof)
 	for _, record := range records {
-		if seen[record.Key] {
-			return nil, ErrValidationReceipt
-		}
-		seen[record.Key] = true
 		if !strings.HasPrefix(record.Key, "proof-") {
 			continue
 		}
@@ -988,13 +1240,20 @@ func SplitLocalProjection(records []SnapshotRecord, extra ...ProofFault) (*Local
 			}
 			return nil, ErrInvalidProof
 		}
-		var proof AllocationProof
-		if decode(record.Value, &proof) != nil || proof.OutPoint != identity.OutPoint || proof.AssetName != identity.AssetName ||
-			!localProofValid(&proof, outputs[identity.OutPoint], receipts) {
+		proof := proofs[record.Key]
+		switch {
+		case v.DamagedOutputs[identity.OutPoint]:
+			identity.Cause = fmt.Errorf("%w: %v", ErrInvalidProof, ErrProjectionMismatch)
+		case proof != nil && damagedReceipts[proof.ConsignmentHash]:
+			identity.Cause = fmt.Errorf("%w: %v", ErrInvalidProof, ErrValidationReceipt)
+		case proof == nil || !localProofValid(proof, v.Outputs[identity.OutPoint], receipts):
 			identity.Cause = ErrInvalidProof
-			if err := add(identity); err != nil {
-				return nil, err
-			}
+		default:
+			verifiedProofs[record.Key] = proof
+			continue
+		}
+		if err := add(identity); err != nil {
+			return nil, err
 		}
 	}
 	for key, identity := range keys {
@@ -1005,13 +1264,61 @@ func SplitLocalProjection(records []SnapshotRecord, extra ...ProofFault) (*Local
 			}
 		}
 	}
+	// Classify against the original snapshot, before quarantined rows are
+	// stripped. A balance can use a frozen amount only when all the local
+	// proof, receipt and amount bytes for that allocation still agree.
+	v.SpendingOutputs = make(map[string]bool)
+	v.FrozenAmounts = make(map[string]map[indexer.AssetName]*CarrierBinding)
+	notSpending := make(map[string]bool)
+	for key, identity := range keys {
+		proof := verifiedProofs[key]
+		point := identity.OutPoint
+		if proof == nil {
+			notSpending[point] = true
+			continue
+		}
+		switch proof.Status {
+		case "spending":
+			v.SpendingOutputs[point] = true
+		case "valid", "settled":
+			notSpending[point] = true
+			if v.FrozenAmounts[point] == nil {
+				v.FrozenAmounts[point] = make(map[indexer.AssetName]*CarrierBinding)
+			}
+			v.FrozenAmounts[point][proof.AssetName] = proof.CarrierBinding
+		default:
+			notSpending[point] = true
+		}
+	}
+	for point := range notSpending {
+		delete(v.SpendingOutputs, point)
+	}
 	states, err := TransfersFromProjectionSnapshot(records)
 	if err != nil {
 		return nil, err
 	}
 	frozenIDs := make(map[string]bool)
-	// An operation and all its inputs/outputs form one preservation boundary.
-	// This also keeps every member of a shared-witness batch unchanged.
+	if len(damagedReceipts) != 0 {
+		pendings, err := PendingTransfersFromProjectionSnapshot(records)
+		if err != nil {
+			return nil, err
+		}
+		for _, pending := range pendings {
+			for hash := range damagedReceipts {
+				if pending.RecipientObjectHash == hash || pending.HasLocalObject(hash) {
+					frozenIDs[pending.State.TransferID] = true
+				}
+			}
+		}
+		for _, state := range states {
+			if damagedReceipts[state.ConsignmentHash] {
+				frozenIDs[state.TransferID] = true
+			}
+		}
+	}
+	// An unfinished operation has to retain all of its inputs and outputs,
+	// including sibling records in a shared-witness batch. A terminal record
+	// is preserved verbatim but must not spread quarantine to other UTXOs.
 	for changed := true; changed; {
 		changed = false
 		for _, state := range states {
@@ -1030,6 +1337,12 @@ func SplitLocalProjection(records []SnapshotRecord, extra ...ProofFault) (*Local
 			if state.ReceiveRequestID != "" {
 				v.Requests[state.ReceiveRequestID] = true
 			}
+			switch state.Status {
+			case "prepared", "delivered", "relayed", "broadcast-attempted", "broadcast", "pending", "awaiting_broadcast":
+				// The witness still has a live operation or unconfirmed outputs.
+			default:
+				continue
+			}
 			for _, point := range points {
 				if !v.Points[point] {
 					v.Points[point] = true
@@ -1046,6 +1359,16 @@ func SplitLocalProjection(records []SnapshotRecord, extra ...ProofFault) (*Local
 	for _, record := range records {
 		frozen := false
 		switch {
+		case strings.HasPrefix(record.Key, "validation-"):
+			frozen = damagedReceipts[strings.TrimPrefix(record.Key, "validation-")]
+		case strings.HasPrefix(record.Key, "local-name-"):
+			id := strings.TrimPrefix(record.Key, "local-name-")
+			frozen = damagedNames[id] && !healthyNames[id]
+			if frozen {
+				if _, err := (LocalNameMetadata{}).Rename(string(record.Value)); err != nil {
+					return nil, ErrValidationReceipt
+				}
+			}
 		case strings.HasPrefix(record.Key, "proof-"):
 			frozen = v.Points[keys[record.Key].OutPoint]
 		case strings.HasPrefix(record.Key, "output-"):
@@ -1074,7 +1397,7 @@ func SplitLocalProjection(records []SnapshotRecord, extra ...ProofFault) (*Local
 			v.Records = append(v.Records, record)
 		}
 	}
-	if err := validateProjectionSnapshot(v.Records); err != nil {
+	if err := validateProjectionRecords(v.Records, true); err != nil {
 		return nil, err
 	}
 	sort.Slice(v.Faults, func(i, j int) bool { return v.Faults[i].OutPoint < v.Faults[j].OutPoint })
@@ -1097,7 +1420,7 @@ func (v *LocalProjection) Merge(records []SnapshotRecord) ([]SnapshotRecord, err
 
 // StageLocalProjection may preserve invalid local bytes only when the exact
 // same frozen rows exist in the original baseline. It is never used for imports.
-func (s *ProjectionStore) StageLocalProjection(batch indexer.WriteBatch, records, expected []SnapshotRecord, faults []ProofFault) error {
+func (s *ProjectionStore) StageLocalProjection(batch indexer.WriteBatch, records, expected []SnapshotRecord, faults []ProofFault, retained ...map[string][]byte) error {
 	records, err := HydrateLocalProjection(records, expected, faults)
 	if err != nil {
 		return err
@@ -1106,7 +1429,7 @@ func (s *ProjectionStore) StageLocalProjection(batch indexer.WriteBatch, records
 	if err != nil {
 		return err
 	}
-	return stageSnapshotRecords(s.db, batch, prefix, records)
+	return stageSnapshotRecords(s.db, batch, prefix, records, retained...)
 }
 
 // Compare frozen rows at the persisted layer, after runtime rehydration. The

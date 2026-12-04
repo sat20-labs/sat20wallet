@@ -244,7 +244,7 @@ func (p *Manager) renewAccountCache(store *dkvsStore, snapshot *accountManagemen
 			// has no data or lease to renew.
 			continue
 		}
-		if failedKeys[value.Key] || value.Restoring || value.Conflict || strict && value.LastError != "" ||
+		if failedKeys[value.Key] || value.Restoring || value.Conflict || hasRGB11ManualReview(value) || strict && value.LastError != "" ||
 			value.Generation != value.Confirmed || !accountStorageConfirmed(value, &snapshot.profile) {
 			if strict {
 				return errAccountRenewalFullSync
@@ -544,7 +544,7 @@ func (p *Manager) recordAccountEffect(value *accountLocalKV, remote *dkvsValue) 
 	if live.Confirmed < value.Captured {
 		live.Confirmed = value.Captured
 	}
-	if live.Generation == value.Captured {
+	if live.Generation == value.Captured && !hasRGB11ManualReview(live) {
 		live.LastError = ""
 		live.Conflict, live.ConflictValue = false, nil
 	}

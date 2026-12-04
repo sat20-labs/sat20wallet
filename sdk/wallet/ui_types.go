@@ -14,7 +14,7 @@ type RGBAPI interface {
 	GetRGBView() (*RGBView, error)
 	RefreshRGBState(ctx context.Context) (*RGBView, error)
 
-	// 准备并展示，不广播。地址与 invoice 的解析、金额换算归 SDK。
+	// 仅处理 RGB invoice 的专页流程；地址发送走通用资产接口。
 	PrepareRGBTransfer(ctx context.Context, req RGBSendRequest) (*RGBTransferView, error)
 	// “增发”是现有独立用户动作；后续确认、导出和取消共用转账入口。
 	PrepareRGBInflation(ctx context.Context, invoice string, feeRate int64) (*RGBTransferView, error)
@@ -37,14 +37,8 @@ type RGBAPI interface {
 }
 
 type RGBSendRequest struct {
-	Recipients []RGBRecipient `json:"recipients"`
-	FeeRate    int64          `json:"fee_rate"` // sat/vB
-}
-
-type RGBRecipient struct {
-	Destination string `json:"destination"` // 地址或 invoice 原文
-	Asset       string `json:"asset"`       // 地址转账填写；invoice 的资产由 SDK 解析
-	Amount      string `json:"amount"`      // 用户输入十进制文本，如 "10.25"；invoice 金额由 SDK 解析
+	Invoices []string `json:"invoices"`
+	FeeRate  int64    `json:"fee_rate"` // sat/vB
 }
 
 type RGBInvoiceRequest struct {
@@ -138,14 +132,16 @@ type RGBLockScope struct {
 }
 
 type RGBLockView struct {
-	Outpoint    string        `json:"outpoint"`
-	Chain       string        `json:"chain"`  // btc or satsnet
-	Scope       string        `json:"scope"`  // current: associated with current records; unknown: network only
-	Reason      string        `json:"reason"` // actual current source, never rewritten for presentation
-	LockedTime  int64         `json:"locked_time"`
-	Value       *int64        `json:"value,omitempty"` // omitted when the local lock has no known value
-	Assets      []AssetAmount `json:"assets,omitempty"`
-	TransferIDs []string      `json:"transfer_ids"`
+	Outpoint            string        `json:"outpoint"`
+	Chain               string        `json:"chain"`                          // btc or satsnet
+	Scope               string        `json:"scope"`                          // current: associated with current records; unknown: network only
+	Reason              string        `json:"reason"`                         // actual current source, never rewritten for presentation
+	VerificationPending bool          `json:"verification_pending,omitempty"` // historical carrier held without trustworthy inclusion
+	Damaged             bool          `json:"damaged,omitempty"`              // SDK-local proof damage on this exact carrier
+	LockedTime          int64         `json:"locked_time"`
+	Value               *int64        `json:"value,omitempty"` // omitted when the local lock has no known value
+	Assets              []AssetAmount `json:"assets,omitempty"`
+	TransferIDs         []string      `json:"transfer_ids"`
 }
 
 type RGBView struct {

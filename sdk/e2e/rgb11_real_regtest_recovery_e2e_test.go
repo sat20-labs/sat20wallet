@@ -673,6 +673,7 @@ func TestSDKPWARealRegtestRGB11StandardRecoveryDirectReturn(t *testing.T) {
 		require.Equal(t, uint64(50), balanceBeforeRestore,
 			"only an already-confirmed completed direct return may resume with B=50")
 	}
+	awaitRGBRegtestIndexTip(t, ordinaryA, recoveredB)
 	_, err = ordinaryA.RefreshRGB11State(context.Background())
 	require.NoError(t, err)
 	_, err = recoveredB.RefreshRGB11State(context.Background())
@@ -1010,8 +1011,15 @@ func ensureRGB11RegtestChannel(t *testing.T, manager *wallet.Manager, network *r
 }
 
 func waitRGB11RegtestPeerChannelReady(t *testing.T, manager *wallet.Manager,
-	network *realSatoshiNet, channelID string) {
+	network *realSatoshiNet, channelID string, activeL2 ...string) {
 	t.Helper()
+	var point string
+	if len(activeL2) != 0 {
+		point = activeL2[0]
+	}
+	type l2Output struct {
+		Point string `json:"OutPointStr"`
+	}
 	client := &http.Client{Timeout: 10 * time.Second}
 	endpoint := "http://" + network.Core.stpAddr + "/regtest/info/channel/" + url.PathEscape(channelID)
 	lastStatus, lastCode := -1, -1
@@ -1032,9 +1040,11 @@ func waitRGB11RegtestPeerChannelReady(t *testing.T, manager *wallet.Manager,
 		var remote struct {
 			Code    int `json:"code"`
 			Channel *struct {
-				ID     string `json:"channelId"`
-				Point  string `json:"chanPoint"`
-				Status int    `json:"status"`
+				ID        string     `json:"channelId"`
+				Point     string     `json:"chanPoint"`
+				Status    int        `json:"status"`
+				ActiveL2  []l2Output `json:"UtxosL2"`
+				PendingL2 []l2Output `json:"pendingUtxosL2"`
 			} `json:"channel"`
 		}
 		if response.StatusCode != http.StatusOK || json.NewDecoder(response.Body).Decode(&remote) != nil {
@@ -1045,8 +1055,27 @@ func waitRGB11RegtestPeerChannelReady(t *testing.T, manager *wallet.Manager,
 			return false
 		}
 		lastStatus, lastID, lastPoint = remote.Channel.Status, remote.Channel.ID, remote.Channel.Point
-		return remote.Code == 0 && lastStatus == int(wallet.CS_READY) &&
-			lastID == channelID && lastPoint == local.ChanPoint.OutPointStr
+		if remote.Code != 0 || lastStatus != int(wallet.CS_READY) ||
+			lastID != channelID || lastPoint != local.ChanPoint.OutPointStr {
+			return false
+		}
+		if point == "" {
+			return true
+		}
+		if remote.Channel.ActiveL2 == nil || remote.Channel.PendingL2 == nil {
+			return false
+		}
+		for _, output := range remote.Channel.PendingL2 {
+			if output.Point == point {
+				return false
+			}
+		}
+		for _, output := range remote.Channel.ActiveL2 {
+			if output.Point == point {
+				return true
+			}
+		}
+		return false
 	}, rpcReadyTimeout, 200*time.Millisecond,
 		"both peers must confirm the same original channel before the next operation")
 }
@@ -1504,6 +1533,28 @@ func urlForRGB11RegtestIndexer(raw string) (*url.URL, error) {
 	return parsed, nil
 }
 
+func awaitRGBRegtestIndexTip(t *testing.T, managers ...*wallet.Manager) {
+	t.Helper()
+	var tip struct {
+		Height int64  `json:"blocks"`
+		Hash   string `json:"bestblockhash"`
+	}
+	require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getblockchaininfo"), &tip))
+	require.Positive(t, tip.Height)
+	require.Len(t, tip.Hash, 64)
+	for _, manager := range managers {
+		require.Equal(t, "regtest", manager.GetChain())
+		rpc := manager.GetIndexerRPCClient()
+		require.Eventually(t, func() bool {
+			if int64(rpc.GetSyncHeight()) < tip.Height {
+				return false
+			}
+			hash, err := rpc.GetBlockHash(int(tip.Height))
+			return err == nil && hash == tip.Hash
+		}, rpcReadyTimeout, 200*time.Millisecond, "Bitcoin index must serve Core block %d/%s before RGB reconciliation", tip.Height, tip.Hash)
+	}
+}
+
 func sendRGB11RegtestDirectReturn(t *testing.T, sender, receiver *wallet.Manager,
 	network *realSatoshiNet, mineL1 func(address string, blocks int), asset rgb11RegtestNIA) (
 	rgb11RegtestTransferEvidence, string) {
@@ -1593,6 +1644,7 @@ func sendRGB11RegtestDirectReturn(t *testing.T, sender, receiver *wallet.Manager
 	require.NoError(t, err)
 	validationHash := rgb11RegtestAssertReceipt(t, receipt, asset.AssetName, asset.ContractID,
 		prepared.State.TransferID, consignmentHash, rgb11RegtestReturnAmount)
+	awaitRGBRegtestIndexTip(t, sender, receiver)
 	_, err = sender.RefreshRGB11State(context.Background())
 	require.NoError(t, err)
 	_, err = receiver.RefreshRGB11State(context.Background())

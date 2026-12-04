@@ -356,7 +356,7 @@ func TestRGB11OrdinaryRecoversObservedWitnessWithoutSigningOrBroadcast(t *testin
 		t.Run(phase, func(t *testing.T) {
 			fixture := newRGB11BroadcastFixture(t)
 			runtime := fixture.manager.rgbManager
-			runtime.scopeStates = nil
+			runtime.scopeStates.stopReconciliations()
 			pending, err := runtime.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])
 			if err != nil {
 				t.Fatal(err)
@@ -379,6 +379,25 @@ func TestRGB11OrdinaryRecoversObservedWitnessWithoutSigningOrBroadcast(t *testin
 			prepared := assertRGB11UnsignedPending(t, runtime, pending.State.TransferID)
 			calls := &atomic.Int64{}
 			runtime.wallet = &rgb11CountingSigner{InternalWallet: runtime.wallet.(*InternalWallet), calls: calls}
+			frontier := fixture.manager.newL1CarrierMonitor()
+			ancestor := l1CarrierPoint{Height: 100, Hash: strings.Repeat("1", 64)}
+			oldTip := l1CarrierPoint{Height: 101, Hash: strings.Repeat("2", 64)}
+			if err := frontier.save(l1CarrierCursor{
+				Blocks: []l1CarrierPoint{ancestor}, Fork: &l1CarrierFork{Ancestor: ancestor, OldTip: oldTip},
+			}, ancestor, "fixture known fork"); err != nil {
+				t.Fatal(err)
+			}
+			// The client's RGB monitor marks the affected scope when it
+			// observes the fork; the shared block cursor alone is not that signal.
+			runtime.markRGB11ClientFork()
+			if phase == rgb11StatusBroadcastAttempted {
+				unseen := &controlledRGB11BroadcastEvidence{BitcoinEvidenceProvider: fixture.evidence}
+				runtime.evidence = unseen
+				if _, err := runtime.broadcastRGB11PendingBatch([]*rgb11wallet.PendingTransfer{prepared}, nil); err == nil ||
+					!strings.Contains(err.Error(), "reorganization") || calls.Load() != 0 || unseen.calls() != 0 {
+					t.Fatalf("known fork admitted a new signature or broadcast: %v", err)
+				}
+			}
 			evidence := &controlledRGB11BroadcastEvidence{BitcoinEvidenceProvider: expectedSpendEvidence{
 				status: &rgb11wallet.BitcoinTxStatus{TxID: pending.State.WitnessTxID, InMempool: true}, raw: signedRaw,
 			}}

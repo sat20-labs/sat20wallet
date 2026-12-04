@@ -11,7 +11,7 @@ import (
 )
 
 func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
-	view, err := rgbReservationView(info)
+	view, err := reservationAssetEvidenceView(info)
 	if err != nil {
 		return err
 	}
@@ -35,24 +35,20 @@ func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
 	bootstrapKey := p.GetBootstrapNodePaymentPubKey()
 	keyRing := DeriveCommitmentKeys(commitPoint, 1, bootstrapKey, revealKey, channel)
 
-	commitTx, inscribes, next, others, err := p.createCommitTxWithRGBView(1, channel, keyRing, bootstrapKey, info.FeeRate, view)
+	commitTx, inscribes, next, others, err := p.createCommitTxWithAssetView(1, channel, keyRing, bootstrapKey, info.FeeRate, view)
 	if err != nil {
 		Log.Errorf("CreateCommitTx failed. %v", err)
 		return err
 	}
 	if view != nil {
-		if err := p.verifySTPChannelProofsWithRGBView(channel, commitTx, channel.RemoteCommitment.AssetProofs, STPOpCommit, view); err != nil {
+		if err := p.verifySTPChannelProofsWithView(channel, commitTx, channel.RemoteCommitment.AssetProofs, STPOpCommit, view); err != nil {
 			return err
 		}
 		if err := p.verifyJournalContextWithView(channel, channel.RemoteCommitment, view); err != nil {
 			return err
 		}
 	}
-	if err := completeSTPRGBView(view); err != nil {
-		return err
-	}
-	rgbPrevTxSigs, rgbTxSigs, err := partialSignRGBClientRecovery(channel, commitTx, channel.RemoteCommitment.RGBClientRecovery)
-	if err != nil {
+	if err := completeSTPAssetView(view); err != nil {
 		return err
 	}
 	sigs, preTxSigs, nextTxSigs, otherPrevTxSigs, otherTxSigs, err := PartialSignCommitTxWithOthers(channel, commitTx, inscribes, next, others)
@@ -62,7 +58,7 @@ func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
 	}
 
 	info.RemoteCommitInfo.CommitTx = commitTx
-	info.RemoteCommitInfo.CommitAssetProofs = cloneSTPAssetProofs(channel.RemoteCommitment.AssetProofs)
+	info.RemoteCommitInfo.CommitAssetProofs = commitmentWireProofs(channel.RemoteCommitment.AssetProofs)
 	info.RemoteCommitInfo.CommitSig = sigs
 	info.RemoteCommitInfo.CommitPrevTxs = nil
 	info.RemoteCommitInfo.CommitPrevTxSig = nil
@@ -71,9 +67,6 @@ func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
 	info.RemoteCommitInfo.CommitOthers = nil
 	info.RemoteCommitInfo.CommitOtherPrevTxSig = nil
 	info.RemoteCommitInfo.CommitOtherTxSig = nil
-	info.RemoteCommitInfo.CommitRGBRecoveryPrevTxSig = rgbPrevTxSigs
-	info.RemoteCommitInfo.CommitRGBRecoveryTxSig = rgbTxSigs
-	info.RemoteCommitInfo.RGBRecoveryTxs = nil
 
 	channel.RemoteCommitment.CommitTx = commitTx
 	channel.RemoteCommitment.CommitSig = sigs
@@ -116,7 +109,7 @@ func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
 	info.RemoteCommitInfo.CommitDeAnchorSig = deAnchorSig
 	info.Channel.RemoteCommitment.DeAnchorTx = deAnchorTx
 	info.Channel.RemoteCommitment.DeAnchorSig = deAnchorSig
-	if err := p.verifySTPChannelProofsWithRGBView(channel, commitTx, channel.RemoteCommitment.AssetProofs, STPOpCommit, view); err != nil {
+	if err := p.verifySTPChannelProofsWithView(channel, commitTx, channel.RemoteCommitment.AssetProofs, STPOpCommit, view); err != nil {
 		return err
 	}
 	return p.persistCommitmentWithView(channel, channel.RemoteCommitment, "remote", view)
@@ -127,7 +120,10 @@ func (p *Manager) ReceiveNewCommitment(info *RevocationInfo, commitSig *wwire.Co
 }
 
 func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig *wwire.CommitSigInfo, prevSignedTx []*wire.MsgTx, captured common.Wallet) error {
-	view, err := rgbReservationView(info)
+	if commitSig == nil || commitSig.RecoveryOnly {
+		return fmt.Errorf("unexpected auxiliary recovery reply in commitment authorization")
+	}
+	view, err := reservationAssetEvidenceView(info)
 	if err != nil {
 		return err
 	}
@@ -166,15 +162,15 @@ func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig 
 	commitPoint := commitSecret.PubKey()
 	keyRing := DeriveCommitmentKeys(commitPoint, 0, bootstrapKey, revealKey, info.Channel)
 
-	commitTx, inscribes, next, others, err := p.createCommitTxWithRGBView(0, channel, keyRing, bootstrapKey, info.FeeRate, view)
+	commitTx, inscribes, next, others, err := p.createCommitTxWithAssetView(0, channel, keyRing, bootstrapKey, info.FeeRate, view)
 	if err != nil {
 		Log.Errorf("CreateCommitTx failed. %v", err)
 		return err
 	}
-	if !equalSTPAssetProofs(channel.LocalCommitment.AssetProofs, commitSig.CommitAssetProofs) {
+	if !equalSTPAssetProofs(commitmentWireProofs(channel.LocalCommitment.AssetProofs), commitSig.CommitAssetProofs) {
 		return fmt.Errorf("commitment channel proof differs from the independently built transaction")
 	}
-	if err := p.verifySTPChannelProofsWithRGBView(channel, commitTx, channel.LocalCommitment.AssetProofs, STPOpCommit, view); err != nil {
+	if err := p.verifySTPChannelProofsWithView(channel, commitTx, channel.LocalCommitment.AssetProofs, STPOpCommit, view); err != nil {
 		return err
 	}
 	if view != nil {
@@ -182,11 +178,10 @@ func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig 
 			return err
 		}
 	}
-	if err := completeSTPRGBView(view); err != nil {
+	if err := completeSTPAssetView(view); err != nil {
 		return err
 	}
-	if err := p.signAndVerifyRGBClientRecovery(channel, commitTx, channel.LocalCommitment.RGBClientRecovery,
-		commitSig.CommitRGBRecoveryPrevTxSig, commitSig.CommitRGBRecoveryTxSig); err != nil {
+	if err := checkSTPSweepGroups(channel, commitTx, others, commitSig); err != nil {
 		return err
 	}
 	err = p.SignAndVerifyCommitTxWithOthers(info.Channel, prevSignedTx, commitTx, commitSig.CommitSig,
@@ -252,20 +247,15 @@ func (p *Manager) RevokeCurrentCommitment(info *RevocationInfo) (*wwire.RevokeAn
 }
 
 func (p *Manager) revokeCurrentCommitmentForWallet(info *RevocationInfo, captured common.Wallet) (*wwire.RevokeAndAck, error) {
-	view, err := rgbReservationView(info)
+	view, err := reservationAssetEvidenceView(info)
 	if err != nil {
 		return nil, err
 	}
 	channel := info.Channel
-	otherTxs, err := encodeSTPOtherTransactions(channel)
-	if err != nil {
+	if err := verifySTPSweeps(channel.LocalCommitment); err != nil {
 		return nil, err
 	}
-	rgbTxs, err := encodeRGBClientRecovery(channel, channel.LocalCommitment)
-	if err != nil {
-		return nil, err
-	}
-	if err := completeSTPRGBView(view); err != nil {
+	if err := completeSTPAssetView(view); err != nil {
 		return nil, err
 	}
 	if err := p.markSTPRevocationReady(channel); err != nil {
@@ -284,7 +274,7 @@ func (p *Manager) revokeCurrentCommitmentForWallet(info *RevocationInfo, capture
 
 	// 只有在对端的新 commitment 已经验证通过后，才释放当前 commitment secret。
 	// 这个 secret 会让对端具备惩罚本方旧 commitment tx 的能力。
-	revocationMsg := &wwire.RevokeAndAck{OtherTxs: otherTxs, RGBRecoveryTxs: rgbTxs}
+	revocationMsg := &wwire.RevokeAndAck{}
 	commitSecret := localWallet.GetCommitSecret(info.Channel.PeerNodeId, uint32(channel.CommitHeight))
 	if commitSecret == nil {
 		return nil, fmt.Errorf("GetRevocationSecret failed")
@@ -297,16 +287,23 @@ func (p *Manager) revokeCurrentCommitmentForWallet(info *RevocationInfo, capture
 }
 
 func (p *Manager) ReceiveRevocation(info *RevocationInfo, revMsg *wwire.RevokeAndAck) error {
-	view, err := rgbReservationView(info)
+	view, err := reservationAssetEvidenceView(info)
 	if err != nil {
 		return err
 	}
-	var oldView *stpRGBEvidenceView
-	if view != nil && info.OldChannel != nil && hasSTPRGBClientRecoveryContext(info.OldChannel, info.OldChannel.RemoteCommitment) {
-		oldView, err = info.RGBEvidence.oldRemoteView(info.OldChannel)
+	if revMsg == nil || info.OldChannel == nil {
+		return fmt.Errorf("missing previous commitment revocation context")
+	}
+	var oldView stpAssetEvidenceView
+	if view != nil {
+		oldView, err = info.ChannelEvidence.oldObligationView(info.OldChannel)
 		if err != nil {
 			return err
 		}
+	} else if channelRequiresPrivateMaterial(info.OldChannel, info.OldChannel.RemoteCommitment) {
+		// A newly plain channel cannot implicitly switch a prior private
+		// obligation back to a live Bitcoin lookup during revocation.
+		return fmt.Errorf("previous commitment private asset evidence is missing")
 	}
 	_, err = secp256k1.ParsePubKey(revMsg.NextRevKey)
 	if err != nil {
@@ -323,60 +320,41 @@ func (p *Manager) ReceiveRevocation(info *RevocationInfo, revMsg *wwire.RevokeAn
 		Log.Errorf("revocation key mismatch")
 		return fmt.Errorf("revocation key mismatch")
 	}
-	var signedPunishTx, oldRGBChild *wire.MsgTx
-	// Resolve the dedicated old obligation before accepting the new peer
-	// journal. This validates existing bytes only, after the old secret matches.
-	verifyOldRGBChild := func() error {
-		if signedPunishTx == nil || info.OldChannel.RemoteCommitment.RGBClientRecovery == nil {
+	var signedPunishTx *wire.MsgTx
+	var revokedAuxiliary []*wire.MsgTx
+	verifyOldRecovery := func() error {
+		if signedPunishTx == nil {
 			return nil
 		}
-		old := info.OldChannel.RemoteCommitment
-		if info.OldChannel.ChannelId != info.Channel.ChannelId || old.CommitTx == nil ||
-			info.Channel.RemoteCommitment == nil || info.Channel.RemoteCommitment.CommitTx == nil ||
-			old.CommitTx.TxID() == info.Channel.RemoteCommitment.CommitTx.TxID() {
-			return fmt.Errorf("RGB punishment requires a distinct revoked remote commitment")
-		}
-		var err error
-		oldRGBChild, err = p.verifiedPunishRGBClientRecovery(info.OldChannel, oldView)
-		if err != nil {
+		if err := p.verifyRevokedSweeps(info.OldChannel, signedPunishTx, oldView); err != nil {
 			return err
 		}
-		punishTxs := append([]*wire.MsgTx{}, old.NextTxs...)
-		punishTxs = append(punishTxs, signedPunishTx)
-		punishTxs = appendCommitmentOtherTxs(punishTxs, old)
-		for _, tx := range punishTxs {
-			if tx == nil {
-				return fmt.Errorf("nil RGB punishment dependency")
-			}
-			for _, input := range tx.TxIn {
-				if input == nil {
-					return fmt.Errorf("nil RGB punishment dependency input")
-				}
-				for _, childInput := range oldRGBChild.TxIn {
-					if input.PreviousOutPoint == childInput.PreviousOutPoint {
-						return fmt.Errorf("RGB client recovery conflicts with the punishment chain")
-					}
-				}
-			}
+		if !info.OldChannel.RemoteCommitment.hasAuxiliaryAssetRecovery() {
+			return nil
 		}
-		return nil
+		if info.OldChannel.ChannelId != info.Channel.ChannelId {
+			return fmt.Errorf("auxiliary punishment belongs to another channel")
+		}
+		var err error
+		revokedAuxiliary, err = p.collectRevokedAuxiliaryRecovery(info.OldChannel, info.Channel.RemoteCommitment, signedPunishTx, oldView)
+		return err
 	}
 	if view != nil {
 		// Resolve every old-obligation dependency before publishing the new
 		// peer package. The bound old view shares this reservation's sticky
 		// missing-evidence barrier without accepting arbitrary old contexts.
-		signedPunishTx, err = p.createAndVerifyPunishTxWithRGBView(info.OldChannel, revMsg.Revocation[:], p.GetFeeRate(), oldView)
+		signedPunishTx, err = p.createVerifiedPunishTxWithView(info.OldChannel, revMsg.Revocation[:], p.GetFeeRate(), oldView)
 		if err != nil {
 			return err
 		}
-		if err := verifyOldRGBChild(); err != nil {
+		if err := verifyOldRecovery(); err != nil {
 			return err
 		}
-		if err := completeSTPRGBView(view); err != nil {
+		if err := completeSTPAssetView(view); err != nil {
 			return err
 		}
 	}
-	if err := p.acceptSTPRecoveryTransactionsWithJournalAndRGBView(info.Channel, revMsg.OtherTxs, revMsg.RGBRecoveryTxs, nil, view); err != nil {
+	if err := p.acceptPreparedSweep(info.Channel, view); err != nil {
 		return err
 	}
 
@@ -390,7 +368,7 @@ func (p *Manager) ReceiveRevocation(info *RevocationInfo, revMsg *wwire.RevokeAn
 			Log.Errorf("VerifyPunishTx failed. %v", err)
 			return err
 		}
-		if err := verifyOldRGBChild(); err != nil {
+		if err := verifyOldRecovery(); err != nil {
 			return err
 		}
 	}
@@ -402,13 +380,13 @@ func (p *Manager) ReceiveRevocation(info *RevocationInfo, revMsg *wwire.RevokeAn
 		// commitment-adjacent tx 也要随 punish tx 一起交给 watchtower。
 		punishTxs := append([]*wire.MsgTx{}, info.OldChannel.RemoteCommitment.NextTxs...)
 		punishTxs = append(punishTxs, signedPunishTx)
-		punishTxs = appendCommitmentOtherTxs(punishTxs, info.OldChannel.RemoteCommitment)
-		// Only this verified old-secret punishment branch may activate the
-		// separately signed RGB child. Ordinary current-main close keeps it dormant.
-		if oldRGBChild != nil {
-			punishTxs = append(punishTxs, oldRGBChild)
+		if !firstPlainPeerSweep(info.OldChannel) {
+			punishTxs = appendCommitmentOtherTxs(punishTxs, info.OldChannel.RemoteCommitment)
 		}
-		if err := p.GetWatchTower().addCommitTxWithRGBView(info.OldChannel, info.OldChannel.RemoteCommitment.CommitTx, punishTxs, oldView); err != nil {
+		// Only this verified old-secret punishment branch may activate the
+		// separately signed auxiliary children. Current-main close keeps them dormant.
+		punishTxs = append(punishTxs, revokedAuxiliary...)
+		if err := p.GetWatchTower().addCommitTxWithAssetView(info.OldChannel, info.OldChannel.RemoteCommitment.CommitTx, punishTxs, oldView); err != nil {
 			return err
 		}
 	}

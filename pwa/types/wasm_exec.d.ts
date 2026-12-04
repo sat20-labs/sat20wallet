@@ -31,6 +31,12 @@ interface CommitTxAssetInfo {
   outputs: string
 }
 
+interface AssetTickerCatalogEntry {
+  ticker: string
+  displayName: string
+  contractId: string
+}
+
 type RootAccountRecoveryResult = {
   status: 'found' | 'not_found' | 'pending'
   code:
@@ -339,7 +345,8 @@ declare interface WalletManager {
     assetName: string
   ): Promise<SatsnetResponse<{ amount: number; value: number }>>
 
-  getAssetSummary(address: string): Promise<SatsnetResponse<{ assets: any[] }>>
+  getAssetSummary(address: string, cachedOnly?: boolean): Promise<SatsnetResponse<{ assets: any[]; public_status: "fresh" | "cached" | "unavailable"; local_status: "known" | "unavailable"; total_sats: string | null }>>
+  getAssetTickerCatalog(protocol: string): Promise<SatsnetResponse<AssetTickerCatalogEntry[]>>
 
   // --- Contract Methods ---
   deployUnifiedContract(
@@ -503,7 +510,9 @@ interface SatsnetStp {
     utxos: string[],
     amt: string | number
   ): SatsnetResponse
-  sendAssets(address: string, assetName: string, amt: string | number, feeRate: string | number): SatsnetResponse
+  previewAssetSend(address: string, assetName: string, amount: string, feeRate: string): Promise<SatsnetResponse<{ mode: string, previewId?: string, feeSats?: string, warning?: string }>>
+  discardAssetSendPreview(id: string): Promise<SatsnetResponse<void>>
+  sendAssets(address: string, assetName: string, amt: string | number, feeRate: string | number, previewId?: string): SatsnetResponse
   sendAssets_SatsNet(
     address: string,
     assetName: string,
@@ -567,7 +576,7 @@ interface SatsnetStp {
     assetName: string
   ): Promise<SatsnetResponse<{ amount: number; value: number }>>;
 
-  getAssetSummary(address: string): Promise<SatsnetResponse<{ assets: any[] }>>;
+  getAssetSummary(address: string, cachedOnly?: boolean): Promise<SatsnetResponse<{ assets: any[]; public_status: "fresh" | "cached" | "unavailable"; local_status: "known" | "unavailable"; total_sats: string | null }>>;
 
   batchSendAssets_SatsNet(destAddr: string,
     assetName: string, amt: string, n: number): Promise<SatsnetResponse<any>>;

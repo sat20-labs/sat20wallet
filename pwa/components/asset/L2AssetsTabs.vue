@@ -60,7 +60,7 @@
               <Icon icon="lucide:lock" class="w-4 h-4 mr-1" />
               {{ $t('l2AssetsTabs.lock') }}
             </Button>
-            <Button v-if="asset.protocol !== 'rgb11' || asset.type === 'f'" size="sm" variant="outline"
+            <Button size="sm" variant="outline"
               class="border border-zinc-700/50 hover:bg-zinc-700"
               @click="$emit('withdraw', asset)">
               <ChannelActionLabel action="withdraw" :label="$t('l2AssetsTabs.withdraw')" />

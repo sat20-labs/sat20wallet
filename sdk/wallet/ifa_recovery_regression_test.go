@@ -47,7 +47,7 @@ func TestIFARecoveryPreservesControlAssignments(t *testing.T) {
 	// Start without any copied DB, ticker cache or contract metadata.
 	target := newRGB11FlowManager(t,
 		NewInternalWalletWithMnemonic(coreE2ESenderMnemonic, "", &chaincfg.TestNet4Params), indexer, chain, 901)
-	if err := target.rgbManager.importRGB11WalletSnapshot(snapshot); err != nil {
+	if err := target.rgbManager.importRGB11AccountRecoverySnapshot(snapshot); err != nil {
 		t.Fatalf("valid IFA ownership plus inflation rights cannot restore to an empty SDK: %v", err)
 	}
 	if err := target.rgbManager.rebuildRGB11Locks(); err != nil {

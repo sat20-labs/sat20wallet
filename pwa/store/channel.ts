@@ -1,9 +1,5 @@
 import satsnetStp, { type ChannelAsset, type ChannelFundingView } from '@/utils/stp'
-import walletManager from '@/utils/sat20'
-import { satnetApi } from '@/apis'
-import { useWalletStore } from './wallet'
 import { parseRGB11AssetName } from '@/utils/walletViews'
-import { decimalText } from '@/utils/assetAmount'
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 export interface ClosedRebuildFundingNotice {
@@ -86,6 +82,7 @@ interface Channel {
   fundingutxos: FundingUtxo[]
   address: string
   status: number
+  assetActionsReady?: boolean
   pendingSplicing?: 'in' | 'out'
   csvdelay: number
   peer: string
@@ -233,38 +230,10 @@ export const useChannelStore = defineStore('channel', () => {
         throw error || new Error('Channel address is unavailable')
       }
       fundingView.value = view
-      const address = view.address
-      const readSummary = async () => {
-        if (view.state === 'active') {
-          if (!Array.isArray(view.outsideAssets)) throw new Error('Channel assets are unavailable')
-          addressAssets.value = view.outsideAssets
-            .map(({ Name, Amount }) => ({ Name, Amount: decimalText(Amount) }))
-            .filter(item => /^\d+(?:\.\d+)?$/.test(item.Amount) && /[1-9]/.test(item.Amount))
-          return
-        }
-        const [summaryError, summary] = await walletManager.getAssetSummary(address)
-        if (request !== fundingRequest || address !== channelAddress.value) return
-        if (summaryError || !Array.isArray(summary?.assets)) throw summaryError || new Error('Bitcoin assets are unavailable')
-        const assets: ChannelAsset[] = summary.assets.filter(item =>
-          /^\d+(?:\.\d+)?$/.test(String(item.Amount)) && /[1-9]/.test(String(item.Amount)))
-        const btc = assets.find(item => !item.Name.Protocol && item.Name.Type === '*')
-          ?? assets.find(item => !item.Name.Protocol && !item.Name.Type)
-        addressAssets.value = [...(btc ? [btc] : []), ...assets.filter(item => item.Name.Protocol)]
+      if (view.displayError || !Array.isArray(view.addressAssets)) {
+        throw new Error(view.displayError || 'Channel assets are unavailable')
       }
-      const readStake = async () => {
-        if (view.state !== 'unchecked') return
-        const { publicKey, network } = useWalletStore()
-        if (!publicKey) throw new Error('Channel payment key is unavailable')
-        const result = await satnetApi.getMinerInfo({ pubkey: publicKey, network })
-        if (request !== fundingRequest || address !== channelAddress.value) return
-        if (result?.code === -1 && result.msg === 'not found') return
-        if (result?.code !== 0 || !result.data) throw new Error(result?.msg || 'Stake state is unavailable')
-        if (result.data.ChannelAddr !== address) return
-        fundingView.value = { ...view, state: 'staked', stakeAsset: result.data.AssetName, stakeAmount: result.data.AssetAmt }
-      }
-      const outcomes = await Promise.allSettled([readSummary(), readStake()])
-      const failure = outcomes.find(result => result.status === 'rejected')
-      if (failure?.status === 'rejected') throw failure.reason
+      addressAssets.value = view.addressAssets
     } catch (error) {
       if (request === fundingRequest) {
         addressAssets.value = []

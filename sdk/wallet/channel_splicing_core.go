@@ -18,8 +18,11 @@ func CreateSplicingInAnchorTx(resv *SplicingReservation, toDAOPkScript []byte,
 	channel := resv.Channel
 	splicingOutput := resv.SplicingOutput
 	assetName := resv.AssetName
-	if assetName.Protocol == "rgb11" && len(resv.RGB11AnchorProof) == 0 {
-		Log.Errorf("missing registered RGB11 Anchor proof")
+	if assetName == nil {
+		return nil
+	}
+	if _, private := stpAssetProtocols.byName[assetName.Protocol].(STPAssetExpansionFunding); private && len(resv.AnchorAssetProof) == 0 {
+		Log.Errorf("missing asset Anchor proof")
 		return nil
 	}
 	localValue := resv.SplicingOutput.OutValue.Value
@@ -54,7 +57,7 @@ func CreateSplicingInAnchorTx(resv *SplicingReservation, toDAOPkScript []byte,
 		localValue = 0
 	}
 	invoiceSig := resv.InvoiceSig
-	if len(resv.RGB11AnchorProof) != 0 {
+	if len(resv.AnchorAssetProof) != 0 {
 		invoiceSig = nil
 		bindOutputs = true
 	}
@@ -99,9 +102,9 @@ func CreateSplicingInAnchorTx(resv *SplicingReservation, toDAOPkScript []byte,
 		tx.AddTxOut(swire.NewTxOut(0, nil, memo))
 	}
 
-	if len(resv.RGB11AnchorProof) != 0 {
-		if err := sindexer.SetNativeAssetProof(tx, resv.RGB11AnchorProof); err != nil {
-			Log.Errorf("set RGB11 anchor proof: %v", err)
+	if len(resv.AnchorAssetProof) != 0 {
+		if err := sindexer.SetNativeAssetProof(tx, resv.AnchorAssetProof); err != nil {
+			Log.Errorf("set asset anchor proof: %v", err)
 			return nil
 		}
 		anchorScript, err = sindexer.StandardAnchorScriptWithSig(splicingOutput.OutPointStr, redeemScript, value, splicingOutput.Assets, resv.InvoiceSig)
@@ -280,7 +283,15 @@ func (p *Manager) CreateSplicingInTx(resv *SplicingReservation) (*wire.MsgTx, tx
 	txOut0 := wire.NewTxOut(resv.SplicingValue, pkScript)
 	splicingTx.AddTxOut(txOut0)
 	if resv.SplicingChange >= 330 {
-		splicingTx.AddTxOut(wire.NewTxOut(resv.SplicingChange, changePkScript))
+		assetChangeScript := changePkScript
+		if signer := splicingInputSigner(resv); signer != nil && resv.SplicingChangeOutput != nil &&
+			resv.SplicingChangeOutput.GetAsset(&resv.AssetName.AssetName).Sign() > 0 {
+			assetChangeScript, err = signer.spliceAssetChangeScript(resv)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		splicingTx.AddTxOut(wire.NewTxOut(resv.SplicingChange, assetChangeScript))
 	}
 	txOut2 := wire.NewTxOut(chanpoint.Value(), pkScript)
 	splicingTx.AddTxOut(txOut2)
@@ -303,11 +314,11 @@ func (p *Manager) CreateSplicingInTx(resv *SplicingReservation) (*wire.MsgTx, tx
 	if err != nil {
 		return nil, nil, err
 	}
-	view, viewErr := rgbReservationView(&resv.RevocationInfo)
+	view, viewErr := reservationAssetEvidenceView(&resv.RevocationInfo)
 	if viewErr != nil {
 		return nil, nil, viewErr
 	}
-	protocol = stpProtocolWithRGBView(protocol, view)
+	protocol = stpProtocolWithAssetView(protocol, view)
 	mainTxOut := splicingTx.TxOut[0]
 	var changeTxOut *wire.TxOut
 	if hasSplicingChangeAsset {
@@ -453,11 +464,11 @@ func (p *Manager) CreateSplicingOutTx(resv *SplicingReservation) (*wire.MsgTx, t
 	if err != nil {
 		return nil, nil, err
 	}
-	view, viewErr := rgbReservationView(&resv.RevocationInfo)
+	view, viewErr := reservationAssetEvidenceView(&resv.RevocationInfo)
 	if viewErr != nil {
 		return nil, nil, viewErr
 	}
-	protocol = stpProtocolWithRGBView(protocol, view)
+	protocol = stpProtocolWithAssetView(protocol, view)
 	mainTxOut := splicingTx.TxOut[0]
 	var changeTxOut *wire.TxOut
 	if resv.SplicingChangeOutput != nil {
@@ -571,20 +582,28 @@ func (p *Manager) FunderProcessAcceptSplicingIn(resv *SplicingReservation) error
 	}
 	resv.Channel.SetCommitRemoteValue(resv.AssetName, resv.NewRemoteBalance)
 
+	var candidate *wire.MsgTx
+	var candidatePrev txscript.PrevOutputFetcher
+	guard := localSpliceInvoiceGuard(resv)
 	if resv.NeedSendSplicingTx {
 		splicingInTx, preFetcher, err := p.CreateSplicingInTx(resv)
 		if err != nil {
 			Log.Errorf("CreateSplicingInTx failed. %v", err)
 			return err
 		}
-		splicingSigs, err := PartialSignTxWithWallet(resv.LocalWallet(), splicingInTx, preFetcher,
-			resv.Channel.RedeemScript, false, resv.Channel.RemoteChanCfg.PaymentKey.SerializeCompressed())
-		if err != nil {
-			return err
+		if guard == nil {
+			splicingSigs, err := p.partiallySignSplicingInTx(resv, splicingInTx, preFetcher)
+			if err != nil {
+				return err
+			}
+			resv.PreFetcherForSplicing = preFetcher
+			resv.SplicingTx = splicingInTx
+			resv.LocalSplicingSigInfo.SplicingSig = splicingSigs
+		} else {
+			// A rejected unsigned candidate must not reach the old failure
+			// cleanup as an actual transaction, or release an unrelated lock.
+			candidate, candidatePrev = splicingInTx, preFetcher
 		}
-		resv.PreFetcherForSplicing = preFetcher
-		resv.SplicingTx = splicingInTx
-		resv.LocalSplicingSigInfo.SplicingSig = splicingSigs
 
 		resv.Channel.SetChanPoint(resv.NewChanPoint)
 		if err = resv.Channel.AddFundingOutput(resv.SplicingOutput, resv.AssetName); err != nil {
@@ -604,10 +623,9 @@ func (p *Manager) FunderProcessAcceptSplicingIn(resv *SplicingReservation) error
 			}
 			resv.Channel.SetStubUtxoForAsset(resv.Fees, resv.AssetName)
 		}
-		if err = resv.Channel.AddFundingOutput(output, resv.AssetName); err != nil {
+		if err = p.AdoptChannelExpansion(resv); err != nil {
 			return err
 		}
-		resv.SplicingOutput = output
 	}
 
 	bindOutputs, err := p.AnchorOutputsActive()
@@ -624,6 +642,22 @@ func (p *Manager) FunderProcessAcceptSplicingIn(resv *SplicingReservation) error
 	}
 	if !VerifyMessage(resv.Channel.RemoteChanCfg.PaymentKey, resv.Invoice, resv.InvoiceSig) {
 		return fmt.Errorf("VerifyMessage failed")
+	}
+
+	if candidate != nil {
+		if err := guard.verifyOwnSpliceInputs(p, resv, candidate); err != nil {
+			return err
+		}
+		id := candidate.TxHash()
+		sigs, err := p.partiallySignSplicingInTx(resv, candidate, candidatePrev)
+		if err != nil {
+			return err
+		}
+		if candidate.TxHash() != id {
+			return fmt.Errorf("funding input signatures changed the authorized splice body")
+		}
+		resv.PreFetcherForSplicing, resv.SplicingTx = candidatePrev, candidate
+		resv.LocalSplicingSigInfo.SplicingSig = sigs
 	}
 
 	if resv.RecoverAscended {

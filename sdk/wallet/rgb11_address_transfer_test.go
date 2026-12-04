@@ -1199,18 +1199,13 @@ func TestRGBDirectPreview(t *testing.T) {
 	beforeLocks := sender.utxoLockerL1.GetLockedUtxoList()
 	beforeLogs := operationIDs()
 
-	preview, err := sender.PrepareRGBTransfer(context.Background(), RGBSendRequest{
-		Recipients: []RGBRecipient{{
-			Destination: recipient.wallet.GetAddress(),
-			Asset:       imported.AssetName.String(),
-			Amount:      "20000",
-		}},
-		FeeRate: 2,
-	})
+	ctx := context.Background()
+	destination, asset, amount := recipient.wallet.GetAddress(), imported.AssetName.String(), "20000"
+	preview, err := sender.PreviewAssetSend(ctx, destination, asset, amount, 2)
 	if err != nil {
 		t.Fatalf("prepare direct address preview: %v", err)
 	}
-	if preview == nil || preview.Status != "preview" || preview.FeeSats <= 0 {
+	if preview == nil || preview.Mode != "exact" || preview.FeeSats == "" || preview.FeeSats == "0" {
 		t.Fatalf("direct preview did not return its fee: %+v", preview)
 	}
 	assertUnchanged := func(phase string) {
@@ -1227,12 +1222,9 @@ func TestRGBDirectPreview(t *testing.T) {
 	}
 	assertUnchanged("preview")
 
-	cancelled, err := sender.CancelRGBTransfer(context.Background(), preview.ID)
-	if err != nil || cancelled == nil || cancelled.Status != "cancelled" {
-		t.Fatalf("cancel in-memory preview: result=%+v err=%v", cancelled, err)
-	}
+	sender.DiscardAssetSendPreview(preview.ID)
 	assertUnchanged("cancel preview")
-	if _, err := sender.ConfirmRGBTransfer(context.Background(), preview.ID, nil); err == nil {
+	if _, err := sender.ConfirmAssetSend(ctx, preview.ID, destination, asset, amount, 2); err == nil {
 		t.Fatal("confirmation after preview cancellation unexpectedly succeeded")
 	}
 	assertUnchanged("confirm cancelled preview")
@@ -1240,18 +1232,15 @@ func TestRGBDirectPreview(t *testing.T) {
 
 func TestRGBDirectPreviewConflict(t *testing.T) {
 	sender, recipient, imported, evidence, _ := newRGB11GenericSendFixtureWithCarrier(t, 1_000)
-	preview, err := sender.PrepareRGBTransfer(context.Background(), RGBSendRequest{
-		Recipients: []RGBRecipient{{
-			Destination: recipient.wallet.GetAddress(),
-			Asset:       imported.AssetName.String(),
-			Amount:      "20000",
-		}},
-		FeeRate: 2,
-	})
+	ctx := context.Background()
+	destination, asset, amount := recipient.wallet.GetAddress(), imported.AssetName.String(), "20000"
+	preview, err := sender.PreviewAssetSend(ctx, destination, asset, amount, 2)
 	if err != nil || preview == nil {
 		t.Fatalf("prepare direct address preview: result=%+v err=%v", preview, err)
 	}
-	value, ok := sender.rgbDirectPreviews.Load(preview.ID)
+	_, rawID, tokenOK := strings.Cut(preview.ID, "/")
+	require.True(t, tokenOK)
+	value, ok := sender.rgbDirectPreviews.Load(rawID)
 	if !ok || len(value.(*rgb11DirectPreview).inputs) == 0 {
 		t.Fatal("preview did not retain its selected inputs in memory")
 	}
@@ -1286,7 +1275,7 @@ func TestRGBDirectPreviewConflict(t *testing.T) {
 	evidence.rgb11FlowEvidence.mu.Lock()
 	broadcastsBefore := evidence.rgb11FlowEvidence.broadcastCount
 	evidence.rgb11FlowEvidence.mu.Unlock()
-	if _, err := sender.ConfirmRGBTransfer(context.Background(), preview.ID, nil); err == nil {
+	if _, err := sender.ConfirmAssetSend(ctx, preview.ID, destination, asset, amount, 2); err == nil {
 		t.Fatal("confirmation succeeded despite a competing input reservation")
 	}
 	afterPending, err := sender.rgbManager.projectionStore.ExportSnapshot()
@@ -1313,9 +1302,7 @@ func TestRGBDirectPreviewConflict(t *testing.T) {
 	if lock == nil || lock.ReservationID != competingReservation {
 		t.Fatalf("failed confirmation changed competing reservation: %+v", lock)
 	}
-	if _, err := sender.CancelRGBTransfer(context.Background(), preview.ID); err != nil {
-		t.Fatalf("clean up uncommitted preview: %v", err)
-	}
+	sender.DiscardAssetSendPreview(preview.ID)
 }
 
 func TestRGBDirectConfirmOriginal(t *testing.T) {
@@ -1338,18 +1325,15 @@ func TestRGBDirectConfirmOriginal(t *testing.T) {
 		return ids
 	}
 	beforeLogs := operationIDs()
-	preview, err := sender.PrepareRGBTransfer(context.Background(), RGBSendRequest{
-		Recipients: []RGBRecipient{{
-			Destination: recipient.wallet.GetAddress(),
-			Asset:       chainAsset.String(),
-			Amount:      "20000",
-		}},
-		FeeRate: 2,
-	})
-	if err != nil || preview == nil || preview.Status != "preview" {
+	ctx := context.Background()
+	destination, asset, amount := recipient.wallet.GetAddress(), chainAsset.String(), "20000"
+	preview, err := sender.PreviewAssetSend(ctx, destination, asset, amount, 2)
+	if err != nil || preview == nil || preview.Mode != "exact" {
 		t.Fatalf("prepare direct preview: result=%+v err=%v", preview, err)
 	}
-	value, ok := sender.rgbDirectPreviews.Load(preview.ID)
+	_, rawID, tokenOK := strings.Cut(preview.ID, "/")
+	require.True(t, tokenOK)
+	value, ok := sender.rgbDirectPreviews.Load(rawID)
 	if !ok {
 		t.Fatal("SDK did not retain the preview candidate")
 	}
@@ -1372,11 +1356,11 @@ func TestRGBDirectConfirmOriginal(t *testing.T) {
 	broadcastsBefore := evidence.rgb11FlowEvidence.broadcastCount
 	evidence.rgb11FlowEvidence.mu.Unlock()
 
-	confirmed, err := sender.ConfirmRGBTransfer(context.Background(), preview.ID, nil)
-	if err != nil || confirmed == nil || confirmed.TxID != originalTxID || confirmed.Status != "pending_chain" {
+	confirmed, err := sender.ConfirmAssetSend(ctx, preview.ID, destination, asset, amount, 2)
+	if err != nil || confirmed != originalTxID {
 		t.Fatalf("confirm did not broadcast the original preview: result=%+v err=%v", confirmed, err)
 	}
-	stored, err := sender.rgbManager.projectionStore.LoadPendingTransfer(preview.ID)
+	stored, err := sender.rgbManager.projectionStore.LoadPendingTransfer(rawID)
 	if err != nil || stored.State.WitnessTxID != originalTxID ||
 		!reflect.DeepEqual(stored.State.InputOutPoints, originalInputs) || !rgb11BroadcastCompleteStatus(stored.State.Status) || stored.State.DeliveryAcknowledged {
 		t.Fatalf("confirmation changed preview transaction/input set: state=%+v err=%v", stored, err)
@@ -1405,7 +1389,7 @@ func TestRGBDirectConfirmOriginal(t *testing.T) {
 	if err != nil || sent == nil || sent.ACKs != 1 {
 		t.Fatalf("sender did not consume direct ACK: result=%+v err=%v", sent, err)
 	}
-	stored, err = sender.rgbManager.projectionStore.LoadPendingTransfer(preview.ID)
+	stored, err = sender.rgbManager.projectionStore.LoadPendingTransfer(rawID)
 	if err != nil || stored.State.WitnessTxID != originalTxID ||
 		!reflect.DeepEqual(stored.State.InputOutPoints, originalInputs) ||
 		!rgb11BroadcastCompleteStatus(stored.State.Status) {
@@ -1423,7 +1407,7 @@ func TestRGBDirectConfirmOriginal(t *testing.T) {
 	}
 	foundBroadcastLog := false
 	for _, log := range logs {
-		if log.Result["rgb_id"] == preview.ID {
+		if log.Result["rgb_id"] == rawID {
 			if log.TxID != originalTxID {
 				t.Fatalf("Direct operation log references %q instead of preview tx %q", log.TxID, originalTxID)
 			}
@@ -1433,4 +1417,68 @@ func TestRGBDirectConfirmOriginal(t *testing.T) {
 	if !foundBroadcastLog {
 		t.Fatal("background ACK broadcast did not create a Direct operation log")
 	}
+}
+
+func TestCommonAssetSendAdoptsOnlyTheReviewedRGBTransfer(t *testing.T) {
+	sender, recipient, imported, evidence, _ := newRGB11GenericSendFixture(t)
+	ctx := context.Background()
+	address, asset, amount := recipient.wallet.GetAddress(), imported.AssetName.String(), "20000"
+	const feeRate = 2
+	before := sender.utxoLockerL1.GetLockedUtxoList()
+	preview, err := sender.PreviewAssetSend(ctx, address, asset, amount, feeRate)
+	require.NoError(t, err)
+	require.NotEmpty(t, preview.ID)
+	require.NotEmpty(t, preview.FeeSats)
+	require.Equal(t, before, sender.utxoLockerL1.GetLockedUtxoList())
+	_, rawID, tokenOK := strings.Cut(preview.ID, "/")
+	require.True(t, tokenOK)
+	value, ok := sender.rgbDirectPreviews.Load(rawID)
+	require.True(t, ok)
+	built := value.(*rgb11DirectPreview).pending[0]
+	require.NotEmpty(t, built.State.WitnessTxID)
+	broadcastCount := func() int {
+		evidence.mu.Lock()
+		defer evidence.mu.Unlock()
+		return evidence.broadcastCount
+	}
+	beforeBroadcasts := broadcastCount()
+	assertUncommitted := func() {
+		t.Helper()
+		_, err := sender.rgbManager.projectionStore.LoadPendingTransfer(rawID)
+		require.ErrorIs(t, err, indexer.ErrKeyNotFound, "rejected confirmation must not adopt the preview")
+		require.Equal(t, before, sender.utxoLockerL1.GetLockedUtxoList())
+		require.Equal(t, beforeBroadcasts, broadcastCount(), "rejected confirmation must never broadcast")
+	}
+	_, err = sender.PrepareRGBTransfer(ctx, RGBSendRequest{Invoices: []string{address}, FeeRate: feeRate})
+	require.Error(t, err, "the invoice-only API must not create a competing address preview")
+	_, err = sender.ConfirmRGBTransfer(ctx, rawID, nil)
+	require.ErrorContains(t, err, "RGB transfer not found in current wallet",
+		"a memory-only address preview is not a durable invoice/log transfer")
+	assertUncommitted()
+
+	_, err = sender.ConfirmAssetSend(ctx, preview.ID, address, asset, amount, feeRate+1)
+	require.ErrorIs(t, err, ErrInvalidAssetSendPreview)
+	assertUncommitted()
+	_, err = sender.ConfirmRGBTransfer(ctx, rawID, nil)
+	require.ErrorContains(t, err, "RGB transfer not found in current wallet")
+	assertUncommitted()
+
+	txid, err := sender.ConfirmAssetSend(ctx, preview.ID, address, asset, amount, feeRate)
+	if err == nil {
+		require.Equal(t, built.State.WitnessTxID, txid)
+	} else {
+		var pending *RGB11SendPendingError
+		require.ErrorAs(t, err, &pending)
+		require.Equal(t, rawID, pending.TransferID)
+		require.Equal(t, built.State.WitnessTxID, pending.TxID)
+	}
+	saved, err := sender.rgbManager.projectionStore.LoadPendingTransfer(rawID)
+	require.NoError(t, err)
+	require.Equal(t, built.State.WitnessTxID, saved.State.WitnessTxID)
+
+	sender.DiscardAssetSendPreview(preview.ID)
+	_, err = sender.ConfirmAssetSend(ctx, preview.ID, address, asset, amount, feeRate)
+	require.ErrorIs(t, err, ErrInvalidAssetSendPreview)
+	_, err = sender.rgbManager.projectionStore.LoadPendingTransfer(rawID)
+	require.NoError(t, err, "discarding a consumed preview cannot cancel its saved transfer")
 }

@@ -1213,8 +1213,8 @@ export async function runPwaPosCases(t, fixture) {
     // Account backup can publish the technical record after issuance. It
     // cannot activate the short name needed to move assets into SatoshiNet.
     assert.ok(!initialRegistration?.asset_name, 'fixture must start without a registered SatoshiNet name')
-    const deployment = await observeAssetCall('deployContract_Remote')
-    const feeQuery = await observeAssetCall('getFeeForDeployContract')
+    const deployment = await observeAssetCall('deployAssetMarket')
+    const feeQuery = await observeAssetCall('quoteAssetMarket')
     try {
       await showTab('Bitcoin')
       await page.getByRole('button', { name: 'RGB', exact: true }).click()
@@ -1234,12 +1234,8 @@ export async function runPwaPosCases(t, fixture) {
       assert.equal(await deployment.evaluate(state => state.called), false)
 
       const feeRate = String(await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().btcFeeRate))
-      const content = JSON.stringify({
-        contractType: 'transcend.tc',
-        assetName: { Protocol: 'rgb11', Type: 'f', Ticker: fixture.asset.ticker },
-      })
-      const quote = await walletCall(page, 'getFeeForDeployContract', 'transcend.tc', content, feeRate)
-      const total = asInteger(quote.fee) + asInteger(quote.networkFeeSatsNet)
+      const quote = await walletCall(page, 'quoteAssetMarket', publicRGBKey, feeRate)
+      const total = asInteger(quote.totalFee)
       const showQuote = async () => {
         await open()
         await review.click()
@@ -1479,16 +1475,16 @@ export async function runPwaPosCases(t, fixture) {
     const withdrawal = await observeAssetCall('withdraw')
     const hideBridge = await page.evaluateHandle(async asset => {
       const manager = (await import('/utils/sat20.ts')).default
-      const original = manager.getCrossLayerContractURL
-      manager.getCrossLayerContractURL = async function (requestedAsset) {
-        if (requestedAsset === asset) return [undefined, { url: '' }]
-        return original.call(this, requestedAsset)
+      const original = manager.prepareAssetOperation
+      manager.prepareAssetOperation = async function (operation, network, requestedAsset, channelID) {
+        if (operation === 'withdraw' && requestedAsset === asset) return [new Error('no cross-layer market for this asset')]
+        return original.call(this, operation, network, requestedAsset, channelID)
       }
-      return { restore: () => { manager.getCrossLayerContractURL = original } }
+      return { restore: () => { manager.prepareAssetOperation = original } }
     }, publicRGBKey)
     try {
       await (await assetRow()).row.getByRole('button', { name: 'Withdraw', exact: true }).click()
-      await expect(page.getByText('No AMM or Transcend contract exists for this asset. Withdrawal is unavailable.',
+      await expect(page.getByText('no cross-layer market for this asset',
         { exact: true })).toBeVisible()
       await expect(page.getByRole('heading', { name: 'Deploy a Transcend contract', exact: true })).toBeHidden()
       assert.equal(await withdrawal.evaluate(state => state.called), false)

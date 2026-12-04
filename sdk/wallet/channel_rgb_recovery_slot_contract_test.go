@@ -20,12 +20,12 @@ import (
 func rgbRecoveryV1Slot(t *testing.T, value *ChannelCommitmentV1) reflect.Value {
 	t.Helper()
 	typ := reflect.TypeOf(ChannelCommitmentV1{})
-	field, ok := typ.FieldByName("RGBClientRecovery")
+	field, ok := typ.FieldByName("AuxiliaryRecovery")
 	if !ok || len(field.Index) != 1 {
-		t.Fatal("ChannelCommitmentV1 must directly own the optional RGBClientRecovery field")
+		t.Fatal("ChannelCommitmentV1 must directly own the optional AuxiliaryRecovery field")
 	}
-	if field.Type != reflect.TypeOf((*CommitmentTx)(nil)) {
-		t.Fatalf("RGBClientRecovery must be one *CommitmentTx, got %s", field.Type)
+	if field.Type != reflect.TypeOf(map[string]*CommitmentTx(nil)) {
+		t.Fatalf("AuxiliaryRecovery must be keyed by protocol, got %s", field.Type)
 	}
 	return reflect.ValueOf(value).Elem().FieldByIndex(field.Index)
 }
@@ -95,7 +95,7 @@ func TestSTPRGBRecoverySlotRoundTripPreservesIndependentPackages(t *testing.T) {
 	parent := f.expected[1]
 	child := f.spend(t, wire.OutPoint{Hash: parent.TxHash(), Index: 1}, parent.TxOut[1], 40_000)
 	recovery := &CommitmentTx{CommitTx: child, AssetProofs: map[string][]byte{"rgb11": []byte("opaque proof bytes for round-trip only")}}
-	rgbRecoveryV1Slot(t, &copy.ChannelCommitmentV1).Set(reflect.ValueOf(recovery))
+	rgbRecoveryV1Slot(t, &copy.ChannelCommitmentV1).Set(reflect.ValueOf(map[string]*CommitmentTx{"rgb11": recovery}))
 	raw, err := EncodeToBytes(&copy)
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +104,7 @@ func TestSTPRGBRecoverySlotRoundTripPreservesIndependentPackages(t *testing.T) {
 	if err := DecodeFromBytes(raw, &restored); err != nil {
 		t.Fatal(err)
 	}
-	got := rgbRecoveryV1Slot(t, &restored.ChannelCommitmentV1).Interface().(*CommitmentTx)
+	got := rgbRecoveryV1Slot(t, &restored.ChannelCommitmentV1).Interface().(map[string]*CommitmentTx)["rgb11"]
 	if got == nil || !equalSTPBitcoinChain([]*wire.MsgTx{got.CommitTx}, []*wire.MsgTx{recovery.CommitTx}) || !bytes.Equal(got.AssetProofs["rgb11"], recovery.AssetProofs["rgb11"]) {
 		t.Fatal("RGB recovery transaction witness or its independent proof was changed")
 	}

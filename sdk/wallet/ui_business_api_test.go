@@ -188,7 +188,7 @@ func TestRGBManualInvoiceTransfer(t *testing.T) {
 	}
 
 	prepared, err := sender.PrepareRGBTransfer(ctx, RGBSendRequest{
-		Recipients: []RGBRecipient{{Destination: invoice.Invoice}}, FeeRate: 2,
+		Invoices: []string{invoice.Invoice}, FeeRate: 2,
 	})
 	if err != nil || prepared == nil {
 		t.Fatalf("prepare public invoice transfer: view=%+v err=%v", prepared, err)

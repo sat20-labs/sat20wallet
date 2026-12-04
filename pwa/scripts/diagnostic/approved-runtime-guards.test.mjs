@@ -145,6 +145,22 @@ test('lock-with-expand submitted toast uses an existing localized message', () =
   }
 })
 
+test('channel transfers report submission before refreshing state', () => {
+  const source = read('composables/useAssetActions.ts')
+  const refresh = source.slice(source.indexOf('const refreshChannelAfterSubmission ='), source.indexOf('const splicingIn ='))
+  assert.match(refresh, /void channelStore\.getCurrentChannel\(\)\.catch/)
+  for (const [start, end] of [
+    ['const unlockUtxo =', 'const lockUtxo ='],
+    ['const lockUtxo =', 'const lockUtxoWithExpand ='],
+    ['const lockUtxoWithExpand =', 'const l1Send ='],
+  ]) {
+    const action = source.slice(source.indexOf(start), source.indexOf(end))
+    assert.doesNotMatch(action, /await\s+(?:sleep|checkChannel|channelStore\.getCurrentChannel)\(/)
+    assert.match(action, /toast\([\s\S]+refreshAfterChannelTransfer\(\)/)
+    assert.match(action, /finally\s*\{\s*loading\.value = false/)
+  }
+})
+
 test('asset operation uses one dialog lifecycle without manual body cleanup', () => {
   const source = read('components/wallet/AssetOperationDialog.vue')
   const dialogContent = read('components/ui/dialog/DialogContent.vue')

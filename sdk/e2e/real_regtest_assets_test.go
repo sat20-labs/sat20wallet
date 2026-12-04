@@ -487,6 +487,12 @@ func TestSDKPWARealRegtestL1AssetPreparation(t *testing.T) {
 		role := []string{"ordinary-1", "ordinary-2"}[i]
 		_, err := manager.RecoverAccountManagementFromRootMnemonic(ctx, seeds[role], "regtest-acceptance-only")
 		require.NoError(t, err, "synchronize existing RGB ownership before selecting preparation inputs")
+		state, err := manager.GetRGB11State()
+		require.NoError(t, err)
+		if len(state.Outputs) != 0 {
+			attachRGB11RegtestWallet(t, manager, network)
+			awaitRGBRegtestIndexTip(t, manager)
+		}
 		_, err = manager.RefreshRGB11State(ctx)
 		require.NoError(t, err)
 	}

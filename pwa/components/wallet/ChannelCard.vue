@@ -31,11 +31,8 @@
       <p v-if="fundingView.state !== 'open' && fundingView.state !== 'unchecked'" class="text-sm text-muted-foreground" role="status">
         {{ fundingView.reason || $t(`walletChannel.${fundingView.state}`) }}
       </p>
-      <Button v-if="canOpen" :disabled="fundingLoading || loading" @click="showAmt = !showAmt">
-        {{ $t('walletComponents.openChannel') }}
-      </Button>
-      <Button v-else-if="canRebuild" :disabled="fundingLoading || loading" :aria-busy="loading" @click="reviewRebuild">
-        {{ $t('walletChannel.rebuildAction') }}
+      <Button v-if="fundingReviewLabel" :disabled="fundingLoading || loading" :aria-busy="loading" @click="reviewFunding">
+        {{ fundingReviewLabel }}
       </Button>
       <Button v-else variant="outline" size="sm" :disabled="fundingLoading" @click="channelStore.refreshChannelFunding()">
         {{ $t('common.refresh') }}
@@ -61,7 +58,7 @@
     :enabled="channelReady" :loading="fundingLoading" @refresh="channelStore.refreshChannelFunding()"
     @splicing_out="$emit('splicing_out', $event)" @unlock="$emit('unlock', $event)">
     <template #outside-action>
-      <Button v-if="fundingView?.state === 'active' && channel?.initiator && addressAssets.length" variant="outline"
+      <Button v-if="fundingView?.canReviewExpand" variant="outline"
         :disabled="!channelReady || fundingLoading || loading" @click="reviewExpand">
         {{ $t('walletChannel.expandAll') }}
       </Button>
@@ -242,14 +239,18 @@ const channelL2Explorer = computed(() => channel.value && !publicChannel.value ?
 }) : '')
 const displayAddressAssets = computed(() => fundingView.value && !fundingLoading.value && !fundingError.value
   ? addressAssets.value : null)
-const channelReady = computed(() => channel.value?.status === 16 && !channel.value.pendingSplicing &&
-  !publicChannel.value && fundingView.value?.state !== 'staked')
-const canOpen = computed(() => !channel.value && !fundingError.value &&
-  (fundingView.value?.state === 'open' || fundingView.value?.state === 'unanchored' ||
-    (fundingView.value?.state === 'unchecked' && !addressAssets.value.length)))
-const canRebuild = computed(() => !channel.value && !fundingError.value &&
-  (fundingView.value?.state === 'rebuild' ||
-    (fundingView.value?.state === 'unchecked' && addressAssets.value.length > 0)))
+const channelReady = computed(() => channel.value?.assetActionsReady === true && !publicChannel.value)
+const fundingAction = computed(() => !fundingError.value ? fundingView.value?.fundingAction : undefined)
+const canOpen = computed(() => fundingAction.value === 'open')
+const fundingReviewLabel = computed(() => {
+  switch (fundingAction.value) {
+    case 'review_open':
+    case 'open': return t('walletComponents.openChannel')
+    case 'review_rebuild':
+    case 'rebuild': return t('walletChannel.rebuildAction')
+    default: return ''
+  }
+})
 const { toast } = useToast()
 
 const loading = ref(false)
@@ -296,7 +297,7 @@ const reviewExpand = () => {
   showExpand.value = true
 }
 const confirmExpand = async () => {
-  if (loading.value || fundingLoading.value || !channelReady.value || !channel.value?.initiator) return
+  if (loading.value || fundingLoading.value || !channelReady.value || !fundingView.value?.canReviewExpand || !channel.value) return
   const channelId = channel.value.channelId
   const generation = reviewGeneration
   loading.value = true
@@ -305,7 +306,7 @@ const confirmExpand = async () => {
     await channelStore.refreshChannelFunding()
     assertWalletIdentityReady(generation)
     if (channelId !== channel.value?.channelId || reviewedAddress !== channelAddress.value ||
-        !channelReady.value || fundingView.value?.state !== 'active' || fundingError.value || !addressAssets.value.length) {
+        !channelReady.value || fundingError.value || !fundingView.value?.canReviewExpand) {
       throw new Error(t('walletChannel.fundingChanged'))
     }
     const [error, result] = await satsnetStp.expandAllAssets(channelId, (asset, index, total) => {
@@ -331,14 +332,22 @@ const checkFunding = async (generation: number | undefined, address: string) => 
   fundingView.value = view
   return view
 }
-const reviewRebuild = async () => {
-  if (loading.value || fundingLoading.value || !canRebuild.value) return
+const reviewFunding = async () => {
+  if (loading.value || fundingLoading.value || !fundingReviewLabel.value) return
+  if (showAmt.value && canOpen.value) {
+    showAmt.value = false
+    return
+  }
   const generation = assertWalletIdentityReady()
   reviewedAddress = channelAddress.value
   loading.value = true
   try {
     const view = await checkFunding(generation, reviewedAddress)
-    if (view.state !== 'rebuild') return
+    if (view.fundingAction === 'open') {
+      showAmt.value = true
+      return
+    }
+    if (view.fundingAction !== 'rebuild') return
     reviewGeneration = generation
     showRebuild.value = true
   } catch (error) {
@@ -348,12 +357,12 @@ const reviewRebuild = async () => {
   }
 }
 const confirmRebuild = async () => {
-  if (loading.value || fundingLoading.value || fundingView.value?.state !== 'rebuild') return
+  if (loading.value || fundingLoading.value || fundingAction.value !== 'rebuild') return
   loading.value = true
   try {
     assertWalletIdentityReady(reviewGeneration)
     const view = await checkFunding(reviewGeneration, reviewedAddress)
-    if (view.state !== 'rebuild') {
+    if (view.fundingAction !== 'rebuild') {
       throw new Error(t('walletChannel.fundingChanged'))
     }
     const [error, result] = await satsnetStp.rebuildChannel()
@@ -394,8 +403,6 @@ const amtConfirm = async () => {
 
   loading.value = true
   try {
-    await checkFunding(scope, reviewedAddress)
-    if (!canOpen.value) return
     const [error, preview] = await satsnetStp.previewOpenChannel(btcFeeRate.value, amt)
     assertWalletIdentityReady(scope)
     if (error || !preview) throw error || new Error(t('walletComponents.feeUnavailable'))

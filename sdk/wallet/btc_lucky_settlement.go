@@ -3,6 +3,7 @@ package wallet
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -70,7 +71,12 @@ func (p *Manager) settleBTCLuckyRewardsAt(ctx context.Context, owner common.Wall
 		return nil
 	}
 	core := owner.GetNodePubKey().SerializeCompressed()
-	scope := fmt.Sprintf("%s|%s|%x|%s", p.cfg.Chain, baseURL, core, indexer.GetBootstrapPubKey())
+	coreID := hex.EncodeToString(core)
+	bootstrap := indexer.GetBootstrapPubKey()
+	if coreID == bootstrap {
+		return nil
+	}
+	scope := fmt.Sprintf("%s|%s|%s|%s", p.cfg.Chain, baseURL, coreID, bootstrap)
 	if state.scope != scope {
 		*state = btcLuckySettlement{scope: scope}
 	}
@@ -83,18 +89,17 @@ func (p *Manager) settleBTCLuckyRewardsAt(ctx context.Context, owner common.Wall
 			state.nextRead = now.Add(btcLuckySettlementRetry)
 			return err
 		}
-		if info.Service.PublicChannelAddress == "" && info.Service.ServiceCorePubKey == "" {
-			// This provider has no bound channel even if its template service is enabled.
+		if info.Service.PublicChannelAddress == "" {
 			state.configured = true
 			return nil
 		}
-		public, err := luckyChannelForService(info)
+		public, err := newLuckyPublicChannel(core)
 		if err != nil {
 			state.nextRead = now.Add(btcLuckySettlementRetry)
 			return err
 		}
 		state.configured = true
-		if bytes.Equal(public.core, core) {
+		if public.address == info.Service.PublicChannelAddress {
 			state.public, state.maturity = public, info.Service.CoinbaseMaturity
 		}
 	}

@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/btcsuite/btcd/wire"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	"github.com/sat20-labs/rgb11/seals"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
@@ -17,7 +19,7 @@ import (
 
 type rgbSpliceBatchTestHTTP struct {
 	HttpClient
-	observed *STPRGBReservationEvidence
+	observed *stpRGBReservationEvidence
 	mu       sync.Mutex
 	calls    map[string]int
 	scenario string
@@ -289,15 +291,104 @@ func (p *stpRGBScalarGenesisCounter) GetGenesisHash() (string, error) {
 	return "", errors.New("genesis transport must not be used")
 }
 
-func TestSTPRGBEvidenceScalarUsesConfiguredGenesisOnlyForSplice(t *testing.T) {
+func TestSTPRGBFundingUsesConfiguredGenesis(t *testing.T) {
 	provider := &stpRGBScalarGenesisCounter{}
 	manager := &Manager{rgbManager: &rgb11Manager{evidence: provider}}
 	facts := newSTPRGBReservationEvidence()
-	if err := manager.querySTPRGBEvidenceWithReuse(facts, nil, nil, true); err != nil ||
+	if err := manager.querySTPRGBFunding(facts, nil, nil); err != nil ||
 		facts.genesisHash != GetChainParam().GenesisHash.String() || provider.calls != 0 {
 		t.Fatalf("scalar RGB splice must take genesis from config: %q, calls=%d, err=%v", facts.genesisHash, provider.calls, err)
 	}
-	if err := manager.querySTPRGBEvidenceWithReuse(newSTPRGBReservationEvidence(), nil, nil, false); err == nil || provider.calls != 1 {
-		t.Fatalf("other evidence must retain its provider check: calls=%d, err=%v", provider.calls, err)
+}
+
+func TestSTPRGBPlainChannelNeedsNoBitcoinEvidence(t *testing.T) {
+	manager := &Manager{}
+	channel := &Channel{}
+	facts, err := manager.PrepareChannelSplicingEvidence(channel, nil, nil, nil, []byte("plain commit"), nil)
+	if err != nil || facts != nil {
+		t.Fatalf("plain channel reached RGB evidence preparation: facts=%v err=%v", facts, err)
+	}
+}
+
+func TestSTPNewRGBFundingUsesBatches(t *testing.T) {
+	oldChain := _chain
+	_chain = "regtest"
+	t.Cleanup(func() { _chain = oldChain })
+	observed, sources, main, proof := rgb11ResvEvidenceFixture(t)
+	transport := &rgbSpliceBatchTestHTTP{observed: observed, calls: make(map[string]int)}
+	indexer := NewIndexerClient("http", "unused", "btc/regtest", transport)
+	manager := &Manager{db: newMemoryKVDB(), rgbManager: &rgb11Manager{evidence: newIndexerBitcoinEvidenceProvider(indexer)}}
+	facts := newSTPRGBReservationEvidence()
+	facts.channelID, facts.network, facts.height, facts.entropy = observed.channelID, observed.network, observed.height, observed.entropy
+	facts.channel = &Channel{}
+	facts.prepared = make(map[string][]byte)
+	if err := facts.captureConstructedProof(main, proof, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.querySTPRGBFunding(facts, nil, [][]byte{proof}); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.SplitN(sources[0].OutPoint, ":", 2)[0]
+	if manager.storedSTPRGBPaymentWitness(facts, id) != nil {
+		t.Fatal("unaccepted peer input was archived during preparation")
+	}
+	if err := manager.archiveSTPAdmission(facts.useView()); err != nil {
+		t.Fatal(err)
+	}
+	if !manager.storedSTPRGBPaymentWitness(facts, id).valid(id) {
+		t.Fatal("confirmed funding material was not archived at admission")
+	}
+	if len(transport.calls) != 2 {
+		t.Fatalf("new RGB funding proof requested scalar evidence: %v", transport.calls)
+	}
+	for route, count := range transport.calls {
+		if !strings.HasSuffix(route, "/batch") || count != 1 {
+			t.Fatalf("new RGB funding proof repeated query %s (%d)", route, count)
+		}
+	}
+}
+
+func TestSTPRGBConfirmedHistoryRequiresLocalChainAnchor(t *testing.T) {
+	channel := &Channel{}
+	tip := RGB11L1ChainPoint{Height: 10, Hash: strings.Repeat("a", 64)}
+	parentHash := strings.Repeat("b", 64)
+	manager := &Manager{status: &Status{SyncHeightL1: 10, BlockHashMapL1: map[int]string{9: parentHash, 10: tip.Hash}}}
+	facts := newSTPRGBReservationEvidence()
+	facts.channel = channel
+	spent := wire.OutPoint{Index: 1}
+	unspent := wire.OutPoint{Index: 2}
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(&spent, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(1000, []byte{0x51}))
+	var raw bytes.Buffer
+	if err := tx.Serialize(&raw); err != nil {
+		t.Fatal(err)
+	}
+	id := tx.TxID()
+	facts.rawTxs[id] = stpRGBRawFact{raw: raw.Bytes()}
+	facts.statuses[id] = stpRGBStatusFact{value: &rgb11wallet.BitcoinTxStatus{TxID: id, Confirmed: true, BlockHeight: 9, BlockHash: parentHash, Confirmations: 2}}
+	facts.outspends[spent.String()] = stpRGBOutspendFact{value: &rgb11wallet.BitcoinOutspend{Spent: true, SpendingTx: id}}
+	facts.utxos[spent.String()] = stpRGBUTXOFact{}
+	facts.outspends[unspent.String()] = stpRGBOutspendFact{value: &rgb11wallet.BitcoinOutspend{Spent: false}}
+	facts.utxos[unspent.String()] = stpRGBUTXOFact{value: &rgb11wallet.BitcoinUTXO{OutPoint: unspent.String()}}
+	manager.saveRGBConfirmedHistory(facts, tip)
+
+	reused := newSTPRGBReservationEvidence()
+	channel.reuseRGBConfirmedHistory(reused, tip)
+	if len(reused.rawTxs) != 1 || len(reused.statuses) != 1 || len(reused.outspends) != 1 || len(reused.utxos) != 1 ||
+		reused.outspends[spent.String()].value == nil {
+		t.Fatalf("expected only the anchored transaction and confirmed spend: %+v", reused)
+	}
+	reorged := newSTPRGBReservationEvidence()
+	channel.reuseRGBConfirmedHistory(reorged, RGB11L1ChainPoint{Height: tip.Height, Hash: strings.Repeat("c", 64)})
+	if len(reorged.rawTxs)+len(reorged.statuses)+len(reorged.outspends)+len(reorged.utxos) != 0 {
+		t.Fatalf("retained facts across a tip reorg: %+v", reorged)
+	}
+	facts.statuses[id] = stpRGBStatusFact{value: &rgb11wallet.BitcoinTxStatus{TxID: id, Confirmed: true, BlockHeight: 9, BlockHash: strings.Repeat("d", 64)}}
+	manager.saveRGBConfirmedHistory(facts, tip)
+	reused = newSTPRGBReservationEvidence()
+	channel.reuseRGBConfirmedHistory(reused, tip)
+	if len(reused.rawTxs)+len(reused.outspends) != 0 {
+		t.Fatalf("retained an observation not on the locally known chain: %+v", reused)
 	}
 }

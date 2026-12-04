@@ -223,7 +223,7 @@ func (p *Manager) GetRGBView() (*RGBView, error) {
 		return nil, err
 	}
 	canWrite := false
-	if state.ConsistencyStatus != "broken" {
+	if state.ConsistencyStatus != "broken" || state.HasOnlyLocalizedDamage {
 		_, rgb := p.readAccountStatus(true)
 		canWrite = rgb.CanWrite
 	}
@@ -305,17 +305,24 @@ func (p *Manager) GetRGBView() (*RGBView, error) {
 	return view, nil
 }
 func (p *Manager) RefreshRGBState(ctx context.Context) (*RGBView, error) {
+	// The local carrier check is independent of mailbox / DKVS readiness.
+	p.retryRGB11ColdCheck()
 	if _, err := p.syncConfiguredRGB11AddressMailbox(ctx, dkvsindexer.RecordVerificationOptions{}, mailboxPreferReplica); err != nil {
 		return nil, err
 	}
-	if _, err := p.RefreshRGB11State(ctx); err != nil {
-		return nil, err
+	_, refreshErr := p.RefreshRGB11State(ctx)
+	var isolated *rgb11IsolatedProofDamage
+	if refreshErr != nil && !errors.As(refreshErr, &isolated) {
+		return nil, refreshErr
 	}
 	state, err := p.GetRGB11State()
 	if err != nil {
 		return nil, err
 	}
 	for _, r := range state.Reservations {
+		if isolated != nil && isolated.requests[r.RequestID] {
+			continue
+		}
 		if r.Direction == "receive" && r.TransportMode == "rgb-json-rpc" && r.Status != "closed" {
 			if _, err := p.ReceiveRGB11ProxyConsignment(ctx, r.RequestID); err != nil && !errors.Is(err, ErrRGB11ProxyNoConsignment) {
 				return nil, err
@@ -325,40 +332,17 @@ func (p *Manager) RefreshRGBState(ctx context.Context) (*RGBView, error) {
 	return p.GetRGBView()
 }
 func (p *Manager) PrepareRGBTransfer(ctx context.Context, req RGBSendRequest) (opValue0 *RGBTransferView, opErr error) {
-	if len(req.Recipients) == 0 {
-		return nil, fmt.Errorf("recipient is required")
+	if len(req.Invoices) == 0 {
+		return nil, fmt.Errorf("RGB invoice is required")
 	}
-	state, err := p.GetRGB11State()
-	if err != nil {
-		return nil, err
+	for _, invoice := range req.Invoices {
+		if _, err := invoicing.Parse(invoice); err != nil {
+			return nil, fmt.Errorf("RGB invoice is required; use the common asset send for an address: %w", err)
+		}
 	}
-	first := req.Recipients[0]
-	var prepared *RGB11PreparedTransfer
-	if _, parseErr := invoicing.Parse(first.Destination); parseErr == nil {
-		opLogID := p.beginWalletLog("rgb", "rgb_send", "Send RGB asset")
-		defer func() { p.finishWalletLog(opLogID, opErr, opValue0) }()
-		invoices := make([]string, 0, len(req.Recipients))
-		for _, r := range req.Recipients {
-			if r.Asset != "" || r.Amount != "" {
-				return nil, fmt.Errorf("invoice already specifies its asset and amount")
-			}
-			invoices = append(invoices, r.Destination)
-		}
-		prepared, err = p.PrepareRGB11Transfer(ctx, RGB11SendRequest{Invoices: invoices, FeeRate: req.FeeRate, MinConfirmations: 1})
-	} else {
-		if len(req.Recipients) != 1 {
-			return nil, fmt.Errorf("address transfer requires one recipient")
-		}
-		asset, e := p.rgbWalletInfo(state, first.Asset)
-		if e != nil {
-			return nil, e
-		}
-		amount, e := rgbAmount(first.Amount, uint8(asset.Divisibility))
-		if e != nil {
-			return nil, e
-		}
-		return p.previewRGBDirectTransfer(ctx, RGB11AddressSendRequest{ReceiverAddress: first.Destination, AssetName: asset.AssetName, AmountRaw: amount, FeeRate: req.FeeRate, MinConfirmations: 1})
-	}
+	opLogID := p.beginWalletLog("rgb", "rgb_send", "Send RGB asset")
+	defer func() { p.finishWalletLog(opLogID, opErr, opValue0) }()
+	prepared, err := p.PrepareRGB11Transfer(ctx, RGB11SendRequest{Invoices: req.Invoices, FeeRate: req.FeeRate, MinConfirmations: 1})
 	if err != nil {
 		return nil, err
 	}
@@ -382,9 +366,6 @@ func (p *Manager) PrepareRGBInflation(ctx context.Context, invoice string, feeRa
 	return p.rgbCurrentTransfer(result.State.TransferID)
 }
 func (p *Manager) ConfirmRGBTransfer(ctx context.Context, id string, receipts []string) (view *RGBTransferView, opErr error) {
-	if value, ok := p.rgbDirectPreviews.Load(id); ok {
-		return p.confirmRGBDirectPreview(ctx, id, value.(*rgb11DirectPreview))
-	}
 	defer func() { p.finishRGBLog(id, opErr, view) }()
 	state, err := p.GetRGB11State()
 	if err != nil {
@@ -420,16 +401,6 @@ func (p *Manager) ConfirmRGBTransfer(ctx context.Context, id string, receipts []
 	return p.rgbCurrentTransfer(first.TransferID)
 }
 func (p *Manager) CancelRGBTransfer(ctx context.Context, id string) (view *RGBTransferView, opErr error) {
-	if value, ok := p.rgbDirectPreviews.Load(id); ok {
-		preview := value.(*rgb11DirectPreview)
-		preview.mu.Lock()
-		defer preview.mu.Unlock()
-		if !preview.saved {
-			p.rgbDirectPreviews.Delete(id)
-			preview.cancelled = true
-			return &RGBTransferView{ID: id, Status: "cancelled"}, nil
-		}
-	}
 	defer func() { p.finishRGBLog(id, opErr, view) }()
 	state, err := p.GetRGB11State()
 	if err != nil {

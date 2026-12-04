@@ -130,7 +130,8 @@ func (p *SatsNetDKVSClient) getDKVSApplicationContext(ctx context.Context, path 
 func (p *SatsNetDKVSClient) postDKVSApplication(path string, req interface{}, out interface{}) error {
 	return p.postDKVSApplicationContext(p.requestContext(), path, req, out)
 }
-func (p *SatsNetDKVSClient) postDKVSApplicationContext(ctx context.Context, path string, req interface{}, out interface{}) error {
+func (p *SatsNetDKVSClient) postDKVSApplicationContext(ctx context.Context, path string, req interface{}, out interface{},
+	beforeDispatch ...func() error) error {
 	if p == nil || p.RESTClient == nil || p.Http == nil {
 		return fmt.Errorf("DKVS client is unavailable")
 	}
@@ -140,6 +141,11 @@ func (p *SatsNetDKVSClient) postDKVSApplicationContext(ctx context.Context, path
 	encoded, err := json.Marshal(req)
 	if err != nil {
 		return err
+	}
+	if len(beforeDispatch) != 0 && beforeDispatch[0] != nil {
+		if err := beforeDispatch[0](); err != nil {
+			return err
+		}
 	}
 	var raw []byte
 	if transport, ok := p.Http.(dkvsHTTPPostContextTransport); ok {
@@ -291,7 +297,7 @@ func (e *backupSubmitError) Error() string { return e.cause.Error() }
 func (e *backupSubmitError) Unwrap() error { return e.cause }
 
 func (p *SatsNetDKVSClient) sendDKVSBatch(mutations []dkvsindexer.CASMutation, endpointID, requestID string,
-	authorization *dkvsindexer.WalletWriteAuthorization, backup bool) (*dkvsindexer.WriteResult, error) {
+	authorization *dkvsindexer.WalletWriteAuthorization, entry *DKVSBatchOutboxEntry) (*dkvsindexer.WriteResult, error) {
 	req, err := dkvscore.BuildBatchCASRequest(mutations, endpointID, requestID)
 	if err != nil {
 		return nil, err
@@ -299,7 +305,20 @@ func (p *SatsNetDKVSClient) sendDKVSBatch(mutations []dkvsindexer.CASMutation, e
 	req.Authorization = dkvsindexer.CloneWalletWriteAuthorization(authorization)
 	var resp dkvsWriteResultData
 	ctx := p.requestContext()
-	if err := p.postDKVSApplicationContext(ctx, "/v3/dkvs/records/batch-cas", req, &resp); err != nil {
+	backup := entry != nil && entry.OriginDomain == accountKVOutboxDomain
+	var qualify func() error
+	if backup && len(mutations) == 1 && dkvsindexer.IsTombstone(mutations[0].Record.Flags) {
+		qualify = func() error {
+			if p.manager == nil || p.manager.owner == nil {
+				return &accountTombstoneDispatchDeferred{cause: errModuleTombstoneUnverified}
+			}
+			if err := p.manager.owner.allowAccountModuleTombstone(entry, mutations[0]); err != nil {
+				return &accountTombstoneDispatchDeferred{cause: err}
+			}
+			return nil
+		}
+	}
+	if err := p.postDKVSApplicationContext(ctx, "/v3/dkvs/records/batch-cas", req, &resp, qualify); err != nil {
 		cause := fmt.Errorf("submit DKVS batch: %w", err)
 		if backup && !errors.Is(ctx.Err(), context.Canceled) && isDKVSNetworkFailure(err) {
 			return nil, &backupSubmitError{cause: cause}
@@ -360,8 +379,14 @@ func (p *SatsNetDKVSClient) putRecordBatchCASWithOrigin(mutations []dkvsindexer.
 		if inflightErr := store.UpdateOutboxState(entry, DKVSOutboxInflight, nil); inflightErr != nil {
 			return fmt.Errorf("mark DKVS batch inflight: %w", inflightErr)
 		}
-		result, err = p.submitDKVSBatch(mutations, endpointID, entry.RequestID, entry.Authorization, entry)
+		result, err = p.submitDKVSBatch(mutations, endpointID, entry.RequestID, entry.Authorization, entry, true)
 		if err != nil {
+			if deferred := accountTombstoneWireDeferral(err); deferred != nil {
+				if persistErr := finishTombstoneWireDeferral(store, entry, deferred); persistErr != nil {
+					return fmt.Errorf("finish local account deletion deferral: %w", persistErr)
+				}
+				return err
+			}
 			if p.manager.owner != nil {
 				err = p.manager.owner.accountAutopaySubmissionFailure(mutations, err)
 			}

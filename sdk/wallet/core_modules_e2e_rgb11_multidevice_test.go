@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	indexer "github.com/sat20-labs/indexer/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
@@ -874,7 +873,8 @@ func coreRGB11SameRootCASLoserE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2
 	coreAssertManagedRemoteEqual(t, "R09 private cancel while remote winner is active", remoteBeforeWinnerCancel,
 		remoteAfterBlockedCancel)
 	coreAssert(t, noCancelBroadcast, "R09 active-winner private cancellation broadcast a transaction")
-	coreAssert(t, errors.Is(blockedCancel, dkvsindexer.ErrWriteConflict) && errors.Is(blockedCancel, ErrRGB11ManagedOperationActive),
+	coreAssert(t, errors.Is(blockedCancel, dkvsindexer.ErrWriteConflict) && errors.Is(blockedCancel, ErrRGB11ManagedOperationActive) &&
+		errors.Is(blockedCancel, ErrRGB11ConflictNeedsReview),
 		"private loser cancellation was not rejected for the exact conflicting active input owner")
 
 	// Use a third independent database to adopt and explicitly cancel the
@@ -887,55 +887,25 @@ func coreRGB11SameRootCASLoserE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2
 	coreRGB11RetireDevice(t, deviceA)
 	remoteAfterWinnerCancel := coreManagedRemoteRecords(t, deviceA, cfg)
 
-	// The initial Sync is expected to stop at the selected account payload,
-	// because it omits the local-only intent. The explicit public Cancel must
-	// still provide a safe way to discard an intent which has never been shared.
-	coreRequire(t, "resume R09 losing device for explicit recovery", loser.device.StartDKVSSync())
+	// A withdrawal on the selected device is not proof that the other
+	// intent was never delivered or broadcast. Neither background backup
+	// nor the explicit Cancel may discard its private recovery material.
+	coreRequire(t, "resume R09 losing device for conflict review", loser.device.StartDKVSSync())
 	syncErr := loser.device.SyncAccountManagementState(ctx)
-	currentPending, loadErr := loser.device.rgbManager.projectionStore.LoadPendingTransfer(losingTransfer.TransferID)
-	coreRequire(t, "reload R09 losing private pending after account sync", loadErr)
-	coreAssert(t, bytes.Equal(currentPending.SignedTx, losingPending.SignedTx) &&
-		currentPending.State.WitnessTxID == losingPending.State.WitnessTxID && coreDigest(currentPending) == coreDigest(losingPending),
-		"R09 failed sync changed the losing transaction identity")
-	coreAssertRGB11Reservation(t, loser.device, losingTransfer.TransferID, true)
-	cancelErr := loser.device.CancelRGB11OutOfBandTransfer(losingTransfer.TransferID)
-	if cancelErr != nil {
-		coreAssert(t, errors.Is(syncErr, dkvsindexer.ErrWriteConflict), "R09 explicit cancellation failed outside the known module conflict")
-		retained, loadErr := loser.device.rgbManager.projectionStore.LoadPendingTransfer(losingTransfer.TransferID)
-		coreRequire(t, "reload R09 pending after failed explicit cancellation", loadErr)
-		coreAssert(t, bytes.Equal(retained.SignedTx, losingPending.SignedTx) &&
-			retained.State.WitnessTxID == losingPending.State.WitnessTxID && coreDigest(retained) == coreDigest(losingPending),
-			"failed R09 cancellation changed the private transaction")
-		coreAssertRGB11Reservation(t, loser.device, losingTransfer.TransferID, true)
-		t.Errorf("core-e2e RED: same-root R09 CAS loser cannot sync selected state (%v) or explicitly cancel its unshared intent (%v)", syncErr, cancelErr)
-		coreAssertManagedRemoteEqual(t, "failed R09 loser sync/cancel", remoteAfterWinnerCancel,
-			coreManagedRemoteRecords(t, deviceA, cfg))
-		coreAssert(t, chain.broadcastCount() == beforeBroadcast,
-			"R09 CAS loser sync/cancel unexpectedly broadcast")
-	} else {
-		// An unpublished local loser is discarded rather than added to the
-		// shared history. Check its exact old owner and public reservation too.
-		_, loadErr := loser.device.rgbManager.projectionStore.LoadPendingTransfer(losingTransfer.TransferID)
-		coreAssert(t, errors.Is(loadErr, indexer.ErrKeyNotFound), "explicit private cancellation retained the losing pending")
-		for _, lock := range loser.device.utxoLockerL1.GetLockedUtxoList() {
-			coreAssert(t, lock == nil || lock.ReservationID != losingPending.ReservationID,
-				"discarded private batch still owns an input or change reservation")
-		}
-		coreAssert(t, loser.device.GetResv(rgb11TransferResvID(loser.device.rgbManager.rgb11ScopeKey(), "send:"+losingTransfer.TransferID)) == nil,
-			"discarded private batch retained its common reservation")
-		coreAssertManagedRemoteEqual(t, "explicit R09 private loser cancellation", remoteAfterWinnerCancel,
-			coreManagedRemoteRecords(t, deviceA, cfg))
-		coreRequire(t, "R09 losing device syncs after explicit local cancellation",
-			loser.device.SyncAccountManagementState(ctx))
-		_, err = loser.device.RefreshRGB11State(ctx)
-		coreRequire(t, "refresh R09 losing device after explicit cancellation", err)
-		beforeResend := chain.broadcastCount()
-		resend := coreSendRGB11Amount(t, chain, loser.device, receiver,
-			issued.AssetName, "1", beforeResend, 999, 1, nil)
-		coreAssert(t, resend != nil && resend.TxID != "" && chain.broadcastCount() == beforeResend+1,
-			"R09 CAS loser could not spend the source allocation after explicit cancellation and sync")
-		coreWaitPrivateBackup(t, loser.device)
+	if !errors.Is(syncErr, dkvsindexer.ErrWriteConflict) || !errors.Is(syncErr, ErrRGB11ConflictNeedsReview) {
+		t.Fatalf("R09 after withdrawal must show an actionable conflict: %v", syncErr)
 	}
+	cancelErr := loser.device.CancelRGB11OutOfBandTransfer(losingTransfer.TransferID)
+	if !errors.Is(cancelErr, dkvsindexer.ErrWriteConflict) || !errors.Is(cancelErr, ErrRGB11ConflictNeedsReview) {
+		t.Fatalf("R09 after withdrawal did not request manual review: %v", cancelErr)
+	}
+	retainedAfter, loadErr := loser.device.rgbManager.projectionStore.LoadPendingTransfer(losingTransfer.TransferID)
+	coreRequire(t, "reload R09 private pending after conflict review", loadErr)
+	coreAssert(t, coreDigest(retainedAfter) == coreDigest(losingPending), "R09 conflict changed private transaction/consignment")
+	coreAssertRGB11Reservation(t, loser.device, losingTransfer.TransferID, true, losingPending)
+	coreAssertManagedRemoteEqual(t, "R09 conflict keeps authoritative withdrawal", remoteAfterWinnerCancel,
+		coreManagedRemoteRecords(t, deviceA, cfg))
+	coreAssert(t, chain.broadcastCount() == beforeBroadcast, "R09 manual-review path broadcast a transaction")
 	for _, device := range devices {
 		device.StopDKVSSync()
 	}

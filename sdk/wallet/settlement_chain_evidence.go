@@ -78,6 +78,11 @@ func (p *Manager) newSettlementChainsWithEvidence(ctx context.Context, evidence 
 		return nil, fmt.Errorf("channel settlement evidence is unavailable")
 	}
 	client := p.l1IndexerClient.getActiveIndexer()
+	if shared, ok := evidence.(*rgb11CandidateEvidence); ok && shared.observedTip != nil {
+		if source, ok := shared.BitcoinEvidenceProvider.(*indexerBitcoinEvidenceProvider); ok {
+			client = source.client
+		}
+	}
 	headers := settlementBitcoinHeaders{client: client}
 	tip, err := evidence.GetTip()
 	if err != nil || tip == nil || tip.Height <= 0 || tip.BlockHash == "" {
@@ -270,6 +275,17 @@ func (c *settlementChains) stable() error {
 		if err != nil || header == nil || header.Hash != hash || header.Confirmations <= 0 {
 			return fmt.Errorf("channel settlement Bitcoin header changed during validation: %w", err)
 		}
+	}
+	if shared, ok := c.bitcoin.(*rgb11CandidateEvidence); ok && shared.observedTip != nil {
+		source, ok := shared.BitcoinEvidenceProvider.(*indexerBitcoinEvidenceProvider)
+		if !ok {
+			return ErrRGB11AssetPreservation
+		}
+		hash, err := source.blockHashAt(c.tip.Height)
+		if err != nil || hash != c.tip.BlockHash {
+			return ErrRGB11AssetPreservation
+		}
+		return c.ctx.Err()
 	}
 	tip, err := c.bitcoin.GetTip()
 	if err != nil || tip == nil || tip.Height != c.tip.Height || tip.BlockHash != c.tip.BlockHash {

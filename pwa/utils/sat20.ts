@@ -14,6 +14,17 @@ export interface MnemonicValidation {
   accountId: string
   address: string
 }
+export interface SettingsUTXORelease {
+  token: string
+  chain: 'btc' | 'satsnet'
+  outpoint: string
+  reason: string
+  account_index: number
+  rgb: boolean
+  discard_rgb?: boolean
+  damaged: boolean
+  independent_guard: boolean
+}
 class WalletManager {
   private initTask?: Promise<[Error | undefined, any | undefined]>
 
@@ -298,13 +309,24 @@ class WalletManager {
     return this._handleRequest('sendAssets_SatsNet', destAddr, assetName, String(amt), String(memo))
   }
 
+  async previewAssetSend(address: string, assetName: string, amount: string, feeRate: string | number):
+    Promise<[Error | undefined, { mode: string, previewId?: string, feeSats?: string, warning?: string } | undefined]> {
+    return this._handleRequest('previewAssetSend', address, assetName, amount, String(feeRate))
+  }
+
+  async discardAssetSendPreview(id: string) {
+    return this._handleRequest('discardAssetSendPreview', id)
+  }
+
   async sendAssets(
     address: string,
     assetName: string,
     amt: string | number,
-    feeRate: string | number
+    feeRate: string | number,
+    previewId?: string
   ): Promise<[Error | undefined, any | undefined]> {
-    return this._handleRequest('sendAssets', address, assetName, String(amt), String(feeRate))
+    const base = [address, assetName, String(amt), String(feeRate)]
+    return this._handleRequest('sendAssets', ...base, ...(previewId === undefined ? [] : [previewId]))
   }
 
   async batchSendAssetsV2_SatsNet(
@@ -520,6 +542,23 @@ class WalletManager {
   }
 
   // --- UTXO Management Methods ---
+  async prepareSettingsUTXORelease(chain: 'btc' | 'satsnet', point: string): Promise<[Error | undefined, SettingsUTXORelease | undefined]> {
+    const [err, data] = await this._handleRequest('prepareSettingsUTXORelease', chain, point)
+    if (err) return [err, undefined]
+    try { return [undefined, JSON.parse(data) as SettingsUTXORelease] }
+    catch { return [new Error('Invalid lock review response'), undefined] }
+  }
+
+  async confirmSettingsUTXORelease(token: string, discardRGB: boolean) {
+    return discardRGB ? this._handleRequest('confirmSettingsUTXORelease', token, true)
+      : this._handleRequest('confirmSettingsUTXORelease', token)
+  }
+
+  clearSettingsUTXORelease() {
+    // Invalidating a challenge must also work while the PWA session is locked.
+    ;(globalThis as any).sat20wallet_wasm?.clearSettingsUTXORelease?.()
+  }
+
   async lockUtxo(
     address: string,
     utxo: any,
@@ -652,10 +691,24 @@ class WalletManager {
     return this._handleRequest('getAssetAmount_SatsNet', address, assetName);
   }
 
-  async getAssetSummary(address: string): Promise<[Error | undefined, {
-    assets: any[]
+  async getAssetSummary(address: string, cachedOnly = false): Promise<[Error | undefined, {
+    public_status: 'fresh' | 'cached' | 'unavailable'
+    local_status: 'known' | 'unavailable'
+    total_sats: string | null
+    white_pending?: boolean
+    assets: Array<{
+      Name: { Protocol: string; Type: string; Ticker: string }
+      Amount: string
+      Precision: number
+      available_amount?: string
+      locked_amount?: string
+    }>
   } | undefined]> {
-    return this._handleRequest('getAssetSummary', address)
+    return cachedOnly ? this._handleRequest('getAssetSummary', address, true) : this._handleRequest('getAssetSummary', address)
+  }
+
+  async getAssetTickerCatalog(protocol: string): Promise<[Error | undefined, AssetTickerCatalogEntry[] | undefined]> {
+    return this._handleRequest('getAssetTickerCatalog', protocol)
   }
 
   // --- Contract Methods ---
@@ -665,6 +718,21 @@ class WalletManager {
 
   async getDeployedContractsInServer(): Promise<[Error | undefined, { contractURLs: any[] } | undefined]> {
     return this._handleRequest('getDeployedContractsInServer')
+  }
+
+  async prepareAssetOperation(operation: string, network: string, asset: string, channel = ''):
+    Promise<[Error | undefined, { status: string; destination: string; precision: number; maximumAmount?: string; suggestedMaxAmount?: string; serviceFeeSats?: string; exitReserveSats?: string; withdrawalFeeNotice?: boolean; advancedSend?: boolean } | undefined]> {
+    return this._handleRequest('prepareAssetOperation', operation, network, asset, channel)
+  }
+
+  async quoteAssetMarket(asset: string, feeRate: string):
+    Promise<[Error | undefined, { serviceFee: string; networkFee: string; totalFee: string } | undefined]> {
+    return this._handleRequest('quoteAssetMarket', asset, feeRate)
+  }
+
+  async deployAssetMarket(asset: string, feeRate: string, serviceFee: string):
+    Promise<[Error | undefined, { txId: string } | undefined]> {
+    return this._handleRequest('deployAssetMarket', asset, feeRate, serviceFee)
   }
 
   async getCrossLayerContractURL(asset: string): Promise<[Error | undefined, { url: string } | undefined]> {

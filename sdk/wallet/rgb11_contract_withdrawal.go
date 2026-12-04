@@ -26,20 +26,30 @@ const rgbMailboxCommitted = "MAILBOX_COMMITTED"
 var errRGBMailboxPending = errors.New("recipient Core has not confirmed the RGB proof in the mailbox")
 
 func isRGBPublicPayout(item *rgb11wallet.PendingTransfer) bool {
-	if item == nil || item.ChannelSend == nil || item.ChannelSend.Reason != "contract" || !item.State.AddressMode {
-		return false
+	return item != nil && item.State.AddressMode && rgb11PublicPayoutContract(item.ChannelSend) != ""
+}
+
+func rgb11PublicPayoutContract(data *rgb11wallet.ChannelSendData) string {
+	if data == nil || data.Reason != "contract" || data.ChannelID == "" {
+		return ""
 	}
 	var more wwire.RemoteSignMoreData_Contract
-	if json.Unmarshal(item.ChannelSend.MoreData, &more) != nil || !more.RGB11Withdrawal ||
-		item.ChannelSend.ChannelID == "" || ExtractChannelId(more.ContractURL) != item.ChannelSend.ChannelID {
-		return false
+	if json.Unmarshal(data.MoreData, &more) != nil || !rgbPairedDescend(&more) {
+		return ""
+	}
+	channel, asset, template, err := ParseContractURL(more.ContractURL)
+	if err != nil || channel != data.ChannelID || asset == "" || template == "" {
+		return ""
 	}
 	kind, invoice, err := sindexer.ReadDataFromNullDataScript(more.MoreData)
 	if err != nil || kind != sindexer.CONTENT_TYPE_INVOKERESULT {
-		return false
+		return ""
 	}
 	path, reason, _, err := ParseContractResultInvoice(invoice)
-	return err == nil && reason == INVOKE_RESULT_WITHDRAW && path == ExtractRelativePath(more.ContractURL)
+	if err != nil || reason != INVOKE_RESULT_WITHDRAW || path != ExtractRelativePath(more.ContractURL) {
+		return ""
+	}
+	return more.ContractURL
 }
 
 type rgb11ContractWithdrawPlan struct {
@@ -53,11 +63,11 @@ type rgb11ContractWithdrawPlan struct {
 }
 
 type rgb11ContractBroadcastPair struct {
-	Version     uint32                   `json:"version"`
-	ContractURL string                   `json:"contract_url"`
-	Bitcoin     []byte                   `json:"bitcoin"`
-	Descend     []byte                   `json:"descend"`
-	Proof       *wwire.RGB11SigningProof `json:"proof"`
+	Version     uint32             `json:"version"`
+	ContractURL string             `json:"contract_url"`
+	Bitcoin     []byte             `json:"bitcoin"`
+	Descend     []byte             `json:"descend"`
+	Proof       *RGB11SigningProof `json:"proof"`
 }
 
 func rgb11ContractWithdrawKey(kind, txid string) []byte {
@@ -71,7 +81,7 @@ func rgb11ContractDealID(data []byte) string {
 
 func rgb11WithdrawalRequestIdentity(raw []byte) (string, error) {
 	var request wwire.RemoteSignMoreData_Contract
-	if json.Unmarshal(raw, &request) != nil || !request.RGB11Withdrawal || request.ContractURL == "" || len(request.MoreData) == 0 {
+	if json.Unmarshal(raw, &request) != nil || !rgbPairedDescend(&request) || request.ContractURL == "" || len(request.MoreData) == 0 {
 		return "", fmt.Errorf("invalid RGB11 withdrawal request")
 	}
 	identity := append(append([]byte(request.ContractURL), 0), request.MoreData...)
@@ -112,9 +122,9 @@ func (p *Manager) resumeRGB11ContractWithdrawal(ctx context.Context, more []byte
 	return "", 0, false, nil
 }
 
-func (p *rgb11Manager) rgb11ContractDescendPlan(first *rgb11wallet.PendingTransfer, batch []*rgb11wallet.PendingTransfer, proof *wwire.RGB11SigningProof) (*swire.MsgTx, *stxscript.MultiPrevOutFetcher, error) {
+func (p *rgb11Manager) rgb11ContractDescendPlan(first *rgb11wallet.PendingTransfer, batch []*rgb11wallet.PendingTransfer, proof *RGB11SigningProof) (*swire.MsgTx, *stxscript.MultiPrevOutFetcher, error) {
 	var more wwire.RemoteSignMoreData_Contract
-	if first.ChannelSend == nil || json.Unmarshal(first.ChannelSend.MoreData, &more) != nil || !more.RGB11Withdrawal {
+	if first.ChannelSend == nil || json.Unmarshal(first.ChannelSend.MoreData, &more) != nil || !rgbPairedDescend(&more) {
 		return nil, nil, nil
 	}
 	if more.ContractURL == "" || first.State.Asset.Name.Protocol != rgb11wallet.Protocol {
@@ -226,7 +236,7 @@ func (p *rgb11Manager) rgb11ContractDescendPlan(first *rgb11wallet.PendingTransf
 // RecordRGB11ContractBroadcast persists a complete signed pair before either
 // chain can see it. The same function is used by both pool owners. Retries may
 // only replay the identical bytes; a fresh fee/input selection is forbidden.
-func (p *Manager) RecordRGB11ContractBroadcast(contractURL string, bitcoin []*wire.MsgTx, descend []*swire.MsgTx, proof *wwire.RGB11SigningProof, core *btcec.PublicKey) error {
+func (p *Manager) RecordRGB11ContractBroadcast(contractURL string, bitcoin []*wire.MsgTx, descend []*swire.MsgTx, proof *RGB11SigningProof, core *btcec.PublicKey) error {
 	if len(bitcoin) != 1 || len(descend) != 1 || bitcoin[0] == nil || descend[0] == nil {
 		return fmt.Errorf("RGB11 withdrawal requires exactly one Bitcoin transaction and one descend")
 	}
@@ -295,18 +305,51 @@ func (p *Manager) SendRGB11ContractWithdrawal(local common.Wallet, dest []*SendA
 	return p.sendRGB11FromChannelAtHeight(local, dest, asset, feeRate, channelID, reason, more, true, excludeRecent, maxHeight)
 }
 
-func (p *rgb11Manager) broadcastRGB11ContractDescend(first *rgb11wallet.PendingTransfer) error {
-	var more wwire.RemoteSignMoreData_Contract
-	if first.ChannelSend == nil || json.Unmarshal(first.ChannelSend.MoreData, &more) != nil || !more.RGB11Withdrawal {
-		return nil
+func (p *rgb11Manager) rgb11PairedDescendRequest(first *rgb11wallet.PendingTransfer) (*wwire.RemoteSignMoreData_Contract, error) {
+	if first.ChannelSend != nil {
+		raw := first.ChannelSend.MoreData
+		var more wwire.RemoteSignMoreData_Contract
+		if _, err := canonicalSignRequestFields(raw); err != nil || json.Unmarshal(raw, &more) != nil {
+			return nil, fmt.Errorf("%w: invalid channel signing dependency", ErrRGB11Inconsistent)
+		}
+		material, err := rgbSignFromWire(&more)
+		if err != nil {
+			return nil, err
+		}
+		if material.PairedDescend {
+			if first.ChannelSend.Reason != "contract" || more.ContractURL == "" {
+				return nil, fmt.Errorf("%w: invalid paired contract withdrawal", ErrRGB11Inconsistent)
+			}
+			return &more, nil
+		}
+	} else if !rgb11PendingHasWitness(first) {
+		return nil, nil
 	}
+
+	// The immutable paired record cannot silently become an unpaired send
+	// if a signed journal has lost its declaration. This is a local exact
+	// txid key, not an inventory scan or chain request.
+	_, err := p.accountManagementOwner().GetDB().Read(rgb11ContractWithdrawKey("signed", first.State.WitnessTxID))
+	if errors.Is(err, indexer.ErrKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("%w: durable paired withdrawal lost its dependency", ErrRGB11Inconsistent)
+}
+
+// With unobserved Bitcoin, the caller holds the exact-input permit through
+// both network submissions. Already-observed Bitcoin can only advance the
+// fixed pair after byte-for-byte verification of its actual witness.
+func (p *rgb11Manager) broadcastRGB11ContractDescend(first *rgb11wallet.PendingTransfer, more *wwire.RemoteSignMoreData_Contract, bitcoinObserved bool) error {
 	raw, err := p.accountManagementOwner().GetDB().Read(rgb11ContractWithdrawKey("signed", first.State.WitnessTxID))
 	if err != nil {
 		return err
 	}
 	var pair rgb11ContractBroadcastPair
 	if json.Unmarshal(raw, &pair) != nil || pair.Version != 1 || pair.ContractURL != more.ContractURL ||
-		pair.Proof == nil || len(pair.Proof.RecipientMail) == 0 {
+		pair.Proof == nil || len(pair.Proof.RecipientMail) == 0 || !bytes.Equal(pair.Bitcoin, first.SignedTx) {
 		return fmt.Errorf("invalid RGB11 broadcast pair")
 	}
 	btc, l2 := new(wire.MsgTx), new(swire.MsgTx)
@@ -322,20 +365,18 @@ func (p *rgb11Manager) broadcastRGB11ContractDescend(first *rgb11wallet.PendingT
 	if _, err := checkRGB11WithdrawalMail(more.ContractURL, btc, pair.Proof, p.wallet.GetPaymentPubKey()); err != nil {
 		return err
 	}
-	observed := false
-	if status, err := p.evidence.GetTxStatus(btc.TxID()); err == nil && status != nil && (status.Confirmed || status.InMempool) {
+	manager := p.accountManagementOwner()
+	if bitcoinObserved {
 		raw, err := p.evidence.GetRawTx(btc.TxID())
 		if err != nil || !bytes.Equal(raw, pair.Bitcoin) {
 			return fmt.Errorf("observed RGB11 withdrawal differs from fixed bytes: %w", err)
 		}
-		observed = true
+	} else if err := manager.TestAcceptance([]*wire.MsgTx{btc}); err != nil {
+		return err
 	}
-	if !observed {
-		if err := p.accountManagementOwner().TestAcceptance([]*wire.MsgTx{btc}); err != nil {
-			return err
-		}
-	}
-	manager := p.accountManagementOwner()
+	// Reconcile the known pair by exact bytes before submitting it again. A
+	// lost L2 response cannot authorize BTC until this succeeds or L2 accepts
+	// the same pair on retry.
 	if raw, err := manager.l2IndexerClient.GetRawTx(l2.TxID()); err == nil && raw != "" {
 		decoded, err := hex.DecodeString(raw)
 		if err != nil || !bytes.Equal(decoded, pair.Descend) {
@@ -343,7 +384,23 @@ func (p *rgb11Manager) broadcastRGB11ContractDescend(first *rgb11wallet.PendingT
 		}
 		return nil
 	}
-	return manager.BroadcastTxs_SatsNet([]*swire.MsgTx{l2})
+	if err := p.requireUnquarantinedRGB11Witness(btc); err != nil {
+		return err
+	}
+	if err := p.requireRGB11DurableDispatch(first); err != nil {
+		return err
+	}
+	if err := p.requireRGB11CurrentL1Branch(); err != nil {
+		return err
+	}
+	txID, err := manager.BroadcastTx_SatsNet(l2)
+	if err != nil {
+		return err
+	}
+	if txID != l2.TxID() {
+		return fmt.Errorf("RGB11 descend broadcast returned a different transaction ID")
+	}
+	return nil
 }
 
 // A peer can finish both broadcasts and lose the signing response. Recover the
@@ -352,7 +409,7 @@ func (p *rgb11Manager) broadcastRGB11ContractDescend(first *rgb11wallet.PendingT
 // synthesize a new descend or infer settlement from the Bitcoin witness alone.
 func (p *rgb11Manager) recoverRGB11ContractBroadcast(first *rgb11wallet.PendingTransfer, bitcoin *wire.MsgTx) error {
 	var more wwire.RemoteSignMoreData_Contract
-	if first.ChannelSend == nil || json.Unmarshal(first.ChannelSend.MoreData, &more) != nil || !more.RGB11Withdrawal {
+	if first.ChannelSend == nil || json.Unmarshal(first.ChannelSend.MoreData, &more) != nil || !rgbPairedDescend(&more) {
 		return nil
 	}
 	owner := p.accountManagementOwner()
@@ -399,7 +456,7 @@ func (p *rgb11Manager) recoverRGB11ContractBroadcast(first *rgb11wallet.PendingT
 	if err := VerifySignedTx_SatsNet(observed, previous); err != nil {
 		return err
 	}
-	proof := &wwire.RGB11SigningProof{Consignment: append([]byte(nil), first.LocalConsignment...),
+	proof := &RGB11SigningProof{Consignment: append([]byte(nil), first.LocalConsignment...),
 		RecipientMail: plan.RecipientMail, RecipientMailSignature: plan.RecipientMailSignature}
 	if _, err := checkRGB11WithdrawalMail(more.ContractURL, bitcoin, proof, p.wallet.GetPaymentPubKey()); err != nil {
 		return err

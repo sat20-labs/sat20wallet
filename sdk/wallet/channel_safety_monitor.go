@@ -212,7 +212,7 @@ func (p *Manager) finalizePeerForceClose(channel *Channel, generation channelSaf
 		packageTxs = append(packageTxs, channel.RemoteCommitment.NextTxs...)
 		// Observing the server's current main is not the client's choice to
 		// withdraw. Protocol successors remain automatic; signed Others and
-		// RGBClientRecovery stay intact on the commitment for an explicit choice.
+		// the auxiliary recovery branches stay intact on the commitment for an explicit choice.
 		if !channel.IsInitiator {
 			packageTxs = appendCommitmentOtherTxs(packageTxs, channel.RemoteCommitment)
 		}
@@ -305,7 +305,7 @@ func (p *Manager) completePunishBroadcastState(channelID, commitTxID string) err
 	if tower == nil {
 		return fmt.Errorf("watchtower is not initialized")
 	}
-	if err := tower.importRGB11Punishment(channelID, commitTxID); err != nil {
+	if err := tower.importPunishmentAssets(channelID, commitTxID); err != nil {
 		return err
 	}
 	channel := p.FindChannel(channelID)

@@ -68,6 +68,8 @@ type Status struct {
 	SyncHeightL1            int
 	BlockHashMapL1          map[int]string
 	BlockHashMapL2          map[int]string
+	L1BranchRecovery        *l1BranchRecovery
+	L1PendingEffects        *l1ApplyObligation
 	MaxFeeRateL1            int64
 	HasStaked               bool
 	ContractSubAccountIndex uint32
@@ -88,6 +90,8 @@ type statusOnDisk struct {
 	SyncHeightL1            int
 	BlockHashMapL1          map[int]string
 	BlockHashMapL2          map[int]string
+	L1BranchRecovery        *l1BranchRecovery
+	L1PendingEffects        *l1ApplyObligation
 	MaxFeeRateL1            int64
 	HasStaked               bool
 	ContractSubAccountIndex uint32
@@ -186,8 +190,17 @@ func (p *Manager) initDB() error {
 		p.addResvLocked(resv)
 	}
 
-	p.utxoLockerL1.Init()
-	p.utxoLockerL2.Init()
+	if err := p.utxoLockerL1.Init(); err != nil {
+		return err
+	}
+	if err := p.utxoLockerL2.Init(); err != nil {
+		return err
+	}
+	// The L1 locker loads claims atomically saved with current channel and
+	// contract records. Never decode business state again to reconstruct them.
+	// The dedicated local consumer checks its durable branch after startup.
+	// Until then an exact previously confirmed spend is never a new input,
+	// even if a stale indexer temporarily reports it unspent.
 
 	p.repair()
 
@@ -321,6 +334,8 @@ func resetStatusChainState(status *Status, chain string) {
 	status.SyncHeightL2 = -1
 	status.BlockHashMapL1 = make(map[int]string)
 	status.BlockHashMapL2 = make(map[int]string)
+	status.L1BranchRecovery = nil
+	status.L1PendingEffects = nil
 	status.Unlock()
 }
 
@@ -512,6 +527,8 @@ func snapshotStatusLocked(status *Status) statusOnDisk {
 		SyncHeightL1:            status.SyncHeightL1,
 		BlockHashMapL1:          cloneIntStringMap(status.BlockHashMapL1),
 		BlockHashMapL2:          cloneIntStringMap(status.BlockHashMapL2),
+		L1BranchRecovery:        cloneL1BranchRecovery(status.L1BranchRecovery),
+		L1PendingEffects:        cloneL1ApplyObligation(status.L1PendingEffects),
 		MaxFeeRateL1:            status.MaxFeeRateL1,
 		HasStaked:               status.HasStaked,
 		ContractSubAccountIndex: status.ContractSubAccountIndex,
@@ -533,6 +550,8 @@ func decodeStatusFromBytes(buf []byte, status *Status) error {
 			SyncHeightL1:            onDisk.SyncHeightL1,
 			BlockHashMapL1:          onDisk.BlockHashMapL1,
 			BlockHashMapL2:          onDisk.BlockHashMapL2,
+			L1BranchRecovery:        onDisk.L1BranchRecovery,
+			L1PendingEffects:        onDisk.L1PendingEffects,
 			MaxFeeRateL1:            onDisk.MaxFeeRateL1,
 			HasStaked:               onDisk.HasStaked,
 			ContractSubAccountIndex: onDisk.ContractSubAccountIndex,
@@ -574,6 +593,8 @@ func applyStatusSnapshot(dst, src *Status) {
 		SyncHeightL1:            src.SyncHeightL1,
 		BlockHashMapL1:          cloneIntStringMap(src.BlockHashMapL1),
 		BlockHashMapL2:          cloneIntStringMap(src.BlockHashMapL2),
+		L1BranchRecovery:        cloneL1BranchRecovery(src.L1BranchRecovery),
+		L1PendingEffects:        cloneL1ApplyObligation(src.L1PendingEffects),
 		MaxFeeRateL1:            src.MaxFeeRateL1,
 		HasStaked:               src.HasStaked,
 		ContractSubAccountIndex: src.ContractSubAccountIndex,
@@ -592,6 +613,8 @@ func applyStatusSnapshot(dst, src *Status) {
 	dst.SyncHeightL1 = snapshot.SyncHeightL1
 	dst.BlockHashMapL1 = snapshot.BlockHashMapL1
 	dst.BlockHashMapL2 = snapshot.BlockHashMapL2
+	dst.L1BranchRecovery = snapshot.L1BranchRecovery
+	dst.L1PendingEffects = snapshot.L1PendingEffects
 	dst.MaxFeeRateL1 = snapshot.MaxFeeRateL1
 	dst.HasStaked = snapshot.HasStaked
 	dst.ContractSubAccountIndex = snapshot.ContractSubAccountIndex
@@ -691,11 +714,90 @@ func (p *Manager) SaveStatus() error {
 // locker state. Publish height and hash together only after the status write
 // succeeds, keeping the shared Status object unchanged on failure.
 func (p *Manager) SaveBlockMonitorProgress(l1 bool, height int, hash string, hashWindow int) error {
+	return p.saveBlockMonitorProgress(l1, height, hash, hashWindow, false, nil)
+}
+
+// SaveL1BranchRollback publishes the verified ancestor and completed Core
+// rollback together, in the existing checkpoint's DB write.
+func (p *Manager) SaveL1BranchRollback(height int, hash string, hashWindow int) error {
+	return p.saveBlockMonitorProgress(true, height, hash, hashWindow, true, nil)
+}
+
+// L1MonitorIdleRevision is sampled before inspecting local block work.
+func (p *Manager) L1MonitorIdleRevision() uint64 {
+	return p.l1CarrierPublicationGeneration.Load()
+}
+
+// SaveIdleL1MonitorProgress never fast-forwards across local work that was
+// published after the caller's empty-work observation.
+func (p *Manager) SaveIdleL1MonitorProgress(height, hashWindow int, idleRevision uint64) error {
+	return p.saveBlockMonitorProgress(true, height, "", hashWindow, false, &idleRevision)
+}
+
+func (p *Manager) saveBlockMonitorProgress(l1 bool, height int, hash string, hashWindow int, branchRollback bool, idleRevision *uint64) error {
+	var blockReceipt *coreSpliceApply
+	defer func() {
+		if blockReceipt != nil {
+			p.applySpliceBlockOutputs(blockReceipt.pendingCtx, blockReceipt.block, blockReceipt.epoch, blockReceipt.pending)
+		}
+	}()
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
+	if l1 {
+		p.l1CarrierFrontierMu.Lock()
+		defer p.l1CarrierFrontierMu.Unlock()
+		if idleRevision != nil && *idleRevision != p.l1CarrierPublicationGeneration.Load() {
+			return ErrL1BlockApplyDeferred
+		}
+	}
 	p.status.Lock()
 	defer p.status.Unlock()
 	onDisk := snapshotStatusLocked(p.status)
+	if pending := onDisk.L1PendingEffects; l1 && pending != nil {
+		if !pending.Block.valid() || int(pending.Block.Height) != onDisk.SyncHeightL1+1 ||
+			onDisk.BlockHashMapL1[onDisk.SyncHeightL1] != pending.ParentHash {
+			return fmt.Errorf("invalid L1 application obligation")
+		}
+		if !branchRollback && (idleRevision != nil ||
+			height != int(pending.Block.Height) || hash != pending.Block.Hash ||
+			p.l1CarrierApplyActive != 0 || p.l1CarrierAppliedEffect != pending.Block) {
+			return fmt.Errorf("L1 application obligation has not completed for %s", pending.Block)
+		}
+		onDisk.L1PendingEffects = nil
+	}
+	var spliceChanges map[string]coreSpliceTrack
+	var seenSplice *coreSpliceApply
+	if branchRollback {
+		fork := onDisk.L1BranchRecovery
+		ancestor := l1CarrierPoint{Height: int64(height), Hash: hash}
+		if fork == nil || !ancestor.valid() || ancestor.Height >= fork.OldTip.Height ||
+			p.status.BlockHashMapL1[height] != hash {
+			return fmt.Errorf("invalid L1 recovery checkpoint")
+		}
+		if !fork.EarliestAncestor.valid() || ancestor.Height < fork.EarliestAncestor.Height {
+			fork.EarliestAncestor = ancestor
+		}
+		fork.RolledBack = true
+		if p.IsServerMode() {
+			var err error
+			if spliceChanges, err = p.coreSpliceRewind(ancestor, p.status.BlockHashMapL1); err != nil {
+				return err
+			}
+		}
+	} else if l1 && idleRevision == nil && p.coreSpliceApplied != nil {
+		seen := p.coreSpliceApplied
+		if seen.block == (l1CarrierPoint{Height: int64(height), Hash: hash}) && seen.epoch == p.l1CarrierReorgEpoch.Load() &&
+			p.l1CarrierApplyActive == 0 && height == onDisk.SyncHeightL1+1 &&
+			onDisk.BlockHashMapL1[onDisk.SyncHeightL1] == seen.parent {
+			var err error
+			if spliceChanges, err = p.checkCoreSpliceApply(seen); err != nil {
+				return err
+			}
+			if len(seen.pending) != 0 {
+				seenSplice = seen
+			}
+		}
+	}
 	progress, hashes := &onDisk.SyncHeightL2, &onDisk.BlockHashMapL2
 	if l1 {
 		progress, hashes = &onDisk.SyncHeightL1, &onDisk.BlockHashMapL1
@@ -719,11 +821,18 @@ func (p *Manager) SaveBlockMonitorProgress(l1 bool, height int, hash string, has
 	if err != nil {
 		return err
 	}
-	if err := p.db.Write([]byte(DB_KEY_STATUS), buf); err != nil {
+	if err := p.saveCoreSpliceProgress(buf, spliceChanges); err != nil {
 		return err
 	}
+	blockReceipt = seenSplice // only after successful authoritative ACK
 	if l1 {
+		p.coreSpliceApplied = nil
 		p.status.SyncHeightL1, p.status.BlockHashMapL1 = *progress, *hashes
+		p.status.L1PendingEffects = onDisk.L1PendingEffects
+		p.l1CarrierAppliedEffect = l1CarrierPoint{}
+		if branchRollback {
+			p.status.L1BranchRecovery = onDisk.L1BranchRecovery
+		}
 	} else {
 		p.status.SyncHeightL2, p.status.BlockHashMapL2 = *progress, *hashes
 	}
@@ -1012,11 +1121,11 @@ func DeleteAllLockedUtxo(db db.KVDB, network string) error {
 }
 
 // 暂时不考虑地址
-func loadAllLockedUtxoFromDB(db db.KVDB, network string) map[string]*LockedUtxo {
-	prefix := []byte(GetDBKeyPrefix() + DB_KEY_LOCKEDUTXO + network)
+func loadAllLockedUtxoFromDB(db db.KVDB, network string) (map[string]*LockedUtxo, error) {
+	prefix := []byte(GetDBKeyPrefix() + DB_KEY_LOCKEDUTXO + network + "-")
 
 	result := make(map[string]*LockedUtxo, 0)
-	db.BatchRead(prefix, false, func(k, v []byte) error {
+	err := db.BatchRead(prefix, false, func(k, v []byte) error {
 		_, utxo, err := ParseLockedUtxoKey(string(k))
 		if err != nil {
 			Log.Errorf("ParseLockedUtxoKey failed. %v", err)
@@ -1034,7 +1143,7 @@ func loadAllLockedUtxoFromDB(db db.KVDB, network string) map[string]*LockedUtxo 
 		return nil
 	})
 
-	return result
+	return result, err
 }
 
 // 暂时不考虑地址
@@ -1354,7 +1463,7 @@ func (p *Manager) initializeLocalChannels(includeInFlight bool) error {
 	if initialized {
 		return nil
 	}
-	channels, err := p.LoadAllChannelInDBFromDB()
+	channels, err := p.loadStartupChannelSnapshots()
 	if err != nil {
 		return err
 	}
@@ -1365,6 +1474,21 @@ func (p *Manager) initializeLocalChannels(includeInFlight bool) error {
 		}
 		current := p.GetChannel(id)
 		recoveredCommitment := false
+		if stored.Status == CS_READY && current == nil {
+			pending, err := p.inspectSTPReadyJournals(stored)
+			if errors.Is(err, errInvalidSTPReadyJournal) {
+				Log.Warningf("quarantine channel %s at startup: %v", id, err)
+				continue
+			}
+			if err != nil {
+				initializationErrors = append(initializationErrors, fmt.Errorf("channel %s recovery read: %w", id, err))
+				continue
+			}
+			if pending && !includeInFlight {
+				Log.Warningf("channel %s requires signed recovery before READY installation", id)
+				continue
+			}
+		}
 		if includeInFlight {
 			recovered, err := p.LoadSTPRevocationRecovery(stored)
 			if err != nil {
@@ -1440,6 +1564,8 @@ func (p *Manager) initializeLocalChannels(includeInFlight bool) error {
 		p.localReadyChannelsInitialized = true
 		p.mutex.Unlock()
 	}
+	// A bad record must not block recovery of other installed channels.
+	p.startSTPChannelMaterialRestore()
 	return errors.Join(initializationErrors...)
 }
 
@@ -1585,6 +1711,9 @@ func (p *Manager) loadPendingSplicingChannel(resv *SplicingReservation) (*Channe
 	}
 	if stored.ChannelId != resv.ChannelId || stored.Status != CS_READY || stored.UpdateTime != resv.Id {
 		return nil, fmt.Errorf("channel %s identity, READY state or splicing generation mismatch", resv.ChannelId)
+	}
+	if err := p.requireSTPReadyJournals(stored); err != nil {
+		return nil, err
 	}
 	if stored.LocalWalletId != resv.WalletId.Id || stored.LocalChanCfg.WalletId != resv.WalletId.SubAccountId {
 		return nil, fmt.Errorf("channel %s wallet/account does not match splicing reservation", resv.ChannelId)
@@ -1735,6 +1864,12 @@ func (p *Manager) rehydratePendingLocalActionRuntime() error {
 				"restore local action %d channel %s: channel belongs to another wallet",
 				id, param.ChannelId))
 			continue
+		}
+		if channel.Status == CS_READY {
+			if err := p.requireSTPReadyJournals(&channel.ChannelInDB); err != nil {
+				recoveryErrors = append(recoveryErrors, fmt.Errorf("restore local action %d channel %s: %w", id, param.ChannelId, err))
+				continue
+			}
 		}
 
 		p.mutex.RLock()
@@ -1985,6 +2120,11 @@ func (p *Manager) loadPendingFundingChannel(channelID string, reservationID int6
 	if stored.FundingTime != reservationID {
 		return nil, fmt.Errorf("channel %s funding generation %d does not match reservation %d",
 			channelID, stored.FundingTime, reservationID)
+	}
+	if stored.Status == CS_READY {
+		if err := p.requireSTPReadyJournals(stored); err != nil {
+			return nil, err
+		}
 	}
 	if walletID.Id != 0 && stored.LocalWalletId != 0 && stored.LocalWalletId != walletID.Id {
 		return nil, fmt.Errorf("channel %s local wallet %d does not match reservation wallet %d",

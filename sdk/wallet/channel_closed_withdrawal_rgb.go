@@ -14,19 +14,8 @@ import (
 	swire "github.com/sat20-labs/satoshinet/wire"
 )
 
-// Missing channel material must fail in the channel branch, not fall through to
-// an unrelated legacy Other package. This predicate grants no authorization.
-func closedWithdrawalHasRGB(channel *ChannelInDB) bool {
-	if channel == nil {
-		return false
-	}
-	return len(channel.AssetFunding[rgb11wallet.Protocol]) != 0 ||
-		channel.RemoteCommitment != nil && (channel.RemoteCommitment.RGBClientRecovery != nil ||
-			len(channel.RemoteCommitment.AssetProofs[rgb11wallet.Protocol]) != 0)
-}
-
-// This initial explicit exit supports only the independently prepared RGB
-// child and plain fee carriers. A mixed package is rejected in its entirety.
+// This explicit exit verifies the prepared RGB sweep and its plain fee inputs.
+// The indexed exit has separate rules for its supported assets.
 func rgbClosedWithdrawalPackage(channel *Channel, parent *wire.MsgTx) (*rgb11wallet.ChannelPackage, *CommitmentTx, error) {
 	if channel == nil || channel.LocalWallet() == nil || !channel.IsInitiator || parent == nil || channel.RemoteCommitment == nil {
 		return nil, nil, fmt.Errorf("missing RGB closed withdrawal context")
@@ -37,11 +26,12 @@ func rgbClosedWithdrawalPackage(channel *Channel, parent *wire.MsgTx) (*rgb11wal
 		channel.LocalChanCfg.PaymentKey == nil || w.GetPaymentPubKey() == nil || !channel.LocalChanCfg.PaymentKey.IsEqual(w.GetPaymentPubKey()) {
 		return nil, nil, fmt.Errorf("RGB withdrawal belongs to another wallet account")
 	}
-	var recoveryTx *wire.MsgTx
-	if remote.RGBClientRecovery != nil {
-		recoveryTx = remote.RGBClientRecovery.CommitTx
+	recovery, branch := rgbClosedWithdrawalSweep(remote)
+	if recovery == nil || remote.DeAnchorTx == nil || len(remote.NextTxs) != 0 ||
+		len(remote.AssetProofs) != 1 || len(remote.AssetProofs[rgb11wallet.Protocol]) == 0 {
+		return nil, nil, fmt.Errorf("RGB withdrawal requires its complete server-main recovery package")
 	}
-	for _, tx := range []*wire.MsgTx{parent, remote.CommitTx, recoveryTx} {
+	for _, tx := range []*wire.MsgTx{parent, remote.CommitTx, recovery.CommitTx} {
 		if tx == nil || len(tx.TxIn) == 0 || len(tx.TxOut) == 0 {
 			return nil, nil, fmt.Errorf("incomplete RGB withdrawal transaction")
 		}
@@ -56,10 +46,8 @@ func rgbClosedWithdrawalPackage(channel *Channel, parent *wire.MsgTx) (*rgb11wal
 			}
 		}
 	}
-	if remote.CommitTx == nil || remote.CommitTx.TxID() != parent.TxID() || remote.RGBClientRecovery == nil ||
-		remote.DeAnchorTx == nil || len(remote.Others) != 0 || len(remote.NextTxs) != 0 ||
-		len(remote.AssetProofs) != 1 || len(remote.AssetProofs[rgb11wallet.Protocol]) == 0 {
-		return nil, nil, fmt.Errorf("RGB withdrawal requires its complete separate server-main recovery package")
+	if remote.CommitTx.TxID() != parent.TxID() {
+		return nil, nil, fmt.Errorf("RGB withdrawal changed the server-main commitment")
 	}
 	for _, proofs := range []map[string][]byte{channel.AssetFunding, channel.ClosingAssetProofs, remote.RecoveryProofs} {
 		for protocol := range proofs {
@@ -92,7 +80,6 @@ func rgbClosedWithdrawalPackage(channel *Channel, parent *wire.MsgTx) (*rgb11wal
 			}
 		}
 	}
-	recovery := remote.RGBClientRecovery
 	if recovery.DeAnchorTx != nil || len(recovery.RecoveryProofs) != 0 {
 		return nil, nil, fmt.Errorf("unexpected RGB withdrawal dependencies")
 	}
@@ -119,10 +106,20 @@ func rgbClosedWithdrawalPackage(channel *Channel, parent *wire.MsgTx) (*rgb11wal
 	}
 	last := pkg.Steps[len(pkg.Steps)-1]
 	end := child.Steps[len(child.Steps)-1]
-	if last.Context.Branch != "server" || end.Context.Branch != rgbClientRecoveryBranch || end.Context.Operation != string(STPOpForceClose) {
+	if last.Context.Branch != "server" || end.Context.Branch != branch || end.Context.Operation != string(STPOpForceClose) {
 		return nil, nil, fmt.Errorf("RGB withdrawal changed its authorized branch")
 	}
 	return pkg, recovery, nil
+}
+
+func rgbClosedWithdrawalSweep(remote *ChannelCommitment) (*CommitmentTx, string) {
+	if len(remote.AuxiliaryRecovery) == 0 && len(remote.Others) == 1 {
+		return remote.Others[0], "other-sweep"
+	}
+	if len(remote.AuxiliaryRecovery) == 1 && len(remote.Others) == 0 {
+		return remote.AuxiliaryRecovery[rgb11wallet.Protocol], rgbClientRecoveryBranch
+	}
+	return nil, ""
 }
 
 // Read-only preflight. Historical validation establishes the exact old main
@@ -291,7 +288,7 @@ func (p *Manager) prepareRGBClosedWithdrawal(channel *Channel, parent *wire.MsgT
 		if !spent.Spent && (spent.SpendingTx != "" || confirmedChild != "") {
 			return nil, nil, 0, fmt.Errorf("RGB withdrawal has contradictory current spend evidence")
 		}
-		indexed, indexErr := p.l1IndexerClient.GetTxOutput(point)
+		indexed, indexErr := p.l1IndexerClient.getIndexedTxOutput(point)
 		if indexErr == nil && indexed != nil && len(indexed.Assets) != 0 {
 			return nil, nil, 0, fmt.Errorf("RGB withdrawal input contains an indexed co-asset")
 		}
@@ -385,4 +382,76 @@ func (p *Manager) completeRGBClosedWithdrawal(resv *ClosingReservation) error {
 		return err
 	}
 	return nil
+}
+
+func (rgb11STPProtocol) prepareClosedWithdrawalMaterial(p *Manager, channel *Channel, parent *wire.MsgTx, pending bool) (*ClosingDataInDB, error) {
+	txs, deanchor, _, err := p.prepareRGBClosedWithdrawal(channel, parent, pending)
+	if err != nil {
+		return nil, err
+	}
+	recovery, _ := rgbClosedWithdrawalSweep(channel.RemoteCommitment)
+	return &ClosingDataInDB{CloseTx: parent.Copy(), PreTxs: txs,
+		AssetProofs: cloneSTPAssetProofs(recovery.AssetProofs),
+		DeAnchorTx:  deanchor}, nil
+}
+
+func (rgb11STPProtocol) completeClosedWithdrawalMaterial(p *Manager, resv *ClosingReservation) error {
+	return p.completeRGBClosedWithdrawal(resv)
+}
+
+func (rgb11STPProtocol) verifyRetiredWithdrawalJournal(p *Manager, channel *Channel) error {
+	inventory, err := stpRGB11Inventory(channel)
+	if err != nil {
+		return err
+	}
+	if len(inventory.Sources) != 0 || len(inventory.LastPackage) == 0 ||
+		channel.AssetEntropy == ([32]byte{}) || currentClosedWithdrawalClaim(&channel.ChannelInDB, rgb11wallet.Protocol) {
+		return fmt.Errorf("private withdrawal obligation is not fully retired")
+	}
+	pkg, err := rgb11wallet.DecodeChannelPackage(inventory.LastPackage)
+	if err != nil {
+		return err
+	}
+	if err := verifySTPRGB11PackageContext(channel, pkg); err != nil {
+		return err
+	}
+	last := pkg.Steps[len(pkg.Steps)-1]
+	if last.Context.Operation != string(STPOpSpliceOut) || last.Context.Branch != "funding" {
+		return fmt.Errorf("stored exit history is not a final splice-out")
+	}
+	tx := new(wire.MsgTx)
+	reader := bytes.NewReader(last.Tx)
+	if err := tx.Deserialize(reader); err != nil || reader.Len() != 0 {
+		return fmt.Errorf("invalid transaction in stored exit journal")
+	}
+	for _, commit := range []*ChannelCommitment{channel.LocalCommitment, channel.RemoteCommitment} {
+		if commit != nil && commit.CommitTx != nil && commit.CommitTx.TxHash() == tx.TxHash() {
+			return fmt.Errorf("historical exit cannot be the current commitment")
+		}
+	}
+	for _, assignment := range last.Assignments {
+		if uint64(assignment.OutputIndex) >= uint64(len(tx.TxOut)) || tx.TxOut[assignment.OutputIndex] == nil ||
+			bytes.Equal(tx.TxOut[assignment.OutputIndex].PkScript, channel.GetChannelPkScript()) {
+			return fmt.Errorf("the stored exit still allocates private assets to the channel")
+		}
+	}
+	channel.Mutex.RLock()
+	facts, inventories, packages, err := captureSTPRGBEvidence(channel, nil, nil, nil, nil, nil, nil)
+	channel.Mutex.RUnlock()
+	if err != nil {
+		return err
+	}
+	if facts == nil {
+		return fmt.Errorf("missing accepted exit evidence")
+	}
+	// Check the exact accepted history plus its canonical transition only
+	// against local bytes. No wallet projection or live Bitcoin query
+	// justifies a proofless withdrawal after this classification.
+	if err := p.prepareAcceptedSTPMaterial(facts, inventories, packages, nil); err != nil {
+		return err
+	}
+	if _, err := rgb11wallet.ValidateChannelPackage(context.Background(), pkg, tx, facts.useView()); err != nil {
+		return err
+	}
+	return facts.useView().complete()
 }

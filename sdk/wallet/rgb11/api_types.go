@@ -65,17 +65,18 @@ type RGB11Reservation struct {
 }
 
 type RGB11State struct {
-	Reservations      []*RGB11Reservation `json:"reservations"`
-	Initialized       bool                `json:"initialized"`
-	SyncStatus        string              `json:"sync_status"`
-	ConsistencyStatus string              `json:"consistency_status"`
-	TickerInfos       []*RGB11TickerInfo  `json:"ticker_infos"`
-	Assets            indexer.TxAssets    `json:"assets"`
-	AvailableAssets   indexer.TxAssets    `json:"available_assets"`
-	PendingAssets     indexer.TxAssets    `json:"pending_assets"`
-	Outputs           []*RGB11Output      `json:"outputs"`
-	Proofs            []*AllocationProof  `json:"proofs"`
-	Transfers         []*TransferState    `json:"transfers"`
+	Reservations           []*RGB11Reservation `json:"reservations"`
+	Initialized            bool                `json:"initialized"`
+	SyncStatus             string              `json:"sync_status"`
+	ConsistencyStatus      string              `json:"consistency_status"`
+	HasOnlyLocalizedDamage bool                `json:"-"`
+	TickerInfos            []*RGB11TickerInfo  `json:"ticker_infos"`
+	Assets                 indexer.TxAssets    `json:"assets"`
+	AvailableAssets        indexer.TxAssets    `json:"available_assets"`
+	PendingAssets          indexer.TxAssets    `json:"pending_assets"`
+	Outputs                []*RGB11Output      `json:"outputs"`
+	Proofs                 []*AllocationProof  `json:"proofs"`
+	Transfers              []*TransferState    `json:"transfers"`
 }
 
 type RGB11IssueRequest struct {

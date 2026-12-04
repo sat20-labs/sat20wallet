@@ -14,44 +14,11 @@ import (
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 )
 
-// This is part of the explicit reopen transaction, not a read-only evidence
-// preparation. The existing backup retains the complete old signed obligation,
-// including the dormant recovery branch, before c- can name a fresh channel.
-func (p *Manager) preserveSTPRGBClosedChannelSource(channelID string) error {
-	return p.preserveSTPRGBClosedChannelSourceForWallet(channelID, p.GetWallet())
-}
-
-func (p *Manager) preserveSTPRGBClosedChannelSourceForWallet(channelID string, owner common.Wallet) error {
-	raw, err := p.GetDB().Read([]byte(GetChannelKey(channelID)))
-	if errors.Is(err, indexer.ErrKeyNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var stored ChannelInDB
-	if err := DecodeFromBytes(raw, &stored); err != nil {
-		return err
-	}
-	remote := stored.RemoteCommitment
-	if remote == nil || len(remote.AssetProofs[rgb11wallet.Protocol]) == 0 || stored.Status != CS_CLOSED_FORCELY {
-		return nil
-	}
-	if owner == nil || !stored.IsInitiator || stored.ChannelId != channelID ||
-		stored.LocalWalletId != owner.GetId() || stored.LocalChanCfg.WalletId != owner.GetSubAccount() ||
-		stored.LocalChanCfg.PaymentKey == nil || !stored.LocalChanCfg.PaymentKey.IsEqual(owner.GetPaymentPubKey()) ||
-		remote.CommitTx == nil || stored.ClosingTx == nil || remote.CommitTx.TxID() != stored.ClosingTx.TxID() {
-		return fmt.Errorf("closed RGB source does not match the reopening account and peer commitment")
-	}
-	// No PrepareForSave or recovery loader: preserve the old DB bytes exactly.
-	return p.GetDB().Write([]byte(GetChannelBackupKey(channelID)), append([]byte(nil), raw...))
-}
-
 // Recover only the selected carrier from the last closed server commitment.
 // This function is called after releasing the capture read lock and before the
 // original expansion business lock. It never writes a source, projection,
 // backup, channel balance, or inventory.
-func (p *Manager) prepareSTPRGBClosedChannelSource(f *STPRGBReservationEvidence, owner common.Wallet,
+func (p *Manager) prepareSTPRGBClosedChannelSource(f *stpRGBReservationEvidence, owner common.Wallet,
 	asset *indexer.AssetName, point string) ([]byte, error) {
 	if f == nil || owner == nil || asset == nil || asset.Protocol != rgb11wallet.Protocol {
 		return nil, nil
@@ -291,10 +258,17 @@ func (graph *rgb11ReceiptGraph) validateClosedPrivateTerminal(point string, scri
 // and its full query closure captured before the lock; normal funding validation
 // below rechecks it through that request's immutable evidence view.
 func (protocol rgb11STPProtocol) closedChannelFunding(input *TxOutput, asset *indexer.AssetName) (rgb11wallet.ChannelFunding, bool, error) {
-	if protocol.view == nil || protocol.view.facts == nil || len(protocol.view.facts.closedSourceFunding) == 0 {
+	if protocol.view == nil || protocol.view.facts == nil {
 		return rgb11wallet.ChannelFunding{}, false, nil
 	}
-	inventory, err := rgb11wallet.DecodeChannelInventory(protocol.view.facts.closedSourceFunding)
+	raw := protocol.view.facts.closedSourceFunding
+	if protocol.view.facts.acceptedSource != nil {
+		raw = protocol.view.facts.acceptedSource.Inventory
+	}
+	if len(raw) == 0 {
+		return rgb11wallet.ChannelFunding{}, false, nil
+	}
+	inventory, err := rgb11wallet.DecodeChannelInventory(raw)
 	if err != nil || len(inventory.Sources) != 1 || len(inventory.LastPackage) != 0 {
 		return rgb11wallet.ChannelFunding{}, false, fmt.Errorf("invalid captured RGB closed source")
 	}
@@ -304,4 +278,49 @@ func (protocol rgb11STPProtocol) closedChannelFunding(input *TxOutput, asset *in
 		return rgb11wallet.ChannelFunding{}, false, fmt.Errorf("RGB closed source changed its exact selected carrier")
 	}
 	return source, true, nil
+}
+
+func (rgb11STPProtocol) closedRestoreAssetOutput(p *Manager, w common.Wallet, point string, name AssetName, retained bool) (*TxOutput, AssetName, error) {
+	if retained {
+		output, err := p.l1IndexerClient.getIndexedTxOutput(point)
+		return output, name, err
+	}
+	scoped, err := p.newScopedRGB11Manager(localRGB11Account{WalletID: w.GetId(), AccountIndex: w.GetSubAccount(), Address: w.GetAddress(), Wallet: w})
+	if err != nil {
+		return nil, name, err
+	}
+	output, err := scoped.getL1TxOutput(point)
+	if err != nil {
+		return nil, name, err
+	}
+	local, err := p.RGB11LocalAsset(&name.AssetName)
+	if err != nil {
+		return nil, name, err
+	}
+	name.AssetName = *local
+	return output, name, nil
+}
+
+func (rgb11STPProtocol) nextClosedCarrier(p *Manager, w common.Wallet, channelID string, height int,
+	parent string, asset indexer.AssetName, known map[string]*TxOutput) (string, error) {
+	return p.nextClosedRGBCarrier(w, channelID, height, parent, asset, known)
+}
+
+func (rgb11STPProtocol) acceptedFundingSource(raw []byte, point string) ([]byte, indexer.AssetInfo, error) {
+	inventory, err := rgb11wallet.DecodeChannelInventory(raw)
+	if err != nil {
+		return nil, indexer.AssetInfo{}, err
+	}
+	for _, source := range inventory.Sources {
+		if source.OutPoint != point {
+			continue
+		}
+		proof, err := rgb11wallet.EncodeChannelInventory([]rgb11wallet.ChannelFunding{source})
+		return proof, indexer.AssetInfo{Name: source.AssetName, Amount: *source.Amount.Clone()}, err
+	}
+	return nil, indexer.AssetInfo{}, fmt.Errorf("validated funding did not contain its exact RGB carrier")
+}
+
+func (rgb11STPProtocol) allowsExternalCarrierLock(lock *LockedUtxo) bool {
+	return lock != nil && (lock.Reason == common.UtxoLockRGB || lock.Reason == common.UtxoLockRGBPending)
 }

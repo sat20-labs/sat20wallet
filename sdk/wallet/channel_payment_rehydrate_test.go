@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	swire "github.com/sat20-labs/satoshinet/wire"
 )
@@ -18,6 +19,7 @@ func pendingPaymentRestartFixture(t *testing.T, phases ...ResvStatus) (*Manager,
 	_chain = "testnet"
 	t.Cleanup(func() { _chain = oldChain })
 	manager, stored := localReadyTestFixture(t, len(phases))
+	bindReadyJournalTestFunding(t, stored)
 	channel := &Channel{ChannelInDB: *stored, manager: manager, localWallet: manager.wallet}
 	input := &TxOutput_SatsNet{OutPointStr: fmt.Sprintf("%064x:0", 701),
 		OutValue: swire.TxOut{Value: 20_000, PkScript: channel.GetLocalPkScript()}}
@@ -218,21 +220,34 @@ func TestPaymentRuntimeRecoveryPreservesOtherOperation(t *testing.T) {
 }
 
 func TestPaymentRecoveryObligations(t *testing.T) {
-	for _, state := range []string{"unrevoked", "revoked", "corrupt", "prepared"} {
+	const protectedPoint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff:0"
+	for _, state := range []string{"unrevoked", "revoked", "corrupt", "incomplete", "prepared"} {
 		t.Run(state, func(t *testing.T) {
 			manager, stored, _ := pendingPaymentRestartFixture(t, RS_PAYMENT_BROADCASTED)
 			context := &Channel{ChannelInDB: *stored}
 			key := stpCommitmentKey(context, "local")
-			record := &stpCommitmentRecord{Version: 1, Role: "local", ChannelID: stored.ChannelId,
-				Height: uint64(stored.CommitHeight) + 1, RevokedPrevious: state == "revoked"}
-			raw, err := EncodeToBytes(record)
+			record := signedReadyJournalTestRecord(t, manager, stored, "local")
+			record.RevokedPrevious = state == "revoked"
+			var value any = record
+			if state == "incomplete" {
+				record.Commitment = nil // Decodes with a valid envelope; still unsafe.
+			} else if state == "prepared" {
+				remote := signedReadyJournalTestRecord(t, manager, stored, "remote")
+				key = stpPreparedRecoveryKey(context)
+				value = &stpPreparedRecoveryRecord{Version: 1, ChannelID: stored.ChannelId, Height: record.Height,
+					CommitTxID: remote.Commitment.CommitTx.TxID(), OldChannel: stored, Candidate: remote.Channel}
+			}
+			raw, err := EncodeToBytes(value)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if state == "corrupt" {
+				// Emulate a damaged journal value after a valid current-format
+				// atomic save. The separately persisted owner must survive.
+				if err := manager.utxoLockerL1.putWithProtectedInputs(key, raw, map[string]struct{}{protectedPoint: {}}); err != nil {
+					t.Fatal(err)
+				}
 				raw = []byte("damaged channel obligation")
-			} else if state == "prepared" {
-				key = stpPreparedRecoveryKey(context)
 			}
 			if err := manager.db.Write(key, raw); err != nil {
 				t.Fatal(err)
@@ -247,6 +262,130 @@ func TestPaymentRecoveryObligations(t *testing.T) {
 			after, err := manager.db.Read(key)
 			if err != nil || !bytes.Equal(raw, after) {
 				t.Fatal("ordinary payment recovery rewrote channel evidence")
+			}
+			if state == "corrupt" {
+				locker := NewUtxoLocker(manager.db, nil, L1_NETWORK_BITCOIN)
+				if err := locker.Init(); err != nil || !locker.IsLocked(protectedPoint) ||
+					!manager.utxoLockerL1.IsLocked(protectedPoint) {
+					t.Fatalf("corrupt commitment lost its durable Locker claim: %v", err)
+				}
+				for _, payment := range manager.GetPaymentReservations() {
+					if payment.Channel != nil {
+						t.Fatal("corrupt commitment rebound a pending payment")
+					}
+				}
+			}
+		})
+	}
+}
+
+func bindReadyJournalTestFunding(t *testing.T, stored *ChannelInDB) {
+	t.Helper()
+	redeem, script, err := GetP2WSHscript(stored.GetLocalPubKey().SerializeCompressed(), stored.GetRemotePubKey().SerializeCompressed())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored.RedeemScript, stored.ChanPoint.OutValue.PkScript = redeem, script
+	stored.StaticMerkleRoot = stored.CalcStaticMerkleRoot()
+}
+
+func signedReadyJournalTestRecord(t *testing.T, p *Manager, stored *ChannelInDB, role string) *stpCommitmentRecord {
+	t.Helper()
+	channel, err := cloneSTPRecoveryChannel(&Channel{ChannelInDB: *stored, manager: p, localWallet: p.wallet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitment := channel.LocalCommitment
+	if role == "remote" {
+		commitment = channel.RemoteCommitment
+	}
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(channel.ChanPoint.TxIn())
+	tx.AddTxOut(wire.NewTxOut(channel.ChanPoint.Value()-1_000, channel.GetChannelPkScript()))
+	commitment.CommitTx = tx
+	commitment.CommitSig, err = PartialSignTxWithWallet(p.wallet, tx, channel.GetCommitmentPrefetchor(), channel.RedeemScript,
+		false, channel.GetRemotePubKey().SerializeCompressed())
+	if err != nil {
+		t.Fatal(err)
+	}
+	deanchor, fetcher, err := CreateClosingDeAnchorTx(channel, tx.TxID(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitment.DeAnchorTx = deanchor
+	if len(deanchor.TxIn) != 0 {
+		commitment.DeAnchorSig, err = PartialSignTxWithChannel_SatsNet(channel, deanchor, fetcher)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &stpCommitmentRecord{Version: 1, Role: role, ChannelID: stored.ChannelId,
+		Height: uint64(stored.CommitHeight) + 1, Channel: &channel.ChannelInDB, Commitment: commitment,
+		AssetEntropy: channel.AssetEntropy, AssetFunding: cloneSTPAssetProofs(channel.AssetFunding)}
+}
+
+func TestColdStartupQuarantinesOnlyDamagedChannel(t *testing.T) {
+	const protectedPoint = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:0"
+	for _, source := range []string{"snapshot", "local", "remote"} {
+		t.Run(source, func(t *testing.T) {
+			manager, damage := localReadyTestFixture(t, 1)
+			bindReadyJournalTestFunding(t, damage)
+			if err := manager.SaveChannelInDB(damage); err != nil {
+				t.Fatal(err)
+			}
+			template, err := manager.db.Read([]byte(GetChannelKey(damage.ChannelId)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var healthy ChannelInDB
+			if err := DecodeFromBytes(template, &healthy); err != nil {
+				t.Fatal(err)
+			}
+			peer := manager.wallet.Clone()
+			peer.SetSubAccount(1)
+			healthy.RemoteChanCfg.PaymentKey = peer.GetPaymentPubKey()
+			healthy.RemoteChanCfg.RevocationBasePoint = peer.GetRevocationBaseKey()
+			healthy.ChannelId, err = GetP2WSHaddress(healthy.GetLocalPubKey().SerializeCompressed(), healthy.GetRemotePubKey().SerializeCompressed())
+			if err != nil || healthy.ChannelId == damage.ChannelId {
+				t.Fatalf("cannot construct independent healthy channel: %v", err)
+			}
+			healthy.Address = healthy.ChannelId
+			bindReadyJournalTestFunding(t, &healthy)
+			if err := manager.SaveChannelInDB(&healthy); err != nil {
+				t.Fatal(err)
+			}
+
+			key, raw := []byte(GetChannelKey(damage.ChannelId)), template
+			if source != "snapshot" {
+				key = stpCommitmentKey(&Channel{ChannelInDB: *damage}, source)
+				raw, err = EncodeToBytes(signedReadyJournalTestRecord(t, manager, damage, source))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := manager.utxoLockerL1.putWithProtectedInputs(key, raw, map[string]struct{}{protectedPoint: {}}); err != nil {
+				t.Fatal(err)
+			}
+			corrupt := []byte("damaged channel recovery data")
+			if err := manager.db.Write(key, corrupt); err != nil {
+				t.Fatal(err)
+			}
+			restartPaymentFixture(t, manager)
+			if _, err := manager.UnlockWallet("password"); err != nil {
+				t.Fatal(err)
+			}
+			if manager.GetChannel(damage.ChannelId) != nil || manager.FindChannel(damage.ChannelId) != nil ||
+				manager.GetChannel(healthy.ChannelId) == nil {
+				t.Fatal("startup did not isolate just the malformed channel")
+			}
+			stored, err := manager.db.Read(key)
+			if err != nil || !bytes.Equal(stored, corrupt) || !manager.utxoLockerL1.IsLocked(protectedPoint) {
+				t.Fatalf("startup discarded the damaged source or its independent protection: %v", err)
+			}
+			if source == "snapshot" {
+				if _, err := manager.LoadAllChannelInDBFromDB(); err == nil {
+					t.Fatal("strict channel loading accepted a damaged snapshot")
+				}
 			}
 		})
 	}

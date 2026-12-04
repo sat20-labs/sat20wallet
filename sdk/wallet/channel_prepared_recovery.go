@@ -58,12 +58,12 @@ func (p *Manager) readSTPPreparedRecovery(channel *Channel) (*stpPreparedRecover
 	// already be independently broadcastable once that exact parent confirms.
 	check := *candidate
 	check.LocalCommitment = candidate.RemoteCommitment
-	if _, err := encodeSTPOtherTransactions(&check); err != nil {
+	if err := verifySTPSweeps(check.LocalCommitment); err != nil {
 		return nil, err
 	}
-	// Validate the separate dormant RGB obligation alongside, without changing
-	// which legacy Other packages the existing ARC reader accepts or consumes.
-	if _, err := encodeRGBClientRecovery(&check, check.LocalCommitment); err != nil {
+	// Validate protocol-keyed recovery obligations independently of the
+	// channel's ordinary dependent transactions.
+	if _, err := encodeAuxiliaryRecovery(&check, check.LocalCommitment); err != nil {
 		return nil, err
 	}
 	return &record, nil
@@ -220,12 +220,9 @@ func (p *Manager) importSTPPreparedFunding(channel *Channel) error {
 		if len(channel.AssetFunding[protocol.Protocol()]) == 0 {
 			continue
 		}
-		if rgb, ok := protocol.(rgb11STPProtocol); ok {
-			rgb.prepared = record.Candidate
-			protocol = rgb
-		}
 		if settlement, ok := protocol.(STPAssetPreparedFundingSettlement); ok {
-			if err := settlement.ImportPreparedChannelFunding(p, channel, channel.FundingParents); err != nil {
+			request := STPPreparedFundingSettlement{Channel: channel, Candidate: record.Candidate, Parents: channel.FundingParents}
+			if err := settlement.ImportPreparedChannelFunding(p, request); err != nil {
 				return err
 			}
 		}

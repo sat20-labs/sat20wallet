@@ -189,6 +189,35 @@ func (p *rgb11Manager) syncRGBMailbox(ctx context.Context,
 				return nil, err
 			}
 			result.ACKs++
+		case rgbGroupKind:
+			envelope, err := decodeRGBGroupEnvelope(direct)
+			if err != nil {
+				result.Invalid++
+				result.ErrorDetails = append(result.ErrorDetails, fmt.Sprintf("consignment group %s: %v", messageID, err))
+				continue
+			}
+			if p.rgb11AddressMessageProcessed("consignment", messageID) {
+				result.AlreadyDone++
+				continue
+			}
+			replay, err := p.acceptRGBGroup(ctx, direct, envelope)
+			if err != nil {
+				if errors.Is(err, coreconsignment.ErrWitnessUnresolved) || errors.Is(err, coreconsignment.ErrOutpointUnknown) {
+					result.WaitingTx++
+					continue
+				}
+				result.Invalid++
+				result.ErrorDetails = append(result.ErrorDetails, fmt.Sprintf("consignment group %s: %v", messageID, err))
+				continue
+			}
+			if err := p.markRGB11AddressMessageProcessed("consignment", messageID); err != nil {
+				return nil, err
+			}
+			if replay {
+				result.AlreadyDone++
+			} else {
+				result.Received++
+			}
 		case AccountMessageKindRGB11Consignment:
 			key := rgb11AddressProcessedMetadata("consignment", messageID)
 			marker, err := p.projectionStore.LoadLocalMetadata(key)
@@ -255,11 +284,15 @@ func (p *rgb11Manager) resumeReadyRGB11AddressTransfers() error {
 			continue
 		}
 		if state.Status == "prepared" {
+			kind := AccountMessageKindRGB11Consignment
+			if state.TransportMode == rgbGroupTransport {
+				kind = rgbGroupKind
+			}
 			outbox, err := p.accountManagementOwner().loadWalletMessageOutbox(state.SenderAccountID, state.AddressMessageID)
 			if err != nil {
 				return err
 			}
-			if outbox == nil || outbox.Kind != AccountMessageKindRGB11Consignment {
+			if outbox == nil || outbox.Kind != kind {
 				continue
 			}
 			if _, err := p.DeliverAndBroadcastConfiguredRGB11AddressTransfer(state.TransferID); err != nil {
@@ -324,7 +357,8 @@ type rgb11AccountPayloadCryptor interface {
 // A Direct transfer can be signed once the recipient's Core has committed
 // every addressed envelope. A wallet-level ACK is not a signing authority.
 func rgbDeliveryReady(item *rgb11wallet.PendingTransfer) bool {
-	return item != nil && item.State.AddressMode && item.State.TransportMode == RGB11AddressTransport &&
+	return item != nil && item.State.AddressMode &&
+		(item.State.TransportMode == RGB11AddressTransport || item.State.TransportMode == rgbGroupTransport) &&
 		item.State.DeliveryMode == "direct" && item.State.RelayDurability == rgbMailboxCommitted &&
 		item.State.DeliveryRecordKey != "" && item.State.DeliveryRecordHash != ""
 }
@@ -341,6 +375,9 @@ func (p *rgb11Manager) deliverRGBAddress(transferID string) (*RGB11AddressDelive
 	pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return nil, err
+	}
+	if pending.State.TransportMode == rgbGroupTransport {
+		return p.deliverRGBGroup(pending)
 	}
 	if pending.State.Status == "delivered" && pending.State.DeliveryRecordKey != "" &&
 		pending.State.DeliveryRecordHash != "" && !needsRGBRedelivery(pending) {
@@ -567,8 +604,12 @@ func (p *rgb11Manager) findPreparedRGB11AddressAllocation(prepared *rgb11wallet.
 }
 
 type rgb11DirectReceipt struct {
-	prepared *rgb11wallet.PreparedValidation
-	history  *rgb11wallet.HistoricalValidation
+	mempool     bool
+	group       bool
+	prepared    *rgb11wallet.PreparedValidation
+	history     *rgb11wallet.HistoricalValidation
+	publication *rgb11CarrierPublication
+	source      *indexerBitcoinEvidenceProvider
 }
 
 // Read the witness identity first to select the confirmed Direct flow. Its
@@ -590,14 +631,31 @@ func (p *rgb11Manager) minedDirectReceipt(ctx context.Context, container *coreco
 		return nil, err
 	}
 	txid := tx.TxID()
-	status, err := p.evidence.GetTxStatus(txid)
+	evidence := rgb11wallet.ScopedBitcoinEvidence(p.evidence)
+	status, err := evidence.GetTxStatus(txid)
 	if err != nil || status == nil || !status.Confirmed {
 		return nil, nil
 	}
+	provider, _ := evidence.(*indexerBitcoinEvidenceProvider)
+	return p.buildMinedDirectReceipt(ctx, raw, tx, status, evidence, provider, messageID, nil)
+}
+
+func (p *rgb11Manager) buildMinedDirectReceipt(ctx context.Context, raw []byte, tx *wire.MsgTx,
+	status *rgb11wallet.BitcoinTxStatus, evidence rgb11wallet.BitcoinEvidenceProvider,
+	provider *indexerBitcoinEvidenceProvider, messageID string, vouts []uint32) (*rgb11DirectReceipt, error) {
+	txid := tx.TxID()
 	if !validRGB11ObservedTxStatus(status, txid) {
 		return nil, ErrRGB11Inconsistent
 	}
-	history, err := rgb11wallet.NewRGB11ConsensusValidator().ValidateHistoricalConsignmentReport(ctx, raw, p.evidence)
+	var publication *rgb11CarrierPublication
+	var err error
+	if provider != nil {
+		publication, err = p.captureRGB11PublicationFrontier(provider)
+		if err != nil {
+			return nil, err
+		}
+	}
+	history, err := rgb11wallet.NewRGB11ConsensusValidator().ValidateHistoricalConsignmentReport(ctx, raw, evidence)
 	if err != nil {
 		return nil, err
 	}
@@ -622,24 +680,76 @@ func (p *rgb11Manager) minedDirectReceipt(ctx context.Context, container *coreco
 		out := tx.TxOut[v]
 		view.Outputs[a.OutPoint] = &rgb11wallet.BitcoinUTXO{OutPoint: a.OutPoint, Value: out.Value, PkScript: out.PkScript, Confirmations: status.Confirmations}
 	}
-	a, _, err := p.findPreparedRGB11AddressAllocation(view, messageID)
-	if err != nil {
-		return nil, err
+	var points []string
+	if len(vouts) == 0 {
+		a, _, err := p.findPreparedRGB11AddressAllocation(view, messageID)
+		if err != nil {
+			return nil, err
+		}
+		points = []string{a.OutPoint}
+	} else {
+		for _, vout := range vouts {
+			point := fmt.Sprintf("%s:%d", txid, vout)
+			if view.Outputs[point] == nil {
+				return nil, ErrRGB11NoAllocation
+			}
+			points = append(points, point)
+		}
 	}
-	expected := view.Outputs[a.OutPoint]
-	utxo, err := p.l1IndexerClient.GetTxOutput(a.OutPoint)
-	if err != nil {
-		return nil, fmt.Errorf("read confirmed Direct output %s: %w", a.OutPoint, err)
+	source := IndexerRPCClient(p.l1IndexerClient)
+	if provider != nil {
+		source = provider.client
 	}
-	if utxo == nil || utxo.OutPointStr != a.OutPoint || utxo.Value() != expected.Value || !bytes.Equal(utxo.OutValue.PkScript, expected.PkScript) {
-		return nil, ErrRGB11Inconsistent
+	selected := make(map[string]*rgb11wallet.BitcoinUTXO, len(points))
+	for _, point := range points {
+		expected := view.Outputs[point]
+		utxo, err := source.GetTxOutput(point)
+		if err != nil {
+			return nil, fmt.Errorf("read confirmed Direct output %s: %w", point, err)
+		}
+		if utxo == nil || utxo.OutPointStr != point || utxo.Value() != expected.Value || !bytes.Equal(utxo.OutValue.PkScript, expected.PkScript) {
+			return nil, ErrRGB11Inconsistent
+		}
+		if publication != nil {
+			// Require the same source's unspent row before publishing a new carrier.
+			live, err := provider.GetUTXO(point)
+			if err != nil || live == nil || live.OutPoint != point || live.Value != expected.Value ||
+				!bytes.Equal(live.PkScript, expected.PkScript) {
+				return nil, fmt.Errorf("verify Direct RGB11 carrier %s: %w", point, errRGB11ProjectionEvidence(err))
+			}
+		}
+		selected[point] = expected
 	}
-	view.Outputs = map[string]*rgb11wallet.BitcoinUTXO{a.OutPoint: expected}
-	return &rgb11DirectReceipt{prepared: view, history: history}, nil
+	view.Outputs = selected
+	return &rgb11DirectReceipt{group: len(vouts) != 0, prepared: view, history: history, publication: publication, source: provider}, nil
 }
 
-func (p *rgb11Manager) commitDirectReceipt(ctx context.Context, current, next *RGB11WalletSnapshot, point string) error {
-	info, err := p.tickerInfosFromRGB11Snapshot(next)
+func (p *rgb11Manager) commitDirectReceipt(ctx context.Context, current, next *RGB11WalletSnapshot, contractID string,
+	mined *rgb11DirectReceipt, allocations ...*rgb11wallet.ValidatedAllocation) error {
+	id, err := consensus.ParseContractID(contractID)
+	if err != nil || len(allocations) == 0 {
+		return ErrRGB11Inconsistent
+	}
+	proofs := make(map[string][32]byte, len(allocations))
+	locks := make(map[string]string, len(allocations))
+	for _, allocation := range allocations {
+		if allocation == nil {
+			return ErrRGB11Inconsistent
+		}
+		opout, err := rgb11ProofOpout(&rgb11wallet.AllocationProof{OperationID: allocation.OperationID,
+			AssignmentType: allocation.AssignmentType, AssignmentIndex: allocation.AssignmentIndex})
+		if err != nil {
+			return err
+		}
+		point := allocation.OutPoint
+		proofs[point] = rgb11SpendAssignmentDigest(rgb11SpendOpoutKey(id, opout))
+		locks[point] = sdkcommon.UtxoLockRGB
+	}
+	view, err := rgb11wallet.SplitLocalProjection(next.ProjectionRecords, p.rgb11ScopeState().ProofFaults...)
+	if err != nil {
+		return err
+	}
+	info, err := p.tickerInfosFromRGB11Records(view.Records)
 	if err != nil {
 		return err
 	}
@@ -653,19 +763,31 @@ func (p *rgb11Manager) commitDirectReceipt(ctx context.Context, current, next *R
 			return err
 		}
 	}
-	local := &rgb11ResolvedRecoveryProjection{preserveFaults: true, faults: p.rgb11ScopeState().ProofFaults}
-	return p.importRGB11ReservationSnapshotWithMutation(ctx, next, info, map[string]string{point: sdkcommon.UtxoLockRGB}, nil, ctx.Err, current, true, local, nil)
+	local := &rgb11ResolvedRecoveryProjection{preserveFaults: true, faults: p.rgb11ScopeState().ProofFaults,
+		directAllocations: proofs}
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return verifyRGB11PublicationPoint(mined.source, mined.publication)
+	}
+	return p.importRGB11ReservationSnapshotWithMutation(withRGB11PublicationFrontier(ctx, mined.publication),
+		next, info, locks, nil, check, current, true, local, nil)
 }
 
 func (p *rgb11Manager) confirmedRGB11AddressState(ctx context.Context,
-	raw []byte) (*rgb11wallet.PreparedValidation, error) {
+	raw []byte, scoped ...rgb11wallet.BitcoinEvidenceProvider) (*rgb11wallet.PreparedValidation, error) {
 
+	evidence := p.rgbManager.evidence
+	if len(scoped) != 0 {
+		evidence = scoped[0]
+	}
 	latestOps, err := rgb11LatestBundleOps(raw)
 	if err != nil {
 		return nil, err
 	}
 	receipt, err := rgb11wallet.ValidateWith(
-		ctx, rgb11wallet.NewRGB11ConsensusValidator(), raw, p.rgbManager.evidence,
+		ctx, rgb11wallet.NewRGB11ConsensusValidator(), raw, evidence,
 	)
 	if err != nil {
 		return nil, err
@@ -673,7 +795,7 @@ func (p *rgb11Manager) confirmedRGB11AddressState(ctx context.Context,
 	outputs := make(map[string]*rgb11wallet.BitcoinUTXO)
 	witnesses := make(map[string]struct{})
 	for _, allocation := range receipt.Allocations {
-		output, err := p.rgbManager.evidence.GetUTXO(allocation.OutPoint)
+		output, err := evidence.GetUTXO(allocation.OutPoint)
 		if err != nil || output == nil {
 			return nil, ErrRGB11AddressMailbox
 		}
@@ -1078,7 +1200,7 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 		return nil, nil, err
 	}
 	if mined != nil {
-		err = p.commitDirectReceipt(ctx, current, next, allocation.OutPoint)
+		err = p.commitDirectReceipt(ctx, current, next, accepted.ContractID, mined, allocation)
 	} else {
 		_, err = p.applyRGB11CandidateSnapshot(ctx, current, next)
 	}
@@ -1215,7 +1337,7 @@ func (p *rgb11Manager) acceptRGB11AddressACKDecoded(senderID, receiverID, messag
 	}
 	var pending *rgb11wallet.PendingTransfer
 	for _, state := range states {
-		if state == nil || !state.AddressMode || state.Direction != "send" {
+		if state == nil || !state.AddressMode || state.Direction != "send" || state.TransportMode == rgbGroupTransport {
 			continue
 		}
 		// TransferID is the persistent protocol identity. Terminal recovery
@@ -1491,7 +1613,7 @@ func (p *rgb11Manager) ResumeRGB11PreparedTransfer(transferID string) (*RGB11Pre
 	if err != nil {
 		return nil, err
 	}
-	if pending.State.TransportMode != RGB11AddressTransport &&
+	if pending.State.TransportMode != RGB11AddressTransport && pending.State.TransportMode != rgbGroupTransport &&
 		pending.State.TransportMode != RGB11ProxyTransport &&
 		pending.State.TransportMode != "out-of-band" {
 		return nil, ErrRGB11Inconsistent
@@ -2315,6 +2437,9 @@ func (p *rgb11Manager) readRGB11Local(walletID string) (*RGB11WalletSnapshot, er
 		var view *rgb11wallet.LocalProjection
 		view, err = rgb11wallet.SplitLocalProjection(snapshot.ProjectionRecords)
 		if err == nil {
+			_, err = p.protectedRGB11DamagedOutputs(view)
+		}
+		if err == nil {
 			p.noteRGB11ProofFaults(view)
 		}
 	}
@@ -2346,6 +2471,9 @@ func (p *rgb11Manager) fundingRGB11ProofView(observed map[string]indexer.AssetNa
 	}
 	view, err := rgb11wallet.SplitLocalProjection(full.ProjectionRecords, faults...)
 	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := p.protectedRGB11DamagedOutputs(view); err != nil {
 		return nil, nil, err
 	}
 	if len(observed) == 0 {

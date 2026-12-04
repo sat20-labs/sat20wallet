@@ -850,7 +850,7 @@ func (p *DaoContractRunTime) InitFromDB(stp ContractManager, resv ContractDeploy
 
 	// }
 
-	return p.restoreRGB11PublicMetadata()
+	return p.restorePublicAssetMetadata()
 }
 
 func (p *DaoContractRunTime) IsIdle() bool {
@@ -2910,7 +2910,7 @@ func (p *DaoContractRunTime) AllowPeerAction(action string, param any) (any, err
 					if err != nil {
 						return nil, err
 					}
-					dealInfo, err = p.genSendInfoFromTx(tx, preOutputs, req.MoreData, req.RGB11Proof)
+					dealInfo, err = p.genSendInfoFromTx(tx, preOutputs, req)
 					if err != nil {
 						return nil, err
 					}

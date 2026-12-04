@@ -3,12 +3,18 @@
     <div class="min-w-0 space-y-4 break-words">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <p class="text-sm text-muted-foreground">{{ t('pwaUi.logs.description') }}</p>
-        <Button variant="outline" size="sm" :disabled="busy" @click="refresh">{{ t('common.refresh') }}</Button>
+        <div class="flex flex-wrap gap-2">
+          <Button variant="outline" size="sm" :disabled="busy || rgbBusy" @click="toggleRgbTasks">
+            {{ t('pwaUi.logs.rgbSend') }}
+          </Button>
+          <Button variant="outline" size="sm" :disabled="busy" @click="refresh">{{ t('common.refresh') }}</Button>
+        </div>
       </div>
       <p v-if="error" role="alert" class="break-words rounded-lg border border-destructive/50 p-3 text-sm text-destructive">{{ error }}</p>
-      <p v-else-if="busy && !records.length && !rgbInFlight.length" role="status" class="py-6 text-center text-sm text-muted-foreground">{{ t('loading') }}</p>
-      <p v-else-if="!records.length && !rgbInFlight.length" class="rounded-xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">{{ t('pwaUi.logs.empty') }}</p>
-      <details v-for="transfer in rgbInFlight" :key="transfer.id" class="rounded-xl border border-border bg-card p-3">
+      <p v-else-if="busy && !records.length && (!showRgbTasks || !rgbInFlight.length)" role="status" class="py-6 text-center text-sm text-muted-foreground">{{ t('loading') }}</p>
+      <p v-else-if="!records.length && (!showRgbTasks || !rgbInFlight.length)" class="rounded-xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">{{ t('pwaUi.logs.empty') }}</p>
+      <p v-if="rgbReadError" role="alert" class="break-words text-sm text-destructive">{{ rgbReadError }}</p>
+      <details v-for="transfer in (showRgbTasks ? rgbInFlight : [])" :key="transfer.id" class="rounded-xl border border-border bg-card p-3">
         <summary class="cursor-pointer text-sm font-medium">
           {{ t('pwaUi.logs.rgbSend') }} · {{ rgbStatus(transfer) }}
         </summary>
@@ -28,7 +34,7 @@
         </div>
       </details>
       <details v-for="{ record, result, transfer, chain } in rows" :key="record.id" class="rounded-xl border border-border bg-card p-3"
-        @toggle="toggleDetails(record, $event)">
+        :data-transfer-id="record.rgb_transfer_id" @toggle="toggleDetails(record, $event)">
         <summary class="cursor-pointer text-sm font-medium">
           {{ record.contract ? contractTitle(record.contract) : kindLabel(record.kind) }} · {{ transfer ? rgbStatus(transfer) : operationStatus(record, record.status) }}
           <span class="mt-1 block text-xs font-normal text-muted-foreground">{{ new Date(record.updated_at).toLocaleString() }}</span>
@@ -118,6 +124,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { getOperationLogs, deleteOperationHistory, getContractLogResult } from '@/utils/operationLog'
 import walletManager from '@/utils/sat20'
+import { walletRequestSessionGuard } from '@/lib/walletSession'
 import { generateMempoolUrl } from '@/utils'
 import { useGlobalStore, useWalletStore } from '@/store'
 import { Chain, Network } from '@/types/index'
@@ -138,7 +145,7 @@ const canResumeRgb = (transfer: RGBTransferView) =>
   transfer.can_confirm && !transfer.needs_receipts && transfer.status !== 'prepared'
 const rgbInFlight = computed(() => {
   // Direct sends can advance before the SDK creates their broadcast log.
-  const logged = new Set(rows.value.map(row => row.transfer?.id))
+  const logged = new Set(records.value.map(record => record.rgb_transfer_id))
   return transfers.value.filter(transfer => !logged.has(transfer.id) && (
     transfer.status === 'pending_chain' || canResumeRgb(transfer)
   ))
@@ -146,6 +153,38 @@ const rgbInFlight = computed(() => {
 const openRows = new Set<string>()
 const confirmClear = ref(false)
 const busy = ref(false); const error = ref('')
+const rgbBusy = ref(false)
+const showRgbTasks = ref(false)
+const rgbReadError = ref('')
+const isRgbTransferRecord = (record: OperationView) => !!record.rgb_transfer_id
+let rgbReadInFlight: Promise<void> | undefined
+const loadRgbTaskDetails = () => {
+  if (rgbReadInFlight) return rgbReadInFlight
+  rgbBusy.value = true
+  rgbReadError.value = ''
+  const pending = (async () => {
+    try {
+      const checkSession = walletRequestSessionGuard('getRGB11View')
+      const [err, view] = await walletManager.getRGB11View()
+      checkSession()
+      if (err) throw err
+      if (!view) throw new Error(t('walletComponents.operationFailed'))
+      transfers.value = view.transfers || []
+      rgbAssets.value = view.assets || []
+    } catch (cause) {
+      rgbReadError.value = String(cause)
+    } finally {
+      rgbBusy.value = false
+    }
+  })()
+  rgbReadInFlight = pending
+  void pending.finally(() => { if (rgbReadInFlight === pending) rgbReadInFlight = undefined })
+  return pending
+}
+const toggleRgbTasks = () => {
+  showRgbTasks.value = !showRgbTasks.value
+  if (showRgbTasks.value) void loadRgbTaskDetails()
+}
 const transferId = ref('')
 const showTransfer = ref(false)
 const openTransfer = (id: string) => {
@@ -247,20 +286,19 @@ const toggleDetails = (record: OperationView, event: Event) => {
   if ((event.currentTarget as HTMLDetailsElement).open) {
     openRows.add(record.id)
     void readResult(record)
+    if (isRgbTransferRecord(record)) void loadRgbTaskDetails()
   } else {
     openRows.delete(record.id)
   }
 }
 const run = async (action: () => Promise<void>) => { busy.value = true; error.value = ''; try { await action() } catch (cause) { error.value = String(cause) } finally { busy.value = false } }
 const loadRecords = async () => {
-  const [logs, rgb] = await Promise.all([getOperationLogs(), walletManager.getRGB11View().catch(() => undefined)])
+  const logs = await getOperationLogs()
   records.value = logs.filter(record => !['unlock_wallet', 'lock_wallet', 'switch_account', 'switch_wallet'].includes(record.kind))
-  transfers.value = rgb?.[1]?.transfers || []
-  rgbAssets.value = rgb?.[1]?.assets || []
   results.value = {}
-  for (const record of records.value) {
-    if (openRows.has(record.id)) void readResult(record)
-  }
+  const opened = records.value.filter(record => openRows.has(record.id))
+  for (const record of opened) void readResult(record)
+  if (showRgbTasks.value || opened.some(isRgbTransferRecord)) void loadRgbTaskDetails()
 }
 const refresh = () => run(loadRecords)
 const clearHistory = () => run(async () => { await deleteOperationHistory(); await loadRecords() })

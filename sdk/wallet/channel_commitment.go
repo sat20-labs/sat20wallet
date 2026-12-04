@@ -24,10 +24,10 @@ type ChannelCommitmentV1 struct {
 	CommitTx       *wire.MsgTx
 	AssetProofs    map[string][]byte
 	RecoveryProofs map[string][]byte
-	// RGBClientRecovery is an optional, pre-authorized RGB-only client exit
-	// from this exact server commitment. It is never part of the default
-	// PrevTxs/NextTxs broadcast. Non-RGB commitments leave it nil.
-	RGBClientRecovery *CommitmentTx
+	// AuxiliaryRecovery contains pre-authorized, protocol-owned recovery
+	// children of this exact server commitment. These are not Others and
+	// are never part of its default PrevTxs/NextTxs broadcast.
+	AuxiliaryRecovery map[string]*CommitmentTx
 	// RecoveryFeeIndexes identifies the plain reserve outputs created by STP.
 	// Asset carriers and protocol-specific follow-up reserves are never fees.
 	RecoveryFeeIndexes []uint32
@@ -87,5 +87,18 @@ func NewChannelCommitment() *ChannelCommitment {
 			LocalBalance:  make(map[AssetName]*indexer.Decimal),
 			RemoteBalance: make(map[AssetName]*indexer.Decimal),
 		},
+	}
+}
+
+// hasAuxiliaryAssetRecovery covers persisted recovery branches, even when
+// their normal commitment proof has been lost and must not be bypassed.
+func (p *ChannelCommitment) hasAuxiliaryAssetRecovery() bool {
+	return p != nil && len(p.AuxiliaryRecovery) != 0
+}
+
+func (p *ChannelCommitment) setAuxiliaryAssetRecovery(protocol string, child *CommitmentTx) {
+	p.AuxiliaryRecovery = nil
+	if child != nil {
+		p.AuxiliaryRecovery = map[string]*CommitmentTx{protocol: child}
 	}
 }

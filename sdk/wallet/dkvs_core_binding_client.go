@@ -61,6 +61,9 @@ func (p *SatsNetDKVSClient) acceptCoreBinding(root common.Wallet,
 		}
 		descriptor.CoreNodeID = coreID
 		descriptor.Capabilities |= accountServiceCapabilityRGB11Direct
+		if desired, err := dkvsindexer.DecodeAccountServiceDescriptor(initialValue); err == nil {
+			descriptor.Capabilities |= desired.Capabilities & rgbGroupService
+		}
 		value, err = dkvsindexer.EncodeAccountServiceDescriptor(*descriptor)
 		if err != nil {
 			return nil, err

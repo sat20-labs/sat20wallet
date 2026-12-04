@@ -128,8 +128,12 @@ func (p *Manager) PreviewClosedChannelRecovery(channelID string) (string, error)
 		_, _, err := p.prepareClosedReopenFunding(w, channelID, stored, closedReopenExistingFundingOnly)
 		options.CanReopenExisting = err == nil
 	}
-	rgb := closedWithdrawalHasRGB(stored)
-	if !rgb && !closedWithdrawalUsesInputFacts(stored) && needsWithdrawalFacts(&Channel{ChannelInDB: *stored}) {
+	plan, err := inspectClosedWithdrawal(stored)
+	if err != nil {
+		options.WithdrawReason = err.Error()
+		return result()
+	}
+	if plan.adapter == nil && len(plan.history) == 0 && !closedWithdrawalUsesInputFacts(stored) && needsWithdrawalFacts(&Channel{ChannelInDB: *stored}) {
 		options.WithdrawReason = "This unsupported or mixed-protocol withdrawal package is not supported by this action."
 		return result()
 	}
@@ -167,7 +171,7 @@ func (p *Manager) PreviewClosedChannelRecovery(channelID string) (string, error)
 	}
 	material, err := p.prepareClosedWithdrawal(&Channel{ChannelInDB: *stored, manager: p, localWallet: w.Clone()}, parent, recoveryContext)
 	if err != nil {
-		if rgb {
+		if plan.adapter != nil || len(plan.history) != 0 {
 			options.WithdrawReason = err.Error()
 		}
 		return result()

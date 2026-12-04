@@ -339,15 +339,6 @@ func (p *Manager) hasPendingPaymentReservation(channelID string, walletID common
 	return false
 }
 
-func (p *Manager) hasPendingSplicingReservation(channelID string, walletID common.WalletId) bool {
-	for _, resv := range p.GetSplicingReservations() {
-		if reservationMatchesChannelContext(resv, channelID, walletID) {
-			return true
-		}
-	}
-	return false
-}
-
 func (p *Manager) hasPendingLockWithExpand(channelID string) bool {
 	for _, reservation := range p.GetLocalActionReservations() {
 		resv, ok := reservation.(*LocalActionPerformData)
@@ -464,6 +455,11 @@ func (p *Manager) FindChannel(channelId string) *Channel {
 
 	c, err := p.LoadChannel(channelId)
 	if err != nil {
+		return nil
+	}
+	// Only the cold fallback reaches here. A local action must not take an
+	// isolated on-disk READY snapshot and re-enable it via this lookup.
+	if c.Status == CS_READY && p.requireSTPReadyJournals(&c.ChannelInDB) != nil {
 		return nil
 	}
 	return c

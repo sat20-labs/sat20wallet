@@ -525,7 +525,8 @@ async function runAssetContextStability(t, fixture, fresh, visit, identity, wall
   const metrics = []
   const started = performance.now()
   let releaseHeld, heldRequest, heldHits = 0, totalAHits = 0, heldReady = false, holdStarted, requestStarted, fetchedAt
-  let routeHandler
+  let routeHandler, routeError
+  const routeTasks = new Set()
   const released = new Promise(resolve => { releaseHeld = resolve })
   const sample = (phase, start, extra = {}) => metrics.push({ phase, duration_ms: performance.now() - start, ...extra })
   const snapshot = async () => {
@@ -582,11 +583,12 @@ async function runAssetContextStability(t, fixture, fresh, visit, identity, wall
       const manager = (await import('/utils/sat20.ts')).default
       const original = manager.getAssetSummary
       const probe = window.__SAT20_ASSET_CONTEXT_PROBE__ = { completed: [], active: {}, restore: () => { manager.getAssetSummary = original } }
-      manager.getAssetSummary = async function(address) {
+      manager.getAssetSummary = async function(address, cachedOnly, ...args) {
+        if (cachedOnly === true) return original.call(this, address, cachedOnly, ...args)
         probe.active[address] = (probe.active[address] || 0) + 1
         const started = performance.now()
         try {
-          const result = await original.call(this, address)
+          const result = await original.call(this, address, cachedOnly, ...args)
           probe.completed.push({ address, duration_ms: performance.now() - started, ok: !result[0],
             error_message: result[0]?.message })
           return result
@@ -628,7 +630,8 @@ async function runAssetContextStability(t, fixture, fresh, visit, identity, wall
     await expect(ticker).toBeVisible({ timeout: poll.timeout })
     await expect.poll(() => page.evaluate(address => window.__SAT20_ASSET_CONTEXT_PROBE__.active[address] || 0, fixture.address), poll).toBe(0)
     const beforeBroadcasts = await snapshot()
-    routeHandler = async route => {
+    const handleSummary = async route => {
+      if (route.request().method() !== 'GET') return route.continue()
       totalAHits++
       if (heldHits) return route.continue()
       heldHits++
@@ -645,10 +648,19 @@ async function runAssetContextStability(t, fixture, fresh, visit, identity, wall
       await released
       await route.fulfill({ response })
     }
+    routeHandler = route => {
+      const task = handleSummary(route).catch(error => { routeError ??= error })
+      routeTasks.add(task)
+      void task.finally(() => routeTasks.delete(task))
+      return task
+    }
     await page.route(summaryURL(fixture.address), routeHandler)
     const triggerStarted = performance.now()
     await refresh()
-    await expect.poll(() => heldReady, poll).toBe(true)
+    await expect.poll(() => {
+      if (routeError) throw routeError
+      return heldReady
+    }, poll).toBe(true)
     // Bind to the held request object. Invalidation may legitimately issue a
     // second A request; its early response cannot satisfy this barrier.
     const heldResponse = page.waitForResponse(response => response.request() === heldRequest, { timeout: poll.timeout })
@@ -662,7 +674,8 @@ async function runAssetContextStability(t, fixture, fresh, visit, identity, wall
     assert.ok((await bResponse).ok())
     await waitCompleted(b.address, bCompleted)
     await expect.poll(() => identity(page), poll).toEqual(b)
-    const expectedKeysB = assetsB.map(asset => keyOf(asset.Name)).sort()
+    const expectedKeysB = assetsB.filter(asset => asset.Name.Protocol || asset.Name.Type !== '*')
+      .map(asset => keyOf(asset.Name)).sort()
     await expect.poll(readAssets, poll).toEqual({ totalSats: expectedSatsB, sat20Keys: [], rawKeys: expectedKeysB })
     const unit = b.network === 'mainnet' ? 'BTC' : b.network === 'regtest' ? 'rBTC' : 'tBTC'
     const expectedBalance = (expectedSatsB / 1e8).toFixed(8) + ` ${unit}`
@@ -676,6 +689,8 @@ async function runAssetContextStability(t, fixture, fresh, visit, identity, wall
     const completedBeforeRelease = await completions(fixture.address)
     metrics.push({ phase: 'injected_hold', duration_ms: releasedAt - holdStarted })
     releaseHeld()
+    await Promise.all([...routeTasks])
+    if (routeError) throw routeError
     await (await heldResponse).finished()
     await waitCompleted(fixture.address, completedBeforeRelease, 'Wallet session changed; request is no longer valid')
     await page.waitForFunction(address => (window.__SAT20_ASSET_CONTEXT_PROBE__.active[address] || 0) === 0,
@@ -731,7 +746,10 @@ async function runAssetContextStability(t, fixture, fresh, visit, identity, wall
   } finally {
     page.context().off('request', observeRequest)
     releaseHeld()
-    if (routeHandler) await page.unroute(summaryURL(fixture.address), routeHandler).catch(() => {})
+    if (routeHandler) {
+      await page.unroute(summaryURL(fixture.address), routeHandler)
+      await Promise.all([...routeTasks])
+    }
     await page.evaluate(() => window.__SAT20_ASSET_CONTEXT_PROBE__?.restore()).catch(() => {})
     sample('case_including_wallet_setup', started)
     const environment = { os: process.platform, arch: process.arch, cpu_count: cpus().length, node_version: process.version,

@@ -964,33 +964,22 @@ test('confirming the paid storage plan reads account status only once', async ()
   assert.deepEqual(calls, ['confirm', 'refresh'])
 })
 
-test('channel inventory uses the SDK expansion assets without rereading an active address summary', async () => {
+test('channel inventory and review affordances are relayed from one SDK overview', async () => {
   const address = 'local-channel'
   const rgb = { Protocol: 'rgb11', Type: 'f', Ticker: 'sample@fa12' }
   const plain = { Protocol: '', Type: '', Ticker: '' }
   const aggregate = { Protocol: '', Type: '*', Ticker: '' }
   let active = true
-  let overview = { address, state: 'active', outsideAssets: [
-    { Name: rgb, Amount: { Precision: 2, Value: '1203' } },
-    { Name: plain, Amount: { Precision: 0, Value: '777' } },
+  let overview = { address, state: 'active', canReviewExpand: true, addressAssets: [
+    { Name: rgb, Amount: '12.03' },
+    { Name: plain, Amount: '777' },
   ] }
-  let summaries = 0
   const { useChannelStore } = loadModule('../../store/channel.ts', {
     '@/utils/stp': { __esModule: true, default: {
       getCurrentChannel: async () => [undefined, active ? { json: JSON.stringify({ address, channelId: address, status: 16 }) } : null],
       getChannelOverview: async () => [undefined, overview],
     } },
-    '@/utils/sat20': { __esModule: true, default: {
-      getAssetSummary: async requestedAddress => {
-        assert.equal(requestedAddress, address)
-        summaries++
-        return [undefined, { assets: [{ Name: aggregate, Amount: '40000' }] }]
-      },
-    } },
-    '@/apis': { satnetApi: {} },
-    './wallet': {},
     '@/utils/walletViews': {},
-    '@/utils/assetAmount': loadModule('../../utils/assetAmount.ts'),
     pinia: { defineStore: (_name, setup) => setup },
     vue,
   })
@@ -998,7 +987,7 @@ test('channel inventory uses the SDK expansion assets without rereading an activ
   const assets = () => JSON.parse(JSON.stringify(channel.addressAssets.value))
   await channel.refreshChannelFunding()
   assert.equal(channel.fundingError.value, '')
-  assert.equal(summaries, 0)
+  assert.equal(channel.fundingView.value.canReviewExpand, true)
   assert.deepEqual(assets(), [
     { Name: rgb, Amount: '12.03' },
     { Name: plain, Amount: '777' },
@@ -1008,12 +997,16 @@ test('channel inventory uses the SDK expansion assets without rereading an activ
   await channel.refreshChannelFunding()
   assert.match(channel.fundingError.value, /Channel assets are unavailable/)
   assert.deepEqual(assets(), [])
-  assert.equal(summaries, 0, 'a missing active inventory must not be guessed from BTC totals')
 
   active = false
-  overview = { address, state: 'pending' }
+  overview = { address, state: 'pending', addressAssets: [{ Name: aggregate, Amount: '40000' }] }
   await channel.refreshChannelFunding()
   assert.equal(channel.fundingError.value, '')
-  assert.equal(summaries, 1)
   assert.deepEqual(assets(), [{ Name: aggregate, Amount: '40000' }])
+  assert.equal(channel.fundingView.value.fundingAction, undefined, 'funded address rows do not imply an allowed action')
+
+  overview = { address, state: 'staked', stakeAsset: 'ordx:f:stake', stakeAmount: '40000', addressAssets: [] }
+  await channel.refreshChannelFunding()
+  assert.equal(channel.fundingView.value.state, 'staked')
+  assert.equal(channel.fundingView.value.stakeAmount, '40000')
 })

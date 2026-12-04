@@ -9,11 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	"github.com/sat20-labs/rgb11/issuance"
 	"github.com/sat20-labs/rgb11/schemas"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
 // Both assets are RGB11 issued contracts with current Bitcoin evidence. The
@@ -90,18 +93,37 @@ func rgbFaultHasAsset(assets indexer.TxAssets, name indexer.AssetName) bool {
 
 func (f *rgbFaultFixture) breakB(t *testing.T, kind string) (string, []byte, []byte) {
 	t.Helper()
-	key := "rgb11-" + f.sender.rgbManager.rgb11ScopeKey() + "-proof-" + f.bPoint + "-" + f.b.AssetName.String()
+	key := "rgb11-" + f.sender.rgbManager.rgb11ScopeKey() + "-"
+	switch kind {
+	case "output":
+		key += "output-" + f.bPoint
+	case "receipt":
+		proof, err := f.sender.rgbManager.projectionStore.LoadProof(f.bPoint, f.b.AssetName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key += "validation-" + proof.ConsignmentHash
+	default:
+		key += "proof-" + f.bPoint + "-" + f.b.AssetName.String()
+	}
 	original, err := f.sender.db.Read([]byte(key))
 	if err != nil {
 		t.Fatal(err)
 	}
 	damaged := []byte{0xff, 0x00, 0xff}
-	if kind == "binding" {
+	if kind == "binding" || kind == "seal" {
 		proof, err := f.sender.rgbManager.projectionStore.LoadProof(f.bPoint, f.b.AssetName)
-		if err != nil || proof == nil || bytes.Count(original, []byte(proof.ValidationHash)) != 1 {
-			t.Fatalf("cannot target exact stored binding: %v", err)
+		if err != nil || proof == nil {
+			t.Fatalf("cannot read exact local proof: %v", err)
 		}
-		damaged = bytes.Replace(original, []byte(proof.ValidationHash), []byte(strings.Repeat("0", len(proof.ValidationHash))), 1)
+		field := proof.ValidationHash
+		if kind == "seal" {
+			field = proof.SealCommitment
+		}
+		if field == "" || bytes.Count(original, []byte(field)) != 1 {
+			t.Fatalf("cannot target exact proof field %s", kind)
+		}
+		damaged = bytes.Replace(original, []byte(field), []byte(strings.Repeat("0", len(field))), 1)
 	}
 	if err := f.sender.db.Write([]byte(key), damaged); err != nil {
 		t.Fatal(err)
@@ -110,11 +132,25 @@ func (f *rgbFaultFixture) breakB(t *testing.T, kind string) (string, []byte, []b
 }
 
 func TestRGBFaultIndependentSend(t *testing.T) {
-	for _, kind := range []string{"binding", "decode"} {
+	for _, kind := range []string{"binding", "decode", "seal", "output", "receipt"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newRGBFaultFixture(t, false)
 			ctx := context.Background()
+			lockKey := []byte(GetLockedUtxoKey(L1_NETWORK_BITCOIN, f.bPoint))
+			beforeLock, err := f.sender.db.Read(lockKey)
+			if err != nil {
+				t.Fatal(err)
+			}
 			key, _, damaged := f.breakB(t, kind)
+			if kind == "output" || kind == "receipt" {
+				f.sender.rgbManager.invalidateL1AssetView()
+				if err := f.sender.restoreLocalRGB11CarrierLocks(f.sender.localRGB11Accounts()); err != nil {
+					t.Fatalf("cold restore rejected an independently protected B fault: %v", err)
+				}
+				if err := f.sender.rgbManager.rebuildRGB11Locks(); err != nil {
+					t.Fatalf("explicit rebuild rejected independent carriers: %v", err)
+				}
+			}
 			if _, err := f.sender.RefreshRGB11State(ctx); err == nil {
 				t.Fatal("damaged asset B was not reported")
 			}
@@ -122,6 +158,41 @@ func TestRGBFaultIndependentSend(t *testing.T) {
 			if err != nil || state == nil || !rgbFaultHasAsset(state.AvailableAssets, f.a.AssetName) ||
 				rgbFaultHasAsset(state.AvailableAssets, f.b.AssetName) {
 				t.Fatalf("B damage contaminated independent A: state_present=%t err=%v", state != nil, err)
+			}
+			if amount, _ := state.PendingAssets.Find(&f.b.AssetName); amount != nil {
+				t.Fatal("damaged B proof or output supplied an unverified pending amount")
+			}
+			localAssets, err := f.sender.rgbManager.localL1AssetView()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if amount, _ := localAssets.locked.Find(&f.b.AssetName); amount != nil {
+				t.Fatal("generic asset view published an unverified amount for damaged B")
+			}
+			rows, err := f.sender.indexedTickerOutputs(f.sender.GetWallet().GetAddress(), &f.a.AssetName)
+			if err != nil || len(rows) != 1 || rows[0].OutPoint != f.aPoint {
+				t.Fatalf("ticker listing lost healthy A alongside damaged B: %+v %v", rows, err)
+			}
+			lock := f.sender.utxoLockerL1.GetLockedUtxoList()[f.bPoint]
+			if !isRGB11CarrierLock(lock) {
+				t.Fatal("damaged carrier lost its UTXO protection")
+			}
+			view, err := f.sender.GetRGBView()
+			if err != nil {
+				t.Fatal(err)
+			}
+			damageLabeled := false
+			for _, row := range view.Locks {
+				if row.Damaged && row.Outpoint != f.bPoint {
+					t.Fatal("damage label escaped the carrier")
+				}
+				damageLabeled = damageLabeled || row.Damaged && row.Outpoint == f.bPoint
+			}
+			if !damageLabeled {
+				t.Fatal("damaged carrier was not labeled")
+			}
+			if _, err := f.sender.rgbManager.getL1TxOutput(f.bPoint); !errors.Is(err, ErrRGB11Inconsistent) {
+				t.Fatalf("damaged carrier did not fail closed in the L1 overlay: %v", err)
 			}
 			// A visible balance alone is insufficient. Exercise the same public
 			// prepare, recipient validation, signing and broadcast path as PWA.
@@ -176,6 +247,144 @@ func TestRGBFaultIndependentSend(t *testing.T) {
 			stored, err := f.sender.db.Read([]byte(key))
 			if err != nil || !bytes.Equal(stored, damaged) {
 				t.Fatal("isolation changed or discarded the original damaged record")
+			}
+			if kind == "output" || kind == "receipt" {
+				afterLock, err := f.sender.db.Read(lockKey)
+				if err != nil || !bytes.Equal(beforeLock, afterLock) {
+					t.Fatal("an untrusted output body changed the original Locker bytes")
+				}
+			}
+		})
+	}
+}
+
+func TestRGBFaultColdBatchProtectsOnlyDamagedCarrier(t *testing.T) {
+	f := newRGBFaultFixture(t, false)
+	// Install a fresh registry as on restart. The cold worker must derive its
+	// exact inventory from persisted local rows, not the former RAM view.
+	f.sender.rgbManager.scopeStates = newRGB11ScopeStateRegistry()
+	key, _, raw := f.breakB(t, "decode")
+	accounts := f.sender.localRGB11Accounts()
+	if err := f.sender.restoreLocalRGB11CarrierLocks(accounts); err != nil {
+		t.Fatalf("known damaged proof prevented local wallet startup: %v", err)
+	}
+	batch, restoreColdSource := withRGB11SummaryColdIndexer(f.sender, f.evidence.rgb11FlowEvidence)
+	f.sender.startRGB11ColdCheck(accounts)
+	f.sender.rgbManager.scopeStates.reconciliationWG.Wait()
+	restoreColdSource()
+	if len(batch.requests) != 1 || !reflect.DeepEqual(batch.requests[0], []string{f.aPoint}) {
+		t.Fatalf("cold verification was not one batch for the healthy carrier: %v", batch.requests)
+	}
+	state, err := f.sender.GetRGB11State()
+	if err != nil || state == nil || !rgbFaultHasAsset(state.AvailableAssets, f.a.AssetName) ||
+		rgbFaultHasAsset(state.AvailableAssets, f.b.AssetName) {
+		t.Fatalf("wrong availability after cold verification: state present=%t err=%v", state != nil, err)
+	}
+	stored, err := f.sender.db.Read([]byte(key))
+	if err != nil || !bytes.Equal(stored, raw) || !f.sender.utxoLockerL1.IsLocked(f.bPoint) {
+		t.Fatal("cold verification altered the damaged record or removed its lock")
+	}
+}
+
+func TestRGBForkPreservesIsolatedFault(t *testing.T) {
+	f := newRGBFaultFixture(t, false)
+	ctx := context.Background()
+	manager := f.sender
+	probe := &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: f.evidence}
+	manager.rgbManager.evidence = probe
+	chain := &rgb11L1MonitorIndexer{height: 10, hashes: rgb11MonitorHashes("fault-fork-", 10)}
+	manager.l1IndexerClient = NewIndexerRPCClientMgr()
+	manager.l1IndexerClient.Set(chain)
+	if err := manager.handleRGB11L1MonitorTick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key, _, damaged := f.breakB(t, "decode")
+	healthy := allocationOutpointTxID(f.aPoint)
+	chain.hashes[10] = "fault-replacement"
+	f.evidence.setStatus(healthy, rgb11wallet.BitcoinTxStatus{TxID: healthy, Confirmed: true,
+		Confirmations: 1, BlockHeight: 10, BlockHash: chain.hashes[10]})
+	if err := manager.handleRGB11L1MonitorTick(ctx); err != nil {
+		t.Fatalf("protected B fault prevented healthy A from recovering: %v", err)
+	}
+	proof, err := manager.rgbManager.projectionStore.LoadProof(f.aPoint, f.a.AssetName)
+	if err != nil || proof == nil || proof.Confirmations != 1 {
+		t.Fatalf("healthy A was not updated: %+v %v", proof, err)
+	}
+	checkpoint, err := manager.rgbManager.loadRGB11L1MonitorCheckpoint()
+	if err != nil || checkpoint.Tip.Hash != chain.hashes[10] || manager.rgbManager.requireRGB11CurrentL1Branch() != nil {
+		t.Fatalf("healthy A could not advance the scoped checkpoint and signing gate: %+v %v", checkpoint, err)
+	}
+	stored, err := manager.db.Read([]byte(key))
+	lock := manager.utxoLockerL1.GetLockedUtxoList()[f.bPoint]
+	if err != nil || !bytes.Equal(stored, damaged) || !isRGB11ExactCarrierMarker(lock) ||
+		probe.pairs[allocationOutpointTxID(f.bPoint)] != 0 {
+		t.Fatal("fork recovery changed or looked up quarantined B, or removed its protection")
+	}
+}
+
+func TestRGBForkKeepsCommonSpend(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		stable, damaged bool
+	}{
+		{"common-chain", true, false}, {"displaced", false, false},
+		{"damaged-common-chain", true, true}, {"damaged-displaced", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRGBFaultFixture(t, false)
+			m := f.sender.rgbManager
+			ctx := context.Background()
+			height := int64(9)
+			if !tc.stable {
+				height = 10
+			}
+			// The original applied-block path can retire a local STP carrier
+			// without a wallet send journal. Its durable marker is the evidence.
+			if _, err := m.applyRGB11CarrierObservations(ctx, rgb11CarrierObservation{f.aPoint: nil}, height, nil, false); err != nil {
+				t.Fatal(err)
+			}
+			hashes := rgb11MonitorHashes("old-", 10)
+			hashAt := func(height int64) (string, error) { return hashes[int(height)], nil }
+			prior := RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}
+			if err := m.handleL1MonitorTick(ctx, prior, hashAt, nil); err != nil {
+				t.Fatal(err)
+			}
+			var faultKey string
+			var damaged []byte
+			if tc.damaged {
+				retired := *f
+				retired.b, retired.bPoint = f.a, f.aPoint
+				faultKey, _, damaged = retired.breakB(t, "decode")
+				if f.sender.utxoLockerL1.GetLockedUtxoList()[f.aPoint] != nil {
+					t.Fatal("fixture must leave confirmed-spent history without an active lock")
+				}
+			}
+			hashes[10] = "new-10"
+			other := allocationOutpointTxID(f.bPoint)
+			f.evidence.setStatus(other, rgb11wallet.BitcoinTxStatus{TxID: other, Confirmed: true,
+				Confirmations: 1, BlockHeight: 10, BlockHash: hashes[10]})
+			probe := &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: f.evidence}
+			m.evidence = probe
+			replacement := RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}
+			err := m.handleL1MonitorTick(ctx, replacement, hashAt, nil)
+			if (tc.stable && err != nil) || (!tc.stable && !errors.Is(err, errL1BranchRecoveryInProgress)) {
+				t.Fatalf("unexpected recovery for a spend at %d: %v", height, err)
+			}
+			saved, err := m.loadRGB11L1MonitorCheckpoint()
+			if err != nil || (saved.Tip == replacement) != tc.stable || probe.pairs[allocationOutpointTxID(f.aPoint)] != 0 {
+				t.Fatalf("fork inferred a spender from the carrier producer or moved an unproved anchor: %+v %v", saved, err)
+			}
+			if tc.damaged {
+				raw, err := f.sender.db.Read([]byte(faultKey))
+				if err != nil || !bytes.Equal(raw, damaged) || f.sender.utxoLockerL1.GetLockedUtxoList()[f.aPoint] != nil {
+					t.Fatal("fork rewrote or re-locked confirmed historical damage")
+				}
+				if tc.stable {
+					proof, err := m.projectionStore.LoadProof(f.bPoint, f.b.AssetName)
+					if err != nil || proof == nil || proof.Confirmations != 1 || m.requireRGB11CurrentL1Branch() != nil {
+						t.Fatalf("damaged common-chain history blocked healthy proof: %+v %v", proof, err)
+					}
+				}
 			}
 		})
 	}
@@ -271,5 +480,176 @@ func TestRGBFaultReadFailureRecovery(t *testing.T) {
 	}
 	if f.evidence.broadcastCount != 0 {
 		t.Fatalf("read recovery broadcast %d transactions", f.evidence.broadcastCount)
+	}
+}
+
+func TestRGB11ColdObservationRejectsOnlyWrongCarrierAndAllowsSiblingSend(t *testing.T) {
+	f := newRGBFaultFixture(t, false)
+	ctx := context.Background()
+	observed := make(rgb11CarrierObservation)
+	points := []string{f.aPoint, f.bPoint}
+	for _, point := range points {
+		value, err := f.evidence.GetUTXO(point)
+		if err != nil || value == nil {
+			t.Fatalf("load authentic carrier evidence: %v", err)
+		}
+		observed[point] = value
+	}
+	// The service says A's Bitcoin value differs. This must not corrupt the
+	// validated allocation or prevent B from using the existing signing path.
+	observed[f.aPoint].Value++
+	store := f.sender.rgbManager.projectionStore
+	before, err := store.LoadProof(f.aPoint, f.a.AssetName)
+	if err != nil || before.Confirmations < 1 {
+		t.Fatalf("source A starts unresolved: %v", err)
+	}
+	status, err := f.sender.rgbManager.applyRGB11ColdRows(ctx, points, observed, nil)
+	if err != nil || status != "partial" {
+		t.Fatalf("apply attributed contradiction: %q %v", status, err)
+	}
+	f.sender.rgbManager.scopeStates.setColdCarrierCheck(f.sender.rgbManager.rgb11ScopeKey(), status)
+	after, err := store.LoadProof(f.aPoint, f.a.AssetName)
+	if err != nil || after.Confirmations != 0 || after.Status != "valid" || after.OperationID != before.OperationID ||
+		after.ConsignmentHash != before.ConsignmentHash || !f.sender.utxoLockerL1.IsLocked(f.aPoint) {
+		t.Fatalf("observation changed/dropped A's proof or lock: %+v err=%v", after, err)
+	}
+	state, err := f.sender.GetRGB11State()
+	if err != nil || state == nil || rgbFaultHasAsset(state.AvailableAssets, f.a.AssetName) ||
+		!rgbFaultHasAsset(state.AvailableAssets, f.b.AssetName) {
+		t.Fatalf("contradiction escaped point A: %+v, %v", state, err)
+	}
+	invoice, err := f.recipient.CreateRGB11Invoice(RGB11InvoiceRequest{
+		Mode: "witness", TransportMode: "out-of-band", ContractID: f.b.ContractID,
+		AmountRaw: "1000", WitnessVout: 1, Expiry: time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := f.sender.PrepareRGB11Transfer(ctx, RGB11SendRequest{
+		Invoice: invoice.Invoice, FeeRate: 2, MinConfirmations: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, point := range prepared.State.InputOutPoints {
+		if point == f.aPoint {
+			t.Fatal("healthy carrier used the unverifiable carrier as a fee")
+		}
+	}
+	if _, err := f.recipient.PrepareRGB11Consignment(ctx, invoice.RequestID, []byte(prepared.RecipientConsignment)); err != nil {
+		t.Fatal(err)
+	}
+	if txid, err := f.sender.BroadcastRGB11OutOfBand([]string{prepared.State.TransferID}); err != nil || txid != prepared.TxID {
+		t.Fatalf("healthy carrier did not sign and broadcast: %s %v", txid, err)
+	}
+}
+
+func TestRGB11ColdObservationRejectsUnattributedBatchFailures(t *testing.T) {
+	points := []string{"a", "b"}
+	observed := rgb11CarrierObservation{"b": &rgb11wallet.BitcoinUTXO{OutPoint: "b"}}
+	temporary := errors.New("point a temporarily unavailable")
+	if _, err := classifyRGB11ColdRows(points, observed, temporary); !errors.Is(err, temporary) {
+		t.Fatalf("untrusted partial batch was accepted: %v", err)
+	}
+	if _, err := classifyRGB11ColdRows(points, observed, nil); err == nil {
+		t.Fatal("missing row was mistaken for an attributable error")
+	}
+	rows := &rgb11UnavailableUTXORows{points: map[string]error{"a": temporary}, first: temporary}
+	accepted, err := classifyRGB11ColdRows(points, observed, rows)
+	if err != nil || !errors.Is(accepted["a"], temporary) || accepted["b"] != nil {
+		t.Fatalf("structurally complete partial batch was not isolated: %v %v", accepted, err)
+	}
+}
+
+func TestRGBFaultUnknownOutputAndMissingProtectionStayClosed(t *testing.T) {
+	for _, variant := range []string{"unknown-outpoint", "missing-durable-lock", "ordinary-fee-lease"} {
+		t.Run(variant, func(t *testing.T) {
+			f := newRGBFaultFixture(t, false)
+			if variant == "unknown-outpoint" {
+				key := "rgb11-" + f.sender.rgbManager.rgb11ScopeKey() + "-output-" +
+					l1CarrierFixturePoint(100, "not a wallet carrier").Hash + ":0"
+				if err := f.sender.db.Write([]byte(key), []byte{0xff}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				f.breakB(t, "output")
+				key := []byte(GetLockedUtxoKey(L1_NETWORK_BITCOIN, f.bPoint))
+				if err := f.sender.db.Delete(key); err != nil {
+					t.Fatal(err)
+				}
+				if variant == "ordinary-fee-lease" {
+					raw, err := EncodeToBytes(&LockedUtxo{Reason: sdkcommon.UtxoLockRGBPending, ReservationID: "ordinary-fee-input"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := f.sender.db.Write(key, raw); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			f.sender.rgbManager.invalidateL1AssetView()
+			if err := f.sender.restoreLocalRGB11CarrierLocks(f.sender.localRGB11Accounts()); err == nil {
+				t.Fatal("unknown ownership or absent durable carrier protection must not pass cold restore")
+			}
+		})
+	}
+}
+
+func TestRGBFaultUsesExactPersistedPrivateChannelOwner(t *testing.T) {
+	f := newRGB11NamingIssueFixture(t)
+	f.manager.rgbManager.scopeStates.stopReconciliations()
+	local := f.manager.wallet
+	peer, _ := btcec.PrivKeyFromBytes([]byte{49})
+	redeem, script, err := GetP2WSHscript(local.GetPaymentPubKey().SerializeCompressed(), peer.PubKey().SerializeCompressed())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := AddrFromPkScript(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := NewChannelInDB()
+	stored.ChannelId, stored.Address, stored.Status = id, id, CS_CLOSED
+	stored.LocalWalletId, stored.LocalChanCfg.WalletId = local.GetId(), local.GetSubAccount()
+	stored.LocalChanCfg.PaymentKey, stored.RemoteChanCfg.PaymentKey = local.GetPaymentPubKey(), peer.PubKey()
+	stored.RedeemScript = redeem
+	binding := &rgb11wallet.CarrierBinding{
+		DerivationIndex: local.GetSubAccount(), LogicalAddress: local.GetAddress(), ActualPkScript: script,
+		CommitmentMethod: "genesis",
+	}
+	write := func() {
+		t.Helper()
+		raw, err := EncodeToBytes(stored)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.manager.db.Write([]byte(GetChannelKey(id)), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	accepts := func() bool {
+		// Wallet cold unlock already holds this lock, and the remote peer
+		// for this saved private channel is deliberately not configured.
+		f.manager.mutex.Lock()
+		defer f.manager.mutex.Unlock()
+		return f.manager.rgbManager.ownsRGB11DamagedCarrier(binding)
+	}
+	if accepts() {
+		t.Fatal("unknown script acted as owned custody without a local channel record")
+	}
+	write()
+	if !accepts() {
+		t.Fatal("exact durable private channel of a non-current peer did not identify custody")
+	}
+	stored.LocalChanCfg.WalletId++
+	write()
+	if accepts() {
+		t.Fatal("channel record with wrong local account was accepted")
+	}
+	stored.LocalChanCfg.WalletId--
+	stored.RedeemScript = []byte{0x51}
+	write()
+	if accepts() {
+		t.Fatal("channel record with changed redeem script was accepted")
 	}
 }

@@ -143,8 +143,15 @@ func (p *Manager) GetRGB11TransferOutboxMetadata(transferID string) (result *RGB
 		return nil, ErrRGB11OutboxCorrupt
 	}
 	state := reservation.State
+	kind := AccountMessageKindRGB11Consignment
+	if state.TransportMode == rgbGroupTransport {
+		if _, ok := rgb11MetadataHex(state.AddressMessageID, 32); !ok {
+			return nil, ErrRGB11OutboxCorrupt
+		}
+		applicationID, kind = state.AddressMessageID, rgbGroupKind
+	}
 	if state.TransferID != transferID || state.Direction != "send" || !state.AddressMode ||
-		state.TransportMode != RGB11AddressTransport || state.AddressMessageID != applicationID ||
+		(state.TransportMode != RGB11AddressTransport && state.TransportMode != rgbGroupTransport) || state.AddressMessageID != applicationID ||
 		state.SenderAccountID != sender || state.Asset.Name.Protocol != rgb11wallet.Protocol {
 		return nil, ErrRGB11OutboxCorrupt
 	}
@@ -185,7 +192,7 @@ func (p *Manager) GetRGB11TransferOutboxMetadata(transferID string) (result *RGB
 	}
 	var outbox accountMessageOutboxRecord
 	if DecodeFromBytes(raw, &outbox) != nil || outbox.Version != accountMessageOutboxVersion ||
-		outbox.ApplicationID != applicationID || outbox.Kind != AccountMessageKindRGB11Consignment ||
+		outbox.ApplicationID != applicationID || outbox.Kind != kind ||
 		outbox.Direct.SenderAccount != sender || outbox.Recipient != state.ReceiverAccountID ||
 		outbox.Direct.RecipientAccount != outbox.Recipient {
 		return nil, ErrRGB11OutboxCorrupt

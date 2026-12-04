@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	btcchaincfg "github.com/btcsuite/btcd/chaincfg"
+	indexercommon "github.com/sat20-labs/indexer/common"
 	indexerdb "github.com/sat20-labs/indexer/indexer/db"
 	"github.com/sat20-labs/indexer/share/btclucky"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
@@ -39,7 +41,6 @@ type luckyMgrFixture struct {
 	network         *realSatoshiNet
 	seeds           map[string]string
 	corePub         string
-	backupPub       string
 	primary         *luckyIndexerProc
 	backup          *luckyIndexerProc
 	l1Probe         *luckyMgrProbe
@@ -119,10 +120,13 @@ func newLuckyMgrFixture(t *testing.T) *luckyMgrFixture {
 	backupKey := keyFromMnemonic(t, seeds["core"], 1)
 	corePub := hex.EncodeToString(coreKey.PubKey().SerializeCompressed())
 	backupPub := hex.EncodeToString(backupKey.PubKey().SerializeCompressed())
-	primary := newLuckyIndexer(t, core, corePub)
+	bootstrapPub := keyFromMnemonic(t, seeds["bootstrap"], 0).PubKey().SerializeCompressed()
+	poolAddress, err := indexercommon.GetChannelAddress(coreKey.PubKey().SerializeCompressed(), bootstrapPub, &btcchaincfg.RegressionNetParams)
+	require.NoError(t, err)
+	primary := newLuckyIndexer(t, core, corePub, poolAddress)
 	setLuckyMaturity(t, primary, luckyManagerMaturity)
 	primary.start(t)
-	backup := newLuckyIndexer(t, core, backupPub)
+	backup := newLuckyIndexer(t, core, backupPub, poolAddress)
 	setLuckyMaturity(t, backup, luckyManagerMaturity)
 	backup.start(t)
 	waitLuckyIndexer(t, primary, core)
@@ -146,7 +150,7 @@ func newLuckyMgrFixture(t *testing.T) *luckyMgrFixture {
 	l2Probe := newLuckyMgrProbe(t, l2URL)
 	return &luckyMgrFixture{
 		core: core, coreWallet: coreWallet, network: network, seeds: seeds,
-		corePub: corePub, backupPub: backupPub, primary: primary, backup: backup,
+		corePub: corePub, primary: primary, backup: backup,
 		l1Probe: l1Probe, settlementProbe: settlementProbe, l2Probe: l2Probe,
 	}
 }
@@ -371,7 +375,7 @@ func testLuckyProvider(t *testing.T, f *luckyMgrFixture) {
 	backupInfo, err := backupAPI.Info()
 	require.NoError(t, err)
 	require.Equal(t, luckyPublicChannel(t, f), primaryInfo.Service.PublicChannelAddress)
-	require.NotEqual(t, primaryInfo.Service.PublicChannelAddress, backupInfo.Service.PublicChannelAddress)
+	require.Equal(t, primaryInfo.Service.PublicChannelAddress, backupInfo.Service.PublicChannelAddress)
 	require.Zero(t, backupInfo.Service.TemplateCacheSize)
 
 	want := wallet.PublicKeyToP2TRAddress_SatsNet(manager.GetWallet().GetPubKey())

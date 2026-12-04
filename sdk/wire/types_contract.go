@@ -129,17 +129,15 @@ type TxSignInfo struct {
 
 // sn -> bn messages
 type RemoteSignMoreData_Contract struct {
-	Tx                       []*TxSignInfo                     `json:"tx1"`
-	Witness                  []byte                            `json:"witness"`
-	ContractURL              string                            `json:"contractURL"`
-	InvokeCount              int64                             `json:"invokeCount"`
-	StaticMerkleRoot         []byte                            `json:"staticMerkleRoot"`
-	RuntimeMerkleRoot        []byte                            `json:"runtimeMerkleRoot"`
-	Action                   string                            `json:"action"`
-	MoreData                 []byte                            `json:"more"` // 有时候Tx中无法放入足够数据
-	RGB11Proof               *RGB11SigningProof                `json:"rgb11,omitempty"`
-	RGB11Withdrawal         bool                              `json:"rgb11Withdrawal,omitempty"`
-	RGB11SettlementReceipts []*RGB11ChannelSettlementReceipt `json:"rgb11SettlementReceipts,omitempty"`
+	Tx                []*TxSignInfo     `json:"tx1"`
+	Witness           []byte            `json:"witness"`
+	ContractURL       string            `json:"contractURL"`
+	InvokeCount       int64             `json:"invokeCount"`
+	StaticMerkleRoot  []byte            `json:"staticMerkleRoot"`
+	RuntimeMerkleRoot []byte            `json:"runtimeMerkleRoot"`
+	Action            string            `json:"action"`
+	MoreData          []byte            `json:"more"` // 有时候Tx中无法放入足够数据
+	AssetDependencies map[string][]byte `json:"assetDependencies,omitempty"`
 }
 
 // RGB11SigningProof is the private proof sidecar of a channel signing request.
@@ -155,13 +153,11 @@ type RGB11SigningProof struct {
 	RecipientMailSignature []byte `json:"recipientMailSignature,omitempty"`
 }
 type RemoteSignMoreData struct {
-	Tx       []*TxSignInfo `json:"tx1"`
-	Witness  []byte        `json:"witness"`
-	Action   string        `json:"action"`
-	MoreData []byte        `json:"more"` // 有时候Tx中无法放入足够数据
-	// Only public consignment material belongs in a sweep signing request.
-	// Private channel entropy and alternative recovery branches stay local.
-	RGB11Proof *RGB11SigningProof `json:"rgb11,omitempty"`
+	Tx                []*TxSignInfo     `json:"tx1"`
+	Witness           []byte            `json:"witness"`
+	Action            string            `json:"action"`
+	MoreData          []byte            `json:"more"` // 有时候Tx中无法放入足够数据
+	AssetDependencies map[string][]byte `json:"assetDependencies,omitempty"`
 }
 type RemoteSignMoreData_Sweep = RemoteSignMoreData
 type RemoteSignMoreData_Ascend = RemoteSignMoreData

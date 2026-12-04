@@ -1,6 +1,7 @@
 package dkvs
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -490,6 +491,75 @@ func traceAccountOutbox(entry *BatchOutboxEntry, before, after string) {
 	keyTag := sha256.Sum256([]byte(entry.OriginKey))
 	indexercommon.Log.Infof("account outbox diagnostic: at_ns=%d request_tag=%x key_tag=%x before=%s after=%s attempts=%d error_code=%s local_count=%d",
 		time.Now().UnixNano(), requestTag[:6], keyTag[:6], before, after, entry.Attempts, entry.LastErrorCode, entry.OriginGeneration)
+}
+
+// RetireSupersededAccountTombstone ends dispatch for this exact frozen
+// request. Unknown delivery retains its original signed bytes in local
+// evidence, outside the active outbox and its dependency checks. An
+// independent later generation still has to pass its own service CAS.
+func (s *ReplicaStore) RetireSupersededAccountTombstone(entry *BatchOutboxEntry, unsubmitted bool) error {
+	if s == nil || s.db == nil || entry == nil || entry.RequestID == "" || entry.Namespace == "" ||
+		entry.OriginDomain != "account" || entry.OriginGeneration == 0 {
+		return dkvsindexer.ErrInvalidRecord
+	}
+	switch entry.State {
+	case DKVSOutboxPending, DKVSOutboxInflight:
+	case DKVSOutboxConflict, DKVSOutboxTerminal:
+		// The legacy label alone cannot establish non-delivery.
+		if unsubmitted {
+			return dkvsindexer.ErrInvalidRecord
+		}
+	default:
+		return dkvsindexer.ErrInvalidRecord
+	}
+	mutations, err := entry.DecodeMutations()
+	if err != nil || len(mutations) != 1 || mutations[0].Record.Key != entry.OriginKey ||
+		!dkvsindexer.IsTombstone(mutations[0].Record.Flags) {
+		return dkvsindexer.ErrInvalidRecord
+	}
+	// Callers serialize with the existing account/outbox transport commit.
+	// Recheck the durable preimage nevertheless; never retire an ACK or
+	// different signed operation just because a pointer still names its key.
+	current := dkvsOutboxKey(entry.Namespace, entry.RequestID)
+	raw, err := s.db.Read(current)
+	if err != nil {
+		return err
+	}
+	expected, err := encodeDKVSOutboxEntry(entry)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(raw, expected) {
+		return dkvsindexer.ErrWriteConflict
+	}
+	atomic, ok := s.db.(indexercommon.AtomicWriteBatchDB)
+	if !ok {
+		return errors.New("DKVS requires atomic write transactions")
+	}
+	batch := atomic.NewAtomicWriteBatch()
+	if batch == nil {
+		return ErrReplicaNotReady
+	}
+	defer batch.Close()
+	if !unsubmitted {
+		key := append(dkvsNamespacedPrefix([]byte("dkvs:superseded-account-tombstone:"), entry.Namespace), entry.RequestID...)
+		old, err := s.db.Read(key)
+		if err != nil && !errors.Is(err, indexercommon.ErrKeyNotFound) {
+			return err
+		}
+		if err == nil && !bytes.Equal(old, raw) {
+			return dkvsindexer.ErrWriteConflict
+		}
+		if err := batch.Put(key, raw); err != nil {
+			return err
+		}
+	}
+	if err := batch.Delete(current); err != nil {
+		return err
+	}
+	finish := beginOutboxMutation(entry.Namespace)
+	defer finish()
+	return batch.Flush()
 }
 
 // A rejected request can be discarded. Unknown delivery retains its signed

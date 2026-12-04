@@ -18,6 +18,30 @@ import (
 
 const rgb11StatusBroadcastAttempted = "broadcast-attempted"
 
+// Only real RGB transaction paths call this gate. No Bitcoin read is required
+// to identify the inputs and outputs of an already-bound local witness.
+func (p *rgb11Manager) requireUnquarantinedRGB11Witness(tx *wire.MsgTx) error {
+	if p.coldCarrierCheckPending() {
+		return fmt.Errorf("RGB carriers have not passed startup verification")
+	}
+	_, blocked, err := p.readRGB11ProofView()
+	if err != nil {
+		return err
+	}
+	for _, input := range tx.TxIn {
+		if point := input.PreviousOutPoint.String(); blocked[point] {
+			return fmt.Errorf("%w: quarantined RGB carrier %s", ErrRGB11Inconsistent, point)
+		}
+	}
+	txid := tx.TxHash()
+	for index := range tx.TxOut {
+		if point := (&wire.OutPoint{Hash: txid, Index: uint32(index)}).String(); blocked[point] {
+			return fmt.Errorf("%w: quarantined RGB carrier %s", ErrRGB11Inconsistent, point)
+		}
+	}
+	return nil
+}
+
 // This trace only reads RAM qualification and emits fixed categories.
 // Raw transactions, signatures, consignments and account identities stay private.
 func (p *rgb11Manager) traceRGB11Broadcast(phase, txID string, err error) {
@@ -389,15 +413,22 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 	// mark its first attempt, reject an invalid positive chain observation
 	// before saving that irreversible state. The observation belongs only to
 	// this exact intent, and a miss does not prove absence on chain.
-	observedBeforeIntent := validate != nil && intentChanged
+	observedBeforeIntent := intentChanged
 	if observedBeforeIntent {
 		status, visible = p.expectedRGB11TransactionStatus(first)
-		if visible {
+		if visible && validate != nil {
 			var err error
 			observedWitness, err = validate(status)
 			if err != nil {
 				return "", err
 			}
+		}
+	}
+	if intentChanged && !visible {
+		// Refuse stale input assignments before advancing the send journal.
+		// An already observed witness is recovered below and never signed again.
+		if err := p.withBoundRGB11Spend(first, nil); err != nil {
+			return "", err
 		}
 	}
 	if intentChanged {
@@ -447,11 +478,21 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 			}
 		}
 	}
+	paired, pairErr := p.rgb11PairedDescendRequest(first)
+	if pairErr != nil {
+		return expectedTxID, pairErr
+	}
 	var backendTxID string
 	var broadcastErr error
+	signedHere, completedElsewhere := false, false
 	unsignedTx, decodeErr := decodeRGB11BroadcastTx(first.SignedTx)
 	if decodeErr != nil {
 		return "", decodeErr
+	}
+	if !visible {
+		if err := p.requireUnquarantinedRGB11Witness(unsignedTx); err != nil {
+			return "", err
+		}
 	}
 	if !visible && (!unsignedTx.HasWitness() || first.ChannelSend != nil && !first.ChannelSend.Signed) {
 		signBaseline := make([]*rgb11wallet.PendingTransfer, 0, len(pendingList))
@@ -487,17 +528,51 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 						if validationErr != nil {
 							return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: validationErr}
 						}
-						visible = true
+						visible, completedElsewhere = true, true
+					} else {
+						signedHere = true
 					}
 				}
 			}
 		}
 	}
+	if paired != nil && signedHere {
+		// The peer may have accepted BTC while returning its signature.
+		// Recheck only paired operations, as the old descend path did.
+		seen, err := p.evidence.GetTxStatus(expectedTxID)
+		visible = err == nil && seen != nil && seen.TxID == expectedTxID && (seen.Confirmed || seen.InMempool)
+	}
 	if !visible && broadcastErr == nil {
+		// Signing (and a peer exchange for channel sends) may have taken
+		// time. Recheck the exact witness before the local backend call.
+		if err := p.requireUnquarantinedRGB11Witness(unsignedTx); err != nil {
+			return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: err}
+		}
 		broadcastErr = p.checkRGB11OperationSource()
 		if broadcastErr == nil {
-			p.traceRGB11Broadcast("sdk-backend-entered", expectedTxID, nil)
-			backendTxID, broadcastErr = p.evidence.Broadcast(first.SignedTx)
+			backendTxID, broadcastErr = func() (string, error) {
+				release, err := p.pinDurableRGB11Spend(first)
+				if err != nil {
+					return "", err
+				}
+				defer release()
+				if paired != nil {
+					// Both submissions spend one fixed pair. Do not release
+					// its exact permit after L2 and admit a changed input.
+					if err := p.broadcastRGB11ContractDescend(first, paired, false); err != nil {
+						return "", err
+					}
+					// The L2 reply may race a locally known dispute or fork.
+					if err := p.requireRGB11DurableDispatch(first); err != nil {
+						return "", err
+					}
+					if err := p.requireRGB11CurrentL1Branch(); err != nil {
+						return "", err
+					}
+				}
+				p.traceRGB11Broadcast("sdk-backend-entered", expectedTxID, nil)
+				return p.evidence.Broadcast(first.SignedTx)
+			}()
 			p.traceRGB11Broadcast("sdk-backend-returned", expectedTxID, broadcastErr)
 		}
 		if broadcastErr == nil && backendTxID != expectedTxID {
@@ -520,10 +595,17 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 				broadcastErr = errors.Join(broadcastErr, validationErr)
 			}
 			p.accountManagementOwner().NotifyAccountChanged()
-			p.scheduleRGB11ChainReconciliation(false)
+			p.scheduleRGB11ChainReconciliation()
 			return expectedTxID, &RGB11BroadcastResultUnknownError{
 				TxID: expectedTxID, Err: broadcastErr,
 			}
+		}
+	}
+	if paired != nil && visible && !completedElsewhere && rgb11PendingHasWitness(first) {
+		// The witness is already published. Complete any missing L2 part
+		// without obtaining new signatures or resending the Bitcoin bytes.
+		if err := p.broadcastRGB11ContractDescend(first, paired, true); err != nil {
+			return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: err}
 		}
 	}
 	if first.State.AddressMode {
@@ -583,11 +665,11 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 			}
 		}
 		p.accountManagementOwner().NotifyAccountChanged()
-		p.scheduleRGB11ChainReconciliation(false)
+		p.scheduleRGB11ChainReconciliation()
 		return expectedTxID, &RGB11BroadcastPersistenceError{TxID: expectedTxID, Err: err}
 	}
 	p.accountManagementOwner().NotifyAccountChanged()
-	p.scheduleRGB11ChainReconciliation(false)
+	p.scheduleRGB11ChainReconciliation()
 	return expectedTxID, nil
 }
 
@@ -609,7 +691,7 @@ func (p *rgb11Manager) signRGB11OrdinaryBatch(batch []*rgb11wallet.PendingTransf
 			if item.State.AckStatus != "accepted-out-of-band" {
 				return ErrRGB11BatchAckRequired
 			}
-		case RGB11AddressTransport:
+		case RGB11AddressTransport, rgbGroupTransport:
 			if !rgbDeliveryReady(item) {
 				return ErrRGB11AddressDeliveryRequired
 			}
@@ -691,7 +773,7 @@ func (p *rgb11Manager) signRGB11OrdinaryBatch(batch []*rgb11wallet.PendingTransf
 	if err := p.checkRGB11OperationSource(); err != nil {
 		return err
 	}
-	if err := signer.SignRGB11Psbt(packet, keys); err != nil {
+	if err := p.withBoundRGB11Spend(first, func() error { return signer.SignRGB11Psbt(packet, keys) }); err != nil {
 		return err
 	}
 	if err := psbt.MaybeFinalizeAll(packet); err != nil {

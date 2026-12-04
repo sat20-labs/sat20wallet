@@ -1,18 +1,16 @@
 package wallet
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
 	indexer "github.com/sat20-labs/indexer/common"
 	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
-	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 	"github.com/sat20-labs/satoshinet/txscript"
+	swire "github.com/sat20-labs/satoshinet/wire"
 )
 
 ///////////////////////////////
@@ -139,6 +137,11 @@ func (p *Manager) QueryFeeForDeployContract(templateName string, contractContent
 // 请求服务端部署一个合约（支付上面计算出来的费用），只支持在聪网调用
 func (p *Manager) DeployContract_Remote(templateName, contractContent string,
 	feeRate int64, sendTxInL1 bool) (string, int64, string, error) {
+	return p.deployContractRemote(templateName, contractContent, feeRate, sendTxInL1, nil)
+}
+
+func (p *Manager) deployContractRemote(templateName, contractContent string,
+	feeRate int64, sendTxInL1 bool, reviewedServiceFee *int64) (string, int64, string, error) {
 	if p.wallet == nil {
 		return "", 0, "", fmt.Errorf("wallet is not created/unlocked")
 	}
@@ -154,15 +157,13 @@ func (p *Manager) DeployContract_Remote(templateName, contractContent string,
 		return "", 0, "", err
 	}
 	if templateName == TEMPLATE_CONTRACT_TRANSCEND {
-		if name := contract.GetAssetName(); name.Protocol == "rgb11" {
-			registered, err := p.RGB11ChainAsset(name, true)
+		name := contract.GetAssetName()
+		if adapter := assetMarketAdapter(name); adapter != nil {
+			registered, err := adapter.registerAssetMarketName(p, name)
 			if err != nil {
 				return "", 0, "", err
 			}
 			*name = *registered
-		}
-		if err := p.requireRGB11PublicRegistration(contract.GetAssetName()); err != nil {
-			return "", 0, "", err
 		}
 	}
 	if err := contract.CheckContent(); err != nil {
@@ -181,6 +182,9 @@ func (p *Manager) DeployContract_Remote(templateName, contractContent string,
 	}
 
 	doAction := func(resv *RemoteActionPerformReservation) (string, string, error) {
+		if reviewedServiceFee != nil && resv.ServiceFee != *reviewedServiceFee {
+			return "", "", ErrAssetMarketQuoteChanged
+		}
 		signedScript, err := SignedPerformRemoteActionInvoice(resv.Action, resv.InvoiceSig)
 		if err != nil {
 			return "", "", fmt.Errorf("SignedPerformRemoteActionInvoice failed. %v", err)
@@ -205,8 +209,20 @@ func (p *Manager) DeployContract_Remote(templateName, contractContent string,
 				return "", "", err
 			}
 		} else {
-			tx, err := p.SendAssets_SatsNet(resv.ServiceAddr, ASSET_PLAIN_SAT.String(),
-				fmt.Sprintf("%d", resv.ServiceFee), nullDataScript)
+			amount := fmt.Sprintf("%d", resv.ServiceFee)
+			var tx *swire.MsgTx
+			var err error
+			if reviewedServiceFee != nil {
+				// An invoice must pay its exact output. The ordinary wallet
+				// "send all" convenience may otherwise deduct the miner fee
+				// from the service payment and broadcast an underpaid invoice.
+				logID := p.beginWalletLog("transfer", "send_asset_l2", "Pay asset market deployment",
+					map[string]string{"destination": resv.ServiceAddr, "asset": ASSET_PLAIN_SAT.String(), "amount": amount})
+				tx, err = p.sendAssets_SatsNet(resv.ServiceAddr, ASSET_PLAIN_SAT.String(), amount, nullDataScript, false)
+				p.finishWalletLog(logID, err, tx)
+			} else {
+				tx, err = p.SendAssets_SatsNet(resv.ServiceAddr, ASSET_PLAIN_SAT.String(), amount, nullDataScript)
+			}
 			if err != nil {
 				Log.Errorf("SendAssets_SatsNet %s %d failed, %v", resv.ServiceAddr, resv.ServiceFee, err)
 				return "", "", err
@@ -267,64 +283,17 @@ func (p *Manager) getRemoteDeployedContract(url string) ContractRuntime {
 		return nil
 	}
 
-	err = json.Unmarshal([]byte(status), &c)
+	if pool, ok := c.(*LaunchPoolContractRunTime); ok {
+		err = pool.InitFromJson([]byte(status), p)
+	} else {
+		err = json.Unmarshal([]byte(status), &c)
+	}
 	if err != nil {
 		Log.Errorf("Unmarshal failed %v", err)
 		return nil
 	}
 
 	return c
-}
-
-var (
-	ErrRGBWithdrawRoot          = errors.New("RGB withdrawal requires the root account. Transfer the asset to your root account on SatoshiNet before withdrawing.")
-	ErrRGBWithdrawNotRegistered = errors.New("The root account is not registered for RGB withdrawals. Open Account Management and retry account service setup before withdrawing.")
-)
-
-func (p *Manager) checkRGBWithdrawRoot(param *InvokeParam) error {
-	if param.Action != INVOKE_API_WITHDRAW {
-		return nil
-	}
-	root, err := p.accountManagementRootWallet()
-	if err != nil || p.wallet.GetAddress() != root.GetAddress() {
-		return ErrRGBWithdrawRoot
-	}
-	raw, err := base64.StdEncoding.DecodeString(param.Param)
-	if err != nil {
-		return err
-	}
-	var withdrawal WithdrawInvokeParam
-	if err := withdrawal.Decode(raw); err != nil {
-		return err
-	}
-	if withdrawal.DestAddr != "" && !strings.EqualFold(withdrawal.DestAddr, root.GetAddress()) {
-		return ErrRGBWithdrawRoot
-	}
-	key, err := dkvsindexer.AccountMappingKey(GetChainParam().Name, root.GetAddress())
-	if err != nil {
-		return err
-	}
-	client, err := p.ensureDKVSManager().primaryClient()
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(client.requestContext(), dkvsUnmanagedReadTimeout)
-	defer cancel()
-	record, err := client.GetRecordDirectContext(ctx, key)
-	if errors.Is(err, dkvsindexer.ErrRecordNotFound) {
-		return ErrRGBWithdrawNotRegistered
-	}
-	if err != nil {
-		return fmt.Errorf("verify RGB withdrawal account registration: %w", err)
-	}
-	_, _, binding, err := dkvsindexer.ValidateAccountMappingBindingRecord(record)
-	if err != nil {
-		return fmt.Errorf("verify RGB withdrawal account registration: %w", err)
-	}
-	if binding.Capabilities&accountServiceCapabilityRGB11Direct == 0 {
-		return ErrRGBWithdrawNotRegistered
-	}
-	return nil
 }
 
 func (p *Manager) QueryFeeForInvokeContract(contractURL string, jsonInvokeParam string) (ContractRuntime, int64, error) {
@@ -377,10 +346,8 @@ func (p *Manager) InvokeContract_Satsnet(contractURL string, jsonInvokeParam str
 	if err != nil {
 		return "", err
 	}
-	if runtime.GetRuntimeBase().rgb11PublicContract() {
-		if err := p.checkRGBWithdrawRoot(wrapperParam); err != nil {
-			return "", err
-		}
+	if err := p.checkAssetMarketInvoke(runtime, wrapperParam); err != nil {
+		return "", err
 	}
 	buf, err := wrapperParam.Encode()
 	if err != nil {
@@ -462,10 +429,8 @@ func (p *Manager) invokeSatsnetContractWithRuntime(contractURL, jsonInvokeParam,
 	if err != nil {
 		return "", err
 	}
-	if runtime.GetRuntimeBase().rgb11PublicContract() {
-		if err := p.checkRGBWithdrawRoot(wrapperParam); err != nil {
-			return "", err
-		}
+	if err := p.checkAssetMarketInvoke(runtime, wrapperParam); err != nil {
+		return "", err
 	}
 	buf, err := wrapperParam.Encode()
 	if err != nil {
@@ -547,12 +512,9 @@ func (p *Manager) InvokeContractV2(contractURL string, jsonInvokeParam string,
 	if !runtime.GetRuntimeBase().IsActive() {
 		return "", fmt.Errorf("contract is not active")
 	}
-	if name := ParseAssetString(assetName); name != nil && name.Protocol == "rgb11" {
-		var invoke InvokeParam
-		if json.Unmarshal([]byte(jsonInvokeParam), &invoke) != nil || invoke.Action != INVOKE_API_DEPOSIT {
-			return "", fmt.Errorf("RGB11 L1 contract funding requires an authenticated deposit intent")
-		}
-		return p.submitRGB11Deposit(runtime, p.GetWallet().GetAddress(), assetName, amt, feeRate, nil)
+	protocolAsset := ParseAssetString(assetName)
+	if adapter := assetMarketAdapter(protocolAsset); adapter != nil {
+		return adapter.submitAssetMarketInvoke(p, runtime, protocolAsset, jsonInvokeParam, amt, feeRate)
 	}
 
 	var nullDataScript []byte
@@ -765,30 +727,28 @@ func (p *Manager) DepositWithContract(destAddr string, assetName string, amt str
 	if !p.checkSuperNodeStatus() {
 		return "", fmt.Errorf("peer is offline")
 	}
-	var binding *rgb11VerifiedChainAsset
-	if asset := ParseAssetString(assetName); asset != nil && asset.Protocol == "rgb11" {
-		registered, err := p.resolveRGB11ChainAsset(asset, true)
+	var funding *assetMarketDepositPlan
+	name := ParseAssetString(assetName)
+	if adapter := assetMarketAdapter(name); adapter != nil {
+		var err error
+		funding, err = adapter.prepareAssetMarketDeposit(p, name)
 		if err != nil {
 			return "", err
 		}
-		if err := p.requireRGB11PublicRegistrationForID(&registered.name, registered.contractID); err != nil {
-			return "", err
-		}
-		binding = registered
-		assetName = registered.name.String()
+		assetName = funding.name.String()
 	}
 
 	// 检查是否有对应的amm合约，如果存在，通过该合约处理资产进出
 	url, r := p.getCrossLayerContractRuntime(p.GetCoreChannelAddr(), assetName)
-	if r == nil {
-		return "", fmt.Errorf("can't find a correct contract")
+	if url == "" || r == nil {
+		return "", ErrAssetMarketMissing
 	}
-	if !r.GetRuntimeBase().IsActive() {
-		return "", fmt.Errorf("contract not active")
+	if err := validateAssetMarketRuntime(url, ParseAssetString(assetName), r, "deposit"); err != nil {
+		return "", err
 	}
-	if binding != nil {
+	if funding != nil {
 		logID := p.beginContractActionLog(url, INVOKE_API_DEPOSIT, "Bitcoin", assetName, amt)
-		txID, err := p.submitRGB11Deposit(r, destAddr, assetName, amt, feeRate, binding)
+		txID, err := funding.submit(r, destAddr, amt, feeRate)
 		p.finishContractInvokeLog(logID, txID, err, nil)
 		return txID, err
 	}
@@ -824,16 +784,6 @@ func (p *Manager) DepositWithContract(destAddr string, assetName string, amt str
 	p.serverNode.client.SendActionResultNfty(p.GetWallet(), 0, RESV_TYPE_DEPOSIT, 0, txId)
 
 	return txId, nil
-}
-
-func (p *Manager) submitRGB11Deposit(contract ContractRuntime, recipient, asset, amount string, feeRate int64,
-	binding *rgb11VerifiedChainAsset) (string, error) {
-	ctx := context.Background()
-	deposit, err := p.prepareRGB11DepositWithBinding(ctx, contract, recipient, asset, amount, feeRate, nil, false, binding)
-	if err != nil {
-		return "", err
-	}
-	return p.ResumeRGB11ContractDeposit(ctx, deposit.TransferID)
 }
 
 // TODO 提取时，需要增加收费，除了固定的  DEFAULT_SERVICE_FEE_WITHDRAW 之外，
@@ -881,32 +831,23 @@ func (p *Manager) withdrawWithContract(destAddr string, assetName string, amt st
 	if name == nil {
 		return "", fmt.Errorf("invalid asset name")
 	}
-	var tickInfo *indexer.TickerInfo
-	if name.Protocol == "rgb11" {
-		tickInfo = p.GetSendTickerInfo_SatsNet(name)
-	} else {
-		tickInfo = p.GetTickerInfo(name)
+	plan, err := p.prepareAssetMarketWithdrawal(coreChannelId, name)
+	if err != nil {
+		return "", err
 	}
-	if tickInfo == nil {
-		return "", fmt.Errorf("can't find ticker info %s", assetName)
-	}
-	dAmt, err := indexer.NewDecimalFromString(amt, tickInfo.Divisibility)
+	dAmt, err := indexer.NewDecimalFromString(amt, plan.ticker.Divisibility)
 	if err != nil {
 		return "", err
 	}
 	if dAmt.Sign() <= 0 {
 		return "", fmt.Errorf("withdrawal amount must be positive")
 	}
-	var total *Decimal
-	if name.Protocol == "rgb11" {
-		// The user pays the L2 withdrawal from its L2 balance. Public RGB11
-		// pool solvency comes from revalidated proof inventory at settlement.
-		total = p.GetAssetBalance_SatsNet("", name)
-	} else {
-		total, err = p.channelAssetBalanceWithoutLucky(coreChannelId, name, false)
-		if err != nil {
-			return "", err
-		}
+	total, err := plan.readBalance()
+	if err != nil {
+		return "", err
+	}
+	if total == nil {
+		return "", fmt.Errorf("asset withdrawal balance is unavailable")
 	}
 	if total.Cmp(dAmt) < 0 {
 		return "", fmt.Errorf("no enough asset %s in channel %s, require %s but only %s",
@@ -919,12 +860,12 @@ func (p *Manager) withdrawWithContract(destAddr string, assetName string, amt st
 	} else {
 		url, r = p.getCrossLayerContractRuntime(coreChannelId, assetName)
 	}
-	if r == nil {
+	if r == nil || url == "" {
 		url = contractURL
-		return "", fmt.Errorf("can't find a correct contract")
+		return "", ErrAssetMarketMissing
 	}
-	if !r.GetRuntimeBase().IsActive_SatsNet() {
-		return "", fmt.Errorf("contract not active")
+	if err := validateAssetMarketRuntime(url, name, r, "withdraw"); err != nil {
+		return "", err
 	}
 	withdrawPara := WithdrawInvokeParam{
 		OrderType: ORDERTYPE_WITHDRAW,
@@ -974,8 +915,8 @@ func (p *Manager) withdrawWithContract(destAddr string, assetName string, amt st
 		}
 	}
 
-	if name.Protocol == "rgb11" {
-		txID, err = p.invokeSatsnetContractWithRuntime(url, string(invokeJson), assetName, amt, r, tickInfo)
+	if plan.useRuntimeTicker {
+		txID, err = p.invokeSatsnetContractWithRuntime(url, string(invokeJson), assetName, amt, r, plan.ticker)
 	} else {
 		txID, err = p.invokeSatsnetContract(url, string(invokeJson), assetName, amt)
 	}

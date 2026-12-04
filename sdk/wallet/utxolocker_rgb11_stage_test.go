@@ -321,3 +321,62 @@ func assertRGB11StageLockUnchanged(t *testing.T, base *memoryKVDB, locker *UtxoL
 		t.Errorf("persisted lock changed: got %#v want %#v", &got, want)
 	}
 }
+
+func TestRGB11PublicationDecisionRemainsLocalOnNoOpAndEmptyLockDelta(t *testing.T) {
+	const point = "existingcarrier:9"
+	base, faultDB, locker, want := newRGB11StageLockFixture(t, "testnet4", point)
+	want.RGB11CarrierReason = "rgb"
+	assignment := [32]byte{9}
+	want.RGB11AddedAssignments = [][32]byte{assignment}
+	if err := saveLockedUtxo(base, locker.network, point, want); err != nil {
+		t.Fatal(err)
+	}
+	locker.mutex.Lock()
+	locker.lockmap[point] = cloneLockedUtxo(want)
+	locker.mutex.Unlock()
+	done := make(chan struct{})
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		for i := int64(0); i < 256; i++ {
+			locker.mutex.Lock()
+			locker.lockmap["unrelated:0"] = &LockedUtxo{Value: i}
+			locker.mutex.Unlock()
+		}
+		close(done)
+	}()
+	<-started
+	defer func() { <-done }()
+	for i := 0; i < 64; i++ {
+		batch := faultDB.NewWriteBatch()
+		var report rgb11LockPublication
+		direct, err := locker.stageRGB11LockReasonsForPublish(batch, map[string]string{point: "rgb"},
+			map[string][32]byte{point: assignment}, &report)
+		if direct != nil {
+			direct(false)
+		}
+		if err != nil || direct != nil || report.newCarrier {
+			t.Fatalf("exact Direct receipt replay introduced another physical carrier: %+v %v", report, err)
+		}
+		plan, err := locker.stageRGB11LockPlanForPublish(batch, rgb11LockPlan{}, &report)
+		if plan != nil {
+			plan(false)
+		}
+		batch.Close()
+		if err != nil || plan != nil || report.newCarrier {
+			t.Fatalf("empty durable plan produced or claimed a physical transition: %+v %v", report, err)
+		}
+	}
+	// Control: a real durable acquisition still reports the generation
+	// responsibility and retains the mutex until the caller finishes its CAS.
+	batch := faultDB.NewWriteBatch()
+	defer batch.Close()
+	var report rgb11LockPublication
+	finish, err := locker.stageRGB11LockReasonsForPublish(batch, map[string]string{"newcarrier:0": "rgb"}, nil, &report)
+	if finish != nil {
+		finish(false)
+	}
+	if err != nil || finish == nil || !report.newCarrier {
+		t.Fatalf("real publication lost its physical-generation duty: %+v %v", report, err)
+	}
+}

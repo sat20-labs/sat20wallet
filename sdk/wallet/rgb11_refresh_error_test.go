@@ -5,16 +5,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	coreconsignment "github.com/sat20-labs/rgb11/consignment"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
@@ -115,6 +116,17 @@ func (d *historicalProofReadDB) NewAtomicWriteBatch() indexer.WriteBatch {
 	return d.KVDB.(indexer.AtomicWriteBatchDB).NewAtomicWriteBatch()
 }
 
+func applyObservedRGB11HistoryBlock(t *testing.T, owner *Manager, pending *rgb11wallet.PendingTransfer, height int64) {
+	t.Helper()
+	var tx wire.MsgTx
+	if err := tx.Deserialize(bytes.NewReader(pending.SignedTx)); err != nil || !tx.HasWitness() || tx.TxID() != pending.State.WitnessTxID {
+		t.Fatalf("fixture block must carry the exact signed RGB witness: %v", err)
+	}
+	if err := owner.CheckL1Block(context.Background(), []*btcutil.Tx{btcutil.NewTx(&tx)}, height); err != nil {
+		t.Fatalf("process fixture block %d: %v", height, err)
+	}
+}
+
 func newRGB11HistoryErrorFixture(t *testing.T) (*Manager, *RGB11ImportResult, *rgb11AddressEvidence,
 	*rgb11wallet.PendingTransfer, *rgb11wallet.PendingTransfer, string) {
 	t.Helper()
@@ -122,7 +134,9 @@ func newRGB11HistoryErrorFixture(t *testing.T) (*Manager, *RGB11ImportResult, *r
 	sender.rgbManager.scopeStates.stopReconciliations()
 	recipient.rgbManager.scopeStates.stopReconciliations()
 	ctx := context.Background()
-	makeConfirmed := func(amount string) *rgb11wallet.PendingTransfer {
+	firstBlock := l1CarrierFixturePoint(1, "historical RGB first spend")
+	secondBlock := l1CarrierPoint{Height: 2, Hash: strings.Repeat("a", 64)}
+	makeConfirmed := func(amount string, block l1CarrierPoint) *rgb11wallet.PendingTransfer {
 		t.Helper()
 		request, err := recipient.rgbManager.CreateRGB11Invoice(RGB11InvoiceRequest{
 			Mode: "witness", TransportMode: "out-of-band", ContractID: imported.ContractID,
@@ -139,9 +153,16 @@ func newRGB11HistoryErrorFixture(t *testing.T) (*Manager, *RGB11ImportResult, *r
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx := wire.NewMsgTx(wire.TxVersion)
-		if err := tx.Deserialize(bytes.NewReader(pending.SignedTx)); err != nil {
+		pending.State.Status, pending.State.AckStatus = rgb11StatusBroadcastAttempted, "accepted-out-of-band"
+		if err := sender.rgbManager.projectionStore.SavePendingTransferState(pending); err != nil {
 			t.Fatal(err)
+		}
+		if err := sender.rgbManager.signRGB11OrdinaryBatch([]*rgb11wallet.PendingTransfer{pending}); err != nil {
+			t.Fatal(err)
+		}
+		tx := wire.NewMsgTx(wire.TxVersion)
+		if err := tx.Deserialize(bytes.NewReader(pending.SignedTx)); err != nil || !tx.HasWitness() {
+			t.Fatalf("fixture needs an actual signed witness: %v", err)
 		}
 		txid := tx.TxHash().String()
 		evidence.mu.Lock()
@@ -171,7 +192,7 @@ func newRGB11HistoryErrorFixture(t *testing.T) (*Manager, *RGB11ImportResult, *r
 			rpc.plain = append(rpc.plain, &indexerwire.TxOutputInfo{OutPoint: outpoint, Value: output.OutValue.Value, PkScript: output.OutValue.PkScript})
 		}
 		evidence.mu.Unlock()
-		status := &rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true, Confirmations: 6}
+		status := &rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true, Confirmations: 1, BlockHeight: block.Height, BlockHash: block.Hash}
 		evidence.statusMu.Lock()
 		evidence.statuses[txid] = status
 		evidence.statusMu.Unlock()
@@ -187,7 +208,13 @@ func newRGB11HistoryErrorFixture(t *testing.T) (*Manager, *RGB11ImportResult, *r
 		}
 		return pending
 	}
-	first, second := makeConfirmed("20000"), makeConfirmed("10000")
+	first := makeConfirmed("20000", firstBlock)
+	applyObservedRGB11HistoryBlock(t, sender, first, firstBlock.Height)
+	second := makeConfirmed("10000", secondBlock)
+	applyObservedRGB11HistoryBlock(t, sender, second, secondBlock.Height)
+	seedAccountSettlementFrontier(t, sender, firstBlock, secondBlock)
+	sender.rgbManager.evidence = &accountSettlementChain{rgb11AddressEvidence: evidence,
+		tip: rgb11wallet.BitcoinTip{Height: secondBlock.Height, BlockHash: secondBlock.Hash}}
 	proofs, err := sender.rgbManager.projectionStore.ListProofs()
 	if err != nil {
 		t.Fatal(err)
@@ -244,63 +271,111 @@ func newRGB11HistoryErrorFixture(t *testing.T) (*Manager, *RGB11ImportResult, *r
 	return nil, nil, nil, nil, nil, ""
 }
 
-// The three locally owned carriers are derived from the original business
-// transactions, not from the refresh result or its proposed lock plan.
-func rgb11HistLockTargets(t *testing.T, snapshot *RGB11WalletSnapshot,
-	first, second *rgb11wallet.PendingTransfer, target string) map[string]bool {
+// The exact still-owned change is identified from both real transactions.
+// Historical outputs remain in recovery records but have no active markers.
+func rgb11HistCarrierPoints(t *testing.T, snapshot *RGB11WalletSnapshot,
+	first, second *rgb11wallet.PendingTransfer, spentChange string) (string, []string) {
 	t.Helper()
 	owned, err := rgb11wallet.OutputsFromProjectionSnapshot(snapshot.ProjectionRecords)
 	if err != nil {
 		t.Fatal(err)
 	}
-	targets := map[string]bool{target: true}
+	historic := []string{spentChange}
 	for _, point := range first.State.InputOutPoints {
 		if owned[point] != nil {
-			targets[point] = true
+			historic = append(historic, point)
 		}
 	}
+	live := ""
 	for _, point := range second.State.OutputOutPoints {
 		if owned[point] != nil {
-			targets[point] = true
+			if live != "" {
+				t.Fatal("fixture owns more than one live successor")
+			}
+			live = point
 		}
 	}
-	closure, _, valid := rgb11HistDependency(snapshot, target)
-	if !valid || len(targets) != 3 || !containsString(first.State.OutputOutPoints, target) || !containsString(second.State.InputOutPoints, target) {
-		t.Fatal("history fixture lacks the three connected owned carriers")
+	if len(historic) != 2 || owned[spentChange] == nil || !containsString(first.State.OutputOutPoints, spentChange) ||
+		!containsString(second.State.InputOutPoints, spentChange) || live == "" ||
+		owned[live].GetAsset(&first.State.Asset.Name).Value.Uint64() != 20000 ||
+		owned[spentChange].GetAsset(&first.State.Asset.Name).Value.Uint64() != 30000 ||
+		owned[historic[1]].GetAsset(&first.State.Asset.Name).Value.Uint64() != 50000 {
+		t.Fatal("history fixture must hold 20k live and retain exact 30k/50k spent records")
 	}
-	for point := range targets {
-		if owned[point] == nil || !closure[point] {
-			t.Fatal("history fixture carrier is outside the original owned dependency chain")
-		}
-	}
-	return targets
+	return live, historic
 }
 
-func rgb11HistAssertLocks(t *testing.T, before, after map[string]*LockedUtxo,
-	targets map[string]bool, started int64) {
+func rgb11HistAssertLocks(t *testing.T, runtime *rgb11Manager, before, after map[string]*LockedUtxo,
+	live string, historical []string, freezeLive bool) {
 	t.Helper()
-	want := make(map[string]*LockedUtxo, len(before)+len(targets))
+	want := make(map[string]*LockedUtxo, len(before))
 	for point, lock := range before {
 		want[point] = cloneLockedUtxo(lock)
 	}
-	for point := range targets {
-		lock := cloneLockedUtxo(before[point])
-		if lock == nil {
-			observed := after[point]
-			if observed == nil || observed.LockedTime < started || observed.LockedTime > time.Now().Unix() {
-				t.Fatal("quarantined history carrier lacks a new bounded lock timestamp")
-			}
-			lock = &LockedUtxo{LockedTime: observed.LockedTime}
-		} else if lock.Reason != sdkcommon.UtxoLockRGB {
-			t.Fatal("healthy history fixture carrier was already reserved")
+	if freezeLive {
+		if want[live] == nil || want[live].Reason != sdkcommon.UtxoLockRGB {
+			t.Fatal("missing original live carrier marker")
 		}
-		lock.Reason = sdkcommon.UtxoLockRGBPending
-		want[point] = lock
+		want[live].Reason = sdkcommon.UtxoLockRGBPending
 	}
-	// Includes all unrelated locks and every owner/value/asset/reservation field.
-	// Newly quarantined carriers have only a timestamp and pending reason.
+	for _, point := range historical {
+		if after[point] != nil {
+			t.Fatalf("retired history recreated active marker for %s", point)
+		}
+		if spent, unavailable := runtime.utxoLockerL1.l1InputState(point); !spent || !unavailable {
+			t.Fatalf("retired history no longer excludes stale white-coin input %s", point)
+		}
+	}
 	if !reflect.DeepEqual(want, after) {
-		t.Fatal("history quarantine changed locks beyond the three exact carrier markers")
+		t.Fatal("history quarantine changed locks other than the precise live carrier")
+	}
+}
+
+func rgb11HistAssertAmounts(t *testing.T, runtime *rgb11Manager, name indexer.AssetName,
+	live string, historical []string, wantAvailable, wantFrozen uint64) {
+	t.Helper()
+	view, err := runtime.localL1AssetView()
+	if err != nil {
+		t.Fatal(err)
+	}
+	available, frozen := view.amount(&name, nil, nil)
+	state, err := runtime.GetRGB11State()
+	if err != nil || state == nil {
+		t.Fatalf("detailed balance unavailable: %v", err)
+	}
+	amount := func(assets indexer.TxAssets) uint64 {
+		asset, _ := assets.Find(&name)
+		if asset == nil {
+			return 0
+		}
+		return asset.Amount.Value.Uint64()
+	}
+	units := func(value *Decimal) uint64 {
+		if value == nil {
+			return 0
+		}
+		return value.Value.Uint64()
+	}
+	if units(available) != wantAvailable || units(frozen) != wantFrozen ||
+		amount(state.AvailableAssets) != wantAvailable || amount(state.PendingAssets) != wantFrozen ||
+		amount(state.Assets) != wantAvailable+wantFrozen {
+		t.Fatalf("generic/detailed amount mismatch: available=%s frozen=%s detailed_available=%d detailed_pending=%d detailed_total=%d",
+			available, frozen, amount(state.AvailableAssets), amount(state.PendingAssets), amount(state.Assets))
+	}
+	for _, point := range historical {
+		if view.outputs[point] != nil {
+			t.Fatalf("spent history advertised as a current carrier: %s", point)
+		}
+	}
+	seenLive := false
+	for _, output := range state.Outputs {
+		if containsString(historical, output.OutPointStr) {
+			t.Fatalf("spent history advertised in detailed holdings: %s", output.OutPointStr)
+		}
+		seenLive = seenLive || output.OutPointStr == live
+	}
+	if seenLive != (wantAvailable+wantFrozen > 0) {
+		t.Fatal("current detailed holdings did not match independently verified amount")
 	}
 }
 
@@ -345,7 +420,8 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			if beforeSnapshotErr != nil {
 				t.Fatal(beforeSnapshotErr)
 			}
-			targets := rgb11HistLockTargets(t, beforeSnapshot, first, second, spentChange)
+			live, historical := rgb11HistCarrierPoints(t, beforeSnapshot, first, second, spentChange)
+			rgb11HistAssertAmounts(t, originalRuntime, first.State.Asset.Name, live, historical, 20000, 0)
 			before, err := manager.rgbManager.projectionStore.LoadPendingTransfer(first.State.TransferID)
 			if err != nil || before.State.Status != "settled" {
 				t.Fatalf("invalid settled fixture: %v", err)
@@ -436,7 +512,6 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			})
 			refreshRuntime := manager.rgbManager
 			liveDB, liveRegistry := manager.db, refreshRuntime.scopeStates
-			faultStarted := time.Now().Unix()
 			result, refreshErr := refreshRuntime.RefreshRGB11State(context.Background())
 			after, err := refreshRuntime.projectionStore.LoadPendingTransfer(first.State.TransferID)
 			if err != nil {
@@ -536,8 +611,8 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 				t.Fatalf("consistency=%s", candidateConsistency)
 			}
 			state, stateErr := manager.GetRGB11State()
-			if stateErr != nil || state == nil || state.ConsistencyStatus != "broken" || len(state.AvailableAssets) != 0 {
-				t.Fatalf("quarantined history remained usable: state_present=%t err=%v", state != nil, stateErr)
+			if stateErr != nil || state == nil || state.ConsistencyStatus != "broken" {
+				t.Fatalf("history diagnostic not reported: state_present=%t err=%v", state != nil, stateErr)
 			}
 			// Partial diagnostics are distinct from committed lifecycle changes.
 			if result == nil || result.Settled != 0 || result.Pending != 0 || result.Reorged != 0 || result.Conflicted != 0 || result.Unresolved != 0 || len(result.Inconsistent) == 0 {
@@ -554,7 +629,13 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			if !reflect.DeepEqual(before, after) {
 				t.Fatalf("failed candidate result/snapshot mismatch: result_present=%t unresolved=%d pending_equal=%t", resultPresent, unresolved, reflect.DeepEqual(before, after))
 			}
-			rgb11HistAssertLocks(t, beforeLocks, afterLocks, targets, faultStarted)
+			freezeLive := kind == "unknown_spender" // this variant also removes C2's own witness
+			wantAvailable, wantFrozen := uint64(20000), uint64(0)
+			if freezeLive {
+				wantAvailable, wantFrozen = 0, 20000
+			}
+			rgb11HistAssertAmounts(t, originalRuntime, first.State.Asset.Name, live, historical, wantAvailable, wantFrozen)
+			rgb11HistAssertLocks(t, originalRuntime, beforeLocks, afterLocks, live, historical, freezeLive)
 			rgb11HistAssertData(t, originalRuntime, beforeSnapshot, balance, &first.State.Asset.Name)
 			if !reflect.DeepEqual(oldProofs, newProofs) {
 				t.Fatal("failed candidate changed the proof set")
@@ -641,7 +722,7 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 		if err != nil {
 			t.Fatal(err)
 		}
-		targets := rgb11HistLockTargets(t, before, first, second, spentChange)
+		live, historical := rgb11HistCarrierPoints(t, before, first, second, spentChange)
 		backgroundManager := manager.rgbManager
 		registry := backgroundManager.scopeStates
 		chain := &rgb11L1MonitorIndexer{IndexerRPCClient: manager.l1IndexerClient.getActiveIndexer(),
@@ -662,7 +743,6 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			t.Fatalf("missing healthy monitor checkpoint: %v", err)
 		}
 		chain.hashes[chain.height] = "history-fork"
-		started := time.Now().Unix()
 		if err := manager.handleRGB11L1MonitorTick(ctx); !errors.Is(err, fault.failure) || !errors.Is(err, ErrRGB11Inconsistent) {
 			t.Fatalf("fork monitor did not report the localized evidence failure: %v", err)
 		}
@@ -671,11 +751,12 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			t.Fatalf("failed fork changed its checkpoint: %v", err)
 		}
 		state, err := backgroundManager.GetRGB11State()
-		if err != nil || state == nil || state.SyncStatus != "error" || state.ConsistencyStatus != "broken" || len(state.AvailableAssets) != 0 || fault.hits == 0 {
+		if err != nil || state == nil || state.SyncStatus != "error" || state.ConsistencyStatus != "broken" || fault.hits == 0 {
 			t.Fatalf("background fault was not observable: state_present=%t hits=%d err=%v", state != nil, fault.hits, err)
 		}
 		rgb11HistAssertData(t, backgroundManager, before, balance, &imported.AssetName)
-		rgb11HistAssertLocks(t, locks, manager.utxoLockerL1.GetLockedUtxoList(), targets, started)
+		rgb11HistAssertAmounts(t, backgroundManager, imported.AssetName, live, historical, 20000, 0)
+		rgb11HistAssertLocks(t, backgroundManager, locks, manager.utxoLockerL1.GetLockedUtxoList(), live, historical, false)
 		if fault.broadcasts != 0 {
 			t.Fatal("background fault broadcast a transaction")
 		}
@@ -696,4 +777,76 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			t.Fatal("background retry replaced runtime/registry, changed original locks, or broadcast")
 		}
 	})
+}
+
+// The receiving copy starts with no RGB bytes, no locks and no prior spend
+// markers. Use the same wallet key in a completely separate DB, authenticate
+// the real RGB closure again, and use a current accepted BTC tip that no
+// longer retains the containing blocks for these older transfers.
+func TestRGB11ColdRestoreProtectsOnlyProvenHistoryOutsideBitcoinWindow(t *testing.T) {
+	sender, asset, original, _, _, carrier := newRGB11HistoryErrorFixture(t)
+	snapshot, err := rgb11HistReadSnapshot(sender.rgbManager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Send exactly the canonical recovery material used by the real
+	// account backup, not a device-local pending journal with execution bits.
+	packageValue, err := rgb11wallet.RecoveryPackageFromSnapshot(snapshot, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := rgb11wallet.EncodeRecoveryPackage(packageValue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := rgb11wallet.DecodeRecoveryPackage(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portable, err := decoded.WalletSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := l1CarrierFixturePoint(100, "fresh cold device current Bitcoin tip")
+	chain := &accountSettlementChain{rgb11AddressEvidence: original, tip: rgb11wallet.BitcoinTip{Height: at.Height, BlockHash: at.Hash}}
+	cold := newRGB11FlowManager(t, sender.wallet, sender.l1IndexerClient.getActiveIndexer(), chain, sender.status.CurrentWallet)
+	cold.rgbManager.scopeStates.stopReconciliations()
+	assertRGBColdEmpty(t, cold)
+	seedAccountSettlementFrontier(t, cold, at)
+	if _, unavailable := cold.utxoLockerL1.l1InputState(carrier); unavailable {
+		t.Fatal("cold fixture already has this protection")
+	}
+	if err := cold.rgbManager.importSelectedRGB11AccountRecoverySnapshot(portable); err != nil {
+		t.Fatal(err)
+	}
+	if spent, unavailable := cold.utxoLockerL1.l1InputState(carrier); spent || !unavailable {
+		t.Fatalf("old authenticated RGB history is neither confirmed locally nor usable as BTC: spent=%v blocked=%v", spent, unavailable)
+	}
+	lock := cold.utxoLockerL1.GetLockedUtxoList()[carrier]
+	if lock == nil || lock.Reason != sdkcommon.UtxoLockRGBPending || lock.ReservationID != "" || lock.Value != 0 {
+		t.Fatalf("cached history acquired an invented active owner or amount: %+v", lock)
+	}
+	display, err := cold.GetL1AssetDisplay(cold.wallet.GetAddress(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	balance := false
+	for _, row := range display.Assets {
+		if row.AssetName == asset.AssetName {
+			balance = row.AvailableAmount == "20000" && row.LockedAmount == "0"
+		}
+	}
+	if !balance {
+		t.Fatalf("historical protection changed real restored holdings: %+v", display)
+	}
+	view, err := cold.GetRGBView()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range view.Locks {
+		if row.Outpoint == carrier && row.VerificationPending && row.Value == nil && len(row.Assets) == 0 {
+			return
+		}
+	}
+	t.Fatalf("unverified historical carrier is not individually diagnosed: %+v", view.Locks)
 }

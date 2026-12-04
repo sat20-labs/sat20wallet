@@ -59,6 +59,10 @@ export interface ChannelFundingView {
   state: 'unchecked' | 'open' | 'rebuild' | 'unanchored' | 'pending' | 'blocked' | 'active' | 'closed' | 'staked' | 'public'
   reason?: string
   outsideAssets?: { Name: ChannelAsset['Name'], Amount: { Precision: number, Value: string } }[] | null
+  addressAssets: ChannelAsset[] | null
+  fundingAction?: 'review_open' | 'review_rebuild' | 'open' | 'rebuild'
+  canReviewExpand: boolean
+  displayError?: string
   stakeAsset?: string
   stakeAmount?: string
   closingTxId?: string

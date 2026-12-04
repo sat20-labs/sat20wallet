@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"sort"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/wire"
 	indexercommon "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/account"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
@@ -440,7 +442,9 @@ func TestCommitAccountManagedStateSelectsRootWhenCurrentWalletIsDeleted(t *testi
 	}
 	rootID, childID := rootWallet.GetId(), childWallet.GetId()
 	rootFingerprint, childFingerprint := walletFingerprint(rootWallet), walletFingerprint(childWallet)
-	profile := &accountManagementProfile{AccountID: "test-account", RootFingerprint: rootFingerprint}
+	profile := &accountManagementProfile{
+		AccountID: dkvsindexer.AccountID(rootWallet.GetPubKey().SerializeCompressed()), RootFingerprint: rootFingerprint,
+	}
 	database := newMemoryKVDB()
 	manager := &Manager{
 		db: database, wallet: childWallet,
@@ -473,6 +477,58 @@ func TestCommitAccountManagedStateSelectsRootWhenCurrentWalletIsDeleted(t *testi
 			{Fingerprint: childFingerprint, Deleted: true},
 		},
 	}
+
+	// Existing RGB manual decisions survive an authenticated catalog
+	// removal attempt. The same signed intent is valid when no such
+	// unresolved local business obligation exists.
+	scope := AccountManagedDataScope{Network: manager.cfg.Chain, WalletFingerprint: childFingerprint, AccountIndex: 0}.ID()
+	manual := &accountLocalKV{Version: 1, AccountID: profile.AccountID, Network: manager.cfg.Chain,
+		Provider: rgb11AccountManagedProviderID, Scope: scope, Generation: 1, Captured: 1,
+		LastErrorCode: accountManualReviewRequired, LastError: "manual review",
+		Conflict: true, Value: []byte("local encrypted test record"), ConflictValue: []byte("peer encrypted test record")}
+	require.NoError(t, manager.writeAccountLocal(nil, manual))
+	rootState, err := account.EncodeManagedState(state)
+	require.NoError(t, err)
+	manager.accountSecret = make([]byte, 32)
+	_, _, err = manager.keepAccountSilentPay(profile.AccountID, rootState)
+	require.ErrorIs(t, err, ErrRGB11ConflictNeedsReview, "reject destructive catalog input before a global restore marker")
+	err = manager.importAccountWallets(state)
+	require.ErrorIs(t, err, ErrRGB11ConflictNeedsReview, "recheck under the definitive catalog commit gate")
+	got, err := manager.readAccountLocal(profile.AccountID, manual.Provider, scope)
+	require.NoError(t, err)
+	require.Equal(t, manual, got)
+	require.Equal(t, childID, manager.status.CurrentWallet)
+	require.Same(t, childWallet, manager.wallet)
+	require.NoError(t, database.Delete(accountLocalKey(profile.AccountID, manual.Provider, scope)))
+
+	// A legacy catalog lacks the opt-in for a retained SilentPay account.
+	// The existing merge still repairs it before judging any removal.
+	child := manager.walletInfoMap[childID]
+	child.Accounts = 2
+	child.SPEnabled = map[uint32]bool{1: true}
+	manual.Scope = AccountManagedDataScope{Network: manager.cfg.Chain, WalletFingerprint: childFingerprint, AccountIndex: 1}.ID()
+	require.NoError(t, manager.writeAccountLocal(nil, manual))
+	oldState := state
+	oldState.Wallets = append([]account.ManagedWallet(nil), state.Wallets...)
+	oldState.Wallets[1] = syncTestWallet(childFingerprint, "Child")
+	oldState.Wallets[1].Secret = []byte("legal winner thank year wave sausage worth useful legal winner thank yellow")
+	oldBytes, err := account.EncodeManagedState(oldState)
+	require.NoError(t, err)
+	sealed, repaired, err := manager.keepAccountSilentPay(profile.AccountID, oldBytes)
+	require.NoError(t, err, "a retained account is not a destructive catalog update")
+	repairedState, err := account.DecodeManagedState(repaired)
+	require.NoError(t, err)
+	reopened, err := account.OpenManagedState(manager.accountSecret, profile.AccountID, sealed)
+	require.NoError(t, err)
+	require.Equal(t, repairedState, reopened)
+	retained := false
+	for _, wallet := range repairedState.Wallets {
+		if wallet.Fingerprint == childFingerprint {
+			retained = wallet.AccountCount == 2 && reflect.DeepEqual(wallet.SPEnabled, []uint32{1})
+		}
+	}
+	require.True(t, retained, "existing SilentPay repair must restore the scope before the removal check")
+	require.NoError(t, database.Delete(accountLocalKey(profile.AccountID, manual.Provider, manual.Scope)))
 
 	err = manager.importAccountWallets(state)
 	if err != nil {
@@ -1235,4 +1291,127 @@ func TestAccountFreeRenewalJobDoesNotNeedAWatchChange(t *testing.T) {
 	require.Equal(t, before.Seq+1, after.Seq)
 	require.Equal(t, before.Value, after.Value)
 	require.Greater(t, dkvsindexer.RecordExpiryHeight(after.record), dkvsindexer.RecordExpiryHeight(before.record))
+}
+
+func TestSpliceCatalogKeepsOnlyB(t *testing.T) {
+	f := newRGB11NamingIssueFixture(t)
+	manager := f.manager
+	manager.rgbManager.scopeStates.stopReconciliations()
+	require.NoError(t, manager.SwitchAccount(2))
+	require.NoError(t, manager.SwitchAccount(1))
+	receiver := manager.wallet.Clone()
+	scope := manager.localAccountScopeForWallet(receiver)
+	script, err := AddrToPkScript(receiver.GetAddress(), GetChainParam())
+	require.NoError(t, err)
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: 0xffffffff}, []byte{1, 1}, nil))
+	tx.AddTxOut(wire.NewTxOut(330, script))
+	record := &rgb11SpliceRecipient{Scope: scope, Address: receiver.GetAddress(), Script: script,
+		Value: 330, Point: (&wire.OutPoint{Hash: tx.TxHash()}).String()}
+	require.NoError(t, manager.SwitchAccount(0))
+	manager.stopAccountBackgroundTasks()
+	manager.StopDKVSSync()
+	walletID := manager.status.CurrentWallet
+	monitor := manager.newL1CarrierMonitor()
+	require.NoError(t, monitor.load())
+	if monitor.cursor == nil {
+		_, err := monitor.establishFirstBaseline(t.Context(), l1CarrierFixturePoint(84, "splice catalog parent"))
+		require.NoError(t, err)
+	}
+	// The native archive integration supplies the actual signed-package
+	// round trip. Here exercise the real catalog and receipt/CAS writer
+	// at the bound recipient identity, independent of the signing fixture.
+	require.ErrorIs(t, manager.persistRGB11SpliceRecipient(record, walletID, manager.accountGeneration+1), ErrRGB11OperationScopeChanged)
+	require.NoError(t, manager.persistRGB11SpliceRecipient(record, walletID, manager.accountGeneration))
+	require.True(t, manager.utxoLockerL1.IsLocked(record.Point))
+	profile := manager.accountProfile
+	remote := syncTestWallet(profile.RootFingerprint, "Renamed by signed catalog")
+	state := account.ManagedState{Version: account.ManagedStateVersion, RootFingerprint: profile.RootFingerprint,
+		Wallets: []account.ManagedWallet{remote}}
+	sealed, err := account.SealManagedState(manager.accountSecret, profile.AccountID, state, nil)
+	require.NoError(t, err)
+	opened, err := account.OpenManagedState(manager.accountSecret, profile.AccountID, sealed)
+	require.NoError(t, err)
+	require.ErrorIs(t, manager.importAccountWallets(opened), errRGBSpliceCatalogHeld)
+	info := manager.walletInfoMap[walletID]
+	require.Equal(t, 2, info.Accounts, "retain B only; unrelated account index 2 may be removed")
+	require.Equal(t, remote.Name, info.Name, "authorized nonremoval metadata must still apply")
+	require.True(t, manager.utxoLockerL1.IsLocked(record.Point))
+
+	manager.rgbReservationMu.RLock()
+	manager.mutex.RLock()
+	holdB, errB := manager.spliceModuleHeld(rgb11AccountManagedProviderID, scope.ID())
+	unrelated := scope
+	unrelated.AccountIndex = 0
+	holdOther, errOther := manager.spliceModuleHeld(rgb11AccountManagedProviderID, unrelated.ID())
+	manager.mutex.RUnlock()
+	manager.rgbReservationMu.RUnlock()
+	require.NoError(t, errB)
+	require.NoError(t, errOther)
+	require.True(t, holdB)
+	require.False(t, holdOther)
+	holdRaw, err := manager.db.Read(rgb11SpliceCatalogKey(record))
+	require.NoError(t, err)
+	receiptRaw, err := manager.db.Read(rgb11SpliceRecipientKey(record.Point))
+	require.NoError(t, err)
+	require.Equal(t, holdRaw, receiptRaw)
+	_, err = manager.db.Read(rgb11SpliceRecipientCompleteKey(record.Point))
+	require.True(t, errors.Is(err, indexercommon.ErrKeyNotFound), "catalog read must not mark arrival complete")
+	verifySpliceACKRetention(t, manager, scope, unrelated)
+}
+
+func verifySpliceACKRetention(t *testing.T, manager *Manager, held, ordinary AccountManagedDataScope) {
+	t.Helper()
+	replica := newDKVSReplicaStore(manager.db)
+	client, err := manager.dkvs.primaryClient()
+	require.NoError(t, err)
+	client.endpointMu.RLock()
+	endpoint := client.endpointID
+	client.endpointMu.RUnlock()
+	require.NotEmpty(t, endpoint)
+	entries := make([]*DKVSBatchOutboxEntry, 0, 2)
+	for i, scope := range []AccountManagedDataScope{held, ordinary} {
+		origin, err := accountEntry(manager.accountSecret, manager.accountProfile.AccountID, rgb11AccountManagedProviderID, scope.ID())
+		require.NoError(t, err)
+		value := &accountLocalKV{Version: 1, AccountID: manager.accountProfile.AccountID, Network: manager.cfg.Chain,
+			Provider: origin.Provider, Scope: origin.Scope, Key: origin.Key, Codec: origin.Codec, Deleted: true,
+			Generation: 7, Captured: 7, Confirmed: 6, Value: []byte("previous ciphertext")}
+		earlier, err := NewDKVSSignedRecord(manager.wallet, origin.Key, value.Value, dkvsindexer.RecordOptions{Seq: 7, IssueHeight: 1})
+		require.NoError(t, err)
+		value.Baseline = earlier
+		require.NoError(t, manager.writeAccountLocal(nil, value))
+		before := dkvsindexer.RecordHash(earlier)
+		signed, err := NewDKVSSignedRecord(manager.wallet, origin.Key, before[:], dkvsindexer.RecordOptions{
+			Seq: 8, IssueHeight: 1, Flags: dkvsindexer.FlagTombstone,
+		})
+		require.NoError(t, err)
+		mutations := []dkvsindexer.CASMutation{{Record: signed, Precondition: dkvsindexer.WritePrecondition{ExpectedHash: &before}}}
+		entry, err := newDKVSBatchOutboxEntryFinal(client.replicaNamespace, mutations, endpoint,
+			dkvsOutboxOrigin{Domain: accountKVOutboxDomain, Key: origin.Key, Generation: 7})
+		require.NoError(t, err)
+		entry.CreatedAtMS = uint64(i + 1)
+		require.NoError(t, replica.QueueOutbox(entry))
+		prefix, err := dkvsindexer.CollectionPathForKey(origin.Key)
+		require.NoError(t, err)
+		// Exact signed write echo enters the actual durable ACK writer.
+		require.NoError(t, replica.ApplyWriteResultAndAck(entry, &dkvsindexer.WriteResult{
+			EndpointID: endpoint, RequestID: entry.RequestID, Applied: 1, ViewHeight: 1,
+			Records: []*swire.DKVSRecord{signed}, Hashes: []string{dkvsindexer.RecordHash(signed).String()},
+			PrefixStates: []dkvsindexer.PrefixGeneration{{Prefix: prefix, Generation: uint64(i + 8)}},
+		}))
+		entries = append(entries, entry)
+	}
+	err = manager.finishLocalAccountACKs(client)
+	require.ErrorIs(t, err, errRGBSpliceCatalogHeld)
+	require.True(t, accountACKCleanupOnly(err))
+	outbox, err := replica.LoadOutbox(client.replicaNamespace)
+	require.NoError(t, err)
+	require.Len(t, outbox, 1, "an unrelated acknowledged key must complete")
+	require.Equal(t, entries[0].RequestID, outbox[0].RequestID)
+	require.Equal(t, DKVSOutboxAcknowledged, outbox[0].State)
+	require.Equal(t, entries[0].Mutations, outbox[0].Mutations)
+	matching, err := manager.readAccountLocal(manager.accountProfile.AccountID, rgb11AccountManagedProviderID, held.ID())
+	require.NoError(t, err)
+	require.Equal(t, uint64(6), matching.Confirmed)
+	require.Equal(t, []byte("previous ciphertext"), matching.Value)
 }

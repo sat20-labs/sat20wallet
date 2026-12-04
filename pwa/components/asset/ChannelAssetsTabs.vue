@@ -37,7 +37,7 @@
         <BitcoinAssetCard v-for="asset in managedRows" :key="asset.id" :data-asset-key="asset.key"
           :label="assetLabel(asset)" :amount="formatShare(asset.amount, asset.totalAmount)">
           <template v-if="enabled && /[1-9]/.test(asset.amount)" #actions>
-            <Button v-if="asset.protocol !== 'rgb11' || asset.type === 'f'" size="sm" variant="outline"
+            <Button size="sm" variant="outline"
               class="text-zinc-400 border border-zinc-700/50 hover:bg-zinc-700" @click="$emit('splicing_out', asset)">
               <ChannelActionLabel action="splicing_out" :label="$t('channelAssetsTabs.splicingOut')" />
             </Button>

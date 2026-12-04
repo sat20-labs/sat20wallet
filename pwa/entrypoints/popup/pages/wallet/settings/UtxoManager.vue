@@ -92,7 +92,7 @@ const handleLockUtxo = async (utxoInput: string) => {
 
 const handleUnlockUtxo = async (utxo: any) => {
   const idx = lockedUtxos.value.findIndex(u => u.utxo === utxo.utxo)
-  if (tab.value === 'btc' || tab.value === 'satsnet') await unlockUtxo(idx, utxo, tab.value)
+  if (tab.value !== 'ordinals') await unlockUtxo(idx, utxo, tab.value)
 }
 
 </script>

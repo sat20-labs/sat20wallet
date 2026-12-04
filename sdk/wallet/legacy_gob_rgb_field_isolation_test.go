@@ -23,11 +23,12 @@ func TestLegacyGobRGBRecoveryFieldMustRemainNil(t *testing.T) {
 				if commitment == nil {
 					t.Fatal("genuine old commitment is unavailable")
 				}
-				commitment.RGBClientRecovery = &CommitmentTx{}
+				commitment.AuxiliaryRecovery = make(map[string]*CommitmentTx)
+				commitment.AuxiliaryRecovery["rgb11"] = &CommitmentTx{}
 				if err := legacyFixtureRGBRecoveryIsolation(&channel); err == nil {
 					t.Fatal("old-asset isolation silently ignored a nonnil RGB-only field")
 				}
-				if !legacyFixtureRGB11Field("ChannelCommitmentV1", "RGBClientRecovery") {
+				if !legacyFixtureRGB11Field("ChannelCommitmentV1", "AuxiliaryRecovery") {
 					t.Fatal("additive RGB field was not explicitly registered in the semantic schema boundary")
 				}
 			})

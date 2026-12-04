@@ -243,8 +243,16 @@ await assertContains('components/wallet/AssetList.vue', [
   'unlock',
   'LockWithExpandConfirmDialog',
   'confirmLockWithExpand',
-  'await walletManager.getCrossLayerContractURL(chainKey)',
+  'await walletManager.prepareAssetOperation(type,',
 ], 'Channel asset operations');
+
+await assertNotContains('components/wallet/AssetList.vue', [
+  'getCrossLayerContractURL(',
+  'getDeployedContractStatus(',
+  'getFeeForDeployContract(',
+  'contractType: TRANSCEND_TEMPLATE',
+  'walletStore.accountIndex !== 0',
+], 'Asset operation UI does not choose markets or interpret protocol eligibility');
 
 await assertContains('components/asset/BalanceSummary.vue', [
   "emit('asset-action',",
@@ -253,19 +261,26 @@ await assertContains('components/asset/BalanceSummary.vue', [
 await assertContains('components/wallet/ChannelCard.vue', [
   'channelAddress',
   'await satsnetStp.previewChannelFunding()',
-  "if (view.state !== 'rebuild')",
+  "if (view.fundingAction !== 'rebuild')",
+  'channel.value?.assetActionsReady',
+  'fundingView.value?.canReviewExpand',
   'addressAssets',
 ], 'Channel address and recovery choices');
 
 await assertContains('store/channel.ts', [
   'await satsnetStp.getChannelOverview()',
-  'await walletManager.getAssetSummary(address)',
-  'view.outsideAssets',
-], 'Channel display uses the SDK expansion inventory for active channels and address summaries otherwise');
+  'addressAssets.value = view.addressAssets',
+], 'Channel display uses SDK-prepared inventory');
 
 await assertNotContains('store/channel.ts', [
   'satsnetStp.previewChannelFunding()',
+  'getMinerInfo(',
+  'getAssetSummary(',
 ], 'Funding eligibility is checked when requested, after Channel display');
+
+await assertNotContains('components/wallet/ChannelCard.vue', [
+  'addressAssets.value.length',
+], 'Asset rows never decide which funding action is available');
 
 await assertContains('entrypoints/popup/pages/wallet/Setting.vue', [
   'EscapeHatch',

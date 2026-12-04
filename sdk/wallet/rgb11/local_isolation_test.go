@@ -10,8 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/btcsuite/btcd/txscript"
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerdb "github.com/sat20-labs/indexer/indexer/db"
+	"github.com/sat20-labs/rgb11/consensus"
 	"github.com/sat20-labs/rgb11/invoicing"
 	"github.com/sat20-labs/rgb11/seals"
 	corewallet "github.com/sat20-labs/rgb11/wallet"
@@ -146,13 +148,30 @@ func rgb11LocalRows(t *testing.T) ([]SnapshotRecord, string, indexer.AssetName) 
 	output := indexer.NewTxOutput(source.Value)
 	output.OutPointStr, output.OutValue.PkScript = source.OutPoint, append([]byte(nil), source.PkScript...)
 	asset := indexer.AssetInfo{Name: allocation.AssetName, Amount: *allocation.Amount.Clone()}
+	method := allocation.CommitmentMethod
+	if method == "" {
+		method = "genesis"
+	}
+	binding := &CarrierBinding{LogicalAddress: "local-fixture", OutPoint: source.OutPoint,
+		ActualPkScript: bytes.Clone(source.PkScript), CommitmentMethod: method,
+		InternalPubKey: bytes.Clone(allocation.CarrierInternalKey), TapretRoot: bytes.Clone(allocation.TapretRoot),
+		TapretProof: bytes.Clone(allocation.TapretProof)}
+	if txscript.IsPayToTaproot(source.PkScript) {
+		binding.ActualOutputKey = bytes.Clone(source.PkScript[2:])
+	}
+	seal := consensus.TaggedHash(consensus.SecretSealCommitmentTag, allocation.SealDisclosure)
 	proof := &AllocationProof{OutPoint: allocation.OutPoint, AssetName: allocation.AssetName, OperationID: allocation.OperationID,
 		AssignmentType: allocation.AssignmentType, AssignmentIndex: allocation.AssignmentIndex, StateClass: allocation.StateClass,
 		StateData: append([]byte(nil), allocation.StateData...), SealDisclosure: append([]byte(nil), allocation.SealDisclosure...),
-		ConsignmentHash: receipt.ConsignmentHash, ValidationHash: hash, Status: "spending"}
+		ConsignmentHash: receipt.ConsignmentHash, ValidationHash: hash, Status: "spending",
+		SealCommitment: hex.EncodeToString(seal[:]), CarrierBinding: binding}
 	rows, err := AddValidatedConsignmentProjectionSnapshot(nil, source.Consignment, receipt, []ProjectionReplacement{{Output: output, Asset: &asset, Proof: proof}})
 	if err != nil {
 		t.Fatal(err)
+	}
+	local, err := SplitLocalProjection(rows)
+	if err != nil || len(local.Faults) != 0 {
+		t.Fatalf("healthy fixture was not locally valid: %v", err)
 	}
 	return rows, source.OutPoint, allocation.AssetName
 }

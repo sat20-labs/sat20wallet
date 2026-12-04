@@ -22,16 +22,28 @@ var errSTPRGBPlanningOnly = errors.New("RGB query planning cannot establish Bitc
 // and return unavailable; RGB core can read the embedded prepared material.
 // No planner result, including local chain configuration, is proof of a fact.
 type stpRGBPlanningEvidence struct {
-	genesis string
-	witness map[string]bool
+	genesis  string
+	witness  map[string]bool
+	material *stpRGBReservationEvidence
 }
 
 func (r *stpRGBPlanningEvidence) GetGenesisHash() (string, error) { return r.genesis, nil }
 func (r *stpRGBPlanningEvidence) GetRawTx(id string) ([]byte, error) {
 	r.witness[id] = true
+	if r.material != nil {
+		if raw := r.material.rawTxs[id]; raw.err == nil && len(raw.raw) != 0 {
+			return bytes.Clone(raw.raw), nil
+		}
+	}
 	return nil, errSTPRGBPlanningOnly
 }
-func (*stpRGBPlanningEvidence) GetTxStatus(string) (*rgb11wallet.BitcoinTxStatus, error) {
+func (r *stpRGBPlanningEvidence) GetTxStatus(id string) (*rgb11wallet.BitcoinTxStatus, error) {
+	if r.material != nil {
+		if fact := r.material.statuses[id]; fact.err == nil && fact.value != nil {
+			status := *fact.value
+			return &status, nil
+		}
+	}
 	return nil, errSTPRGBPlanningOnly
 }
 func (*stpRGBPlanningEvidence) GetOutspend(string) (*rgb11wallet.BitcoinOutspend, error) {
@@ -51,7 +63,7 @@ func (*stpRGBPlanningEvidence) Broadcast([]byte) (string, error) {
 // legacy resolver (for example a txid-only witness) or the endpoint does not
 // support batching. This phase does not mutate business state. Wrong-chain,
 // incomplete and malformed responses never get a second chance via scalar RPC.
-func querySTPRGBEvidenceBatch(f *STPRGBReservationEvidence, materials []stpRGBMaterial, sources []string,
+func querySTPRGBEvidenceBatch(f *stpRGBReservationEvidence, materials []stpRGBMaterial, sources []string,
 	batch rgb11BitcoinBatchRPC, genesis string) (used bool, err error) {
 	planner := &stpRGBPlanningEvidence{
 		genesis: genesis, witness: make(map[string]bool),
@@ -68,6 +80,13 @@ func querySTPRGBEvidenceBatch(f *STPRGBReservationEvidence, materials []stpRGBMa
 		_, hasStatus := f.statuses[id]
 		if hasRaw && hasStatus {
 			delete(keys.txids, id)
+		}
+	}
+	for point := range keys.points {
+		_, hasSpend := f.outspends[point]
+		_, hasUTXO := f.utxos[point]
+		if hasSpend && hasUTXO {
+			delete(keys.points, point)
 		}
 	}
 	points := slices.Sorted(maps.Keys(keys.points))
@@ -205,7 +224,7 @@ func readSTPRGBEvidenceBatch(batch rgb11BitcoinBatchRPC, points, ids []string) (
 	return rows, stpRGBBatchErrors(rawErr, statusErr, outspendErr, utxoErr)
 }
 
-func fillSTPRGBEvidenceBatch(f *STPRGBReservationEvidence, batch rgb11BitcoinBatchRPC,
+func fillSTPRGBEvidenceBatch(f *stpRGBReservationEvidence, batch rgb11BitcoinBatchRPC,
 	points, ids []string, genesis string) error {
 	rows, err := readSTPRGBEvidenceBatch(batch, points, ids)
 	if err != nil {

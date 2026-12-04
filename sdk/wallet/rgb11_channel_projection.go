@@ -11,6 +11,7 @@ import (
 	"github.com/sat20-labs/rgb11/consensus"
 	coreconsignment "github.com/sat20-labs/rgb11/consignment"
 	"github.com/sat20-labs/rgb11/seals"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sat20-labs/satoshinet/anchortx/nativeproof"
 )
@@ -30,6 +31,14 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 	if p == nil || p.projectionStore == nil || p.evidence == nil || p.wallet == nil || source == nil || source.Output == nil {
 		return nil, ErrRGB11Inconsistent
 	}
+	evidence := p.evidence
+	handoff := rgb11DepositHandoffFrom(ctx)
+	if handoff != nil {
+		if err := handoff.matchesSource(p, source.ChannelID, source); err != nil {
+			return nil, err
+		}
+		evidence = handoff.evidence
+	}
 	material, err := nativeproof.Decode(source.PublicProof)
 	if err != nil {
 		return nil, err
@@ -47,7 +56,7 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 	if err != nil {
 		return nil, err
 	}
-	rawTx, err := p.evidence.GetRawTx(point.Hash.String())
+	rawTx, err := evidence.GetRawTx(point.Hash.String())
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +74,7 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 		reveals = append(reveals, seal)
 	}
 	validator := rgb11wallet.NewRGB11ValidatorWithReveals(reveals...)
-	history, err := validator.ValidateHistoricalConsignmentReport(ctx, material.Consignment, p.evidence)
+	history, err := validator.ValidateHistoricalConsignmentReport(ctx, material.Consignment, evidence)
 	if err != nil || history == nil || history.MaterialReceipt == nil {
 		return nil, fmt.Errorf("validate RGB11 settlement history: %w", errRGB11ProjectionEvidence(err))
 	}
@@ -90,19 +99,35 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 	if err != nil {
 		return nil, err
 	}
-	receipts, err := rgb11wallet.ValidationReceiptsFromProjectionSnapshot(current.ProjectionRecords)
+	local, err := rgb11wallet.SplitLocalProjection(current.ProjectionRecords)
 	if err != nil {
 		return nil, err
 	}
-	previousProofs, err := rgb11wallet.ProofsFromProjectionSnapshot(current.ProjectionRecords)
+	if _, err := p.protectedRGB11DamagedOutputs(local); err != nil {
+		return nil, err
+	}
+	receipts, err := rgb11wallet.ValidationReceiptsFromProjectionSnapshot(local.Records)
 	if err != nil {
 		return nil, err
 	}
-	previousOutputs, err := rgb11wallet.OutputsFromProjectionSnapshot(current.ProjectionRecords)
+	previousProofs, err := rgb11wallet.ProofsFromProjectionSnapshot(local.Records)
 	if err != nil {
 		return nil, err
 	}
-	managed, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(current.ProjectionRecords)
+	previousOutputs := local.Outputs
+	for _, input := range tx.TxIn {
+		if local.Points[input.PreviousOutPoint.String()] {
+			return nil, ErrRGB11Inconsistent
+		}
+	}
+	observedTxID := tx.TxHash()
+	for vout := range tx.TxOut {
+		out := wire.OutPoint{Hash: observedTxID, Index: uint32(vout)}
+		if local.Points[out.String()] {
+			return nil, ErrRGB11Inconsistent
+		}
+	}
+	managed, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(local.Records)
 	if err != nil {
 		return nil, err
 	}
@@ -156,12 +181,12 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 			return nil, fmt.Errorf("multiple RGB11 allocations share a wallet projection carrier")
 		}
 		seen[allocation.OutPoint] = true
-		spend, err := p.evidence.GetOutspend(allocation.OutPoint)
+		spend, err := evidence.GetOutspend(allocation.OutPoint)
 		if err != nil || spend == nil {
 			return nil, fmt.Errorf("RGB11 settlement outspend unavailable: %w", errRGB11ProjectionEvidence(err))
 		}
 		if spend.Spent {
-			if !rgb11KnownObservedChannelSpend(p.evidence, allocation.OutPoint, spend.SpendingTx) {
+			if !rgb11KnownObservedChannelSpend(evidence, allocation.OutPoint, spend.SpendingTx) {
 				return nil, fmt.Errorf("RGB11 settlement has no exact observed spender")
 			}
 			continue
@@ -169,7 +194,7 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 		if spend.SpendingTx != "" {
 			return nil, fmt.Errorf("contradictory RGB11 settlement outspend")
 		}
-		utxo, err := p.evidence.GetUTXO(allocation.OutPoint)
+		utxo, err := evidence.GetUTXO(allocation.OutPoint)
 		if err != nil || utxo == nil || utxo.Value != source.Output.Value() || !bytes.Equal(utxo.PkScript, walletScript) {
 			return nil, fmt.Errorf("RGB11 settlement current carrier changed")
 		}
@@ -188,7 +213,7 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 	if err != nil {
 		return nil, err
 	}
-	projectionRecords := current.ProjectionRecords
+	projectionRecords := local.Records
 	if existing != nil {
 		oldHash, err := existing.Hash()
 		if err != nil {
@@ -236,7 +261,7 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 			// send has projected its local change. Let that journal install the
 			// original object/receipt identity first; a public encoding must not
 			// win the race and make its pending recovery material inconsistent.
-			p.scheduleRGB11ChainReconciliation(false)
+			p.scheduleRGB11ChainReconciliation()
 			return nil, fmt.Errorf("%w: RGB11 pool change awaits its managed transfer projection", ErrRGB11ContractRetry)
 		}
 		commitment := consensus.TaggedHash(consensus.SecretSealCommitmentTag, allocation.SealDisclosure)
@@ -280,17 +305,19 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 		if !spent[proof.OutPoint] {
 			continue
 		}
-		outspend, err := p.evidence.GetOutspend(proof.OutPoint)
+		outspend, err := evidence.GetOutspend(proof.OutPoint)
 		if err != nil || outspend == nil || !outspend.Spent || (outspend.SpendingTx != "" && outspend.SpendingTx != tx.TxID()) {
 			return nil, fmt.Errorf("RGB11 consumed source is not independently observed")
 		}
 		// The validated settlement already identifies this exact consumer.
 		// Core cannot look up a confirmed spender by its previous outpoint.
-		if _, observed := verifyRGB11ExpectedSpend(p.evidence, proof.OutPoint, tx.TxID()); !observed {
+		if _, observed := verifyRGB11ExpectedSpend(evidence, proof.OutPoint, tx.TxID()); !observed {
 			return nil, fmt.Errorf("RGB11 consumed source is not independently observed")
 		}
-		updates = append(updates, rgb11wallet.SnapshotProofUpdate{OutPoint: proof.OutPoint, AssetName: proof.AssetName,
-			Status: "spending", Confirmations: proof.Confirmations})
+		if handoff == nil {
+			updates = append(updates, rgb11wallet.SnapshotProofUpdate{OutPoint: proof.OutPoint, AssetName: proof.AssetName,
+				Status: "spending", Confirmations: proof.Confirmations})
+		}
 	}
 	if len(updates) != 0 {
 		projectionRecords, err = rgb11wallet.UpdateProjectionSnapshotProofs(projectionRecords, updates)
@@ -298,21 +325,51 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 			return nil, err
 		}
 	}
+	projectionRecords, err = local.Merge(projectionRecords)
+	if err != nil {
+		return nil, err
+	}
 	candidate := *current
 	candidate.ProjectionRecords = projectionRecords
 	changed := !sameRGB11ProjectionRecords(current.ProjectionRecords, projectionRecords)
-	if changed {
+	if handoff != nil {
+		if len(replacements) > 1 {
+			return nil, fmt.Errorf("%w: deposit handoff would modify another RGB carrier", ErrRGB11Inconsistent)
+		}
+		// This receipt already passed current proof and full carrier checks
+		// above. Reproject only that one output; never retire or grant
+		// any other locally managed input before the ordinary block ACK.
+		reasons := map[string]string{handoff.outpoint: sdkcommon.UtxoLockRGB}
+		info, err := rgb11TickerInfoFromValidatedContract(container, projectionReceipt)
+		if err != nil {
+			return nil, err
+		}
+		info, err = p.withRGB11NamingOriginWithEvidence(info, contractFile, evidence)
+		if err != nil {
+			return nil, err
+		}
+		resolved := &rgb11ResolvedRecoveryProjection{faults: local.Faults, preserveFaults: true}
+		if err := p.importRGB11ReservationSnapshotWithMutation(ctx, &candidate, []*indexer.TickerInfo{info}, reasons, nil,
+			func() error { return handoff.checkEvidence(ctx) }, current, true, resolved, nil); err != nil {
+			return nil, rgb11ProjectionPublicationError(err)
+		}
+		if changed {
+			p.accountManagementOwner().NotifyAccountChanged()
+		}
+	} else if changed {
 		if _, err := p.applyRGB11CandidateSnapshot(ctx, current, &candidate); err != nil {
 			return nil, rgb11ProjectionPublicationError(err)
 		}
 		p.accountManagementOwner().NotifyAccountChanged()
 	}
-	info, err := rgb11TickerInfoFromValidatedContract(container, projectionReceipt)
-	if err != nil {
-		return nil, err
-	}
-	if err := p.RegisterRGB11TickerInfo(info); err != nil {
-		return nil, err
+	if handoff == nil {
+		info, err := rgb11TickerInfoFromValidatedContract(container, projectionReceipt)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.RegisterRGB11TickerInfo(info); err != nil {
+			return nil, err
+		}
 	}
 	return &RGB11ImportResult{ContractID: container.ContractID, SchemaID: container.SchemaID, AssetName: source.Output.Assets[0].Name, Receipt: projectionReceipt, Projected: len(replacements)}, nil
 }

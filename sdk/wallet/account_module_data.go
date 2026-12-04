@@ -198,7 +198,8 @@ func validateAccountWalletState(state account.ManagedState) error {
 }
 
 // Called only by importAccountValue, after validation and the durable restore marker.
-func (p *Manager) importAccountPayload(entry account.ManagedEntry, catalog AccountManagedDataCatalog, payload []byte) error {
+func (p *Manager) importAccountPayload(entry account.ManagedEntry, catalog AccountManagedDataCatalog, payload []byte,
+	settlement ...*rgb11AccountSettlement) error {
 	if entry.Provider == "wallets" {
 		state, err := account.DecodeManagedState(payload)
 		if err != nil {
@@ -215,5 +216,14 @@ func (p *Manager) importAccountPayload(entry account.ManagedEntry, catalog Accou
 	if err != nil {
 		return err
 	}
-	return p.accountProvider(entry.Provider).Import(selected, []AccountManagedDataPayload{{Scope: entry.Scope, Payload: payload}})
+	provider := p.accountProvider(entry.Provider)
+	payloads := []AccountManagedDataPayload{{Scope: entry.Scope, Payload: payload}}
+	if len(settlement) == 1 && settlement[0] != nil {
+		rgb, ok := provider.(*rgb11AccountManagedDataProvider)
+		if !ok || settlement[0].scope != entry.Scope {
+			return rgb11ManualConflict("", "", "")
+		}
+		return rgb.importSelected(selected, payloads, settlement[0])
+	}
+	return provider.Import(selected, payloads)
 }

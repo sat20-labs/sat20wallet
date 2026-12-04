@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
-	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
-	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
-	dkvs "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
 // Only a registered protocol can recognize a proofless data carrier. An RGB
@@ -41,45 +39,67 @@ func (p *Manager) VerifySTPChannelInputsWithoutProof(tx *wire.MsgTx) error {
 	if p == nil || tx == nil {
 		return fmt.Errorf("missing STP input verification context")
 	}
+	return p.verifyRegisteredCarrierProofs(tx, nil)
+}
+
+// An undisclosed carrier is a lock-index decision, not a query of any
+// protocol's store. Checking the input set once keeps ordinary sweeps and
+// commitments out of RGB code while retaining the fail-closed safety check.
+func (p *Manager) verifyRegisteredCarrierProofs(tx *wire.MsgTx, proofs map[string][]byte, freshSpend ...bool) error {
+	locker := p.utxoLockerL1
+	if locker != nil {
+		locker.mutex.Lock()
+		defer locker.mutex.Unlock()
+		if err := locker.reload(); err != nil {
+			return err
+		}
+	}
 	for _, input := range tx.TxIn {
 		if input == nil {
 			return fmt.Errorf("nil STP input for channel proof verification")
 		}
-	}
-	for _, protocol := range stpAssetProtocols.ordered {
-		if verifier, ok := protocol.(STPAssetHiddenInputVerifier); ok {
-			if err := verifier.VerifyUndisclosedChannelInputs(p, tx); err != nil {
-				return err
+		point := input.PreviousOutPoint.String()
+		if locker != nil {
+			if len(freshSpend) != 0 && freshSpend[0] && locker.confirmedL1InputSpent(point) {
+				return fmt.Errorf("STP input %s has a recorded L1 spend", point)
+			}
+			protocol := locker.recordedInputProofProtocol(point)
+			if protocol != "" && len(proofs[protocol]) == 0 {
+				name := strings.ToUpper(protocol)
+				return fmt.Errorf("known %s carrier %s has no %s channel proof", name, point, name)
 			}
 		}
 	}
 	return nil
 }
 
-// STPSweepRGB11Proof exports only the public terminal transition for the exact
-// sweep. Never serialize the private ChannelPackage into a signing request.
-func STPSweepRGB11Proof(tx *wire.MsgTx, proofs map[string][]byte) (*wwire.RGB11SigningProof, error) {
-	if len(proofs[rgb11wallet.Protocol]) == 0 {
+type stpSweepProofAdapter interface {
+	sweepSigningProof(*wire.MsgTx, []byte) ([]byte, error)
+	rebuildSweepOutputs(*Manager, *wire.MsgTx, []byte) ([]*TxOutput, []*TxOutput, error)
+	validateSweepAsset(*indexer.AssetName) error
+}
+
+// STPSweepSigningProofs exports only protocol data safe to send to the signer.
+func STPSweepSigningProofs(tx *wire.MsgTx, proofs map[string][]byte) (map[string][]byte, error) {
+	if len(proofs) == 0 {
 		return nil, nil
 	}
-	pkg, err := rgb11wallet.DecodeChannelPackage(proofs[rgb11wallet.Protocol])
-	if err != nil {
-		return nil, err
+	result := make(map[string][]byte, len(proofs))
+	for name, raw := range proofs {
+		adapter, ok := stpAssetProtocols.byName[name].(stpSweepProofAdapter)
+		if !ok || len(raw) == 0 {
+			return nil, fmt.Errorf("invalid sweep signing proof for %s", name)
+		}
+		proof, err := adapter.sweepSigningProof(tx, raw)
+		if err != nil {
+			return nil, err
+		}
+		if len(proof) == 0 {
+			return nil, fmt.Errorf("empty sweep signing proof for %s", name)
+		}
+		result[name] = proof
 	}
-	if tx == nil || len(pkg.Steps) == 0 {
-		return nil, fmt.Errorf("channel sweep has no terminal transaction")
-	}
-	last := pkg.Steps[len(pkg.Steps)-1]
-	declared := new(wire.MsgTx)
-	reader := bytes.NewReader(last.Tx)
-	if declared.Deserialize(reader) != nil || reader.Len() != 0 || declared.TxHash() != tx.TxHash() || len(last.Consignment) == 0 {
-		return nil, fmt.Errorf("channel sweep proof does not bind the exact transaction")
-	}
-	proof := &wwire.RGB11SigningProof{Consignment: append([]byte(nil), last.Consignment...)}
-	for _, seal := range last.Reveals {
-		proof.ChangeSeals = append(proof.ChangeSeals, append([]byte(nil), seal...))
-	}
-	return proof, nil
+	return result, nil
 }
 
 // ValidateSTPServerSweep independently reconstructs every asset before the
@@ -87,7 +107,7 @@ func STPSweepRGB11Proof(tx *wire.MsgTx, proofs map[string][]byte) (*wwire.RGB11S
 // predecessor outputs, not amounts or prevouts claimed by a remote caller.
 // No manager/channel mutex may be held: reconstruction can access chain data.
 func (p *Manager) ValidateSTPServerSweep(tx *wire.MsgTx, destination []byte,
-	previous map[string]*TxOutput, proof *wwire.RGB11SigningProof) ([]*TxOutput, error) {
+	previous map[string]*TxOutput, proofs map[string][]byte) ([]*TxOutput, error) {
 	if p == nil || tx == nil || len(tx.TxIn) == 0 || len(tx.TxOut) == 0 || len(destination) == 0 {
 		return nil, fmt.Errorf("incomplete STP sweep request")
 	}
@@ -104,19 +124,30 @@ func (p *Manager) ValidateSTPServerSweep(tx *wire.MsgTx, destination []byte,
 			(!txscript.IsUnspendable(output.PkScript) && !bytes.Equal(output.PkScript, destination)) {
 			return nil, fmt.Errorf("STP sweep changed its recipient or valued commitment")
 		}
-		if proof == nil && txscript.IsUnspendable(output.PkScript) && !recognizesSTPSweepDataCarrier(output.PkScript) {
+		if len(proofs) == 0 && txscript.IsUnspendable(output.PkScript) && !recognizesSTPSweepDataCarrier(output.PkScript) {
 			return nil, fmt.Errorf("STP sweep has an unrecognized commitment without a channel proof")
 		}
 	}
 	var inputs, outputs []*TxOutput
 	var err error
-	if proof != nil {
-		inputs, outputs, err = p.rebuildRGB11TxOutput(tx, proof, true)
-	} else {
-		if err := p.VerifySTPChannelInputsWithoutProof(tx); err != nil {
-			return nil, err
-		}
+	if err := p.verifyRegisteredCarrierProofs(tx, proofs, true); err != nil {
+		return nil, err
+	}
+	switch len(proofs) {
+	case 0:
 		inputs, outputs, err = p.RebuildTxOutput(tx, previous)
+	case 1:
+		for name, proof := range proofs {
+			adapter, ok := stpAssetProtocols.byName[name].(stpSweepProofAdapter)
+			if !ok || len(proof) == 0 {
+				return nil, fmt.Errorf("invalid sweep signing proof for %s", name)
+			}
+			inputs, outputs, err = adapter.rebuildSweepOutputs(p, tx, proof)
+		}
+	default:
+		// Do not allow one proof to overwrite another independently
+		// verified view. A combined reconstruction needs its own plan.
+		return nil, fmt.Errorf("multiple sweep proof protocols are unsupported")
 	}
 	if err != nil {
 		return nil, err
@@ -152,16 +183,11 @@ func (p *Manager) ValidateSTPServerSweep(tx *wire.MsgTx, destination []byte,
 			if indexer.IsPlainAsset(&asset.Name) || asset.Amount.Sign() == 0 {
 				continue
 			}
-			if asset.Name.Protocol == rgb11wallet.Protocol {
-				// The sweep only spends Bitcoin and its reconstructed allocations
-				// use the contract key from the authenticated RGB proof.
-				if proof == nil {
-					return fmt.Errorf("known RGB11 sweep input requires a channel proof")
+			if adapter, ok := stpAssetProtocols.byName[asset.Name.Protocol].(stpSweepProofAdapter); ok {
+				if len(proofs[asset.Name.Protocol]) == 0 {
+					return fmt.Errorf("known %s sweep input requires a channel proof", asset.Name.Protocol)
 				}
-				if err := validateSTPFungibleAsset(&asset.Name, rgb11wallet.Protocol, STPOpForceClose); err != nil {
-					return err
-				}
-				if _, err := dkvs.RGB11NameKey(asset.Name.Ticker); err != nil {
+				if err := adapter.validateSweepAsset(&asset.Name); err != nil {
 					return err
 				}
 			} else if err := ValidateSTPAsset(&asset.Name, STPOpForceClose); err != nil {

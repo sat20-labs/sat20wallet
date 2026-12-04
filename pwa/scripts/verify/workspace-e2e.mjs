@@ -21,6 +21,7 @@ const rgbExpand = 'TestSDKPWARealRegtestRGBExpand'
 const guardianCase = 'TestSDKPWARealRegtestGuardianRecoveryBrowser'
 const miningCase = 'TestSDKPWARealRegtestMiningBrowser'
 const rgbFullCase = 'TestSDKPWARealRegtestRGBBrowser'
+const rgbOfflineBalanceCase = 'TestSDKPWARealRegtestRGBOfflineBalanceBrowser'
 const v2SpliceCase = 'TestSDKPWARealRegtestChannelV2AssetSplicingBrowser'
 const runeSendCase = 'TestSDKPWARealRegtestRunesDecimalSendBrowser'
 const runeReturnCase = 'TestSDKPWARealRegtestRunesPremineReturnBrowser'
@@ -56,6 +57,7 @@ const pwaGroups = [
     'TestSDKPWARealRegtestRGBIFAInflationBrowser',
     'TestSDKPWARealRegtestRGBAddressTransferBrowser',
   ] },
+  { id: 'rgb11-offline-display', cases: [rgbOfflineBalanceCase] },
   { id: 'satoshinet-and-btc-channel', cases: [
     'TestSDKPWARealRegtestSatoshiNetPlainSendBrowser', ...channelCases, forceCloseCSVCase,
   ] },
@@ -65,7 +67,7 @@ const pwaGroups = [
   { id: 'guardian-2of3', cases: [guardianCase], blockedReason: 'Guardian 2-of-3 is disabled in the SDK and PWA' },
 ]
 const pwaTests = pwaGroups.flatMap(group => group.cases)
-const separatePwaTests = [forceCloseCSVCase, rgbCrossLayer, rgbExpand, guardianCase, ...fixedAccountUsageTests]
+const separatePwaTests = [forceCloseCSVCase, rgbCrossLayer, rgbExpand, rgbOfflineBalanceCase, guardianCase, ...fixedAccountUsageTests]
 const pwaCanonicalTests = pwaTests.filter(test => !separatePwaTests.includes(test))
 const sdkRequiredEnv = [
   'SAT20_REAL_BITCOIN_CLI',
@@ -110,6 +112,8 @@ export const stageCatalog = [
   goStage('pwa-rgb-cross-layer', 'sat20wallet/sdk', './e2e', [rgbCrossLayer, rgbExpand], '60m'),
   goStage('pwa-force-close-csv', 'sat20wallet/sdk', './e2e', [forceCloseCSVCase], '60m'),
   goStage('pwa-fixed-account-usage', 'sat20wallet/sdk', './e2e', fixedAccountUsageTests, '60m'),
+  goStage('sdk-rgb-derived-splice', 'sat20wallet/sdk', './e2e', ['TestSDKPWARealRegtestRGBDerivedSpliceAndSiblingRecipient'], '60m'),
+  goStage('pwa-rgb-offline-balance', 'sat20wallet/sdk', './e2e', [rgbOfflineBalanceCase], '60m'),
   goStage('pwa-guardian-2of3', 'sat20wallet/sdk', './e2e', [guardianCase], '60m'),
 ]
 
@@ -154,6 +158,7 @@ export function buildGroups(stages, { reuseCore = true } = {}) {
     if (selectedTests.some(test => [rgbFullCase, ...fixedAccountUsageTests].includes(test))) {
       prerequisites = [readiness, rgbPreparation, assetPreparation]
     }
+    if (first === rgbOfflineBalanceCase) prerequisites = [readiness, accountPreparation]
     if (first === readiness) prerequisites = []
     else if (first === rgbPreparation) prerequisites = [readiness]
     else if (first === assetPreparation) prerequisites = [readiness, accountPreparation]

@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/gob"
 	"encoding/hex"
@@ -579,7 +578,7 @@ func (p *SwapContractRuntime) InitFromDB(stp ContractManager, resv ContractDeplo
 	// 	}
 	// }
 
-	return p.restoreRGB11PublicMetadata()
+	return p.restorePublicAssetMetadata()
 }
 
 func (p *SwapContractRuntime) IsIdle() bool {
@@ -1383,12 +1382,12 @@ func (p *SwapContractRuntime) AllowDeploy() error {
 
 	// 检查合约的资产名称是否已经存在
 	tickerInfo := p.contractAssetTicker()
-	if tickerInfo == nil && !(p.rgb11PublicContract() && p.runtime.GetTemplateName() == TEMPLATE_CONTRACT_TRANSCEND) {
+	if tickerInfo == nil && !(proofBackedPublicSettlement(p.runtime) != nil && p.runtime.GetTemplateName() == TEMPLATE_CONTRACT_TRANSCEND) {
 		return fmt.Errorf("getTickerInfo %s failed", p.resv.GetContract().GetAssetName().String())
 	}
-	// A bridge can be created for a canonical RGB11 identity before its first
-	// mapping exists. Its first authenticated deposit fixes immutable genesis
-	// precision; economic contracts still require validated metadata up front.
+	// A proof-backed bridge can precede its first confirmed mapping. Its
+	// first authenticated deposit establishes precision; economic contracts
+	// still require validated ticker metadata up front.
 	err := p.ContractRuntimeBase.AllowDeploy()
 	if err != nil {
 		return err
@@ -1541,19 +1540,11 @@ func (p *SwapContractRuntime) CheckInvokeParam(param string) (int64, error) {
 		// 检查一层网络上是否有足够的资产，现在合约不保留一层资产，只需要确保二层资产有足够资产就行
 		var totalAmt *Decimal
 		checkLiquidity := true
-		if p.rgb11PublicContract() {
-			// A client-side fee preview cannot query an RGB pool through the
-			// Bitcoin indexer. Actual pool owners derive liquidity from current
-			// validated consignments; signing and settlement repeat this check.
-			checkLiquidity = p.localWallet != nil
-			if checkLiquidity {
-				sources, err := p.stp.GetWalletMgr().ListRGB11ChannelSources(context.Background(), p.localWallet, p.ChannelAddr, p.GetAssetName())
-				if err != nil {
-					return 0, err
-				}
-				for _, source := range sources {
-					totalAmt = totalAmt.Add(source.GetAsset(p.GetAssetName()))
-				}
+		if adapter := proofBackedPublicSettlement(p.runtime); adapter != nil {
+			var err error
+			totalAmt, checkLiquidity, err = adapter.publicSettlementLiquidity(p)
+			if err != nil {
+				return 0, err
 			}
 		} else {
 			totalAmt = p.stp.GetWalletMgr().GetAssetBalance(p.ChannelAddr, p.GetAssetName())
@@ -2195,7 +2186,7 @@ func (p *SwapContractRuntime) VerifyAndAcceptInvokeItem(invokeTx *InvokeTx, heig
 
 		// 临时锁定该UTXO TODO 需要一个更好的方案，这里不一定能锁住
 		if bValid {
-			p.stp.GetWalletMgr().utxoLockerL1.LockUtxo(utxo, sdkcommon.UtxoLockContractDeposit)
+			p.stp.GetWalletMgr().lockLocalModuleL1Output(utxo, sdkcommon.UtxoLockContractDeposit, output.OutValue.PkScript)
 		}
 
 		// 更新合约状态
@@ -2486,10 +2477,10 @@ func (p *SwapContractRuntime) updateContract_deposit(
 		inAmt = output.GetAsset(assetName)
 		expectedAmt = inAmt.Clone()
 		remainingAmt = inAmt.Clone()
-		if assetName.Protocol == "rgb11" && fromL1 {
-			// The BTC carrier is retained as input evidence. Only the RGB
-			// amount crosses to SatoshiNet, and the carrier is not a fee.
-			serviceFee = 0
+		if fromL1 && *assetName == *p.GetAssetName() {
+			if policy := publicDepositPolicy(p.runtime); policy != nil {
+				serviceFee = policy.l1DepositServiceFee(inValue)
+			}
 		}
 	}
 
@@ -3456,21 +3447,33 @@ func (p *SwapContractRuntime) removeL1Item(item *InvokeItem) {
 }
 
 type DealInfo struct {
-	SendInfo          map[string]*SendAssetInfo // deposit时，key是item的InUtxo，其他情况是address
-	SendTxIdMap       map[string]string         // depoist时使用，key是item的InUtxo
-	ItemIDs           []int64
-	PreOutputs        []*TxOutput // 主网交易的输入，也可能是前一个交易的输出
-	AssetName         *swire.AssetName
-	TotalAmt          *Decimal // 输出总和
-	TotalValue        int64    // 输出总和
-	Reason            string
-	Height            int
-	InvokeCount       int64
-	StaticMerkleRoot  []byte
-	RuntimeMerkleRoot []byte
-	TxId              string
-	Fee               int64
-	FeeRate           int64
+	SendInfo             map[string]*SendAssetInfo // deposit时，key是item的InUtxo，其他情况是address
+	SendTxIdMap          map[string]string         // depoist时使用，key是item的InUtxo
+	ItemIDs              []int64
+	PreOutputs           []*TxOutput // 主网交易的输入，也可能是前一个交易的输出
+	AssetName            *swire.AssetName
+	TotalAmt             *Decimal // 输出总和
+	TotalValue           int64    // 输出总和
+	Reason               string
+	Height               int
+	InvokeCount          int64
+	StaticMerkleRoot     []byte
+	RuntimeMerkleRoot    []byte
+	TxId                 string
+	Fee                  int64
+	FeeRate              int64
+	assetDepositDispatch []func([]*swire.MsgTx) error
+}
+
+// CheckAssetDepositDispatch is a no-op for results without an owning
+// protocol policy. It uses the already validated signed anchor evidence.
+func (p *DealInfo) CheckAssetDepositDispatch(signed []*swire.MsgTx) error {
+	for _, check := range p.assetDepositDispatch {
+		if err := check(signed); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func appendDealItemID(itemIDs []int64, id int64) []int64 {
@@ -4327,6 +4330,7 @@ func (p *SwapContractRuntime) genDepositInfo(height int) *DealInfo {
 	defer p.mutex.RUnlock()
 
 	assetName := p.GetAssetName()
+	policy := publicDepositPolicy(p.runtime)
 	maxHeight := 0
 	var totalValue int64
 	var totalAmt *Decimal                          // 资产数量
@@ -4352,8 +4356,8 @@ func (p *SwapContractRuntime) genDepositInfo(height int) *DealInfo {
 			itemIDs = appendDealItemID(itemIDs, item.Id)
 
 			value := item.RemainingValue
-			if p.rgb11PublicContract() {
-				value = 0
+			if policy != nil {
+				value = policy.l1DepositPlannedValue(value)
 			}
 			sendInfoMap[item.InUtxo] = &SendAssetInfo{
 				Address:   item.Address,
@@ -4568,8 +4572,8 @@ func (p *SwapContractRuntime) deposit() error {
 }
 
 func (p *SwapContractRuntime) genWithdrawInfo(height int) *DealInfo {
-	if p.rgb11PublicContract() {
-		info, err := p.genRGB11WithdrawInfo(height, nil)
+	if adapter := proofBackedPublicSettlement(p.runtime); adapter != nil {
+		info, err := adapter.planContractWithdrawal(p, height, nil)
 		if err != nil {
 			return &DealInfo{}
 		}
@@ -4585,9 +4589,6 @@ func (p *SwapContractRuntime) genWithdrawInfo(height int) *DealInfo {
 	maxRecipients := 0
 	if isRune {
 		maxRecipients = 8
-	}
-	if assetName.Protocol == "rgb11" {
-		maxRecipients = 9
 	}
 
 	// 如果费率不同，优先处理高费率的交易
@@ -4835,8 +4836,8 @@ func (p *SwapContractRuntime) updateWithDealInfo_withdraw(dealInfo *DealInfo) {
 
 // 收到withdraw的交易，执行一层分发
 func (p *SwapContractRuntime) withdraw() error {
-	if p.rgb11PublicContract() {
-		return p.withdrawRGB11Contract()
+	if adapter := proofBackedPublicSettlement(p.runtime); adapter != nil {
+		return adapter.dispatchContractWithdrawal(p)
 	}
 
 	// 发送
@@ -5387,8 +5388,22 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 		if !ok {
 			return nil, fmt.Errorf("not RemoteSignMoreData_Contract")
 		}
-		if err := p.registerRGB11SigningReceipts(req); err != nil {
-			return nil, err
+		settlement := proofBackedPublicSettlement(p.runtime)
+		proofAnchor := settlement != nil && settlement.hasContractDepositAnchor(req)
+		if proofAnchor {
+			if req.Action != INVOKE_API_DEPOSIT {
+				return nil, fmt.Errorf("proof-backed deposit anchor requires a matching deposit action")
+			}
+			for _, info := range req.Tx {
+				if info == nil {
+					return nil, fmt.Errorf("missing transaction in proof-backed deposit")
+				}
+			}
+		}
+		if settlement != nil {
+			if err := settlement.registerSigningReceipts(&p.ContractRuntimeBase, req); err != nil {
+				return nil, err
+			}
 		}
 
 		// 1. 读取交易信息
@@ -5399,6 +5414,9 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 				return dealInfo, nil
 			}
 			Log.Errorf("genDepositInfoFromAnchorTxs %s failed, %v", req.ContractURL, err)
+			if proofAnchor {
+				return nil, err
+			}
 			// 如果失败，可能走普通转账的deposit，尝试走下面的流程
 		}
 
@@ -5428,7 +5446,7 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 					if err != nil {
 						return nil, err
 					}
-					dealInfo, err = p.genSendInfoFromTx(tx, preOutputs, req.MoreData, req.RGB11Proof)
+					dealInfo, err = p.genSendInfoFromTx(tx, preOutputs, req)
 					if err != nil {
 						return nil, err
 					}
@@ -5452,8 +5470,10 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 		if dealInfo == nil {
 			return nil, fmt.Errorf("contract request has no asset transaction")
 		}
-		if err := p.verifyRGB11ContractWithdrawal(req, transcendTx, dealInfo); err != nil {
-			return nil, err
+		if settlement != nil {
+			if err := settlement.verifyContractWithdrawal(&p.ContractRuntimeBase, req, transcendTx, dealInfo); err != nil {
+				return nil, err
+			}
 		}
 		dealInfo.InvokeCount = req.InvokeCount
 		dealInfo.StaticMerkleRoot = req.StaticMerkleRoot
@@ -5498,16 +5518,18 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 			}
 
 		case INVOKE_RESULT_WITHDRAW:
-			info := p.genWithdrawInfo(dealInfo.Height)
-			if p.rgb11PublicContract() {
+			var info *DealInfo
+			if settlement != nil {
 				var err error
-				info, err = p.genRGB11WithdrawInfo(dealInfo.Height, dealInfo.ItemIDs)
+				info, err = settlement.planContractWithdrawal(p, dealInfo.Height, dealInfo.ItemIDs)
 				if err != nil {
 					return nil, err
 				}
 				if len(info.SendInfo) != len(dealInfo.SendInfo) {
-					return nil, fmt.Errorf("RGB11 withdrawal must include every selected recipient")
+					return nil, fmt.Errorf("withdrawal must include every selected recipient")
 				}
+			} else {
+				info = p.genWithdrawInfo(dealInfo.Height)
 			}
 			if info != nil {
 				expectedSendInfo = info.SendInfo
@@ -5662,8 +5684,8 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 			}
 		}
 
-		if p.rgb11PublicContract() && dealInfo.Reason == INVOKE_RESULT_WITHDRAW {
-			if err := p.stageRGB11ContractWithdrawal(dealInfo); err != nil {
+		if settlement != nil && dealInfo.Reason == INVOKE_RESULT_WITHDRAW {
+			if err := settlement.stageContractWithdrawal(p, dealInfo); err != nil {
 				return nil, err
 			}
 		}
@@ -5788,9 +5810,9 @@ func (p *SwapContractRuntime) SetPeerActionResult(action string, param any) {
 			return
 		}
 
-		if p.rgb11PublicContract() && dealInfo.Reason == INVOKE_RESULT_WITHDRAW {
-			if err := p.stageRGB11ContractWithdrawal(dealInfo); err != nil {
-				Log.Errorf("stage RGB11 withdrawal: %v", err)
+		if settlement := proofBackedPublicSettlement(p.runtime); settlement != nil && dealInfo.Reason == INVOKE_RESULT_WITHDRAW {
+			if err := settlement.stageContractWithdrawal(p, dealInfo); err != nil {
+				Log.Errorf("stage asset withdrawal: %v", err)
 			}
 			return
 		}
@@ -5870,6 +5892,7 @@ func (p *SwapContractRuntime) genDepositInfoFromResultTx(tx *swire.MsgTx, detail
 	var totalValue int64
 	maxHeight := details.Height
 	found := false
+	policy := publicDepositPolicy(p.runtime)
 	for _, item := range items {
 		if item.InUtxo != data.Utxo {
 			continue
@@ -5883,8 +5906,8 @@ func (p *SwapContractRuntime) genDepositInfoFromResultTx(tx *swire.MsgTx, detail
 		}
 		maxHeight = max(maxHeight, h)
 		value := item.RemainingValue
-		if p.rgb11PublicContract() {
-			value = data.Value
+		if policy != nil {
+			value = policy.l1DepositAnchoredValue(value, data.Value)
 		}
 		sendInfoMap[item.InUtxo] = &SendAssetInfo{
 			Address:   item.Address,
@@ -5925,12 +5948,14 @@ func (p *SwapContractRuntime) genDepositInfoFromAnchorTxs(req *wwire.RemoteSignM
 	defer p.mutex.RUnlock()
 
 	assetName := p.GetAssetName()
+	policy := publicDepositPolicy(p.runtime)
 	maxHeight := 0
 	var totalValue int64
 	var totalAmt *Decimal                          // 资产数量
 	sendInfoMap := make(map[string]*SendAssetInfo) // key: inUtxo
 	sendTxIdMap := make(map[string]string)
 	itemIDs := make([]int64, 0)
+	var dispatchChecks []func([]*swire.MsgTx) error
 	for _, tx := range req.Tx {
 		if tx.L1Tx {
 			return nil, fmt.Errorf("not anchor TX")
@@ -5948,8 +5973,10 @@ func (p *SwapContractRuntime) genDepositInfoFromAnchorTxs(req *wwire.RemoteSignM
 			Log.Errorf("CheckAnchorPkScript %s failed", tx.TxID())
 			return nil, err
 		}
-		if p.rgb11PublicContract() {
-			if err := p.stp.GetWalletMgr().ValidateRGB11DepositAnchor(context.Background(), p.runtime, tx); err != nil {
+		var dispatch stpDepositDispatch
+		if adapter := proofBackedPublicSettlement(p.runtime); adapter != nil {
+			dispatch, err = adapter.prepareContractDepositDispatch(&p.ContractRuntimeBase, tx)
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -6007,6 +6034,17 @@ func (p *SwapContractRuntime) genDepositInfoFromAnchorTxs(req *wwire.RemoteSignM
 				if h > targetHeight {
 					continue
 				}
+				if dispatch != nil {
+					if h <= 0 {
+						return nil, errL1BranchRecoveryInProgress
+					}
+					if err := dispatch(h, []*swire.MsgTx{tx}); err != nil {
+						return nil, err
+					}
+					dispatchChecks = append(dispatchChecks, func(signed []*swire.MsgTx) error {
+						return dispatch(h, signed)
+					})
+				}
 				maxHeight = max(maxHeight, h)
 
 				if item.AssetName == indexer.ASSET_PLAIN_SAT.String() {
@@ -6034,8 +6072,8 @@ func (p *SwapContractRuntime) genDepositInfoFromAnchorTxs(req *wwire.RemoteSignM
 				}
 
 				value := item.RemainingValue
-				if p.rgb11PublicContract() {
-					value = anchorData.Value
+				if policy != nil {
+					value = policy.l1DepositAnchoredValue(value, anchorData.Value)
 				}
 				sendInfoMap[item.InUtxo] = &SendAssetInfo{
 					Address:   item.Address,
@@ -6056,22 +6094,23 @@ func (p *SwapContractRuntime) genDepositInfoFromAnchorTxs(req *wwire.RemoteSignM
 	}
 
 	return &DealInfo{
-		SendInfo:          sendInfoMap,
-		SendTxIdMap:       sendTxIdMap,
-		ItemIDs:           itemIDs,
-		AssetName:         assetName,
-		TotalAmt:          totalAmt,
-		TotalValue:        totalValue,
-		Reason:            INVOKE_RESULT_DEPOSIT,
-		Height:            maxHeight,
-		InvokeCount:       req.InvokeCount,
-		StaticMerkleRoot:  req.StaticMerkleRoot,
-		RuntimeMerkleRoot: req.RuntimeMerkleRoot,
+		SendInfo:             sendInfoMap,
+		SendTxIdMap:          sendTxIdMap,
+		ItemIDs:              itemIDs,
+		AssetName:            assetName,
+		TotalAmt:             totalAmt,
+		TotalValue:           totalValue,
+		Reason:               INVOKE_RESULT_DEPOSIT,
+		Height:               maxHeight,
+		InvokeCount:          req.InvokeCount,
+		StaticMerkleRoot:     req.StaticMerkleRoot,
+		RuntimeMerkleRoot:    req.RuntimeMerkleRoot,
+		assetDepositDispatch: dispatchChecks,
 	}, nil
 }
 
 func (p *SwapContractRuntime) HandleInvokeResult_SatsNet(tx *swire.MsgTx, vout int, result string, more string) {
-	if p.rgb11PublicContract() && result == INVOKE_RESULT_WITHDRAW {
+	if settlement := proofBackedPublicSettlement(p.runtime); settlement != nil && settlement.deferPublicInvokeResult(result) {
 		return
 	}
 	if _, ok := loadContractInvokeResult(p.stp.GetDB(), p.URL(), tx.TxID()); ok {

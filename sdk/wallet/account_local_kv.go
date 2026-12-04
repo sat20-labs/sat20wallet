@@ -37,6 +37,7 @@ type accountLocalKV struct {
 	Conflict      bool
 	ConflictValue []byte
 	LastError     string
+	LastErrorCode string
 }
 
 func accountLocalPrefix(accountID string) []byte {
@@ -178,6 +179,11 @@ func (p *Manager) checkAccountWriteLocked(provider, scope string) error {
 	}
 	if value != nil && value.Restoring {
 		return ErrAccountManagedDataImportIncomplete
+	}
+	// A rejected automatic catalog deletion does not disable channel and
+	// other local wallet operations. The catalog sync itself remains conflicted.
+	if hasAccountCatalogManualRemoval(value) {
+		return nil
 	}
 	return p.accountModuleWriteError(value)
 }

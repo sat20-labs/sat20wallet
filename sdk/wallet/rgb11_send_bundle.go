@@ -193,7 +193,8 @@ func (p *rgb11Manager) checkRGB11PreparedChange(ctx context.Context, txid string
 }
 
 func buildRGB11PSBT(tx *wire.MsgTx, prevFetcher txscript.PrevOutputFetcher,
-	bundles []rgb11SendBundle, tree *anchors.MPCTree) (*psbt.Packet, *wire.MsgTx, []byte, error) {
+	bundles []rgb11SendBundle, tree *anchors.MPCTree, selected []rgb11SpendAllocation,
+	claims map[string]string) (*psbt.Packet, *wire.MsgTx, []byte, error) {
 	packet, err := CreatePsbt(tx, prevFetcher, nil)
 	if err != nil {
 		return nil, nil, nil, err
@@ -253,6 +254,9 @@ func buildRGB11PSBT(tx *wire.MsgTx, prevFetcher txscript.PrevOutputFetcher,
 		}
 	}
 	var encoded bytes.Buffer
+	if err := bindRGB11SpendInputs(packet, selected, claims); err != nil {
+		return nil, nil, nil, err
+	}
 	if err := packet.Serialize(&encoded); err != nil {
 		return nil, nil, nil, err
 	}

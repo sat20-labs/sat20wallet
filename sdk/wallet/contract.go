@@ -1074,8 +1074,8 @@ type ContractRuntimeBase struct {
 	refreshTime     int64
 	responseHistory map[int][]*InvokeItem // 按照100个为一桶，根据区块顺序记录，跟 history 保持一致
 
-	dealDivisibility         int // 有些小数点太长，最后结算时没必要那么长，保留一部分即可
-	rgb11MetadataInitialized bool
+	dealDivisibility               int // 有些小数点太长，最后结算时没必要那么长，保留一部分即可
+	publicAssetMetadataInitialized bool
 
 	mutex sync.RWMutex
 }
@@ -1189,9 +1189,8 @@ func (p *ContractRuntimeBase) InitFromContent(content []byte, stp ContractManage
 	if tickInfo != nil {
 		p.Divisibility = tickInfo.Divisibility
 		p.N = tickInfo.N
-		if p.rgb11PublicContract() {
-			p.N = 0
-			p.rgb11MetadataInitialized = true
+		if adapter, ok := publicContractProtocol(p.runtime).(stpPublicAssetMetadata); ok {
+			adapter.initializePublicTicker(p)
 		}
 	} else {
 		tc := p.runtime.GetTemplateName()
@@ -1212,7 +1211,7 @@ func (p *ContractRuntimeBase) InitFromContent(content []byte, stp ContractManage
 		p.dealDivisibility = p.Divisibility
 	}
 
-	if err := p.restoreRGB11PublicMetadata(); err != nil {
+	if err := p.restorePublicAssetMetadata(); err != nil {
 		return err
 	}
 	p.StaticMerkleRoot = p.runtime.CalcStaticMerkleRoot()
@@ -1956,39 +1955,45 @@ func (p *ContractRuntimeBase) AllowPeerAction(action string, param any) (any, er
 			return nil, fmt.Errorf("not RemoteSignMoreData_Contract")
 		}
 
-		Log.Debugf("AllowPeerAction %s", req.ContractURL)
-		Log.Debugf("req:   %d %s", req.InvokeCount, hex.EncodeToString(req.RuntimeMerkleRoot))
-		Log.Debugf("local: %d %s", p.InvokeCount, hex.EncodeToString(p.CurrAssetMerkleRoot))
-
-		if !bytes.Equal(req.StaticMerkleRoot, p.StaticMerkleRoot) {
-			return nil, fmt.Errorf("contract static merkle root is inconsistent")
-		}
-
-		// 检查merkleRoot
-		if req.InvokeCount > p.InvokeCount {
-			return nil, fmt.Errorf("invoke count is inconsistent, %d %d", req.InvokeCount, p.InvokeCount)
-		}
-
-		merkleRoot, ok := p.assetMerkleRootMap[req.InvokeCount]
-		if !ok {
-			if req.InvokeCount == p.InvokeCount {
-				merkleRoot = p.CurrAssetMerkleRoot
-			} else {
-				return nil, fmt.Errorf("can't find %d merkle root", req.InvokeCount)
-			}
-		}
-
-		if !bytes.Equal(req.RuntimeMerkleRoot, merkleRoot) {
-			if req.InvokeCount == p.InvokeCount {
-				return nil, fmt.Errorf("%s at %d", ERR_MERKLE_ROOT_INCONSISTENT, req.InvokeCount)
-			} else {
-				return nil, fmt.Errorf("invoke count is inconsistent, %d %d", req.InvokeCount, p.InvokeCount)
-			}
-		}
-
-		return nil, nil
+		return nil, p.checkPeerSignSnapshotLocked(req)
 	}
 	return nil, nil
+}
+
+// checkPeerSignSnapshotLocked rebinds an externally prepared transaction to
+// the contract state after any chain reads. The caller holds the runtime lock.
+func (p *ContractRuntimeBase) checkPeerSignSnapshotLocked(req *wwire.RemoteSignMoreData_Contract) error {
+	Log.Debugf("AllowPeerAction %s", req.ContractURL)
+	Log.Debugf("req:   %d %s", req.InvokeCount, hex.EncodeToString(req.RuntimeMerkleRoot))
+	Log.Debugf("local: %d %s", p.InvokeCount, hex.EncodeToString(p.CurrAssetMerkleRoot))
+
+	if !bytes.Equal(req.StaticMerkleRoot, p.StaticMerkleRoot) {
+		return fmt.Errorf("contract static merkle root is inconsistent")
+	}
+
+	// 检查merkleRoot
+	if req.InvokeCount > p.InvokeCount {
+		return fmt.Errorf("invoke count is inconsistent, %d %d", req.InvokeCount, p.InvokeCount)
+	}
+
+	merkleRoot, ok := p.assetMerkleRootMap[req.InvokeCount]
+	if !ok {
+		if req.InvokeCount == p.InvokeCount {
+			merkleRoot = p.CurrAssetMerkleRoot
+		} else {
+			return fmt.Errorf("can't find %d merkle root", req.InvokeCount)
+		}
+	}
+
+	if !bytes.Equal(req.RuntimeMerkleRoot, merkleRoot) {
+		if req.InvokeCount == p.InvokeCount {
+			return fmt.Errorf("%s at %d", ERR_MERKLE_ROOT_INCONSISTENT, req.InvokeCount)
+		} else {
+			return fmt.Errorf("invoke count is inconsistent, %d %d", req.InvokeCount, p.InvokeCount)
+		}
+	}
+
+	return nil
 }
 
 func (p *ContractRuntimeBase) SetPeerActionResult(string, any) {
@@ -2140,10 +2145,16 @@ func (p *ContractRuntimeBase) CheckInvokeTx_SatsNet(invokeTx *InvokeTx_SatsNet) 
 }
 
 func (p *ContractRuntimeBase) CheckInvokeTx(invokeTx *InvokeTx) error {
-	if invokeTx.rgb11ContractInput != nil {
-		if !p.rgb11PublicContract() || invokeTx.rgb11ContractInput.Output == nil ||
-			invokeTx.rgb11ContractInput.Recipient != invokeTx.Invoker {
-			return fmt.Errorf("RGB11 contract receipt does not match the invoke")
+	if input := invokeTx.authenticatedAssetInput; input != nil {
+		protocol := publicContractProtocol(p.runtime)
+		if protocol == nil || publicDepositLedger(p.runtime) == nil || protocol.Protocol() != input.protocol ||
+			input.contractURL != p.URL() || invokeTx.Address != p.ChannelAddr || input.output == nil ||
+			input.output != invokeTx.TxOutput || input.recipient != invokeTx.Invoker ||
+			invokeTx.Tx == nil || invokeTx.InvokeVout < 0 || invokeTx.InvokeVout >= len(invokeTx.Tx.TxOut) ||
+			input.outpoint != fmt.Sprintf("%s:%d", invokeTx.Tx.TxID(), invokeTx.InvokeVout) ||
+			input.output.OutPointStr != input.outpoint || invokeTx.InvokeParam == nil || invokeTx.InvokeParam.ContractPath != input.contractURL ||
+			string(invokeTx.InvokeParam.InvokeParam) != input.invokeParam || len(invokeTx.InvokeParam.PubKey) != 0 || len(invokeTx.InvokeParam.Sig) != 0 {
+			return fmt.Errorf("authenticated contract input does not match the invoke")
 		}
 		return nil
 	}
@@ -2265,9 +2276,12 @@ func (p *ContractRuntimeBase) PreprocessInvokeData(data *InvokeDataInBlock) erro
 }
 
 func (p *ContractRuntimeBase) InvokeWithBlock(data *InvokeDataInBlock) error {
-	p.reconcileRGB11ContractBlock()
-	if err := p.materializeRGB11ContractInvokes(data); err != nil {
-		return err
+	ledger := publicDepositLedger(p.runtime)
+	if ledger != nil {
+		ledger.reconcilePublicSettlements(p)
+		if err := ledger.preparePublicL1Invokes(p, data); err != nil {
+			return err
+		}
 	}
 	p.mutex.Lock()
 	if p.EnableBlockL1 == INIT_ENABLE_BLOCK || data.Height < p.EnableBlockL1 {
@@ -2306,9 +2320,9 @@ func (p *ContractRuntimeBase) InvokeWithBlock(data *InvokeDataInBlock) error {
 				Log.Infof("%s has resync L1 from %d to %d", p.URL(), from, data.Height-1)
 				p.mutex.Lock()
 				if p.CurrBlockL1+1 != data.Height {
-					if p.rgb11PublicContract() {
+					if ledger != nil {
 						p.mutex.Unlock()
-						return fmt.Errorf("%w: preceding deposit blocks have not completed", ErrRGB11ContractRetry)
+						return fmt.Errorf("%w: preceding deposit blocks have not completed", ErrL1InvokeRetry)
 					}
 					for _, item := range p.history {
 						if item.FromL1 && item.UtxoId == REORG_UTXOID {
@@ -2406,7 +2420,9 @@ func (p *ContractRuntimeBase) PreprocessInvokeData_SatsNet(data *InvokeDataInBlo
 
 // 外面不能加锁
 func (p *ContractRuntimeBase) InvokeWithBlock_SatsNet(data *InvokeDataInBlock_SatsNet) error {
-	p.reconcileRGB11ContractBlock()
+	if ledger := publicDepositLedger(p.runtime); ledger != nil {
+		ledger.reconcilePublicSettlements(p)
+	}
 
 	//
 	p.mutex.Lock()
@@ -2986,21 +3002,7 @@ func (p *ContractRuntimeBase) buildDepositAnchorTx(itemId int64, output *indexer
 	if output == nil {
 		return nil, fmt.Errorf("deposit source is unavailable")
 	}
-	//
-	var assetName *AssetName
-	if p.rgb11PublicContract() {
-		assetName = p.GetAssetNameV2()
-	} else if !output.HasAsset() {
-		assetName = &AssetName{
-			AssetName: indexer.ASSET_PLAIN_SAT,
-			N:         1,
-		}
-	} else {
-		assetName = &AssetName{
-			AssetName: output.Assets[0].Name, // TODO 可能有brc20在前面？
-			N:         int(output.Assets[0].BindingSat),
-		}
-	}
+	assetName := p.contractDepositAnchorAsset(output)
 
 	more, _ := EncodeInvokeResultMore(height, []int64{itemId})
 	invoice, _ := UnsignedContractResultInvoice(p.URL(), reason, more)
@@ -3295,7 +3297,7 @@ func (p *ContractRuntimeBase) sendTx(dealInfo *DealInfo,
 		}
 	}
 
-	if !(p.rgb11PublicContract() && reason == INVOKE_RESULT_WITHDRAW) {
+	if adapter := proofBackedPublicSettlement(p.runtime); adapter == nil || !adapter.deferPublicInvokeResult(reason) {
 		saveContractInvokeResult(p.stp.GetDB(), url, txId, reason)
 	}
 	return txId, fee, stubFee, nil
@@ -3379,63 +3381,43 @@ func (p *ContractRuntimeBase) genSendInfoFromTx_SatsNet(tx *swire.MsgTx, include
 }
 
 func (p *ContractRuntimeBase) genSendInfoFromTx(tx *wire.MsgTx, preFectcher map[string]*TxOutput,
-	moreData []byte, rgbProof ...*wwire.RGB11SigningProof) (*DealInfo, error) {
+	req *wwire.RemoteSignMoreData_Contract) (*DealInfo, error) {
 
 	dealInfo := &DealInfo{
 		SendInfo: make(map[string]*SendAssetInfo),
 		TxId:     tx.TxID(),
 	}
 
-	var inputs, outputs []*TxOutput
+	assetName := p.runtime.GetAssetName()
+	projection := &contractAssetSendView{outputAsset: assetName}
 	var err error
-	if len(rgbProof) != 0 && rgbProof[0] != nil {
-		if p.runtime.GetAssetName().Protocol != "rgb11" {
-			return nil, fmt.Errorf("RGB11 proof provided for a different contract asset")
-		}
-		inputs, outputs, err = p.stp.GetWalletMgr().RebuildRGB11TxOutput(tx, rgbProof[0])
+	if adapter := publicContractAssetExecution(p.runtime); adapter != nil {
+		projection, err = adapter.rebuildContractAssetSend(p, tx, req)
 	} else {
-		if p.runtime.GetAssetName().Protocol == "rgb11" {
-			return nil, fmt.Errorf("RGB11 channel signing requires a validated proof")
+		manager := p.stp.GetWalletMgr()
+		if err := manager.VerifySTPChannelInputsWithoutProof(tx); err != nil {
+			return nil, err
 		}
-		inputs, outputs, err = p.stp.GetWalletMgr().RebuildTxOutput(tx, preFectcher)
+		projection.inputs, projection.outputs, err = manager.RebuildTxOutput(tx, preFectcher)
 	}
 	if err != nil {
 		Log.Errorf("rebuildTxOutput %s failed, %v", tx.TxID(), err)
 		return nil, err
 	}
-	dealInfo.PreOutputs = inputs
+	dealInfo.PreOutputs = projection.inputs
+	moreData := req.MoreData
 
 	var in, out int64
-	for _, input := range inputs {
+	for _, input := range projection.inputs {
 		in += input.Value()
-	}
-
-	assetName := p.runtime.GetAssetName()
-	outputAsset := assetName
-	if len(rgbProof) != 0 && rgbProof[0] != nil {
-		outputAsset, err = p.stp.GetWalletMgr().RGB11LocalAsset(assetName)
-		if err != nil {
-			return nil, err
-		}
-		found := false
-		for _, output := range outputs {
-			if output.GetAsset(outputAsset) != nil {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, fmt.Errorf("RGB11 proof does not transfer the contract asset %s", assetName)
-		}
 	}
 	isPlainAsset := indexer.IsPlainAsset(assetName)
 	for i, txOut := range tx.TxOut {
 		out += txOut.Value
 		if sindexer.IsOpReturn(txOut.PkScript) {
 			payload := txOut.PkScript
-			if len(rgbProof) != 0 && rgbProof[0] != nil {
-				// The on-chain OP_RETURN is the RGB commitment. Contract result
-				// metadata stays in the existing authenticated MoreData field.
+			if projection.metadataOutsideTx {
+				// The protocol owns the on-chain commitment; the result travels in authenticated MoreData.
 				payload = moreData
 			}
 			ctype, data, err := sindexer.ReadDataFromNullDataScript(payload)
@@ -3481,10 +3463,10 @@ func (p *ContractRuntimeBase) genSendInfoFromTx(tx *wire.MsgTx, preFectcher map[
 			}
 
 			// 主网有资产的utxo，其value就当作0
-			output := outputs[i]
+			output := projection.outputs[i]
 			plainSat := int64(0)
-			amt := output.GetAsset(outputAsset)
-			if assetName.Protocol == "rgb11" && (amt == nil || amt.Sign() == 0) {
+			amt := output.GetAsset(projection.outputAsset)
+			if projection.omitAssetlessChange && (amt == nil || amt.Sign() == 0) {
 				// Independently funded plain change is not a token recipient.
 				continue
 			}
@@ -3531,14 +3513,8 @@ func (p *ContractRuntimeBase) GetInvokeOutput(item *SwapHistoryItem) *indexer.Tx
 		output.UtxoId = item.UtxoId
 		return output
 	}
-	if p.rgb11PublicContract() {
-		source, err := p.stp.GetWalletMgr().loadRGB11ChannelSource(p.ChannelAddr, item.InUtxo)
-		if err != nil || source.Output == nil {
-			return nil
-		}
-		output := source.Output.Clone()
-		output.UtxoId = item.UtxoId
-		return output
+	if ledger := publicDepositLedger(p.runtime); ledger != nil {
+		return ledger.loadPublicInvokeOutput(p, item)
 	}
 	var value int64
 	isPlainSat := item.AssetName == indexer.ASSET_PLAIN_SAT.String()
@@ -3691,7 +3667,12 @@ func ContractContentUnMarsh(cname string, jsonStr string) (Contract, error) {
 	if c == nil {
 		return nil, fmt.Errorf("invalid contract name %s", cname)
 	}
-	err := json.Unmarshal([]byte(jsonStr), &c)
+	var err error
+	if pool, ok := c.(*LaunchPoolContract); ok {
+		err = readLaunchPoolJSON([]byte(jsonStr), pool, pool)
+	} else {
+		err = json.Unmarshal([]byte(jsonStr), &c)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -4054,15 +4035,15 @@ type InvokeDataInBlock_SatsNet struct {
 }
 
 type InvokeTx struct {
-	Tx                 *wire.MsgTx
-	TxIndex            int
-	InvokeVout         int
-	TxOutput           *TxOutput
-	Address            string
-	InvokeParam        *sindexer.ContractInvokeData
-	Invoker            string
-	Handled            bool
-	rgb11ContractInput *RGB11ContractInput
+	Tx                      *wire.MsgTx
+	TxIndex                 int
+	InvokeVout              int
+	TxOutput                *TxOutput
+	Address                 string
+	InvokeParam             *sindexer.ContractInvokeData
+	Invoker                 string
+	Handled                 bool
+	authenticatedAssetInput *authenticatedContractInput
 }
 
 type InvokeDataInBlock struct {
@@ -4070,6 +4051,10 @@ type InvokeDataInBlock struct {
 	Height          int
 	BlockHash       string
 	InvokeTxVect    []*InvokeTx
+	// LiveL1Block carries the already fetched block only while its sole
+	// consumer is applying it. Historical contract replay leaves this nil.
+	LiveL1Block     *wire.MsgBlock
+	RequestedL1Hash string
 }
 
 func GetInvokeInnerParam(action string) InvokeInnerParamIF {

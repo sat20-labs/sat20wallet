@@ -276,6 +276,29 @@ func TestCancelExpiredRGB11TransferSuccessBatchAndIdempotent(t *testing.T) {
 	}
 }
 
+func TestRGB11StartupAcceptsCompactedRejectedTransfer(t *testing.T) {
+	fixture := newExpiredCancelGroup(t, 1)
+	owner := fixture.manager
+	if err := owner.rgbManager.CancelExpiredRGB11Transfer(fixture.transferIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+	assertExpiredTombstone(t, fixture)
+	phase, err := owner.rgbManager.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])
+	if err != nil || phase.State.Status != "rejected" || len(phase.SignedTx) != 0 || len(phase.SignedPSBT) != 0 {
+		t.Fatalf("fixture must be a genuinely compacted, unbroadcast rejection: %v", err)
+	}
+	if err := owner.restoreLocalRGB11CarrierLocks(owner.localRGB11Accounts()); err != nil {
+		t.Fatalf("startup required transaction payload for an already compacted rejection: %v", err)
+	}
+	if err := owner.rgbManager.rebuildRGB11Locks(); err != nil {
+		t.Fatal(err)
+	}
+	if len(owner.rgbManager.rgb11ScopeState().ReservationConflicts) != 0 {
+		t.Fatal("agreed compacted history was incorrectly flagged as conflicting")
+	}
+	assertExpiredTombstone(t, fixture)
+}
+
 func TestRGB11SettledConsumesLock(t *testing.T) {
 	fixture := newExpiredCancelFixture(t, 1)
 	pending, err := fixture.manager.rgbManager.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])

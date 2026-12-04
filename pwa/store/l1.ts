@@ -11,7 +11,11 @@ export const useL1Store = defineStore('l1-assets', () => {
   const brc20List = ref<any[]>([])
   const ordList = ref<any[]>([])
 	const rgb11List = ref<any[]>([])
-  const totalSats = ref<number>(0)
+  const totalSats = ref<number | null>(null)
+  const localStatus = ref<'known' | 'unavailable' | null>(null)
+  const setLocalStatus = (status: typeof localStatus.value) => (localStatus.value = status)
+  const publicStatus = ref<'fresh' | 'cached' | 'unavailable'>('unavailable')
+  const setPublicStatus = (status: typeof publicStatus.value) => (publicStatus.value = status)
   const setAssetList = (list: any[]) => (assetList.value = list)
   const setUniqueAssetList = (list: any[]) => (uniqueAssetList.value = list)
   const setSat20List = (list: any[]) => (sat20List.value = list)
@@ -21,7 +25,7 @@ export const useL1Store = defineStore('l1-assets', () => {
   const setBrc20List = (list: any[]) => (brc20List.value = list)
   const setOrdList = (list: any[]) => (ordList.value = list)
 	const setRGB11List = (list: any[]) => (rgb11List.value = list)
-  const setTotalSats = (total: number) => (totalSats.value = total)
+  const setTotalSats = (total: number | null) => (totalSats.value = total)
 
   const balance = computed(() =>
     plainList.value?.reduce((acc, item) => acc + Number(item.amount), 0)
@@ -36,7 +40,9 @@ export const useL1Store = defineStore('l1-assets', () => {
     brc20List.value = []
     ordList.value = []
 		rgb11List.value = []
-    totalSats.value = 0
+    totalSats.value = null
+    publicStatus.value = 'unavailable'
+    localStatus.value = null
   }
   return {
     assetList,
@@ -50,6 +56,10 @@ export const useL1Store = defineStore('l1-assets', () => {
 		rgb11List,
     totalSats,
     setTotalSats,
+    publicStatus,
+    localStatus,
+    setLocalStatus,
+    setPublicStatus,
     setAssetList,
     setUniqueAssetList,
     setSat20List,

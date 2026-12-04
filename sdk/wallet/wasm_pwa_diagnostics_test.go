@@ -172,12 +172,26 @@ func TestRGB11DirectLifecycleAuthorityIsSDKOwned(t *testing.T) {
 
 func TestRGB11GenericReservationWASMViewDoesNotExposeInternalJSON(t *testing.T) {
 	wasm := readRepoTextForTest(t, "../wasm/main.go")
-	for _, want := range []string{
-		"resv.GetType() != wallet.RESV_TYPE_RGB11",
-		"RGB11 reservation details are exposed only through the redacted RGB11 state API",
-	} {
-		if !strings.Contains(wasm, want) {
-			t.Fatalf("generic reservation WASM view is not RGB11-redacted: missing %q", want)
+	_, bridge, found := strings.Cut(wasm, "func reservationStatus(")
+	if !found {
+		t.Fatal("missing generic WASM reservation status bridge")
+	}
+	bridge, _, found = strings.Cut(bridge, "func resumeLockWithExpandFromL1Tx(")
+	if !found || !strings.Contains(bridge, "wallet.PublicReservationPayload(resv)") ||
+		!strings.Contains(bridge, "if len(buf) != 0") || !strings.Contains(bridge, `data["json"] = string(buf)`) {
+		t.Fatal("WASM must only expose the SDK's nonempty public reservation payload")
+	}
+	for _, raw := range []string{"GetStructInDB", "json.Marshal", "RESV_TYPE_RGB11"} {
+		if strings.Contains(bridge, raw) {
+			t.Fatalf("WASM must not inspect or marshal private reservation data: %q", raw)
 		}
+	}
+	reservation := &RGB11TransferReservation{
+		ReservationBase: ReservationBase{Id: 37},
+		RequestID:       "private-request", Invoice: "private-invoice", LockOwner: "private-owner",
+	}
+	payload, err := PublicReservationPayload(reservation)
+	if err != nil || len(payload) != 0 {
+		t.Fatalf("generic reservation status exposed the actual RGB11 record: bytes=%d err=%v", len(payload), err)
 	}
 }

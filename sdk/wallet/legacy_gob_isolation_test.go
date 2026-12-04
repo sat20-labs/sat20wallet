@@ -424,8 +424,11 @@ func assertLegacyReservationFields(t *testing.T, resv Reservation) {
 			t.Fatal("old closing reservation acquired asset proofs")
 		}
 	case *SplicingReservation:
-		if len(r.AssetFunding) != 0 || len(r.AssetProofs) != 0 || r.AssetEntropy != ([32]byte{}) || len(r.RGB11AnchorProof) != 0 {
+		if len(r.AssetFunding) != 0 || len(r.AssetProofs) != 0 || r.AssetEntropy != ([32]byte{}) || len(r.AnchorAssetProof) != 0 {
 			t.Fatal("old splicing reservation acquired asset proof or funding state")
+		}
+		if r.AssetRecipientBound {
+			t.Fatal("old splicing reservation acquired an asset recipient binding")
 		}
 	default:
 		t.Fatalf("unexpected old reservation type %T", resv)

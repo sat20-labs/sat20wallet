@@ -888,6 +888,14 @@ func (p *Client) GetUtxoListWithTicker(address string, ticker *swire.AssetName) 
 	return p.getUtxoListWithTicker(address, ticker, false)
 }
 
+func (p *Client) GetCompleteL1PlainOutputs(address string) ([]*indexerwire.TxOutputInfo, error) {
+	outputs := p.getUtxoListWithTicker(address, &indexer.ASSET_PLAIN_SAT, false)
+	if outputs == nil {
+		return nil, fmt.Errorf("plain Bitcoin outputs unavailable for %s", address)
+	}
+	return outputs, nil
+}
+
 func (p *Client) GetAllUtxosWithAddress(address string) []*indexerwire.TxOutputInfo {
 	return p.getUtxoListWithTicker(address, nil, false)
 }

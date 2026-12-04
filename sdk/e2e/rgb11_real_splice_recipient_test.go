@@ -1,0 +1,232 @@
+package e2e
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/sat20-labs/sat20wallet/sdk/wallet"
+	"github.com/stretchr/testify/require"
+)
+
+func TestSDKPWARealRegtestRGBDerivedSpliceAndSiblingRecipient(t *testing.T) {
+	configureSDKPWARegtestPOSV2(t)
+	network := prepareSDKPWARegtestNodes(t)
+	a, peerRecipient, mine, closeBoth := prepareSDKPWARegtestAssetsWithClose(t, true)
+	attachRGB11RegtestWallet(t, a, network)
+	attachRGB11RegtestWallet(t, peerRecipient, network)
+	for _, manager := range []*wallet.Manager{a, peerRecipient} {
+		ensureRGB11RegtestAccountManagement(t, manager)
+		if !manager.GetAccountManagementStatus().RecoveryConfigured {
+			auth, err := manager.ConfirmAccountStorage(wallet.AccountStorageTemporary, 0)
+			require.NoError(t, err)
+			ensureRGB11RegtestRecoveryPackage(t, manager, auth)
+			requireE2EFirstBackup(t, manager)
+		}
+		requireE2EAccountWrite(t, manager)
+	}
+	channel := ensureRGB11RegtestChannel(t, a, network, mine)
+	id := channel.ChannelId
+	active := a.GetWallet().GetAddress()
+	require.Equal(t, active, channel.LocalWallet().GetAddress())
+	miner := a.GetWallet().GetAddressByIndex(1)
+	issue, err := a.IssueRGB11Asset(t.Context(), wallet.RGB11IssueRequest{
+		Schema: "NIA", Ticker: "SPLCWIT", Name: "Regtest derived splice receipt", Amounts: []uint64{100}})
+	require.NoError(t, err)
+	require.NotNil(t, issue)
+	chainAsset, err := a.RGB11ChainAsset(&issue.AssetName, true)
+	require.NoError(t, err)
+	asset := &wallet.AssetName{AssetName: *chainAsset}
+	ctx := t.Context()
+	toWitness, err := a.CreateRGB11Invoice(wallet.RGB11InvoiceRequest{Mode: "witness", TransportMode: "out-of-band",
+		ContractID: issue.ContractID, AmountRaw: "100", WitnessVout: 1, Expiry: time.Now().Add(time.Hour).Unix()})
+	require.NoError(t, err)
+	transfer, err := a.PrepareRGB11Transfer(ctx, wallet.RGB11SendRequest{Invoice: toWitness.Invoice, FeeRate: 2, MinConfirmations: 1})
+	require.NoError(t, err)
+	txid, err := a.BroadcastRGB11OutOfBand([]string{transfer.State.TransferID})
+	require.NoError(t, err)
+	require.Equal(t, transfer.TxID, txid)
+	confirmRGB11RegtestL1Tx(t, a, txid, miner, mine)
+	receipt, err := a.AcceptRGB11Consignment(ctx, toWitness.RequestID, []byte(transfer.RecipientConsignment))
+	require.NoError(t, err)
+	require.Len(t, receipt.Allocations, 1)
+	derived := receipt.Allocations[0].OutPoint
+	require.Eventually(t, func() bool {
+		points, err := a.GetUtxosWithAssetForJS(active, "100", issue.AssetName.String())
+		return err == nil && len(points) == 1 && points[0] == derived
+	}, rpcReadyTimeout, 200*time.Millisecond, "the confirmed self-receipt must supply its exact splice input")
+	raw, err := a.GetIndexerRPCClient().GetRawTx(txid)
+	require.NoError(t, err)
+	witnessTx, err := wallet.DecodeMsgTx(raw)
+	require.NoError(t, err)
+	require.Greater(t, len(witnessTx.TxOut), 1)
+	primary, err := wallet.GetPkScriptFromAddress(active)
+	require.NoError(t, err)
+	require.NotEqual(t, primary, witnessTx.TxOut[1].PkScript)
+
+	waitSplice := func(manager *wallet.Manager, rid int64, want, activeL2 string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			reservation, found := manager.GetSplicingReservation(rid)
+			if found && reservation != nil && reservation.GetStatus() != wallet.RS_CLOSED {
+				return false
+			}
+			channel := manager.GetChannel(id)
+			if channel == nil {
+				return false
+			}
+			channel.Mutex.RLock()
+			defer channel.Mutex.RUnlock()
+			balance := channel.GetCommitLocalValue(asset)
+			return channel.Status == wallet.CS_READY && balance != nil && balance.String() == want
+		}, rpcReadyTimeout, 200*time.Millisecond, "actual channel splice must settle")
+		waitRGB11RegtestPeerChannelReady(t, manager, network, id, activeL2)
+	}
+	sendSplice := func(manager *wallet.Manager, amount string, carrier []string) string {
+		t.Helper()
+		txid, rid, err := manager.SplicingIn(id, chainAsset.String(), amount, carrier, nil, nil, nil, 2, wallet.SPLICING_REASON_LOCAL)
+		require.NoError(t, err)
+		want, activeL2 := "60", ""
+		if amount == "40" {
+			want = "100"
+			reservation, found := manager.GetSplicingReservation(rid)
+			require.True(t, found)
+			require.NotNil(t, reservation)
+			anchorID := reservation.AnchorTxId()
+			require.NotEmpty(t, anchorID)
+			activeL2 = anchorID + ":0"
+		}
+		confirmRGB11RegtestL1Tx(t, manager, txid, miner, mine)
+		waitSplice(manager, rid, want, activeL2)
+		return txid
+	}
+	first := sendSplice(a, "60", nil)
+	raw, err = a.GetIndexerRPCClient().GetRawTx(first)
+	require.NoError(t, err)
+	actual, err := wallet.DecodeMsgTx(raw)
+	require.NoError(t, err)
+	derivedSigned := false
+	for _, vin := range actual.TxIn {
+		if vin.PreviousOutPoint.String() == derived {
+			require.Len(t, vin.Witness, 1)
+			derivedSigned = true
+		}
+	}
+	require.True(t, derivedSigned, "automatic splice must actually spend/sign its standard non-primary RGB witness")
+
+	// Close both SDK/DB handles, keeping the actual chain and private wallet
+	// files. The remainder must be recoverable on a fresh manager.
+	reopen := func() {
+		t.Helper()
+		closeBoth(a)
+		closeBoth(peerRecipient)
+		a, peerRecipient, mine, closeBoth = prepareSDKPWARegtestAssetsWithClose(t, true)
+		attachRGB11RegtestWallet(t, a, network)
+		attachRGB11RegtestWallet(t, peerRecipient, network)
+		requireE2EAccountWrite(t, a)
+		requireE2EAccountWrite(t, peerRecipient)
+	}
+	reopen()
+	var change string
+	require.Eventually(t, func() bool {
+		outputs, err := a.GetUtxosWithAssetForJS(active, "40", issue.AssetName.String())
+		if err != nil || len(outputs) != 1 {
+			return false
+		}
+		change = outputs[0]
+		return true
+	}, rpcReadyTimeout, 200*time.Millisecond, "partial splice change must be spendable after physical restart")
+	require.NotEqual(t, derived, change)
+	sendSplice(a, "40", []string{change})
+
+	l2Address := wallet.PublicKeyToP2TRAddress_SatsNet(a.GetWallet().GetPubKey())
+	toL2, _, err := a.UnlockFromChannel(id, l2Address, chainAsset.String(), "20", nil, nil)
+	require.NoError(t, err)
+	waitRGB11RegtestL2Transaction(t, a, network, toL2)
+	l2Receiver := wallet.PublicKeyToP2TRAddress_SatsNet(peerRecipient.GetWallet().GetPubKey())
+	require.Eventually(t, func() bool {
+		balance := a.GetAssetBalance_SatsNet(l2Address, chainAsset)
+		return balance != nil && balance.Int64() == 20
+	}, rpcReadyTimeout, 200*time.Millisecond)
+	l2, err := a.SendAssets_SatsNet(l2Receiver, chainAsset.String(), "5", nil)
+	require.NoError(t, err)
+	require.NotNil(t, l2)
+	waitRGB11RegtestL2Transaction(t, a, network, l2.TxID())
+	require.Eventually(t, func() bool {
+		balance := peerRecipient.GetAssetBalance_SatsNet(l2Receiver, chainAsset)
+		return balance != nil && balance.Int64() == 5
+	}, rpcReadyTimeout, 200*time.Millisecond)
+
+	require.NoError(t, a.SwitchAccount(1))
+	sibling := a.GetWallet().GetAddress()
+	require.NotEqual(t, active, sibling)
+	require.NoError(t, a.SwitchAccount(0))
+	requireE2EAccountWrite(t, a)
+	rejected, rejectedID, err := a.SplicingOut(id, sibling, chainAsset.String(), "10", nil, nil, nil, 2, wallet.SPLICING_REASON_LOCAL, nil)
+	require.ErrorContains(t, err, "this channel's linked local wallet account")
+	require.Empty(t, rejected)
+	require.Zero(t, rejectedID)
+	out, rid, err := a.SplicingOut(id, "", chainAsset.String(), "10", nil, nil, nil, 2, wallet.SPLICING_REASON_LOCAL, nil)
+	require.NoError(t, err)
+	reservation, exists := a.GetSplicingReservation(rid)
+	require.True(t, exists)
+	require.NotNil(t, reservation)
+	require.NotNil(t, reservation.AnchorTx)
+	waitRGB11RegtestL2Transaction(t, a, network, reservation.AnchorTx.TxID())
+	// A pending L2 deanchor precedes the normal monitor's Bitcoin submission.
+	// Observe its exact admission; the fixture must never broadcast for it.
+	require.Eventually(t, func() bool {
+		height, _ := a.GetIndexerRPCClient().GetTxHeight(out)
+		if height > 0 {
+			return true
+		}
+		var pending []string
+		require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &pending))
+		for _, txid := range pending {
+			if txid == out {
+				return true
+			}
+		}
+		return false
+	}, rpcReadyTimeout, 200*time.Millisecond, "the normal splice-out monitor must submit its exact BTC transaction after the real deanchor")
+	confirmRGB11RegtestL1Tx(t, a, out, miner, mine)
+	waitSplice(a, rid, "70", "")
+	require.Equal(t, active, a.GetWallet().GetAddress())
+	require.Eventually(t, func() bool {
+		balance, _, err := a.GetAssetAmountForJS(active, issue.AssetName.String())
+		return err == nil && balance != nil && balance.Int64() == 10
+	}, rpcReadyTimeout, 200*time.Millisecond, "the linked wallet must recognize the confirmed splice-out receipt")
+	points, err := a.GetUtxosWithAssetForJS(active, "10", issue.AssetName.String())
+	require.NoError(t, err)
+	require.Len(t, points, 1)
+	linkedPoint := points[0]
+	point, err := wallet.UtxoToWireOutpoint(linkedPoint)
+	require.NoError(t, err)
+	require.Equal(t, out, point.Hash.String())
+	rawOut, err := a.GetIndexerRPCClient().GetRawTx(out)
+	require.NoError(t, err)
+	spliceTx, err := wallet.DecodeMsgTx(rawOut)
+	require.NoError(t, err)
+	require.Less(t, uint64(point.Index), uint64(len(spliceTx.TxOut)))
+	require.Equal(t, primary, spliceTx.TxOut[point.Index].PkScript, "the exact RGB output must pay the linked BTC account")
+
+	reopen()
+	require.Equal(t, active, a.GetWallet().GetAddress())
+	requireE2EAccountWrite(t, a)
+	require.Eventually(t, func() bool {
+		amount, _, err := a.GetAssetAmountForJS(active, issue.AssetName.String())
+		return err == nil && amount != nil && amount.Int64() == 10
+	}, rpcReadyTimeout, 200*time.Millisecond, "the exact confirmed receipt must be usable after reopening the linked wallet")
+	again, err := peerRecipient.CreateRGB11Invoice(wallet.RGB11InvoiceRequest{Mode: "witness", TransportMode: "out-of-band",
+		ContractID: issue.ContractID, AmountRaw: "10", WitnessVout: 1, Expiry: time.Now().Add(time.Hour).Unix()})
+	require.NoError(t, err)
+	reSpend, err := a.PrepareRGB11Transfer(ctx, wallet.RGB11SendRequest{Invoice: again.Invoice, FeeRate: 2, MinConfirmations: 1})
+	require.NoError(t, err)
+	require.Contains(t, reSpend.State.InputOutPoints, linkedPoint, "verify the exact splice carrier rather than a replacement")
+	reSpent, err := a.BroadcastRGB11OutOfBand([]string{reSpend.State.TransferID})
+	require.NoError(t, err)
+	confirmRGB11RegtestL1Tx(t, a, reSpent, miner, mine)
+	_, err = peerRecipient.AcceptRGB11Consignment(ctx, again.RequestID, []byte(reSpend.RecipientConsignment))
+	require.NoError(t, err)
+	require.Equal(t, uint64(10), rgb11RegtestBalance(t, peerRecipient, issue.AssetName))
+}

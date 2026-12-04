@@ -103,6 +103,12 @@ func (p *Manager) resumeRGB11ContractBroadcast(ctx context.Context, owner common
 	if bitcoinKnown && descendKnown {
 		return nil
 	}
+	// At least one chain still needs a real dispatch. Observing the other
+	// exact transaction is recovery evidence, not permission to publish it.
+	checkNewDispatch := scope.requireRGB11CurrentL1Branch
+	if err := checkNewDispatch(); err != nil {
+		return err
+	}
 	chains, err := p.newSettlementChains(ctx, owner)
 	if err != nil {
 		return err
@@ -118,7 +124,7 @@ func (p *Manager) resumeRGB11ContractBroadcast(ctx context.Context, owner common
 		return err
 	}
 	if !bitcoinKnown {
-		if _, _, err := p.RebuildRGB11TxOutput(bitcoin, pair.Proof); err != nil {
+		if _, _, err := p.rebuildRGB11TxOutput(bitcoin, pair.Proof, false); err != nil {
 			return err
 		}
 		if err := p.TestAcceptance([]*wire.MsgTx{bitcoin}); err != nil {
@@ -134,11 +140,17 @@ func (p *Manager) resumeRGB11ContractBroadcast(ctx context.Context, owner common
 		return err
 	}
 	if !descendKnown {
+		if err := checkNewDispatch(); err != nil {
+			return err
+		}
 		if err := p.BroadcastTxs_SatsNet([]*swire.MsgTx{descend}); err != nil {
 			return err
 		}
 	}
 	if !bitcoinKnown {
+		if err := checkNewDispatch(); err != nil {
+			return err
+		}
 		if _, err := p.BroadcastTx(bitcoin); err != nil {
 			return err
 		}

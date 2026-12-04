@@ -10,10 +10,12 @@ const messages = JSON.parse(readFileSync(new URL('../../locales/en.json', import
 const tr = messages.rgb11Transfer
 const inv = messages.rgb11Invoice
 const pwaRoot = fileURLToPath(new URL('../../', import.meta.url))
+const offlineBalanceCase = 'RGB PWA: local NIA balance survives an unavailable public Bitcoin summary'
 export const requiredPwaRgbCases = [
   'RGB PWA: NIA manual batch review receipt cancellation and pending resume',
   'RGB PWA: IFA issue and inflation through actual forms',
   'RGB PWA: UDA direct transfer pending status and confirmed receipt',
+  offlineBalanceCase,
 ]
 const poll = { timeout: 180000, intervals: [500, 1000, 2000] }
 
@@ -23,7 +25,7 @@ export async function runPwaRgbCases(t, fixture) {
   const explorerBase = network === 'testnet'
     ? 'https://mempool.space/testnet4'
     : loadEnv('regtest', pwaRoot, 'VITE_').VITE_SAT20_REGTEST_L1_MEMPOOL_URL
-  const { walletCall, accountCall } = t
+  const { walletCall, accountCall, ready, unlock } = t
   const actors = fixture.rgbWallets || { sender: fixture.basicWallet, recipient: fixture.recipient }
   const pages = []
   const button = (scope, name) => scope.getByRole('button', { name, exact: true })
@@ -102,6 +104,139 @@ export async function runPwaRgbCases(t, fixture) {
       await refreshed(page)
       return (await view(page)).assets.find(item => item.asset === asset.asset)?.available
     }, poll).toBe(expected)
+  }
+  // A real NIA asset is already saved in the WASM wallet. Remove only the
+  // active account's Bitcoin display cache, reload the page (losing JS memory),
+  // and make the public address summary unavailable without touching SDK DB.
+  const assertOfflineSharedAssetView = async (page, actor, asset, amount) => {
+    const summaryURLs = new Set([fixture.config.IndexerL1, fixture.config.SlaveIndexerL1].filter(indexer => indexer?.Host).map(indexer => {
+      const base = `${indexer.Scheme}://${indexer.Host}/${String(indexer.Proxy || '').replace(/^\/+|\/+$/g, '')}`.replace(/\/$/, '')
+      return `${base}/v3/address/summary/${encodeURIComponent(actor.address)}`
+    }))
+    assert.ok(summaryURLs.size, 'fixture must supply a public Bitcoin summary endpoint')
+    const cacheKey = await page.evaluate(async () => {
+      const { useGlobalStore } = await import('/store/global.ts')
+      const { assetContextKey } = await import('/lib/assetContext.ts')
+      const { address, network, walletId, accountIndex } = window.__SAT20_PWA_VERIFY__.useWalletStore()
+      return `local:wallet_asset_snapshot:${assetContextKey({ env: useGlobalStore().env, network, chain: 'btc', walletId, accountIndex, address })}`
+    })
+    const sharedAmount = () => page.evaluate(async key => {
+      const { useL1Store } = await import('/store/l1.ts')
+      const row = useL1Store().rgb11List.find(item => item.key === key)
+      return row ? String(row.amount) : null
+    }, asset.asset)
+    await expect.poll(sharedAmount, { timeout: 30000, message: 'issued NIA must be present in the shared online L1 view' }).toBe(amount)
+    let requests = 0
+    let failures = 0
+    let releaseSummary
+    const holdSummary = new Promise(resolve => { releaseSummary = resolve })
+    const rejectSummary = async route => {
+      if (route.request().method() !== 'GET') return route.continue()
+      requests++
+      await holdSummary
+      failures++
+      await route.fulfill({
+        status: 503,
+        headers: { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' },
+        json: { code: 503, msg: 'test: public Bitcoin address summary unavailable' },
+      })
+    }
+    try {
+      await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().lockWallet())
+      await page.evaluate(async key => {
+        const { Storage } = await import('/lib/storage-adapter.ts')
+        await Storage.remove({ key })
+        if ((await Storage.get({ key })).value !== null) throw new Error('PWA display cache survived deletion')
+      }, cacheKey)
+      for (const url of summaryURLs) await page.route(url, rejectSummary)
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await ready(page)
+      await unlock(page, actor.password)
+      await page.evaluate(() => { location.hash = '#/wallet' })
+      await expect.poll(() => page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().address)).toBe(actor.address)
+      await expect.poll(() => requests, { timeout: 30000, message: 'the exact current-account summary must still be pending' }).toBeGreaterThan(0)
+      const bitcoin = page.getByRole('tabpanel', { name: 'Bitcoin', exact: true })
+      await button(bitcoin, 'RGB').click()
+      const localQuantity = () => page.evaluate(async key => {
+        const { useL1Store } = await import('/store/l1.ts')
+        const row = useL1Store().rgb11List.find(item => item.key === key)
+        if (!row) return null
+        return String(Number(row.available_amount ?? row.amount) + Number(row.locked_amount ?? 0))
+      }, asset.asset)
+      await expect.poll(localQuantity, { timeout: 30000, message: 'SDK local RGB must be visible without waiting for a hanging public request' }).toBe(amount)
+      await expect(card(bitcoin, asset)).toBeVisible()
+      assert.equal(failures, 0, 'the SDK must supply the local card before the public request finishes')
+      const publicBalance = page.getByTestId('wallet-balance-total')
+      await expect(publicBalance).toHaveText('—')
+      releaseSummary()
+      await expect.poll(() => failures, { timeout: 30000, message: 'the same public request must now fail with 503' }).toBeGreaterThan(0)
+      await expect.poll(localQuantity).toBe(amount)
+      await expect(publicBalance).toHaveText('—')
+    } finally {
+      releaseSummary()
+      for (const url of summaryURLs) await page.unroute(url, rejectSummary)
+    }
+  }
+
+  const isUtxoLocked = async (page, address, outpoint) => {
+    const result = await page.evaluate(([address, outpoint]) =>
+      window.sat20wallet_wasm.isUtxoLocked(address, outpoint), [address, outpoint])
+    assert.equal(result.code, 0, `isUtxoLocked: ${result.msg}`)
+    assert.equal(typeof result.data, 'boolean', 'isUtxoLocked must return a boolean')
+    return result.data
+  }
+  const assertWalletSettingsRelease = async (page, actor, asset, retained) => {
+    const initial = await view(page)
+    const findLock = asset => initial.locks.find(row => row.chain === 'btc' && row.scope === 'current' &&
+      row.assets?.some(item => item.asset === asset.asset))
+    const locked = findLock(asset)
+    const otherLock = findLock(retained)
+    assert.ok(locked, 'the healthy issued RGB carrier must have an actual Settings row')
+    assert.ok(otherLock, 'the independent RGB carrier must have an actual Settings row')
+    const point = locked.outpoint
+    assert.notEqual(point, otherLock.outpoint)
+    const assertHoldings = async amount => {
+      const state = await view(page)
+      const holding = asset => state.assets.find(row => row.asset === asset.asset)
+      assert.equal(holding(asset)?.available ?? '0', amount)
+      assert.equal(holding(asset)?.pending ?? '0', '0')
+      assert.equal(holding(retained)?.available, '100')
+      assert.equal(await isUtxoLocked(page, actor.address, otherLock.outpoint), true)
+    }
+    await observe(page, 'unlockUtxo', async () => {
+      await page.evaluate(([address, point]) => window.sat20wallet_wasm.unlockUtxo(address, point), [actor.address, point])
+    }, false)
+    await page.evaluate(() => { location.hash = '#/wallet/setting/utxo' })
+    await page.getByRole('tab', { name: 'RGB', exact: true }).click()
+    const row = page.locator(`tr[data-outpoint=${JSON.stringify(point)}]`)
+    await expect(row).toBeVisible()
+    const release = button(row, messages.utxoManager.reviewRelease)
+    let warning
+    const clickWithConfirmation = async confirmed => {
+      const response = page.waitForEvent('dialog').then(async dialog => {
+        warning = dialog.message()
+        if (confirmed) await dialog.accept()
+        else await dialog.dismiss()
+      })
+      await Promise.all([response, release.click()])
+      assert.ok(warning.includes(point), 'Settings must identify the reviewed physical output')
+      assert.ok(warning.includes(messages.utxoManager.releaseRGBRisk), 'Settings must disclose that confirmation removes the RGB holding')
+    }
+    await clickWithConfirmation(false)
+    await expect(row).toBeVisible()
+    assert.equal(await isUtxoLocked(page, actor.address, point), true)
+    await assertHoldings('100')
+    await clickWithConfirmation(true)
+    await expect(row).toHaveCount(0)
+    assert.equal(await isUtxoLocked(page, actor.address, point), false)
+    await assertHoldings('0')
+    await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().lockWallet())
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await ready(page)
+    await unlock(page, actor.password)
+    assert.equal(await isUtxoLocked(page, actor.address, point), false,
+      'cold reopen must not re-enable the same released lock')
+    await assertHoldings('0')
   }
   const issue = async (page, kind, ticker, description = '') => {
     await button(page, tr.issue).click()
@@ -196,10 +331,9 @@ export async function runPwaRgbCases(t, fixture) {
     }
   }
   const prepare = async (owner, asset, requests, inflate = false, displayName) => {
-    await button(card(owner, asset), inflate ? tr.inflate : messages.l1AssetsTabs.send).click()
+    await button(card(owner, asset), inflate ? tr.inflate : tr.invoiceMode).click()
     const form = dialog(owner, inflate ? tr.inflate : tr.sendTitle)
     if (!inflate) {
-      await form.locator('select').selectOption('invoice')
       const guide = form.getByText(inv.guide.title, { exact: true })
       await guide.click()
       await expect(form.getByText(inv.guide.step3, { exact: true })).toBeVisible()
@@ -278,6 +412,17 @@ export async function runPwaRgbCases(t, fixture) {
   }
   let sender, receiver
   try {
+    const selected = t.selectedCases || requiredPwaRgbCases
+    if (selected.includes(offlineBalanceCase)) {
+      await t.check(offlineBalanceCase, async () => {
+        const page = await fresh(actors.sender)
+        const issued = await issue(page, 'NIA', 'PWAOFFLN')
+        const retained = await issue(page, 'NIA', 'PWAKKEEP')
+        await assertOfflineSharedAssetView(page, actors.sender, issued.asset, '100')
+        await assertWalletSettingsRelease(page, actors.sender, issued.asset, retained.asset)
+      })
+      if (selected.every(name => name === offlineBalanceCase)) return
+    }
     sender = await fresh(actors.sender); receiver = await fresh(actors.recipient)
     const cases = [async () => {
       const description = 'Issued for the PWA contract import check.'
@@ -308,7 +453,7 @@ export async function runPwaRgbCases(t, fixture) {
       await balance(receiver, issued.asset, '3')
       await balance(sender, issued.asset, '97')
       await sender.evaluate(() => { location.hash = '#/wallet/setting/operation-logs' })
-      const logRow = sender.locator('details').filter({ has: sender.getByText(sent.id, { exact: true }) })
+      const logRow = sender.locator(`details[data-transfer-id=${JSON.stringify(sent.id)}]`)
       await expect(logRow.locator('summary')).toContainText(messages.walletComponents.states_completed)
       const deleteAll = messages.pwaUi.logs.deleteAll
       await button(sender, deleteAll).click()
@@ -346,45 +491,45 @@ export async function runPwaRgbCases(t, fixture) {
       }
       await close(uniqueDetails)
       await refreshed(receiver) // SDK registers its own Direct receive endpoint.
-      await button(card(sender, issued.asset), messages.l1AssetsTabs.send).click()
-      const form = dialog(sender, tr.sendTitle)
-      await form.locator('textarea').fill(pair.recipient.address)
-      await form.locator('input').fill('1')
+      const review = messages.assetOperationDialog
+      const reviewDirect = async () => {
+        await button(card(sender, issued.asset), messages.l1AssetsTabs.send).click()
+        const form = sender.getByRole('dialog')
+        await form.getByPlaceholder(review.enterAddress, { exact: true }).fill(pair.recipient.address)
+        await form.getByPlaceholder(review.enterAmount, { exact: true }).fill('1')
+        const preview = await observe(sender, 'previewAssetSend', () => button(form, review.confirm).click())
+        assert.ok(preview.previewId && Number(preview.feeSats) > 0)
+        const confirmation = dialog(sender, review.pleaseConfirm)
+        await expect(confirmation.getByText(pair.recipient.address, { exact: true })).toBeVisible()
+        await expect(confirmation.getByText(preview.feeSats + ' sats', { exact: true })).toBeVisible()
+        return { confirmation, preview }
+      }
       await receiver.context().setOffline(true)
-      const locksBeforePreview = await walletCall(sender, 'getAllLockedUtxo', pair.sender.address)
-      const abandoned = await observe(sender, 'prepareRGB11Transfer', () => button(form, tr.prepare).click())
-      assert.equal(abandoned.status, 'preview')
-      assert.equal((await view(sender)).transfers.some(item => item.id === abandoned.id), false, 'Direct preview must not create a saved transfer')
-      assert.deepEqual(await walletCall(sender, 'getAllLockedUtxo', pair.sender.address), locksBeforePreview, 'Direct preview must not reserve inputs')
-      await observe(sender, 'cancelRGB11Transfer', () => close(form))
-      assert.equal((await view(sender)).transfers.some(item => item.id === abandoned.id), false, 'Closing a preview must not save a cancelled transfer')
-      assert.deepEqual(await walletCall(sender, 'getAllLockedUtxo', pair.sender.address), locksBeforePreview)
-      await button(card(sender, issued.asset), messages.l1AssetsTabs.send).click()
-      await form.locator('textarea').fill(pair.recipient.address)
-      await form.locator('input').fill('1')
-      const prepared = await observe(sender, 'prepareRGB11Transfer', () => button(form, tr.prepare).click())
-      assert.equal(prepared.status, 'preview')
-      // A normal delivery outage can happen after confirmation saved the exact
-      // candidate. Observe the real SDK and only interrupt this page's transport.
+      const before = (await view(sender)).transfers.map(item => item.id)
+      const locksBeforeReview = await walletCall(sender, 'getAllLockedUtxo', pair.sender.address)
+      const abandoned = await reviewDirect()
+      await observe(sender, 'discardAssetSendPreview', () => close(abandoned.confirmation))
+      assert.deepEqual((await view(sender)).transfers.map(item => item.id), before, 'review must not save a transfer')
+      assert.deepEqual(await walletCall(sender, 'getAllLockedUtxo', pair.sender.address), locksBeforeReview, 'review must not reserve inputs')
+
+      const { confirmation: confirmed, preview } = await reviewDirect()
       let deliveryFailures = 0
       const unavailable = route => { deliveryFailures++; return route.abort('failed') }
       await sender.route('**/message/service', unavailable)
       try {
-        await observe(sender, 'confirmRGB11Transfer', () => button(form, messages.common.confirm).click(), false)
+        await observe(sender, 'sendAssets', () => button(confirmed, review.confirm).click(), false)
+        assert.equal(await sender.evaluate(() => window.__rgbPageArgs[4]), preview.previewId)
         assert.ok(deliveryFailures > 0, 'the actual Direct delivery request must hit the outage')
-        const saved = (await view(sender)).transfers.find(item => item.id === prepared.id)
-        assert.ok(saved && saved.status !== 'preview', 'the failed confirmation must already have saved this candidate')
-        assert.equal(saved.can_cancel, false)
-        assert.equal(saved.can_confirm, true)
-        await expect(form.getByText(tr.preview, { exact: true })).toHaveCount(0)
-        await form.getByText(tr.transferDetails, { exact: true }).click()
-        await expect(form.getByText(prepared.id, { exact: true })).toBeVisible()
-        await expect(button(form, messages.common.cancel)).toHaveCount(0)
-        await expect(button(form, messages.common.confirm)).toBeEnabled()
-        await expect(form.getByRole('alert')).toBeVisible()
+        await expect(sender.getByText(review.sendPending, { exact: true })).toBeVisible()
       } finally { await sender.unroute('**/message/service', unavailable) }
-      // Once the mailbox saves the proof, Direct may broadcast without an
-      // ACK from the offline recipient. Isolate the broadcast failure here.
+      const prepared = (await view(sender)).transfers.find(item => !before.includes(item.id) &&
+        item.recipients.some(recipient => recipient.amount.asset === issued.asset.asset))
+      assert.ok(prepared && prepared.status !== 'preview', 'failed delivery must retain the approved candidate')
+      assert.equal(prepared.id, preview.previewId.split('/').at(-1), 'the saved send must be the exact candidate the user reviewed')
+      assert.equal(prepared.can_cancel, false)
+      assert.equal(prepared.can_confirm, true)
+
+      // Continue the original transfer from the log. Do not open a second send.
       const broadcastRoute = '**/v3/bitcoin/tx/broadcast'
       let broadcastRejected = false
       const denyBroadcast = async route => {
@@ -392,6 +537,11 @@ export async function runPwaRgbCases(t, fixture) {
         await route.fulfill({ status: 503, body: 'Bitcoin broadcast unavailable' })
       }
       await sender.route(broadcastRoute, denyBroadcast)
+      await sender.evaluate(() => { location.hash = '#/wallet/setting/operation-logs' })
+      const pending = sender.locator(`details[data-transfer-id=${JSON.stringify(prepared.id)}]`)
+      await pending.locator('summary').click()
+      await button(pending, tr.viewTransfer).click()
+      const form = dialog(sender, tr.sendTitle)
       await observe(sender, 'confirmRGB11Transfer', () => button(form, messages.common.confirm).click(), false)
       await expect.poll(() => broadcastRejected, poll).toBe(true)
       const attempted = (await view(sender)).transfers.find(item => item.id === prepared.id)
@@ -401,8 +551,8 @@ export async function runPwaRgbCases(t, fixture) {
       assert.equal((await view(receiver)).assets.find(a => a.asset === issued.asset.asset).available, '0')
       await close(form)
       // Do not trigger a retry while the broadcast outage is still active.
-      // Inspect the real pending transaction's protection locks. The RGB page
-      // is read-only; visiting it must not release a carrier or fee input.
+      // Inspect the real pending transaction's protection locks. Merely
+      // visiting Settings must not release a carrier or fee input.
       const pendingLocks = await walletCall(sender, 'getAllLockedUtxo', pair.sender.address)
       const rgbLocks = Object.entries(pendingLocks).filter(([, raw]) => {
         const lock = JSON.parse(raw)
@@ -429,7 +579,7 @@ export async function runPwaRgbCases(t, fixture) {
       const task = sender.locator('div.rounded.border.border-zinc-700').filter({ has: sender.getByText(prepared.id, { exact: true }) })
       await expect(task).toHaveCount(0)
       await sender.evaluate(() => { location.hash = '#/wallet/setting/operation-logs' })
-      const operation = sender.locator('details').filter({ has: sender.getByText(prepared.id, { exact: true }) })
+      const operation = sender.locator(`details[data-transfer-id=${JSON.stringify(prepared.id)}]`)
       await expect(operation.locator('summary')).toContainText(messages.walletComponents.states_broadcast_attempted)
       await operation.locator('summary').click()
       await expect(operation.getByText(prepared.id, { exact: true })).toBeVisible()
