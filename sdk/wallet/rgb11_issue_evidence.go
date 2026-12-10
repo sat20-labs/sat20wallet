@@ -167,11 +167,13 @@ func (p *rgb11Manager) commitRGB11Issue(ctx context.Context, current, candidate 
 	if err != nil {
 		return err
 	}
-	plan := rgb11LockPlan{Reasons: make(map[string]string, len(issue.outputs)), NewCarriers: make(map[string]struct{}, len(issue.outputs))}
+	plan := rgb11LockPlan{Reasons: make(map[string]string, len(issue.outputs)), NewCarriers: make(map[string]struct{}, len(issue.outputs)),
+		firstLockValues: make(map[string]int64, len(issue.outputs))}
 	for point, output := range issue.outputs {
 		reason := sdkcommon.UtxoLockRGBPending
 		if output.Confirmations > 0 {
 			reason = sdkcommon.UtxoLockRGB
+			plan.firstLockValues[point] = output.Value
 		}
 		plan.Reasons[point] = reason
 		plan.NewCarriers[point] = struct{}{}

@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildCommand, buildGroups, buildPlan, captureGoOverlayInputs, checkSDKNodePorts, configureStages, isLoopbackPeerAddr, parseArguments, parsePort, sdkNodePorts, selectStages, selectTests, shouldStopBatchAfterGroup, spawnStage, stageCatalog, summarizeGoJSON, summarizeGoPhases, workspaceRoot } from './workspace-e2e.mjs'
+import { buildCommand, buildGroups, buildPlan, captureGoOverlayInputs, checkSDKNodePorts, configureStages, continueCrossExpand, isLoopbackPeerAddr, parseArguments, parsePort, sdkNodePorts, selectStages, selectTests, shouldStopBatchAfterGroup, spawnStage, stageCatalog, summarizeGoJSON, summarizeGoPhases, workspaceRoot } from './workspace-e2e.mjs'
+import { checkTestMainCleanup, darwinGoReceipt } from './workspace-e2e.mjs'
 
 const wrapperPath = fileURLToPath(new URL('./workspace-e2e.mjs', import.meta.url))
 const makePrivateDir = () => {
@@ -42,6 +43,18 @@ test('stage commands contain one Go test verb before their flags and package', (
 test('default catalog contains only real local-chain entry points', () => {
   assert.equal(stageCatalog.length, 11)
   assert.ok(stageCatalog.every(stage => stage.tests.every(name => name.startsWith('TestSDKPWARealRegtest'))))
+  const stages = selectStages(null)
+  assert.equal(stages.length, 10)
+  assert.deepEqual(stages, stageCatalog.filter(stage => stage.id !== 'pwa-guardian-2of3'))
+  const groups = buildGroups(stages)
+  assert.deepEqual(groups.map(group => group.id), [
+    'NodeReadiness', 'RGB11StandardRecoveryDirectReturn', 'L1AssetPreparation', 'SDKWASMInterfacesBrowser',
+    'RGBDerivedSpliceAndSiblingRecipient', 'wallet-and-dapp', 'account-recovery-and-renewal', 'bitcoin-assets',
+    'rgb11-onchain', 'rgb11-offline-display', 'satoshinet-and-btc-channel', 'pos-v2', 'rgb11-cross-layer', 'btc-mining',
+  ])
+  const targets = groups.flatMap(group => group.selectedTests)
+  assert.equal(targets.length, 32)
+  assert.ok(!targets.includes('TestSDKPWARealRegtestGuardianRecoveryBrowser'))
   assert.ok(selectStages(['pwa-canonical'])[0].tests.includes('TestSDKPWARealRegtestAssetContextStabilityBrowser'))
   assert.throws(() => selectStages(['indexer-silentpay']), /unknown stage/)
   assert.throws(() => selectStages(['transcend-stp']), /unknown stage/)
@@ -71,7 +84,7 @@ test('only shared setup errors stop later independent groups', () => {
   }
 
   for (const testName of [
-    'TestSDKPWARealRegtestChannelActivationBrowser',
+    'TestSDKPWARealRegtestV2AssetPreparation',
     'TestSDKPWARealRegtestChannelOpeningOrReadyBrowser',
   ]) {
     assert.equal(shouldStopBatchAfterGroup(fail(testName)), false,
@@ -81,7 +94,7 @@ test('only shared setup errors stop later independent groups', () => {
   const completedSetupThenFailedJourney = {
     executed: [
       ...sharedPreparation.map(test => ({ test, purpose: 'prerequisite', status: 'pass' })),
-      { test: 'TestSDKPWARealRegtestChannelActivationBrowser', purpose: 'prerequisite', status: 'fail' },
+      { test: 'TestSDKPWARealRegtestV2AssetPreparation', purpose: 'prerequisite', status: 'fail' },
     ],
   }
   assert.equal(shouldStopBatchAfterGroup(completedSetupThenFailedJourney), false,
@@ -90,6 +103,52 @@ test('only shared setup errors stop later independent groups', () => {
     'an ordinary case assertion/exit failure still fails its group without suppressing independent groups')
   assert.equal(shouldStopBatchAfterGroup({ error: 'environment setup failed' }), true)
   assert.equal(shouldStopBatchAfterGroup({ cleanupError: 'environment cleanup failed' }), true)
+})
+
+test('only a verified CrossLayer business failure starts the adjacent Expand and preserves FAIL', async () => {
+  const cross = 'TestSDKPWARealRegtestRGBCrossLayerBrowser'
+  const expand = 'TestSDKPWARealRegtestRGBExpand'
+  const guard = 'TestSDKPWARealRegtestArtifactFingerprintGuard'
+  const packageName = 'github.com/sat20-labs/sat20wallet/sdk/e2e'
+  const token = '11111111-2222-3333-4444-555555555555'
+  const hash = 'a'.repeat(64)
+  const event = (Action, Test, Output) => ({ Package: packageName, Action, Test, Output })
+  const lines = [event('run', guard), event('pass', guard), event('run', cross),
+    event('output', cross, '    test.go:1: cross_expand_node_stopped: core\n'),
+    event('output', cross, '    test.go:1: cross_expand_node_stopped: bootstrap\n'),
+    event('output', cross, `    test.go:1: cross_expand_ready: ${token} ${hash}\n`),
+    event('fail', cross), event('output', undefined, 'e2e-phase: name=runtime_cleanup elapsed_seconds=0.100\n'),
+    event('fail')].map(e => JSON.stringify(e)).join('\n')
+
+  for (const scenario of ['business', 'prerequisite', 'ordinary-error', 'wrong-token', 'no-node-stop', 'cleanup-error',
+    'drift', 'wrong-edge', 'interrupt', 'timeout', 'signal', 'owner-unconfirmed']) {
+    const [group] = buildGroups(selectStages(['pwa-rgb-cross-layer']))
+    const index = group.steps.findIndex(step => step.id === cross)
+    const execution = { test: cross, status: 'fail', exitCode: 1, timedOut: scenario === 'timeout', processExit: {
+      childStarted: true, state: 'exited', exitCode: 1, signal: scenario === 'signal' ? 'SIGTERM' : null,
+      descendantCleanup: scenario === 'owner-unconfirmed' ? 'unconfirmed' : 'confirmed', inspectionFailure: null,
+    } }
+    const executed = group.steps.slice(0, index).map(step => ({ test: step.id, status: 'pass' })).concat(execution)
+    if (scenario === 'prerequisite') executed[0].status = 'fail'
+    if (scenario === 'wrong-edge') group.steps[index + 1].id = 'another-case'
+    const result = { status: 'fail', executed }
+    const calls = []
+    let output = lines
+    if (scenario === 'ordinary-error') output = output.split('\n').filter(line => !line.includes('cross_expand_ready:')).join('\n')
+    if (scenario === 'wrong-token') output = output.replace(token, '22222222-2222-3333-4444-555555555555')
+    if (scenario === 'no-node-stop') output = output.split('\n').filter(line => !line.includes('stopped: bootstrap')).join('\n')
+    if (scenario === 'cleanup-error') output += `\n${JSON.stringify(event('output', undefined, 'clean owned E2E runtime: failed\n'))}`
+
+    const continued = await continueCrossExpand({ group, result, index, execution, token, output: () => output,
+      idle: () => scenario !== 'interrupt', checkOwned: () => calls.push('owner'),
+      checkBaseline: value => value === hash && scenario !== 'drift',
+      runStep: async (step, arg) => { calls.push([step.id, arg]); return { test: step.id, status: 'pass' } } })
+    assert.equal(continued, scenario === 'business', scenario)
+    assert.deepEqual(calls, continued ? ['owner', [expand, `resume:${token}:${hash}`]] : [], scenario)
+    assert.equal(result.status, 'fail', scenario)
+    assert.ok(result.executed.some(e => e === execution && e.status === 'fail'), scenario)
+    if (continued) assert.deepEqual(result.executed.at(-1), { test: expand, status: 'pass' })
+  }
 })
 
 test('Bitcoin asset cases share one preparation and the return follows its send', () => {
@@ -373,10 +432,15 @@ test('plan subprocess expands prerequisites without contacting services or requi
   }
   assert.ok(buildGroups(pwaStages, { reuseCore: false }).every(group => !group.reuseCore))
   const v2 = groups.find(group => group.id === 'pos-v2')
-  assert.deepEqual(v2.steps.slice(-4).map(step => step.id.replace('TestSDKPWARealRegtest', '')), [
-    'ChannelOpeningOrReadyBrowser', 'ChannelActivationBrowser', 'V2AssetPreparation', 'ChannelV2AssetSplicingBrowser',
+  assert.equal(v2.regtestPOSV2Height, 1)
+  assert.ok(groups.every(group => group === v2 || group.regtestPOSV2Height === undefined))
+  assert.deepEqual(v2.steps.map(step => step.id.replace('TestSDKPWARealRegtest', '')), [
+    'NodeReadiness', 'FreshAccountPreparation', 'L1AssetPreparation',
+    'ChannelOpeningOrReadyBrowser', 'V2AssetPreparation', 'ChannelV2AssetSplicingBrowser',
   ])
-  assert.deepEqual(v2.steps.slice(-4).map(step => step.purpose), ['prerequisite', 'prerequisite', 'prerequisite', 'case'])
+  assert.deepEqual(v2.steps.slice(-3).map(step => step.purpose), ['prerequisite', 'prerequisite', 'case'])
+  assert.ok(groups.every(group => group.steps.every(step =>
+    !step.tests.includes('TestSDKPWARealRegtestChannelActivationBrowser'))))
 
   for (const stage of stageCatalog) {
     const command = buildCommand(stage, { GO: '/private/toolchain/go' })
@@ -386,7 +450,11 @@ test('plan subprocess expands prerequisites without contacting services or requi
   }
 })
 
-test('spawnStage handles ENOENT once and applies its timeout after the requested duration', async () => {
+// These integration checks exercise the Linux process owner. The supported
+// Mac runner uses direct handles and cleanup receipts, not the legacy ps scan.
+const linuxOwnerOnly = process.platform === 'linux' ? false : 'Linux process owner only'
+
+test('spawnStage handles ENOENT once and applies its timeout after the requested duration', { skip: linuxOwnerOnly }, async () => {
   const dir = makePrivateDir()
   try {
     const baseStage = { id: 'stub-stage', cwd: dir, timeoutMs: 100 }
@@ -409,7 +477,7 @@ test('spawnStage handles ENOENT once and applies its timeout after the requested
 
 for (const detached of [false, true]) {
   for (const parentExit of ['timeout', 'normal']) {
-    test(`spawnStage cleans its stubborn ${detached ? 'detached' : 'same-group'} descendants after ${parentExit} without touching other processes`, { skip: process.platform === 'win32' }, async () => {
+    test(`spawnStage cleans its stubborn ${detached ? 'detached' : 'same-group'} descendants after ${parentExit} without touching other processes`, { skip: linuxOwnerOnly }, async () => {
       const dir = makePrivateDir()
       const pidPath = join(dir, 'descendant.pid')
       const sentinel = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
@@ -460,7 +528,8 @@ for (const detached of [false, true]) {
   }
 }
 
-test('failed process inspection still stops its owned child and reports failure', { skip: process.platform === 'win32' }, async () => {
+test('failed process inspection still stops its owned child and reports failure',
+  { skip: process.platform === 'darwin' ? false : 'Darwin legacy fallback with a stubbed ps' }, async () => {
   const dir = makePrivateDir(), pidPath = join(dir, 'owned.pid')
   const previousPath = process.env.PATH
   let owned
@@ -487,7 +556,7 @@ test('failed process inspection still stops its owned child and reports failure'
   }
 })
 
-test('interrupting the stage owner waits for its process group to stop', { skip: process.platform === 'win32', timeout: 15000 }, async () => {
+test('interrupting the stage owner waits for its process group to stop', { skip: linuxOwnerOnly, timeout: 15000 }, async () => {
   const dir = makePrivateDir(), pidPath = join(dir, 'owned.pid')
   let owned
   const program = `
@@ -520,4 +589,29 @@ test('interrupting the stage owner waits for its process group to stop', { skip:
     if (runner.exitCode === null) runner.kill('SIGKILL')
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('Mac runner requires one in-order Go cleanup receipt before declaring a stage complete', () => {
+  const dir = makePrivateDir()
+  const log = join(dir, 'mac-cleanup.jsonl')
+  const root = 'TestSDKPWARealRegtestNodeReadiness'
+  const pkg = 'github.com/sat20-labs/sat20wallet/sdk/e2e'
+  const start = { Action: 'run', Test: root }
+  const cleanup = { Action: 'output', Output: 'e2e-phase: name=runtime_cleanup elapsed_seconds=0.25\n' }
+  const stageEnd = { Action: 'pass', Test: root }
+  const suiteEnd = { Action: 'pass' }
+  const validate = events => {
+    writeFileSync(log, events.map(event => JSON.stringify({ Package: pkg, ...event })).join('\n'))
+    checkTestMainCleanup(darwinGoReceipt(log, root))
+  }
+  try {
+    assert.doesNotThrow(() => validate([start, stageEnd, cleanup, suiteEnd]))
+    for (const events of [
+      [start, stageEnd, suiteEnd],
+      [start, stageEnd, cleanup, cleanup, suiteEnd],
+      [start, stageEnd, suiteEnd, cleanup],
+    ]) assert.throws(() => validate(events), /expected one TestMain runtime cleanup receipt/)
+    assert.throws(() => validate([start, stageEnd, { ...cleanup, Package: 'other' }, suiteEnd]),
+      /unexpected Darwin Go test events/)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

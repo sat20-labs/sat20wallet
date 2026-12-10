@@ -376,15 +376,95 @@ func TestDirectBatchMailboxCommits(t *testing.T) {
 	assertRGB11FrameworkRecovery(t, sender, recipient)
 }
 
+// This receive fixture models absence only for the live two-output group
+// already prepared by the sender. All other evidence keeps the original fake's errors.
+type rgb11BatchReceiveEvidence struct {
+	*rgb11AddressEvidence
+	sender  *rgb11Manager
+	address string
+}
+
+func (e *rgb11BatchReceiveEvidence) GetTxStatus(txid string) (*rgb11wallet.BitcoinTxStatus, error) {
+	status, err := e.rgb11AddressEvidence.GetTxStatus(txid)
+	if err == nil || err.Error() != "unknown test transaction "+txid {
+		return status, err
+	}
+	release := e.sender.beginRGB11ReservationRead()
+	states, readErr := e.sender.projectionStore.ListTransfers()
+	release()
+	if readErr != nil {
+		return nil, readErr
+	}
+	var group string
+	var members int
+	for _, state := range states {
+		if state.WitnessTxID != txid || state.Direction != "send" || !state.AddressMode ||
+			state.TransportMode != rgbGroupTransport || state.ReceiverAddress != e.address ||
+			state.BatchSize != 2 || state.AddressMessageID == "" || !rgb11TransferKeepsInputsLocked(state) {
+			continue
+		}
+		if group != "" && group != state.AddressMessageID {
+			return status, err
+		}
+		group = state.AddressMessageID
+		members++
+	}
+	if members != 2 {
+		return status, err
+	}
+	return &rgb11wallet.BitcoinTxStatus{TxID: txid}, nil
+}
+
+type rgb11BatchSendEvidence struct {
+	*rgb11AcceptedEvidence
+	recipient *rgb11BatchReceiveEvidence
+	t         *testing.T
+}
+
+func (e *rgb11BatchSendEvidence) Broadcast(raw []byte) (string, error) {
+	tx, err := decodeRGB11BroadcastTx(raw)
+	if err != nil || !tx.HasWitness() {
+		return "", fmt.Errorf("generic RGB batch backend expected a signed transaction")
+	}
+	txid := tx.TxID()
+	status, err := e.recipient.GetTxStatus(txid)
+	if err != nil || status == nil || status.TxID != txid || status.InMempool || status.Confirmed {
+		return "", errors.Join(errors.New("generic RGB batch was not absent before backend acceptance"), err)
+	}
+	e.t.Log("rgb-batch-fixture phase=before-query absent=true")
+	accepted, err := e.rgb11AcceptedEvidence.Broadcast(raw)
+	if err != nil {
+		return accepted, err
+	}
+	e.t.Log("rgb-batch-fixture phase=backend-accepted signed=true")
+	status, err = e.recipient.GetTxStatus(txid)
+	if err != nil || accepted != txid || !validRGB11ObservedTxStatus(status, txid) || !status.InMempool || status.Confirmed {
+		return accepted, errors.Join(errors.New("generic RGB batch was not visible after backend acceptance"), err)
+	}
+	visible, err := e.recipient.GetRawTx(txid)
+	if err != nil || !bytes.Equal(visible, raw) {
+		return accepted, errors.Join(errors.New("generic RGB batch evidence did not expose the signed witness"), err)
+	}
+	e.t.Log("rgb-batch-fixture phase=after-query mempool=true exact_witness=true")
+	return accepted, nil
+}
+
 func TestGenericBatchSendAssetsRGB11(t *testing.T) {
-	sender, recipient, imported, evidence, _ := newRGB11GenericSendFixture(t)
+	sender, recipient, imported, evidence, rpc := newRGB11GenericSendFixture(t)
+	address := recipient.wallet.GetAddress()
+	receiver := &rgb11BatchReceiveEvidence{rgb11AddressEvidence: evidence, sender: sender.rgbManager, address: address}
+	recipient.rgbManager.evidence = receiver
+	backend := newRGB11AcceptedEvidence(evidence, rpc)
+	sender.rgbManager.evidence = &rgb11BatchSendEvidence{rgb11AcceptedEvidence: backend, recipient: receiver, t: t}
 	type result struct {
-		err error
-		fee int64
+		err  error
+		fee  int64
+		txid string
 	}
 	done := make(chan result, 1)
 	go func() {
-		tx, fee, err := sender.BatchSendAssets(recipient.wallet.GetAddress(), imported.AssetName.String(), indexer.NewDecimalWithScale(20000, sender.getTickerInfo(&imported.AssetName).Divisibility).String(), 2, 2, nil)
+		tx, fee, err := sender.BatchSendAssets(address, imported.AssetName.String(), indexer.NewDecimalWithScale(20000, sender.getTickerInfo(&imported.AssetName).Divisibility).String(), 2, 2, nil)
+		var txid string
 		if err == nil && tx == nil {
 			err = fmt.Errorf("missing sent transaction")
 		}
@@ -392,6 +472,7 @@ func TestGenericBatchSendAssetsRGB11(t *testing.T) {
 			err = fmt.Errorf("generic RGB send returned an unsigned transaction after broadcast")
 		}
 		if err == nil {
+			txid = tx.TxID()
 			var raw bytes.Buffer
 			if encodeErr := tx.Serialize(&raw); encodeErr != nil {
 				err = encodeErr
@@ -403,7 +484,7 @@ func TestGenericBatchSendAssetsRGB11(t *testing.T) {
 				err = fmt.Errorf("generic RGB send did not return the exact broadcast witness")
 			}
 		}
-		done <- result{err, fee}
+		done <- result{err: err, fee: fee, txid: txid}
 	}()
 	finished := false
 	defer func() {
@@ -415,22 +496,17 @@ func TestGenericBatchSendAssetsRGB11(t *testing.T) {
 	defer deadline.Stop()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
-	for {
+	var sent result
+	groups := 0
+	for !finished || groups == 0 {
 		select {
-		case r := <-done:
+		case sent = <-done:
 			finished = true
-			if r.err != nil || r.fee <= 0 {
-				t.Fatalf("generic RGB batch fee=%d err=%v", r.fee, r.err)
+			if sent.err != nil || sent.fee <= 0 {
+				t.Fatalf("generic RGB batch fee=%d err=%v", sent.fee, sent.err)
 			}
-			evidence.mu.Lock()
-			sent := len(evidence.broadcasted) > 0
-			evidence.mu.Unlock()
-			if !sent {
-				t.Fatal("generic send succeeded without broadcast")
-			}
-			return
 		case <-deadline.C:
-			t.Fatal("generic RGB send did not finish")
+			t.Fatalf("generic RGB batch did not finish: sent=%t received_groups=%d", finished, groups)
 		case <-tick.C:
 			syncResult, err := recipient.rgbManager.SyncConfiguredRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
 			if err != nil || syncResult.Invalid != 0 {
@@ -440,8 +516,24 @@ func TestGenericBatchSendAssetsRGB11(t *testing.T) {
 				t.Fatalf("receive=%+v err=%v state=%+v transferErr=%v reservations=%+v reservationErr=%v engineRecords=%+v engineErr=%v",
 					syncResult, err, transfers, transferErr, reservations, reservationErr, engineRecords, engineErr)
 			}
+			groups += syncResult.Received
 		}
 	}
+	backend.mu.Lock()
+	accepted := backend.accepted
+	backend.mu.Unlock()
+	require.Equal(t, 1, accepted, "signed Bitcoin backend acceptance count")
+	require.Equal(t, 1, groups, "one Core envelope was received")
+	states, err := recipient.rgbManager.projectionStore.ListTransfers()
+	require.NoError(t, err)
+	var vouts []uint32
+	for _, state := range states {
+		if state.Direction == "receive" && state.WitnessTxID == sent.txid && state.TransportMode == rgbGroupTransport {
+			vouts = append(vouts, state.RecipientVout)
+		}
+	}
+	require.ElementsMatch(t, []uint32{1, 2}, vouts, "both outputs of the exact signed batch were received")
+	t.Log("rgb-batch-fixture phase=group-received envelopes=1 outputs=2")
 }
 
 func TestRGB11ShortNameCollisionRejectsSecondImport(t *testing.T) {

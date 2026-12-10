@@ -3379,8 +3379,10 @@ func (p *rgb11Manager) PrepareRGB11Transfer(ctx context.Context, request RGB11Se
 	return p.prepareRGB11Transfer(ctx, request, false)
 }
 
+const rgb11SendTransition = 10_000
+
 func (p *rgb11Manager) prepareRGB11Transfer(ctx context.Context, request RGB11SendRequest, direct bool) (*RGB11PreparedTransfer, error) {
-	return p.prepareRGB11TransferForEndpoints(ctx, request, direct, nil)
+	return p.prepareRGB11TransferMode(ctx, request, direct, nil, false, !direct)
 }
 
 func (p *rgb11Manager) PrepareRGB11Inflation(ctx context.Context, request RGB11InflationRequest) (*RGB11PreparedTransfer, error) {
@@ -3399,6 +3401,11 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpoints(ctx context.Context, req
 
 func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context, request RGB11SendRequest,
 	direct bool, endpoints []*RGB11AddressEndpoint, inflation bool, groups ...[]uint32) (*RGB11PreparedTransfer, error) {
+	return p.prepareRGB11TransferMode(ctx, request, direct, endpoints, inflation, false, groups...)
+}
+
+func (p *rgb11Manager) prepareRGB11TransferMode(ctx context.Context, request RGB11SendRequest,
+	direct bool, endpoints []*RGB11AddressEndpoint, inflation, allowNoExpiry bool, groups ...[]uint32) (*RGB11PreparedTransfer, error) {
 	if p.coldCarrierCheckPending() {
 		return nil, fmt.Errorf("RGB carriers have not passed startup verification")
 	}
@@ -3443,6 +3450,9 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 		}
 		fallbackAmount = &amount
 	}
+	// Only the ordinary manual send entry can accept a missing expiry.
+	allowNoExpiry = allowNoExpiry && len(invoiceTexts) == 1 && p.channelSend == nil &&
+		p.preview == nil && p.launchInputClaim == nil && len(p.rgb11DepositMemo) == 0
 	recipients := make([]rgb11SendRecipient, 0, len(invoiceTexts))
 	seenRecipient := make(map[string]struct{}, len(invoiceTexts))
 	seenRelay := make(map[string]struct{}, len(invoiceTexts))
@@ -3460,7 +3470,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 			return nil, err
 		}
 		currentContract, amount, recipientID, relayKey, ackKey, transport, err :=
-			validateRGB11SendInvoice(invoice, fallbackContract, fallbackAmount)
+			validateRGB11InvoiceMode(invoice, fallbackContract, fallbackAmount, allowNoExpiry)
 		if err != nil {
 			return nil, err
 		}
@@ -3516,6 +3526,9 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 
 	targetAssignment := uint32(4000)
 	reads := newRGB11PrepareReads(p.rgbManager.evidence, request.MinConfirmations, inflation)
+	if len(endpoints) != 0 && !inflation && p.channelSend == nil {
+		reads.histories = make(map[consensus.ContractID]rgb11SpendHistory)
+	}
 	if inflation {
 		targetAssignment = 4010
 	}
@@ -3534,7 +3547,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 		return nil, fmt.Errorf("RGB11 batch send supports fungible state only")
 	}
 	spendGroups, contracts := groupRGB11Spends(selected, contractID)
-	base, parentStateHash, err := p.mergeRGB11SpendHistories(spendGroups[contractID])
+	base, parentStateHash, err := p.preparedSpendHistory(reads, contractID, spendGroups[contractID])
 	if err != nil {
 		return nil, err
 	}
@@ -3591,7 +3604,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 		targetChange = append(targetChange, secret)
 	}
 
-	targetSpec := &operations.TransitionSpec{TransitionType: 10_000, Outputs: outputs}
+	targetSpec := &operations.TransitionSpec{TransitionType: rgb11SendTransition, Outputs: outputs}
 	if inflation {
 		targetSpec.TransitionType = 8000
 		remaining := make([]byte, 8)
@@ -3607,7 +3620,7 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 	}
 	bundles := []rgb11SendBundle{primary}
 	for _, id := range contracts[1:] {
-		history, _, err := p.mergeRGB11SpendHistories(spendGroups[id])
+		history, _, err := p.preparedSpendHistory(reads, id, spendGroups[id])
 		if err != nil {
 			return nil, err
 		}
@@ -3656,6 +3669,14 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 	packet, signedTx, signedPSBT, err := buildRGB11PSBT(tx, prevFetcher, bundles, tree, selected, claims)
 	if err != nil {
 		return nil, err
+	}
+	if len(recipients) == 1 && recipients[0].transport == RGB11ProxyTransport &&
+		recipients[0].invoice.Beneficiary.Kind == invoicing.BeneficiaryWitnessVout &&
+		!direct && !inflation && p.channelSend == nil && p.preview == nil && p.launchInputClaim == nil &&
+		len(p.rgb11DepositMemo) == 0 && !p.accountManagementOwner().IsServerMode() {
+		if err := p.ensureRGB11ProxyAnchor(ctx); err != nil {
+			return nil, fmt.Errorf("prepare RGB11 Proxy checkpoint: %w", err)
+		}
 	}
 	reserved := append([]string(nil), inputOutpoints...)
 	if p.preview == nil {
@@ -3744,6 +3765,10 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 			outputOutPoints = append(outputOutPoints, fmt.Sprintf("%s:%d", signedTx.TxID(), recipient.vout))
 		}
 		outputOutPoints = append(outputOutPoints, fmt.Sprintf("%s:%d", signedTx.TxID(), changeVout))
+		var expiry int64
+		if recipient.invoice.Expiry != nil {
+			expiry = *recipient.invoice.Expiry
+		}
 		state := rgb11wallet.TransferState{
 			TransferID: transferIDs[index], Direction: "send",
 			Asset: indexer.AssetInfo{Name: targetAsset, Amount: indexer.Decimal{
@@ -3751,10 +3776,10 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 			}, BindingSat: 0},
 			RecipientID: recipient.recipientID, Invoice: recipient.raw, InputOutPoints: append([]string(nil), inputOutpoints...),
 			OutputOutPoints:  outputOutPoints,
-			MinConfirmations: request.MinConfirmations, Expiry: *recipient.invoice.Expiry,
+			MinConfirmations: request.MinConfirmations, Expiry: expiry,
 			ConsignmentHash: hex.EncodeToString(objectHash[:]), WitnessTxID: signedTx.TxID(),
 			AckStatus: "awaiting", Status: "prepared", RelayRecordKey: recipient.relayKey, AckRecordKey: recipient.ackKey,
-			RelayDurability: "LOCAL_ONLY", RelayExpiry: *recipient.invoice.Expiry,
+			RelayDurability: "LOCAL_ONLY", RelayExpiry: expiry,
 			ParentStateHash: parentStateHash, RecipientVout: recipient.vout, BatchSize: len(recipients),
 			BatchTransferIDs: append([]string(nil), transferIDs...), TransportMode: recipient.transport,
 		}
@@ -3845,7 +3870,14 @@ func (p *rgb11Manager) prepareRGB11TransferForEndpointsMode(ctx context.Context,
 
 func validateRGB11SendInvoice(invoice *invoicing.Invoice, fallbackContract *consensus.ContractID,
 	fallbackAmount *uint64) (consensus.ContractID, uint64, string, string, string, string, error) {
-	if invoice == nil || invoice.Expiry == nil ||
+	return validateRGB11InvoiceMode(invoice, fallbackContract, fallbackAmount, false)
+}
+
+func validateRGB11InvoiceMode(invoice *invoicing.Invoice, fallbackContract *consensus.ContractID,
+	fallbackAmount *uint64, allowNoExpiry bool) (consensus.ContractID, uint64, string, string, string, string, error) {
+	if invoice == nil ||
+		(invoice.Expiry == nil && (!allowNoExpiry || invoice.Beneficiary.Kind != invoicing.BeneficiaryWitnessVout ||
+			len(invoice.Transports) != 0)) ||
 		(invoice.Beneficiary.Kind != invoicing.BeneficiaryBlindedSeal && invoice.Beneficiary.Kind != invoicing.BeneficiaryWitnessVout) ||
 		(invoice.Assignment != nil && invoice.Assignment.Kind != invoicing.StateAmount) {
 		return consensus.ContractID{}, 0, "", "", "", "", invoicing.ErrInvalidInvoice
@@ -3942,14 +3974,21 @@ func (p *rgb11Manager) selectRGB11AllocationsForAssignment(contractID string, am
 			return nil, "", indexer.AssetName{}, "", 0, total, err
 		}
 		groups, contracts := groupRGB11Spends(selected, targetContract)
+		if reads != nil {
+			clear(reads.histories)
+		}
 		var rejected string
 		for _, id := range contracts {
-			rejected, err = p.rejectedRGB11Carrier(groups[id])
+			var history rgb11SpendHistory
+			rejected, history, err = p.rejectedRGB11Carrier(groups[id])
 			if err != nil {
 				return nil, "", indexer.AssetName{}, "", 0, 0, err
 			}
 			if rejected != "" {
 				break
+			}
+			if reads != nil && reads.histories != nil {
+				reads.histories[id] = history
 			}
 		}
 		if rejected == "" {
@@ -3961,17 +4000,17 @@ func (p *rgb11Manager) selectRGB11AllocationsForAssignment(contractID string, am
 
 // Every allocation on a selected Bitcoin input is consumed, including those
 // returned as change. Check each against its own contract's policy and DAG.
-func (p *rgb11Manager) rejectedRGB11Carrier(group []rgb11SpendAllocation) (string, error) {
-	base, _, err := p.mergeRGB11SpendHistories(group)
+func (p *rgb11Manager) rejectedRGB11Carrier(group []rgb11SpendAllocation) (string, rgb11SpendHistory, error) {
+	base, parentHash, err := p.mergeRGB11SpendHistories(group)
 	if err != nil {
-		return "", err
+		return "", rgb11SpendHistory{}, err
 	}
 	checked := make([]operations.Opout, 0, len(group))
 	byOpout := make(map[operations.Opout]*rgb11wallet.AllocationProof, len(group))
 	for _, allocation := range group {
 		opout, err := rgb11ProofOpout(allocation.proof)
 		if err != nil {
-			return "", err
+			return "", rgb11SpendHistory{}, err
 		}
 		checked = append(checked, opout)
 		byOpout[opout] = allocation.proof
@@ -3981,13 +4020,13 @@ func (p *rgb11Manager) rejectedRGB11Carrier(group []rgb11SpendAllocation) (strin
 	if errors.As(err, &violation) {
 		proof := byOpout[violation.Checked]
 		if proof == nil {
-			return "", err
+			return "", rgb11SpendHistory{}, err
 		}
 		proof.PolicyStatus, proof.PolicyReason = "rejected", violation.Rejected.String()
 		if p.preview == nil {
 			_ = p.rgbManager.projectionStore.SaveProofState(proof)
 		}
-		return proof.OutPoint, nil
+		return proof.OutPoint, rgb11SpendHistory{}, nil
 	}
 	status, reason := "allowed", ""
 	if err != nil {
@@ -3999,7 +4038,7 @@ func (p *rgb11Manager) rejectedRGB11Carrier(group []rgb11SpendAllocation) (strin
 			_ = p.rgbManager.projectionStore.SaveProofState(proof)
 		}
 	}
-	return "", err
+	return "", rgb11SpendHistory{base: base, parentHash: parentHash}, err
 }
 
 func (p *rgb11Manager) selectRGB11AllocationsOnce(contractID string, amount uint64, minConfirmations uint8,
@@ -4542,7 +4581,7 @@ func (p *rgb11Manager) refreshRGB11State(ctx context.Context) (result *RGB11Refr
 	opResult, err := p.runRGB11Candidate(ctx, rgb11CandidateOp{kind: rgb11RefreshCandidate})
 	if err != nil {
 		if errors.Is(err, errRGB11StaleLocal) || errors.Is(err, context.Canceled) ||
-			errors.Is(err, context.DeadlineExceeded) {
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errRGB11FirstAnchorPending) {
 			return nil, err
 		}
 		if errors.Is(err, ErrRGB11Inconsistent) {
@@ -4608,8 +4647,9 @@ func (p *rgb11Manager) refreshRGB11State(ctx context.Context) (result *RGB11Refr
 			}
 		}
 	}
-	if !sameRGB11SnapshotRecords(current.ProjectionRecords, resolved.ProjectionRecords) ||
-		!sameRGB11SnapshotRecords(current.EngineRecords, resolved.EngineRecords) {
+	first := rgb11FirstAnchorFrom(ctx)
+	if (first == nil || first.pending) && (!sameRGB11SnapshotRecords(current.ProjectionRecords, resolved.ProjectionRecords) ||
+		!sameRGB11SnapshotRecords(current.EngineRecords, resolved.EngineRecords)) {
 		p.accountManagementOwner().NotifyAccountChanged()
 	}
 	if len(inconsistent) != 0 {

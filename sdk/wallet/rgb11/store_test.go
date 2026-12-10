@@ -281,6 +281,20 @@ func TestValidationReceiptHashUsesStableStrictEncoding(t *testing.T) {
 	if first != second {
 		t.Fatalf("receipt hash changed after strict storage round trip: %s != %s", first, second)
 	}
+
+	const later = 1_700_000_000
+	restored.ValidatedAt = later
+	if hash, err := restored.Hash(); err != nil || hash != first {
+		t.Fatalf("receipt hash changed with validation time: hash=%s err=%v", hash, err)
+	}
+	if restored.ValidatedAt != later {
+		t.Fatal("hashing changed the receipt validation time")
+	}
+
+	restored.Allocations[0].SealDisclosure = []byte{2}
+	if hash, err := restored.Hash(); err != nil || hash == first {
+		t.Fatalf("receipt hash did not bind the changed allocation seal: hash=%s err=%v", hash, err)
+	}
 }
 
 func TestLocalMetadataIsScopedAndExcludedFromPortableSnapshot(t *testing.T) {

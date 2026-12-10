@@ -26,6 +26,10 @@ func (r *rgb11ScopeStateRegistry) reconciliation(scope string) *rgb11ScopeReconc
 }
 
 func (r *rgb11ScopeStateRegistry) startReconciliation(scope string) (*rgb11ScopeReconciliation, bool) {
+	return r.claimReconciliation(scope, true)
+}
+
+func (r *rgb11ScopeStateRegistry) claimReconciliation(scope string, wakeRunning bool) (*rgb11ScopeReconciliation, bool) {
 	item := r.reconciliation(scope)
 	if item == nil {
 		return nil, false
@@ -36,9 +40,11 @@ func (r *rgb11ScopeStateRegistry) startReconciliation(scope string) (*rgb11Scope
 		return item, false
 	}
 	if item.running {
-		select {
-		case item.wake <- struct{}{}:
-		default:
+		if wakeRunning {
+			select {
+			case item.wake <- struct{}{}:
+			default:
+			}
 		}
 		return item, false
 	}
@@ -169,6 +175,10 @@ func (p *rgb11Manager) fixedRGB11ScopeAccount() (localRGB11Account, error) {
 }
 
 func (p *rgb11Manager) scheduleRGB11ChainReconciliation() {
+	p.scheduleRGB11Reconciliation(true)
+}
+
+func (p *rgb11Manager) scheduleRGB11Reconciliation(wakeRunning bool) {
 	if p == nil || p.scopeStates == nil {
 		return
 	}
@@ -189,7 +199,7 @@ func (p *rgb11Manager) scheduleRGB11ChainReconciliation() {
 		return
 	}
 	scope := rgb11StorageScope(account.WalletID, account.AccountIndex)
-	worker, started := p.scopeStates.startReconciliation(scope)
+	worker, started := p.scopeStates.claimReconciliation(scope, wakeRunning)
 	if !started {
 		return
 	}

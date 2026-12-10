@@ -9,6 +9,7 @@ import (
 	"fmt"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -911,13 +912,151 @@ func (s *ProjectionStore) SavePendingTransferStates(pendingList []*PendingTransf
 	return s.savePendingTransferStates(pendingList, nil)
 }
 
-// CompareAndSavePendingTransferStates advances an observed batch only if its
-// exact persisted records are still current. No baseline is stored on disk.
+// CompareAndSavePendingTransferStates compares the exact local records. Signed
+// Direct broadcast completion also permits a concurrent forward delivery ACK.
 func (s *ProjectionStore) CompareAndSavePendingTransferStates(expected, pendingList []*PendingTransfer) error {
 	if len(expected) != len(pendingList) || len(expected) == 0 {
 		return ErrValidationReceipt
 	}
+	if _, hasCommitGate := s.reservations.(ReservationCommitLocker); hasCommitGate {
+		if completion := directBroadcastRows(expected, pendingList); completion != nil {
+			return s.saveDirectBroadcast(completion)
+		}
+	}
 	return s.savePendingTransferStates(pendingList, expected)
+}
+
+type directBroadcastRow struct {
+	before, after *PendingTransfer
+	mergeACK      bool
+}
+
+func directBroadcastRows(expected, desired []*PendingTransfer) []directBroadcastRow {
+	first := expected[0]
+	if first == nil || len(first.SignedPSBT) == 0 {
+		return nil
+	}
+
+	rows := make([]directBroadcastRow, len(expected))
+	hasMerge := false
+	for i, before := range expected {
+		after := desired[i]
+		if before == nil || after == nil || before.State.WitnessTxID != first.State.WitnessTxID ||
+			before.State.BatchID != first.State.BatchID || before.State.SenderAccountID != first.State.SenderAccountID ||
+			before.ReservationID != first.ReservationID || !slices.Equal(before.State.BatchTransferIDs, first.State.BatchTransferIDs) ||
+			!slices.Equal(before.State.InputOutPoints, first.State.InputOutPoints) ||
+			!bytes.Equal(before.SignedTx, first.SignedTx) || !bytes.Equal(before.SignedPSBT, first.SignedPSBT) {
+			return nil
+		}
+		merge := mayMergeDirectBroadcastACK(before, after)
+		rows[i] = directBroadcastRow{before: before, after: after, mergeACK: merge}
+		hasMerge = hasMerge || merge
+	}
+	if !hasMerge {
+		return nil
+	}
+
+	tx, ok := recoveryWitnessTx(first.SignedTx, first.State.WitnessTxID)
+	if !ok || !tx.HasWitness() {
+		return nil
+	}
+	for _, input := range tx.TxIn {
+		if len(input.Witness) == 0 {
+			return nil
+		}
+	}
+	return rows
+}
+
+func mayMergeDirectBroadcastACK(before, after *PendingTransfer) bool {
+	state := &before.State
+	if state.Status != "broadcast-attempted" || after.State.Status != "broadcast" ||
+		!state.AddressMode || state.Direction != "send" || state.TransportMode != "address-dkvs" ||
+		before.ChannelSend != nil || state.DeliveryMode != "direct" || state.RelayDurability != "MAILBOX_COMMITTED" ||
+		state.DeliveryRecordKey == "" || state.DeliveryRecordHash == "" ||
+		state.AckStatus != "mailbox-committed" || state.DeliveryAcknowledged {
+		return false
+	}
+	statusOnly := *after
+	statusOnly.State.Status = state.Status
+	baseline, err := encode(before)
+	proposed, encodeErr := encode(&statusOnly)
+	return err == nil && encodeErr == nil && bytes.Equal(baseline, proposed)
+}
+
+func (s *ProjectionStore) saveDirectBroadcast(rows []directBroadcastRow) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
+	wb, err := s.newWriteBatch()
+	if err != nil {
+		return err
+	}
+	defer wb.Close()
+	batch, ok := wb.(*reservationBatch)
+	if !ok {
+		return ErrAtomicPersistenceUnavailable
+	}
+	prefix := "rgb11-" + batch.scope + "-pending-"
+	keys := make([][]byte, len(rows))
+	baselines := make([][]byte, len(rows))
+	seen := make(map[string]bool, len(rows))
+	for i, row := range rows {
+		id := row.before.State.TransferID
+		if id == "" || id != row.after.State.TransferID || seen[id] {
+			return ErrValidationReceipt
+		}
+		seen[id] = true
+		key, err := s.pendingKey(id)
+		if err != nil {
+			return err
+		}
+		if string(key) != prefix+id {
+			return ErrWalletScope
+		}
+		keys[i] = key
+		baselines[i], err = encode(row.before)
+		if err != nil {
+			return err
+		}
+	}
+
+	return batch.flushWith(func() error {
+		next := make([]*PendingTransfer, len(rows))
+		for i, row := range rows {
+			raw, err := s.db.Read(keys[i])
+			if err != nil {
+				return err
+			}
+			if bytes.Equal(raw, baselines[i]) {
+				next[i] = row.after
+				continue
+			}
+			if !row.mergeACK {
+				return ErrLocalSnapshotChanged
+			}
+			acknowledged := *row.before
+			acknowledged.State.AckStatus = "accepted"
+			acknowledged.State.DeliveryAcknowledged = true
+			accepted, err := encode(&acknowledged)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(raw, accepted) {
+				return ErrLocalSnapshotChanged
+			}
+			acknowledged.State.Status = "broadcast"
+			next[i] = &acknowledged
+		}
+		for i, pending := range next {
+			encoded, err := encode(pending)
+			if err != nil {
+				return err
+			}
+			if err := batch.Put(keys[i], encoded); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, nil)
 }
 
 func (s *ProjectionStore) savePendingTransferStates(pendingList, expected []*PendingTransfer) (errRet error) {

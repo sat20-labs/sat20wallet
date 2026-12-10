@@ -45,12 +45,12 @@ func (p *Manager) captureAccountValue(accountID, provider, scope, key, codec str
 }
 
 func (p *Manager) publishAccountValue(store *dkvsStore, value *accountLocalKV,
-	root common.Wallet, profile accountManagementProfile) error {
-	return p.sendAccountValue(store, value, root, profile, false)
+	root common.Wallet, profile accountManagementProfile, relay ...*accountScopeResult) error {
+	return p.sendAccountValue(store, value, root, profile, false, relay...)
 }
 
 func (p *Manager) sendAccountValue(store *dkvsStore, value *accountLocalKV,
-	root common.Wallet, profile accountManagementProfile, renew bool) error {
+	root common.Wallet, profile accountManagementProfile, renew bool, relay ...*accountScopeResult) error {
 	if value == nil || value.Captured == 0 || value.Key == "" || !value.Deleted && len(value.Value) == 0 {
 		return fmt.Errorf("account snapshot is not captured")
 	}
@@ -99,7 +99,7 @@ func (p *Manager) sendAccountValue(store *dkvsStore, value *accountLocalKV,
 	store.manager.mu.Lock()
 	run := store.manager.done
 	store.manager.mu.Unlock()
-	_, err := store.updateWithOutboxOrigin([]string{value.Key}, func(observed map[string]*dkvsValue,
+	values, err := store.updateWithOutboxOrigin([]string{value.Key}, func(observed map[string]*dkvsValue,
 		_ map[string]uint64) ([]dkvsValueMutation, error) {
 		p.mutex.RLock()
 		current := p.accountProfile != nil && p.accountProfile.AccountID == profile.AccountID &&
@@ -165,6 +165,16 @@ func (p *Manager) sendAccountValue(store *dkvsStore, value *accountLocalKV,
 		mutation.IssueHeight = issueHeight
 		return []dkvsValueMutation{mutation}, nil
 	}, dkvsOutboxOrigin{Key: value.Key, Domain: accountKVOutboxDomain, Generation: value.Captured})
+	if err == nil && !renew && len(relay) == 1 && relay[0] != nil && len(values) == 1 {
+		staged, ack := relay[0], values[0]
+		if staged.baseOnly && staged.notice.outcome == accountSyncAligned && ack != nil && ack.freshACK &&
+			ack.Key == staged.entry.Key && ack.Key == value.Key && value.Baseline != nil &&
+			dkvsindexer.RecordHash(value.Baseline).String() == staged.recordHash &&
+			value.Generation == staged.rowGeneration && value.Captured == staged.rowGeneration &&
+			value.Confirmed == staged.confirmed {
+			staged.ackHash = ack.Hash
+		}
+	}
 	return err
 }
 

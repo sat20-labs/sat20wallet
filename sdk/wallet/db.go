@@ -503,6 +503,9 @@ func (p *Manager) saveAccountSelectionLocked(walletID int64, accountID uint32) e
 	if err := p.db.Write([]byte(DB_KEY_STATUS), encoded); err != nil {
 		return err
 	}
+	if p.status.CurrentWallet != walletID || p.status.CurrentAccount != accountID {
+		p.invalidateAccountEcho()
+	}
 	p.status.CurrentWallet, p.status.CurrentAccount = walletID, accountID
 	return nil
 }

@@ -247,7 +247,7 @@ func (p *Manager) scheduleAccountWatchSync(changes []string, view *accountWatchV
 		}
 		copy := *store
 		copy.accountWatch = evidence
-		if p.accountWatchEcho(&copy, keys) {
+		if p.accountWatchEcho(ctx, &copy, keys) {
 			return nil
 		}
 		p.mutex.RLock()
@@ -284,12 +284,16 @@ func (p *Manager) scheduleAccountWatchSync(changes []string, view *accountWatchV
 // An already-confirmed exact receipt has no business work to replay. A change
 // from another device, a pending publish/recovery, or uncertain provenance all
 // fall through to synchronization without modifying or clearing any intent.
-func (p *Manager) accountWatchEcho(store *dkvsStore, keys []string) bool {
+func (p *Manager) accountWatchEcho(ctx context.Context, store *dkvsStore, keys []string) bool {
 	if len(keys) == 0 || !store.accountWatch.current(store) {
 		return false
 	}
 	p.mutex.RLock()
-	defer p.mutex.RUnlock()
+	var notices map[string][]accountSyncNotice
+	defer func() {
+		p.mutex.RUnlock()
+		p.notifyAccountScopes(ctx, notices)
+	}()
 	profile := p.accountProfile
 	if p.dkvs != store.manager || profile == nil || profile.AccountID != store.accountWatch.accountID ||
 		p.accountGeneration != store.accountWatch.generation || !profile.RecoveryConfigured ||
@@ -330,8 +334,10 @@ func (p *Manager) accountWatchEcho(store *dkvsStore, keys []string) bool {
 			liveKeys = append(liveKeys, key)
 		}
 	}
+	var records map[string]*dkvsValue
 	if len(liveKeys) != 0 {
-		records, ok := store.watchRecords(liveKeys...)
+		var ok bool
+		records, ok = store.watchRecords(liveKeys...)
 		if !ok {
 			return false
 		}
@@ -341,7 +347,11 @@ func (p *Manager) accountWatchEcho(store *dkvsStore, keys []string) bool {
 			}
 		}
 	}
-	return store.watchCovers(keys...)
+	if !store.watchCovers(keys...) {
+		return false
+	}
+	notices = p.takeAccountEchoLocked(ctx, store, liveKeys, byKey, records)
+	return true
 }
 
 func sameConfirmedAccountRecord(row *accountLocalKV, remote *dkvsValue, profile *accountManagementProfile) bool {

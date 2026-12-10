@@ -88,6 +88,7 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 	}
 	lastRetry := errRGB11StaleLocal
 	var deferSpliceAbsence bool
+	firstAnchor := rgb11FirstAnchorFrom(ctx)
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -110,7 +111,7 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 		if op.kind == rgb11RefreshCandidate {
 			attemptCtx = rgb11RefreshContext{attemptCtx}
 		}
-		if op.kind == rgb11RefreshCandidate && ctx.Value(rgb11RecoveryAnchorKey{}) != nil {
+		if op.kind == rgb11RefreshCandidate && (ctx.Value(rgb11RecoveryAnchorKey{}) != nil || firstAnchor != nil) {
 			// A retry starts a new window and must never reuse stale facts.
 			facts := newRGB11CandidateEvidence(p.rgbManager.evidence)
 			attemptCtx = rgb11RefreshContext{context.WithValue(attemptCtx, rgb11CandidateFactsKey{}, facts)}
@@ -151,6 +152,12 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 				return result, fmt.Errorf("build RGB11 refresh candidate: %w", err)
 			}
 			return nil, err
+		}
+		if firstAnchor != nil {
+			first := *firstAnchor
+			first.complete = result.refresh != nil && result.refresh.Unresolved == 0 && result.refresh.Pending == 0 &&
+				result.refresh.Conflicted == 0 && result.refresh.Reorged == 0
+			attemptCtx = rgb11RefreshContext{context.WithValue(attemptCtx, rgb11FirstAnchorKey{}, &first)}
 		}
 		if first != nil && len(first.faults) == 0 && result.candidate != nil && current.Version == result.candidate.Version &&
 			!rgb11SnapshotChanged(current, result.candidate) {

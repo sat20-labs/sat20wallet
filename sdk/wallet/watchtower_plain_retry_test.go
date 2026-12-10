@@ -21,8 +21,13 @@ func TestTowerRetriesPlainPunishFee(t *testing.T) {
 	manager := &Manager{db: database, wallet: wallet}
 	tower := newWatchTower(manager, false)
 	channel := &Channel{ChannelInDB: *NewChannelInDB(), manager: manager, localWallet: wallet}
-	channel.ChannelId = "ordinary-signed-revocation-fee"
 	channel.LocalChanCfg.PaymentKey = wallet.GetPaymentPubKey()
+	_, other := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{9}, 32))
+	channelID, err := GetP2WSHaddress(channel.LocalChanCfg.PaymentKey.SerializeCompressed(), other.SerializeCompressed())
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel.ChannelId = channelID
 	channel.RemoteCommitment = NewChannelCommitment()
 
 	revocationKey, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{7}, 32))
@@ -45,7 +50,6 @@ func TestTowerRetriesPlainPunishFee(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, other := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{9}, 32))
 	redirect, err := GetP2TRpkScript(other)
 	if err != nil {
 		t.Fatal(err)

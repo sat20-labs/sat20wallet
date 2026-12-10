@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	indexer "github.com/sat20-labs/indexer/common"
@@ -138,12 +139,33 @@ func verifyRGB11PublicationPoint(provider *indexerBitcoinEvidenceProvider, publi
 // with the consumer's Pending/ACK publication: starting a block later than
 // the operation's evidence before the Locker becomes visible is not safe.
 func (p *rgb11Manager) stageRGB11CommitFrontier(batch indexer.WriteBatch, publication *rgb11CarrierPublication,
-	recovery *rgb11RecoveryFrontier) (func(bool), error) {
+	recovery *rgb11RecoveryFrontier, anchor ...*rgb11FirstAnchor) (func(bool), error) {
+	var first *rgb11FirstAnchor
+	if len(anchor) != 0 {
+		first = anchor[0]
+	}
 	owner := p.accountManagementOwner()
 	owner.l1CarrierFrontierMu.Lock()
 	release := owner.l1CarrierFrontierMu.Unlock
+	dropFirst := func() bool {
+		if first == nil || !first.pending {
+			return false
+		}
+		if !first.newCarrier {
+			publication = nil // the ordinary commit did not require a new carrier publication
+		}
+		first = nil
+		return true
+	}
+	if first != nil && (publication == nil || owner.IsServerMode() ||
+		owner.l1CarrierReorgEpoch.Load() != first.epoch || !p.scopeStates.firstRGB11AnchorReady(first.scope, first.auth)) {
+		if !dropFirst() {
+			release()
+			return nil, errRGB11FirstAnchorPending
+		}
+	}
 	if !owner.IsServerMode() && p.rgb11ScopeState().ReconciliationState == "reorging" &&
-		(publication != nil || recovery != nil && len(recovery.spends) != 0) {
+		((publication != nil && (first == nil || first.newCarrier)) || recovery != nil && len(recovery.spends) != 0) {
 		release()
 		return nil, errL1BranchRecoveryInProgress
 	}
@@ -169,11 +191,40 @@ func (p *rgb11Manager) stageRGB11CommitFrontier(batch indexer.WriteBatch, public
 		owner.l1CarrierApplyActive != 0 || now.pending.valid() ||
 		(now.core && owner.l1CarrierHighestApplied > now.point.Height) ||
 		now.point.Height > point.Height || (now.point.valid() && now.point.Height == point.Height && now.point != point) {
+		if first != nil && !first.newCarrier && dropFirst() {
+			return func(bool) { release() }, nil
+		}
 		release()
 		return nil, fmt.Errorf("%w: Bitcoin consumer changed before publishing its newly protected input", errRGB11StaleLocal)
 	}
+	if first != nil {
+		// The proof, exact live protection, and this first scoped cursor
+		// share Flush. Existing (including corrupt) bytes are not replaced.
+		if _, err := p.loadRGB11L1MonitorCheckpoint(); !errors.Is(err, indexer.ErrKeyNotFound) {
+			if !dropFirst() {
+				release()
+				if err != nil {
+					return nil, err
+				}
+				return nil, errRGB11StaleLocal
+			}
+			if publication == nil {
+				return func(bool) { release() }, nil
+			}
+		}
+	}
+	if first != nil {
+		raw, err := encodeRGB11L1MonitorCheckpoint(first.checkpoint)
+		if err == nil {
+			err = p.projectionStore.StageLocalMetadata(batch, p.l1MonitorMetadataKey(), raw)
+		}
+		if err != nil {
+			release()
+			return nil, err
+		}
+	}
 	finish := func(committed bool) {
-		if committed {
+		if committed && (first == nil || first.newCarrier) {
 			owner.l1CarrierPublicationGeneration.Add(1)
 		}
 		release()

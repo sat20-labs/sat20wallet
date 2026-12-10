@@ -10,6 +10,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type accountEchoTestProvider struct {
+	*noopFinalProvider
+	owner   *Manager
+	notices []accountSyncNotice
+}
+
+func (p *accountEchoTestProvider) onAccountSync(notices []accountSyncNotice) {
+	p.owner.mutex.Lock()
+	defer p.owner.mutex.Unlock()
+	for _, notice := range notices {
+		if p.owner.accountNoticeCurrentLocked(notice) && p.owner.consumeAccountEchoLocked(&notice) {
+			p.notices = append(p.notices, notice)
+		}
+	}
+}
+
 func TestAccountDKVSWatchImportsAndRecognizesExactReceiptWithoutSecondReceive(t *testing.T) {
 	oldChain := _chain
 	_chain = "testnet"
@@ -97,6 +113,75 @@ func TestAccountDKVSWatchImportsAndRecognizesExactReceiptWithoutSecondReceive(t 
 	require.NoError(t, err)
 	require.Equal(t, local.Generation, local.Confirmed)
 	require.Equal(t, "Our own ACK", manager.GetWalletCatalog()[0].Name)
+
+	t.Run("late verified own echo delivers once", func(t *testing.T) {
+		var provider *accountEchoTestProvider
+		manager, remote, store, _ := accountTTLWithSeed(t, func(manager *Manager, _ *rgb11MemoryDKVSHTTP) {
+			provider = &accountEchoTestProvider{owner: manager, noopFinalProvider: &noopFinalProvider{
+				db: manager.db, key: []byte("account-watch-echo-test/state"),
+			}}
+			require.NoError(t, manager.RegisterAccountManagedDataProvider(provider))
+			stageNoopPayload(t, manager, provider.noopFinalProvider, []byte("initial"))
+		})
+		m := manager.dkvs
+		m.mu.Lock()
+		m.done = make(chan struct{})
+		run := m.done
+		m.mu.Unlock()
+		t.Cleanup(func() {
+			m.mu.Lock()
+			m.done = nil
+			close(run)
+			m.mu.Unlock()
+		})
+		ctx := context.Background()
+		require.NoError(t, m.ensureCurrentSubscription(store.client))
+		require.NoError(t, m.watchManagedActive(make(chan struct{}), make(chan struct{}), time.Now().Add(2*time.Second)))
+		provider.notices = nil
+
+		stageNoopPayload(t, manager, provider.noopFinalProvider, []byte("local edit"))
+		accountID := manager.accountProfile.AccountID
+		scope := AccountManagedDataGlobalScope
+		entry, err := accountEntry(manager.accountSecret, accountID, provider.ID(), scope)
+		require.NoError(t, err)
+		row, err := manager.readAccountLocal(accountID, provider.ID(), scope)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		require.Less(t, row.Captured, row.Generation, "the ordinary pass must perform the first capture")
+		before, err := store.getConfirmedVerified(entry.Key, dkvsindexer.RecordVerificationOptions{})
+		require.NoError(t, err)
+		require.NotNil(t, before)
+
+		require.NoError(t, manager.SyncAccountManagementState(ctx))
+		require.Empty(t, provider.notices, "a durable CAS is not a verified read of its receipt")
+		row, err = manager.readAccountLocal(accountID, provider.ID(), scope)
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		require.NotNil(t, row.Baseline)
+		require.Equal(t, row.Generation, row.Captured)
+		require.Equal(t, row.Generation, row.Confirmed)
+		stillOld, err := store.getConfirmedVerified(entry.Key, dkvsindexer.RecordVerificationOptions{})
+		require.NoError(t, err)
+		require.Equal(t, before.Hash, stillOld.Hash)
+		require.NotEqual(t, before.Hash, dkvsindexer.RecordHash(row.Baseline).String())
+
+		require.NoError(t, m.watchManagedActive(make(chan struct{}), make(chan struct{}), time.Now().Add(2*time.Second)))
+		watch := m.captureAccountWatchView(store.client, newDKVSReplicaStore(manager.db))
+		require.NotNil(t, watch)
+		copy := *store
+		copy.accountWatch = watch
+		cfgBefore, snapshotsBefore, deltasBefore := currentTransportCounts(remote)
+		require.True(t, manager.accountWatchEcho(ctx, &copy, []string{entry.Key}))
+		require.Len(t, provider.notices, 1)
+		require.Equal(t, accountSyncAligned, provider.notices[0].outcome)
+		require.Equal(t, scope, provider.notices[0].scope)
+		require.True(t, manager.accountWatchEcho(ctx, &copy, []string{entry.Key}))
+		require.Len(t, provider.notices, 1, "the same verified echo cannot relay twice")
+		cfgAfter, snapshotsAfter, deltasAfter := currentTransportCounts(remote)
+		require.Equal(t, cfgBefore, cfgAfter)
+		require.Equal(t, snapshotsBefore, snapshotsAfter)
+		require.Equal(t, deltasBefore, deltasAfter)
+	})
 }
 
 func TestDKVSFutureJobDoesNotCountAsWork(t *testing.T) {

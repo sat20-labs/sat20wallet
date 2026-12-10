@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { expect } from '@playwright/test'
 import { Transaction } from 'bitcoinjs-lib'
+import { runeOpenMintCase, runRuneOpenMint } from './wallet-runes-mint-e2e.mjs'
 
 // Reuse the configured L1 indexer. Regtest runs use actual Core-backed queries
 // and confirm the original signed commit/reveal package through the existing controller.
@@ -16,11 +17,21 @@ export const requiredPwaMintCases = [
   'Mint PWA: DID inscription confirms ownership and duplicate registration is rejected',
 ]
 
+export { runeOpenMintCase }
+export const requiredPwaRegtestMintCases = [...requiredPwaMintCases, runeOpenMintCase]
+
 const poll = { timeout: 120000, intervals: [250, 500, 1000] }
 
 export async function runPwaMintCases(t, fixture) {
-  const { check, device, ready, unlock, walletCall, accountCall } = t
-  const actor = fixture.basicWallet
+  const { check, device, ready, unlock, walletCall, accountCall, selectedCases } = t
+  const runeOnly = selectedCases?.includes(runeOpenMintCase) === true
+  if (runeOnly || fixture.runeOpenWallet !== undefined) {
+    assert.ok(runeOnly && selectedCases.length === 1 && fixture.config.Chain === 'regtest' &&
+      fixture.realBitcoinControl === true && typeof fixture.runeOpenWallet?.address === 'string' &&
+      typeof fixture.basicWallet?.address === 'string' && fixture.runeOpenWallet.address !== fixture.basicWallet.address,
+    'the focused Runes case must use its dedicated Regtest wallet, not the provenance wallet')
+  }
+  const actor = runeOnly ? fixture.runeOpenWallet : fixture.basicWallet
   assert.ok(actor?.mnemonic && actor.password && actor.address)
   assert.ok(['testnet', 'regtest'].includes(fixture.config.Chain))
   const bitcoinLabel = `Bitcoin ${fixture.config.Chain}`
@@ -225,19 +236,37 @@ export async function runPwaMintCases(t, fixture) {
     await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
     await expect(dialog).toBeHidden()
   }
-  const prepareDeploy = async (page, protocol, ticker) => {
+  const prepareDeploy = async (page, protocol, ticker, values = {}) => {
     const deploy = card(page, 'Deploy ticker')
     await select(page, field(deploy, 'Protocol').getByRole('combobox'), protocol)
     await input(deploy, 'Fee rate').fill('2')
     await deploy.getByPlaceholder('Ticker name', { exact: true }).fill(ticker)
-    await input(deploy, 'Max supply').fill('12000')
-    await input(deploy, 'Mint limit').fill('120')
+    await input(deploy, 'Max supply').fill(values['Max supply'] ?? '12000')
+    await input(deploy, 'Mint limit').fill(values['Mint limit'] ?? '120')
     const button = deploy.getByRole('button', { name: 'Deploy ticker', exact: true })
     await expect(button).toBeDisabled()
     await deploy.getByRole('button', { name: 'Check', exact: true }).click()
     await expect(button).toBeEnabled()
     return { deploy, button }
   }
+  if (runeOnly) {
+    let runePage
+    try {
+      return await check(runeOpenMintCase, async () => {
+        const page = runePage = await device()
+        await openMint(page)
+        return runRuneOpenMint({ t, fixture, actor, page, card, field, input, select,
+          assertRow, prepareDeploy, visit, indexerJSON, indexerURL, snapshot })
+      })
+    } finally {
+      if (runePage) {
+        await runePage.context().unrouteAll({ behavior: 'wait' })
+        await runePage.context().close().catch(() => {})
+      }
+    }
+  }
+
+
   // Separate contexts keep a failed validation from hiding other independent
   // protocol entries. All failures remain required failures in the report.
   const failures = []
@@ -771,6 +800,7 @@ export async function runPwaMintCases(t, fixture) {
       await didPage.context().close().catch(() => {})
     }
   }
+
 
   if (failures.length) throw new AggregateError(failures, 'PWA mint review/cancellation cases failed')
 }

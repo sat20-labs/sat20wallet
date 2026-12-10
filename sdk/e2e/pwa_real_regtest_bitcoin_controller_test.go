@@ -1,16 +1,20 @@
 package e2e
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	btcwire "github.com/btcsuite/btcd/wire"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
 	"github.com/sat20-labs/satoshinet/anchortx"
@@ -37,7 +42,7 @@ import (
 // Wallet, transaction, UTXO, balance and indexer responses are never supplied
 // by this controller. HTTP broadcast counts are observed in the browser runner.
 func startSDKPWARegtestBitcoinController(t *testing.T, address string, mine func(string, int), nodes ...*realSatoshiNet) string {
-	return startSDKPWARegtestBitcoinControllerInternal(t, address, mine, nil, nil, nodes...)
+	return startSDKPWARegtestBitcoinControllerInternal(t, address, mine, nil, nil, nil, nodes...)
 }
 
 func startSDKPWARegtestBitcoinControllerWithActivation(t *testing.T, address string, mine func(string, int),
@@ -45,7 +50,7 @@ func startSDKPWARegtestBitcoinControllerWithActivation(t *testing.T, address str
 	t.Helper()
 	require.NotNil(t, activate)
 	require.Len(t, nodes, 1, "POS activation requires the existing two-node real SatoshiNet")
-	return startSDKPWARegtestBitcoinControllerInternal(t, address, mine, activate, nil, nodes...)
+	return startSDKPWARegtestBitcoinControllerInternal(t, address, mine, activate, nil, nil, nodes...)
 }
 
 func startSDKPWARegtestPOSController(t *testing.T, address string, mine func(string, int),
@@ -53,16 +58,28 @@ func startSDKPWARegtestPOSController(t *testing.T, address string, mine func(str
 	t.Helper()
 	require.NotNil(t, pos)
 	require.NotNil(t, network)
-	return startSDKPWARegtestBitcoinControllerInternal(t, address, mine, nil, pos, network)
+	return startSDKPWARegtestBitcoinControllerInternal(t, address, mine, nil, pos, nil, network)
 }
 
 func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, mine func(string, int),
-	activate func(context.Context) (map[string]any, error), pos *sdkPWARegtestPOSController, nodes ...*realSatoshiNet) string {
+	activate func(context.Context) (map[string]any, error), pos *sdkPWARegtestPOSController,
+	rgbPeer *rgbPeerReadyLog, nodes ...*realSatoshiNet) string {
 	t.Helper()
 	var cursor int
 	require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getblockcount"), &cursor))
 	confirmed := make(map[string]bool)
 	var mu sync.Mutex
+	var coldFork http.HandlerFunc
+	if os.Getenv("SAT20_PWA_MANUAL_SHALLOW_FORK") == "1" &&
+		t.Name() == "TestPWARegtestRGBAccountProxyBrowser" {
+		require.Equal(t, "manual-cold-blind", os.Getenv("SAT20_REAL_PWA_ACCOUNT_PROXY_RECHECK"))
+		endpoint, err := url.Parse(os.Getenv("SAT20_REAL_L1_INDEXER"))
+		require.NoError(t, err)
+		core := proxyForkRequireOwned(t, endpoint)
+		sink := sdkPWARegtestSyntheticIdentity(t, "pwa-manual-cold-fork-replacement")["address"]
+		require.NotEqual(t, address, sink)
+		coldFork = manualColdForkAction(core, sink)
+	}
 	var anchorStart int32
 	activationUsed := false
 	if len(nodes) == 1 && pos == nil {
@@ -71,6 +88,24 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 		anchorStart = height
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/manual-cold-shallow-fork" && coldFork != nil {
+			mu.Lock()
+			defer mu.Unlock()
+			coldFork(w, r)
+			return
+		}
+		if r.Method == http.MethodPost && (r.URL.Path == "/private-rgb-core-arm" || r.URL.Path == "/private-rgb-core-ready") && rgbPeer != nil {
+			mu.Lock()
+			defer mu.Unlock()
+			rgbPeer.serve(w, r)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/splice-close-readiness" && len(nodes) == 1 &&
+			t.Name() == "TestSDKPWARealRegtestChannelV2AssetSplicingBrowser" && os.Getenv("SAT20_E2E_LOCAL_REAL") == "1" &&
+			os.Getenv("SAT20_PWA_CLOSE_AFTER_SPLICE") == "1" {
+			readSpliceCloseReadiness(w, r, nodes[0].Core)
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/inspect-psbt" && len(nodes) == 1 {
 			var request struct {
 				PSBT   string `json:"psbt"`
@@ -147,7 +182,8 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/transaction" && len(nodes) == 1 {
 			var request struct {
-				TxID string `json:"txid"`
+				TxID        string `json:"txid"`
+				RequireBoth bool   `json:"require_both"`
 			}
 			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&request); err != nil {
 				http.Error(w, "invalid transaction request", http.StatusBadRequest)
@@ -162,6 +198,24 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 			if err != nil {
 				http.Error(w, "transaction not observed yet", http.StatusNotFound)
 				return
+			}
+			if request.RequireBoth {
+				if t.Name() != "TestPWARegtestMainWalletBrowser" || os.Getenv("SAT20_REAL_PWA_MAIN_WALLET") != "1" ||
+					os.Getenv("SAT20_E2E_LOCAL_REAL") != "1" || os.Getenv("SAT20_REAL_SATOSHINET_ATTACH") != "" ||
+					nodes[0].Core == nil || nodes[0].Bootstrap == nil || nodes[0].Core == nodes[0].Bootstrap {
+					http.Error(w, "independent confirmation is not enabled for this controller", http.StatusBadRequest)
+					return
+				}
+				peer, err := nodes[0].Core.Client.GetRawTransactionVerbose(hash)
+				if err != nil || peer == nil || transaction.Confirmations < 1 || peer.Confirmations < 1 {
+					http.Error(w, "both owned nodes have not yet observed the original confirmation", http.StatusNotFound)
+					return
+				}
+				if peer.Txid != request.TxID || transaction.Txid != request.TxID ||
+					peer.BlockHash == "" || peer.BlockHash != transaction.BlockHash || peer.Hex != transaction.Hex {
+					http.Error(w, "owned nodes disagree on the original transaction and confirmation", http.StatusBadGateway)
+					return
+				}
 			}
 			raw, err := hex.DecodeString(transaction.Hex)
 			if err != nil {
@@ -197,6 +251,12 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 		if r.Method != http.MethodPost || (r.URL.Path != "/snapshot" && r.URL.Path != "/confirm-l1" &&
 			!activateRequest && !posRequest && !sdkWasmMine) {
 			http.Error(w, "unsupported real regtest control", http.StatusNotFound)
+			return
+		}
+		bothMarketPools := r.URL.Path == "/snapshot" && r.URL.Query().Get("market_shared") == "1"
+		if bothMarketPools && (len(nodes) != 1 || pos != nil || os.Getenv("SAT20_E2E_LOCAL_REAL") != "1" ||
+			os.Getenv("SAT20_REAL_SATOSHINET_ATTACH") != "") {
+			http.Error(w, "shared Market snapshot needs both runner-owned nodes", http.StatusBadRequest)
 			return
 		}
 		mu.Lock()
@@ -239,12 +299,14 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 		var deadline time.Time
 		var anchorTargets []string
 		waitAnchors := false
+		var privateFunding string
 		if r.URL.Path == "/confirm-l1" {
 			var request struct {
-				WaitAnchors *bool  `json:"wait_anchors"`
-				EmptyBlocks *int   `json:"empty_blocks"`
-				RGBContract string `json:"rgb_contract"`
-				Funding     string `json:"funding"`
+				WaitAnchors    *bool  `json:"wait_anchors"`
+				EmptyBlocks    *int   `json:"empty_blocks"`
+				RGBContract    string `json:"rgb_contract"`
+				Funding        string `json:"funding"`
+				PrivateFunding string `json:"private_splice_funding"`
 			}
 			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&request); err != nil {
 				http.Error(w, "invalid confirmation request", http.StatusBadRequest)
@@ -267,6 +329,13 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 				!waitAnchors || emptyBlocks != 1 || len(anchorTargets) != 1 || anchorTargets[0] != request.Funding ||
 				!localRGBPool.MatchString(request.RGBContract) || nodes[0].Core == nil || nodes[0].Bootstrap == nil) {
 				http.Error(w, "expected one pending public RGB deposit on the isolated regtest", http.StatusBadRequest)
+				return
+			}
+			privateFunding = request.PrivateFunding
+			if privateFunding != "" && (rgbPeer == nil || rgbPeer.file == nil || rgbPeer.outpoint != "" ||
+				paced || !waitAnchors || emptyBlocks != 1 || len(anchorTargets) != 1 || anchorTargets[0] != privateFunding ||
+				confirmed[privateFunding] || !rgbPeerTxID.MatchString(privateFunding)) {
+				http.Error(w, "expected the armed private RGB splice funding", http.StatusBadRequest)
 				return
 			}
 			if paced && nodes[0].rgbDepositFork != nil {
@@ -384,8 +453,20 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 					}
 				}
 				if ready {
+					if privateFunding != "" && (!confirmed[privateFunding] || len(pending) != 0 || !rgbPeer.pin(snapshot, privateFunding)) {
+						http.Error(w, "private RGB splice did not yield one exact channel Anchor", http.StatusBadGateway)
+						return
+					}
 					result["height"], result["hash"], result["nodes"] = snapshot.Height, snapshot.Hash, snapshot.Nodes
 					result["anchors"], result["mempool_txids"] = snapshot.Anchors, snapshot.MempoolTxIDs
+					if bothMarketPools {
+						counts, err := rgbMarketPendingCounts(nodes[0], snapshot)
+						if err != nil {
+							http.Error(w, err.Error(), http.StatusBadGateway)
+							return
+						}
+						result["market_pending_by_node"] = counts
+					}
 					if pos != nil {
 						result["pos_blocks"] = pos.proofs
 					}
@@ -408,7 +489,365 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 	return server.URL
 }
 
+// The browser calls this once with all sender pages closed. It can replace
+// only the current coinbase-only block in the already verified owned Core.
+func manualColdForkAction(core proxyForkCore, sink string) http.HandlerFunc {
+	used := false
+	return func(w http.ResponseWriter, r *http.Request) {
+		var expected struct {
+			Hash   string `json:"hash"`
+			Height int    `json:"height"`
+		}
+		if used || json.NewDecoder(http.MaxBytesReader(w, r.Body, 512)).Decode(&expected) != nil ||
+			expected.Height < 2 || !rgbPeerTxID.MatchString(expected.Hash) {
+			http.Error(w, "invalid one-shot shallow fork request", http.StatusBadRequest)
+			return
+		}
+		get := func(dst any, args ...string) bool {
+			raw, err := core.call(r.Context(), args...)
+			return err == nil && json.Unmarshal(raw, dst) == nil
+		}
+		readBest := func() (string, bool) {
+			raw, err := core.call(r.Context(), "getbestblockhash")
+			hash := strings.TrimSpace(string(raw)) // bitcoin-cli prints scalar strings without JSON quotes.
+			return hash, err == nil && rgbPeerTxID.MatchString(hash)
+		}
+		type header struct {
+			Hash          string
+			Previous      string `json:"previousblockhash"`
+			Height        int
+			Confirmations int
+			Tx            []string
+		}
+		best, bestOK := readBest()
+		var old header
+		var mempool []string
+		if !bestOK || best != expected.Hash ||
+			!get(&old, "getblock", best, "1") || old.Hash != best || old.Height != expected.Height ||
+			old.Confirmations != 1 || !rgbPeerTxID.MatchString(old.Previous) || len(old.Tx) != 1 ||
+			!get(&mempool, "getrawmempool") || len(mempool) != 0 {
+			http.Error(w, "require the active empty Regtest tip and empty mempool", http.StatusConflict)
+			return
+		}
+		used = true
+		_, err := core.call(r.Context(), "invalidateblock", old.Hash)
+		best, bestOK = readBest()
+		if err != nil || !bestOK || best != old.Previous {
+			http.Error(w, "owned Core did not return to the expected parent", http.StatusInternalServerError)
+			return
+		}
+		var mined struct{ Hash string }
+		var next header
+		minedOK := get(&mined, "generateblock", sink, "[]")
+		best, bestOK = readBest()
+		if !minedOK || !rgbPeerTxID.MatchString(mined.Hash) ||
+			mined.Hash == old.Hash || !bestOK || best != mined.Hash ||
+			!get(&next, "getblock", best, "1") || next.Hash != best || next.Height != old.Height ||
+			next.Previous != old.Previous || next.Confirmations != 1 || len(next.Tx) != 1 {
+			http.Error(w, "owned Core did not adopt the expected replacement block", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"height": next.Height, "hash": next.Hash, "parent": next.Previous})
+	}
+}
+
+// Read that run's original Core transitions, never its concurrently-mutated
+// public channel DTO. The original wallet operation remains the real verdict.
+type rgbPeerReadyLog struct {
+	path, channel, script, outpoint string
+	file                            *os.File
+	start, next                     int64
+	enabled, saved, confirmed       bool
+}
+
+var rgbPeerTxID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func startRGBPeerReadyController(t *testing.T, address string, mine func(string, int),
+	network *realSatoshiNet, channel string, crossObserved bool) string {
+	t.Helper()
+	if crossObserved {
+		// Only the PWA-tagged caller admits an owned, non-probe observe token.
+		require.Equal(t, "TestSDKPWARealRegtestRGBCrossLayerBrowser", t.Name())
+		require.Nil(t, network.fakeL1)
+	} else {
+		require.Equal(t, "TestPWARegtestRGBSharedBrowser", t.Name())
+	}
+	require.Equal(t, "1", os.Getenv("SAT20_E2E_LOCAL_REAL"))
+	require.Empty(t, os.Getenv("SAT20_REAL_SATOSHINET_ATTACH"))
+	require.Empty(t, os.Getenv("SAT20_REAL_PWA_EXISTING_URL"))
+	require.Nil(t, network.rgbDepositFork)
+	require.Len(t, network.Nodes, 2)
+	require.NotNil(t, network.Core)
+	require.NotNil(t, network.Bootstrap)
+	require.NotSame(t, network.Core, network.Bootstrap)
+	require.NotNil(t, network.Core.Client)
+	require.NotNil(t, network.Bootstrap.Client)
+	runtime := os.Getenv("SAT20_REAL_REGTEST_RUNTIME")
+	require.True(t, filepath.IsAbs(runtime))
+	path := filepath.Join(runtime, "nodes-anchor", "core", "btcd.stdout.log")
+	require.Equal(t, path, network.Core.logFile, "must be the owned Core stdout")
+	script, err := wallet.GetPkScriptFromAddress(channel)
+	require.NoError(t, err)
+	peer := &rgbPeerReadyLog{path: path, channel: channel, script: hex.EncodeToString(script)}
+	t.Cleanup(func() {
+		if peer.file != nil {
+			_ = peer.file.Close()
+		}
+	})
+	return startSDKPWARegtestBitcoinControllerInternal(t, address, mine, nil, nil, peer, network)
+}
+
+func (p *rgbPeerReadyLog) pin(snapshot *posPWASnapshot, funding string) bool {
+	if len(snapshot.Nodes) != 2 {
+		return false
+	}
+	var exact *posPWAAnchorEvidence
+	for i := range snapshot.Anchors {
+		anchor := &snapshot.Anchors[i]
+		if strings.HasPrefix(anchor.FundingOutpoint, funding+":") {
+			if exact != nil {
+				return false
+			}
+			exact = anchor
+		}
+	}
+	if exact == nil || !exact.NativeProof || !rgbPeerTxID.MatchString(exact.TxID) || exact.Height <= 0 ||
+		exact.Height > snapshot.Height || slices.Contains(snapshot.MempoolTxIDs, exact.TxID) ||
+		exact.Value != 0 || len(exact.Outputs) == 0 {
+		return false
+	}
+	out := exact.Outputs[0]
+	if out.N != 0 || out.Value != 0 || out.PkScript != p.script || len(out.Assets) != 1 {
+		return false
+	}
+	asset := &out.Assets[0]
+	if asset.Name.Protocol != "rgb11" || asset.Name.Type != "f" || asset.BindingSat != 0 || asset.Amount.Sign() <= 0 {
+		return false
+	}
+	p.outpoint = exact.TxID + ":0"
+	return true
+}
+
+func (p *rgbPeerReadyLog) serve(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Channel string `json:"channel"`
+		Anchor  string `json:"anchor"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil || req.Channel != p.channel {
+		http.Error(w, "invalid owned private RGB readiness request", http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path == "/private-rgb-core-arm" {
+		if req.Anchor != "" || p.file != nil {
+			http.Error(w, "private RGB readiness can be armed only once", http.StatusConflict)
+			return
+		}
+		if !p.arm() {
+			http.Error(w, "owned Core readiness log unavailable", http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"armed": true})
+		return
+	}
+	if p.file == nil || p.outpoint == "" || req.Anchor != p.outpoint {
+		http.Error(w, "private RGB Anchor readiness is not bound", http.StatusConflict)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		ready, valid := p.read()
+		if !valid {
+			http.Error(w, "owned Core readiness log changed or exceeded its read bound", http.StatusBadGateway)
+			return
+		}
+		if ready {
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ready": true})
+			return
+		}
+		select {
+		case <-ctx.Done():
+			http.Error(w, fmt.Sprintf("Core did not finish this exact private RGB splice (enabled=%t saved_ready=%t anchor_confirmed=%t)",
+				p.enabled, p.saved, p.confirmed), http.StatusGatewayTimeout)
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func (p *rgbPeerReadyLog) arm() bool {
+	info, err := os.Lstat(p.path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		return false
+	}
+	file, err := os.Open(p.path)
+	if err != nil {
+		return false
+	}
+	current, err := file.Stat()
+	if err != nil || !os.SameFile(info, current) || current.Size() < info.Size() {
+		_ = file.Close()
+		return false
+	}
+	p.file, p.start, p.next = file, current.Size(), current.Size()
+	return true
+}
+
+func (p *rgbPeerReadyLog) read() (ready, valid bool) {
+	const readLimit = 8 << 20
+	info, err := p.file.Stat()
+	current, pathErr := os.Lstat(p.path)
+	if err != nil || pathErr != nil || !current.Mode().IsRegular() || current.Mode().Perm() != 0o600 ||
+		!os.SameFile(info, current) || info.Size() < p.next || info.Size()-p.start > readLimit {
+		return false, false
+	}
+	reader := bufio.NewReader(io.NewSectionReader(p.file, p.next, info.Size()-p.next))
+	pending := "L2 utxo " + p.outpoint + " is pending\n"
+	enabled := "L2 utxo " + p.outpoint + " is enabled\n"
+	saved := "SaveChannelInDB succ. " + p.channel + "  10\n"
+	confirmed := "L2 Tx confirmed: " + strings.TrimSuffix(p.outpoint, ":0") + "\n"
+	finalized := "handleSplicingInChannelReady channel ready: " + p.channel + "\n"
+	for {
+		line, err := reader.ReadString('\n')
+		if err == io.EOF {
+			// Leave an in-flight write unread until its full line arrives.
+			return false, true
+		}
+		if err != nil {
+			return false, false
+		}
+		p.next += int64(len(line))
+		const layout = "2006-01-02 15:04:05"
+		if len(line) <= len(layout) {
+			continue
+		}
+		message, ok := strings.CutPrefix(line[len(layout):], " [info] default: ")
+		if !ok || (message != pending && message != enabled && message != saved &&
+			message != confirmed && message != finalized) {
+			continue
+		}
+		if _, err := time.Parse(layout, line[:len(layout)]); err != nil {
+			continue
+		}
+		// The runtime promotion logs inside the channel lock; a same-channel
+		// READY save and the exact anchor's local confirmation precede the
+		// original finalizer. A later pending record invalidates this sequence.
+		switch message {
+		case pending, enabled:
+			p.enabled, p.saved, p.confirmed = message == enabled, false, false
+		case saved:
+			p.saved = p.enabled
+		case confirmed:
+			p.confirmed = p.saved
+		case finalized:
+			if p.confirmed {
+				return true, true
+			}
+		}
+	}
+}
+
 var localRGBPool = regexp.MustCompile(`^bcrt1[0-9a-z]+_rgb11:f:[a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4}_transcend\.tc$`)
+
+func readSpliceCloseReadiness(w http.ResponseWriter, r *http.Request, core *testHarness) {
+	var req struct {
+		ResvID       string `json:"resv_id"`
+		TxID         string `json:"txid"`
+		Channel      string `json:"channel"`
+		CommitHeight *int   `json:"commit_height"`
+		ChannelPoint string `json:"channel_point"`
+		Funding      string `json:"funding"`
+		Anchor       string `json:"anchor"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&req); err != nil {
+		http.Error(w, "invalid splice readiness request", http.StatusBadRequest)
+		return
+	}
+	id, err := strconv.ParseInt(req.ResvID, 10, 64)
+	tx, txErr := btcwire.NewOutPointFromString(req.TxID + ":0")
+	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != req.ResvID || txErr != nil || tx.Hash.String() != req.TxID ||
+		!strings.HasPrefix(req.Channel, "bcrt1") || len(req.Channel) > 90 || strings.ContainsAny(req.Channel, "/?#%") || core == nil {
+		http.Error(w, "invalid splice readiness identity", http.StatusBadRequest)
+		return
+	}
+	if req.CommitHeight != nil && (*req.CommitHeight <= 0 || !strings.HasPrefix(req.ChannelPoint, req.TxID+":") ||
+		!strings.HasPrefix(req.Funding, req.TxID+":") || !strings.HasSuffix(req.Anchor, ":0")) {
+		http.Error(w, "invalid confirmed splice readiness request", http.StatusBadRequest)
+		return
+	}
+	var result struct {
+		Matched bool `json:"matched"`
+		Active  bool `json:"active"`
+	}
+	write := func() {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(result)
+	}
+	base := "http://" + core.stpAddr + "/regtest/info/"
+	var reply struct {
+		Code *int
+		Msg  string
+		Resv *string `json:"resvs"`
+	}
+	if err := posPWAReadJSON(base+"resv/"+req.ResvID, &reply); err != nil || reply.Code == nil || reply.Resv == nil {
+		http.Error(w, "Core splice readiness unavailable", http.StatusBadGateway)
+		return
+	}
+	if *reply.Code == 0 {
+		var active struct {
+			Id         int64
+			ChannelId  string
+			Status     wallet.ResvStatus
+			SplicingTx *btcwire.MsgTx
+		}
+		if err := json.Unmarshal([]byte(*reply.Resv), &active); err != nil || active.Id != id ||
+			active.ChannelId != req.Channel || active.SplicingTx == nil || active.SplicingTx.TxID() != req.TxID {
+			http.Error(w, "Core splice reservation did not match", http.StatusBadGateway)
+			return
+		}
+		result.Active = active.Status >= wallet.RS_SPLICINGIN_STARTED && active.Status <= wallet.RS_SPLICINGIN_ANCHOR_BROADCASTED
+		result.Matched = result.Active
+		write()
+		return
+	}
+	if *reply.Code != -1 || reply.Msg != "not found" || *reply.Resv != "" {
+		http.Error(w, "unexpected Core splice reservation response", http.StatusBadGateway)
+		return
+	}
+	if req.CommitHeight != nil {
+		var channel struct {
+			Code    *int
+			Channel *struct {
+				ChannelId     string
+				Status        wallet.ChannelStatus
+				CommitHeight  int
+				ChanPoint     string
+				FundingUtxos  []string
+				UtxoL2        []struct{ OutPointStr string } `json:"UtxosL2"`
+				PendingUtxos  []string
+				PendingUtxoL2 []struct{} `json:"pendingUtxosL2"`
+			}
+		}
+		if err := posPWAReadJSON(base+"channel/"+url.PathEscape(req.Channel), &channel); err != nil ||
+			channel.Code == nil || *channel.Code != 0 || channel.Channel == nil {
+			http.Error(w, "Core channel readiness unavailable", http.StatusBadGateway)
+			return
+		}
+		current := channel.Channel
+		if current.ChannelId == req.Channel && current.Status == wallet.CS_READY && current.CommitHeight == *req.CommitHeight &&
+			current.ChanPoint == req.ChannelPoint && slices.Contains(current.FundingUtxos, req.Funding) &&
+			current.PendingUtxos != nil && len(current.PendingUtxos) == 0 && current.PendingUtxoL2 != nil && len(current.PendingUtxoL2) == 0 {
+			result.Matched = slices.ContainsFunc(current.UtxoL2, func(output struct{ OutPointStr string }) bool {
+				return output.OutPointStr == req.Anchor
+			})
+		}
+	}
+	write()
+}
 
 func waitRGBPeerDeposit(ctx context.Context, network *realSatoshiNet, contract, outpoint string) error {
 	for _, node := range []*testHarness{network.Bootstrap, network.Core} {
@@ -655,6 +1094,47 @@ func readSDKPWARegtestSatoshiNetSnapshot(network *realSatoshiNet, after int32) (
 	}
 	sort.Strings(result.MempoolTxIDs)
 	return result, nil
+}
+
+// Only for the shared Market fixture. Observe both pools separately and
+// refuse the sample if either canonical tip moved during the read.
+func rgbMarketPendingCounts(network *realSatoshiNet, snap *posPWASnapshot) ([2]int, error) {
+	var counts [2]int
+	if network.Core == nil || network.Bootstrap == nil || network.Core == network.Bootstrap || len(snap.Nodes) != 2 {
+		return counts, fmt.Errorf("need the two distinct owned Market nodes")
+	}
+	nodes := [2]*testHarness{network.Core, network.Bootstrap}
+	checkTip := func(node *testHarness) error {
+		if node.Client == nil {
+			return fmt.Errorf("missing %s RPC client", node.role)
+		}
+		hash, height, err := node.Client.GetBestBlock()
+		if err != nil {
+			return err
+		}
+		if height != snap.Height || hash.String() != snap.Hash {
+			return fmt.Errorf("%s tip changed during shared Market observation", node.role)
+		}
+		return nil
+	}
+	for _, node := range nodes {
+		if err := checkTip(node); err != nil {
+			return counts, err
+		}
+	}
+	for i, node := range nodes {
+		pool, err := node.Client.GetRawMempool()
+		if err != nil {
+			return counts, err
+		}
+		counts[i] = len(pool)
+	}
+	for _, node := range nodes {
+		if err := checkTip(node); err != nil {
+			return counts, err
+		}
+	}
+	return counts, nil
 }
 
 // Confirm only the transaction already submitted by the SDK WASM case. The

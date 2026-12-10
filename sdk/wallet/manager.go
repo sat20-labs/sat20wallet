@@ -179,6 +179,7 @@ type Manager struct {
 	accountBackupWake           chan struct{}
 	accountDBFault              atomic.Pointer[error]
 	accountGeneration           uint64
+	accountAppliedResults       map[string]*accountScopeResult // undelivered results of the current session, guarded by mutex
 	debugID                     uint64
 	messageSendMu               sync.Mutex
 	rgbMailboxMu                sync.Mutex

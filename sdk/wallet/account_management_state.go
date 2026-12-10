@@ -135,6 +135,7 @@ func (p *Manager) accountOperationActive() bool {
 }
 
 func (p *Manager) bumpAccountGenerationLocked() {
+	p.invalidateAccountEcho()
 	p.accountGeneration++
 	if p.accountGeneration == 0 {
 		p.accountGeneration = 1

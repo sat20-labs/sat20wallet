@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,6 +57,21 @@ func lockE2ERuntime(lane string) error {
 	const splitPort = 25000
 	lockPath := filepath.Join(os.TempDir(), "sat20wallet-satoshinet-rpctest.lock")
 	mode := unix.LOCK_EX
+	if macScopedLock() {
+		if lane != "" {
+			return fmt.Errorf("Mac offline uses the original exclusive E2E lock")
+		}
+		query, err := exec.Command("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR").Output()
+		if err != nil || !filepath.IsAbs(strings.TrimSpace(string(query))) {
+			return fmt.Errorf("cannot verify Mac system test TMPDIR")
+		}
+		canonical, err := filepath.EvalSymlinks(strings.TrimSpace(string(query)))
+		tmp, tempErr := filepath.EvalSymlinks(os.TempDir())
+		if err != nil || tempErr != nil || tmp != canonical {
+			return fmt.Errorf("Mac TMPDIR would split the original E2E lock")
+		}
+		lockPath = filepath.Join(canonical, filepath.Base(lockPath))
+	}
 	if lane != "" {
 		selector := flag.Lookup("test.run").Value.String()
 		switch lane {
@@ -88,13 +105,25 @@ func lockE2ERuntime(lane string) error {
 	return nil
 }
 
+func macScopedLock() bool {
+	return runtime.GOOS == "darwin" && os.Getenv(macOfflineGroupEnv) == "1"
+}
+
 func holdE2ELock(path string, mode int) error {
-	lock, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	flags := os.O_CREATE | os.O_RDWR
+	if macScopedLock() {
+		flags |= unix.O_NOFOLLOW | unix.O_NONBLOCK
+	}
+	lock, err := os.OpenFile(path, flags, 0o600)
 	if err != nil {
 		return err
 	}
 	err = unix.Flock(int(lock.Fd()), mode|unix.LOCK_NB)
 	if err == unix.EWOULDBLOCK || err == unix.EAGAIN {
+		if macScopedLock() {
+			_ = lock.Close()
+			return fmt.Errorf("original Mac E2E lock became busy; no test resources started")
+		}
 		fmt.Fprintln(os.Stderr, "waiting for the previous SatoshiNet E2E run and its nodes to exit")
 		started := time.Now()
 		err = unix.Flock(int(lock.Fd()), mode)
@@ -103,6 +132,17 @@ func holdE2ELock(path string, mode int) error {
 	if err != nil {
 		_ = lock.Close()
 		return err
+	}
+	if macScopedLock() {
+		opened, fileErr := lock.Stat()
+		entry, entryErr := os.Lstat(path)
+		var st unix.Stat_t
+		if fileErr != nil || entryErr != nil || !opened.Mode().IsRegular() ||
+			opened.Mode().Perm() != 0o600 || !os.SameFile(opened, entry) ||
+			unix.Fstat(int(lock.Fd()), &st) != nil || st.Uid != uint32(os.Getuid()) || st.Nlink != 1 {
+			_ = lock.Close()
+			return fmt.Errorf("the original Mac E2E lock inode or ownership was not verified")
+		}
 	}
 	satoshinetRuntimeLocks = append(satoshinetRuntimeLocks, lock)
 	return nil

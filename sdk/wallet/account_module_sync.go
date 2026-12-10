@@ -87,9 +87,16 @@ func (p *Manager) accountModuleFailure(entry account.ManagedEntry, cause error, 
 
 func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog AccountManagedDataCatalog,
 	value *accountLocalKV, remote *dkvsValue, encoded, payload []byte, pending bool, settlement ...*rgb11AccountSettlement) error {
+	_, err := p.importAccountValueResult(entry, catalog, value, remote, encoded, payload, pending, false, settlement...)
+	return err
+}
+
+func (p *Manager) importAccountValueResult(entry account.ManagedEntry, catalog AccountManagedDataCatalog,
+	value *accountLocalKV, remote *dkvsValue, encoded, payload []byte, pending, deferToNotice bool,
+	settlement ...*rgb11AccountSettlement) (bool, error) {
 	// Wait for existing RGB actions before applying account data. A waiting
 	// import also prevents new actions from entering the module.
-	applied := false
+	applied, changed := false, false
 	if entry.Provider == rgb11AccountManagedProviderID || entry.Provider == "wallets" {
 		p.rgbManagedExecutionMu.Lock()
 		defer func() {
@@ -107,7 +114,7 @@ func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog Account
 	if entry.Provider == "wallets" {
 		repaired, merged, err := p.prepareAccountWalletImport(value.AccountID, payload, &destructiveCatalog)
 		if err != nil && (!destructiveCatalog || !errors.Is(err, ErrRGB11ConflictNeedsReview)) {
-			return err
+			return false, err
 		}
 		if merged != nil {
 			defer zeroBytes(merged)
@@ -115,13 +122,13 @@ func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog Account
 		}
 	}
 	if err := p.validateAccountPayload(entry, catalog, payload); err != nil {
-		return err
+		return false, err
 	}
 	p.mutex.Lock()
 	if p.accountProfile == nil || p.accountProfile.AccountID != value.AccountID ||
 		p.cfg.Chain != value.Network || len(p.accountSecret) != 32 || p.accountPassword == "" {
 		p.mutex.Unlock()
-		return errAccountSnapshotChanged
+		return false, errAccountSnapshotChanged
 	}
 	live, err := p.readAccountLocal(value.AccountID, entry.Provider, entry.Scope)
 	if err == nil && live != nil && live.Generation != value.Generation {
@@ -129,7 +136,7 @@ func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog Account
 	}
 	if err != nil {
 		p.mutex.Unlock()
-		return err
+		return false, err
 	}
 	if live == nil {
 		live = value
@@ -148,7 +155,7 @@ func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog Account
 	if pending && live.Generation == live.Confirmed {
 		if live.Generation == ^uint64(0) {
 			p.mutex.Unlock()
-			return fmt.Errorf("account change counter overflow")
+			return false, fmt.Errorf("account change counter overflow")
 		}
 		live.Generation++
 	}
@@ -165,26 +172,27 @@ func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog Account
 	}
 	p.mutex.Unlock()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := p.importAccountPayload(entry, catalog, payload, settlement...); err != nil {
-		return err
+	changed, err = p.importAccountPayload(entry, catalog, payload, deferToNotice, settlement...)
+	if err != nil {
+		return false, err
 	}
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	current, err := p.readAccountLocal(value.AccountID, entry.Provider, entry.Scope)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if exactSettlement || destructiveCatalog {
 		// The selected business rows already committed under its atomic local
 		// CAS. Only now record the selected account generation.
 		if current != nil && current.Generation != priorGeneration {
-			return errAccountSnapshotChanged
+			return false, errAccountSnapshotChanged
 		}
 		current = live
 	} else if current == nil || current.Generation != live.Generation {
-		return errAccountSnapshotChanged
+		return false, errAccountSnapshotChanged
 	}
 	current.Restoring, current.Conflict, current.LastError = false, false, ""
 	current.LastErrorCode = ""
@@ -194,7 +202,7 @@ func (p *Manager) importAccountValue(entry account.ManagedEntry, catalog Account
 	}
 	err = p.saveAccountReceipt(current)
 	applied = err == nil
-	return err
+	return applied && changed, err
 }
 
 func (p *Manager) syncAccountImport(store *dkvsStore, snapshot *accountManagementSyncSnapshot,
@@ -225,9 +233,13 @@ func (p *Manager) syncAccountImport(store *dkvsStore, snapshot *accountManagemen
 }
 
 func (p *Manager) syncAccountModule(store *dkvsStore, snapshot *accountManagementSyncSnapshot,
-	catalog AccountManagedDataCatalog, entry account.ManagedEntry) error {
+	catalog AccountManagedDataCatalog, entry account.ManagedEntry, canLackBackup bool, results *[]accountScopeResult) error {
+	start := len(*results)
 	for attempt := 0; attempt < 3; attempt++ {
-		err := p.syncAccountModuleOnce(store, snapshot, catalog, entry)
+		err := p.syncAccountModuleOnce(store, snapshot, catalog, entry, canLackBackup, results)
+		if err != nil {
+			*results = (*results)[:start]
+		}
 		if !errors.Is(err, errWalletBaselineChanged) {
 			return err
 		}
@@ -246,7 +258,7 @@ func (p *Manager) syncAccountModule(store *dkvsStore, snapshot *accountManagemen
 }
 
 func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManagementSyncSnapshot,
-	catalog AccountManagedDataCatalog, entry account.ManagedEntry) error {
+	catalog AccountManagedDataCatalog, entry account.ManagedEntry, canLackBackup bool, results *[]accountScopeResult) error {
 	if entry.Deleted {
 		return nil
 	}
@@ -317,10 +329,14 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 	if manualReview && (remote == nil || fresh || value.Restoring || value.Generation == 0) {
 		return p.accountModuleFailure(entry, rgb11ManualConflict("", "", ""), nil)
 	}
+	if canLackBackup && observed == nil && (value == nil || value.Confirmed == 0 && value.Baseline == nil && !value.Restoring) {
+		p.stageAccountResult(results, store, snapshot, catalog, entry, accountSyncNoBackup, nil, value, reused, false)
+	}
 	if reused && !fresh && len(snapshot.pending) == 0 && !snapshot.profile.InitialBackupPending &&
 		sameConfirmedAccountRecord(value, remote, &snapshot.profile) && value.Codec == entry.Codec && store.watchCovers(entry.Key) {
 		// The installed record is already the confirmed business version.
 		// A foreign change or local dirty generation cannot use this path.
+		p.stageAccountResult(results, store, snapshot, catalog, entry, accountSyncAligned, remote, value, true, false)
 		return nil
 	}
 	var remotePayload []byte
@@ -334,6 +350,21 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 			return p.accountModuleFailure(entry, err, remote)
 		}
 	}
+	importRemote := func(value *accountLocalKV, settlement ...*rgb11AccountSettlement) error {
+		if entry.Provider == "wallets" {
+			return p.syncAccountImport(store, snapshot, entry, catalog, value, remote, remote.Value, remotePayload, false, settlement...)
+		}
+		changed, err := p.importAccountValueResult(entry, catalog, value, remote, remote.Value, remotePayload, false, true, settlement...)
+		if err != nil {
+			return p.accountModuleFailure(entry, err, remote, settlement...)
+		}
+		outcome := accountSyncAligned
+		if changed {
+			outcome = accountSyncApplied
+		}
+		p.stageAccountResult(results, store, snapshot, catalog, entry, outcome, remote, value, reused, false)
+		return nil
+	}
 	if value == nil || value.Restoring && len(value.Value) == 0 || value.Generation == 0 {
 		if value == nil || value.Generation == 0 {
 			value = &accountLocalKV{Version: 1, AccountID: snapshot.profile.AccountID, Network: p.cfg.Chain,
@@ -342,9 +373,11 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		if remote == nil {
 			return p.accountModuleFailure(entry, ErrDKVSRecordNotFound, nil)
 		}
-		return p.syncAccountImport(store, snapshot, entry, catalog, value, remote, remote.Value, remotePayload, false)
+		return importRemote(value)
 	}
-	if value.Restoring {
+	resumedRestore := value.Restoring
+	outcome := accountSyncAligned
+	if resumedRestore {
 		encoded := value.Value
 		payload, err := openAccountPayload(snapshot.secret, value.AccountID, snapshot.network, entry, encoded)
 		if err == nil {
@@ -362,8 +395,14 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 			payload = bytes.Clone(remotePayload)
 		}
 		defer zeroBytes(payload)
-		if err := p.importAccountValue(entry, catalog, value, observed, encoded, payload, value.Confirmed < value.Generation); err != nil {
+		pending := value.Confirmed < value.Generation
+		current := !pending && remote != nil && bytes.Equal(encoded, remote.Value)
+		changed, err := p.importAccountValueResult(entry, catalog, value, observed, encoded, payload, pending, true)
+		if err != nil {
 			return p.accountModuleFailure(entry, err, remote)
+		}
+		if changed && current {
+			outcome = accountSyncApplied
 		}
 		p.mutex.RLock()
 		value, err = p.readAccountLocal(snapshot.profile.AccountID, entry.Provider, entry.Scope)
@@ -371,6 +410,10 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		if err != nil || value == nil {
 			return err
 		}
+	}
+	samePayload := bytes.Equal
+	if entry.Provider == rgb11AccountManagedProviderID {
+		samePayload = sameRGB11RecoveryPayload
 	}
 	// A clean local module needs no Export. Only that changed remote module is
 	// imported; other scopes are not included in its provider catalog.
@@ -390,14 +433,18 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 			}
 			return p.publishAccountValue(store, value, snapshot.root, snapshot.profile)
 		}
-		if bytes.Equal(localPayload, remotePayload) {
+		if samePayload(localPayload, remotePayload) {
 			value, err = p.captureAccountValue(value.AccountID, entry.Provider, entry.Scope, entry.Key, entry.Codec, remote.Value, value.Generation)
 			if err != nil {
 				return err
 			}
-			return p.confirmAccountValue(store, snapshot, value, remote)
+			err = p.confirmAccountValue(store, snapshot, value, remote)
+			if err == nil && accountRecordMatchesStorage(remote, &snapshot.profile) {
+				p.stageAccountResult(results, store, snapshot, catalog, entry, outcome, remote, value, reused, false)
+			}
+			return err
 		}
-		return p.syncAccountImport(store, snapshot, entry, catalog, value, remote, remote.Value, remotePayload, false)
+		return importRemote(value)
 	}
 	localPayload, err := p.exportAccountPayload(entry, catalog)
 	if err != nil {
@@ -412,7 +459,7 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		}
 		defer zeroBytes(basePayload)
 	}
-	if remote != nil && bytes.Equal(localPayload, remotePayload) {
+	if remote != nil && samePayload(localPayload, remotePayload) {
 		if manualReview {
 			// DKVS equivalence by itself is not a wallet settlement receipt.
 			return p.accountModuleFailure(entry, rgb11ManualConflict("", "", ""), nil)
@@ -421,14 +468,27 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		if err != nil {
 			return err
 		}
-		return p.confirmAccountValue(store, snapshot, captured, remote)
+		err = p.confirmAccountValue(store, snapshot, captured, remote)
+		if err == nil && accountRecordMatchesStorage(remote, &snapshot.profile) {
+			p.stageAccountResult(results, store, snapshot, catalog, entry, outcome, remote, captured, reused, false)
+		}
+		return err
 	}
-	if manualReview && bytes.Equal(remotePayload, basePayload) {
+	remoteMatchesBase := samePayload(remotePayload, basePayload)
+	if manualReview && remoteMatchesBase {
 		return p.accountModuleFailure(entry, rgb11ManualConflict("", "", ""), nil)
 	}
-	if !fresh && remote != nil && !bytes.Equal(remotePayload, basePayload) {
-		if !manualReview && len(newWallets) == 0 && bytes.Equal(localPayload, basePayload) {
-			return p.syncAccountImport(store, snapshot, entry, catalog, value, remote, remote.Value, remotePayload, false)
+	var relay *accountScopeResult
+	if !resumedRestore && !fresh && remote != nil && value.Baseline != nil && remoteMatchesBase {
+		start := len(*results)
+		p.stageAccountResult(results, store, snapshot, catalog, entry, accountSyncAligned, remote, value, reused, true)
+		if len(*results) > start {
+			relay = &(*results)[start]
+		}
+	}
+	if !fresh && remote != nil && !remoteMatchesBase {
+		if !manualReview && len(newWallets) == 0 && samePayload(localPayload, basePayload) {
+			return importRemote(value)
 		}
 		var merged []byte
 		var settlement *rgb11AccountSettlement
@@ -470,7 +530,7 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 			// The RGB merger verified the exact already-confirmed remote
 			// witness. Import that existing generation; do not re-seal or
 			// publish a paid CAS for unchanged business data.
-			return p.syncAccountImport(store, snapshot, entry, catalog, value, remote, remote.Value, remotePayload, false, settlement)
+			return importRemote(value, settlement)
 		}
 		encoded, err := sealAccountPayload(snapshot.secret, value.AccountID, snapshot.network, entry, merged)
 		if err != nil {
@@ -503,7 +563,7 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 	if err != nil {
 		return err
 	}
-	err = p.publishAccountValue(store, value, snapshot.root, snapshot.profile)
+	err = p.publishAccountValue(store, value, snapshot.root, snapshot.profile, relay)
 	if err != nil && !isDKVSNetworkFailure(err) && !accountACKCleanupOnly(err) {
 		return p.accountModuleFailure(entry, err, remote)
 	}
@@ -526,8 +586,19 @@ func (p *Manager) syncAccountModulesFromWatch(ctx context.Context, view *account
 	snapshot, store := base.snapshot, base.store
 	index, remoteIndex, catalog := base.index, base.remoteIndex, base.catalog
 	needsRestore, finish := base.needsRestore, base.finish
+	var notices []accountScopeResult
 	defer zeroBytes(snapshot.secret)
-	defer func() { finish(result) }()
+	defer func() {
+		if result == nil && ctx != nil {
+			result = ctx.Err()
+		}
+		result = p.stopAccountDB(result)
+		finish(result)
+		p.rememberAppliedResults(notices)
+		if result == nil {
+			p.deliverAccountResults(ctx, store, snapshot, catalog, notices)
+		}
+	}()
 	var failures []error
 	failedKeys := make(map[string]bool)
 	walletsReady := false
@@ -555,7 +626,7 @@ func (p *Manager) syncAccountModulesFromWatch(ctx context.Context, view *account
 		if entry.Deleted {
 			continue
 		}
-		if err := p.syncAccountModule(store, snapshot, catalog, entry); err != nil {
+		if err := p.syncAccountModule(store, snapshot, catalog, entry, false, &notices); err != nil {
 			if err = p.stopAccountDB(err); accountSyncInterrupted(err) {
 				return err
 			}
@@ -583,6 +654,9 @@ func (p *Manager) syncAccountModulesFromWatch(ctx context.Context, view *account
 		return err
 	}
 	known := accountEntryMap(index)
+	// Only a scope outside the verified directory (or a first local backup)
+	// can lack a remote module. An indexed but missing record is unresolved.
+	canLackBackup := (remoteIndex != nil && walletsReady) || (snapshot.profile.InitialBackupPending && !needsRestore)
 	p.mutex.RLock()
 	values, err := p.listAccountLocal(snapshot.profile.AccountID)
 	p.mutex.RUnlock()
@@ -600,7 +674,7 @@ func (p *Manager) syncAccountModulesFromWatch(ctx context.Context, view *account
 		if err != nil {
 			return err
 		}
-		if err := p.syncAccountModule(store, snapshot, catalog, entry); err != nil {
+		if err := p.syncAccountModule(store, snapshot, catalog, entry, canLackBackup, &notices); err != nil {
 			if err = p.stopAccountDB(err); accountSyncInterrupted(err) {
 				return err
 			}
@@ -625,9 +699,6 @@ func (p *Manager) syncAccountModulesFromWatch(ctx context.Context, view *account
 			return err
 		}
 		failures = append(failures, err)
-	}
-	if needsRestore || base.readyLater {
-		finish(nil)
 	}
 	cleanup := false
 	p.mutex.RLock()

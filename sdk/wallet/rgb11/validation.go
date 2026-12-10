@@ -187,8 +187,13 @@ func (r *ValidationReceipt) validateStatus(expectedHash, expectedStatus string) 
 }
 
 func (r *ValidationReceipt) Hash() (string, error) {
+	if r == nil {
+		return "", ErrValidationReceipt
+	}
+	canonical := *r
+	canonical.ValidatedAt = 1
 	var buf bytes.Buffer
-	if err := encodeValidationReceipt(strict.NewEncoder(&buf), r); err != nil {
+	if err := encodeValidationReceipt(strict.NewEncoder(&buf), &canonical); err != nil {
 		return "", err
 	}
 	hash := consensus.StrictValueHash(buf.Bytes())

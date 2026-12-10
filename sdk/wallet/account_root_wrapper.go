@@ -828,6 +828,9 @@ func (p *Manager) RecoverAccountManagementFromCurrentWallet(ctx context.Context,
 		return recoveryErr
 	})
 	if err != nil {
+		if errors.Is(err, ErrRootAccountNotFound) && ctx.Err() == nil {
+			p.finishLocalRGB11ColdStartup(true)
+		}
 		return results, err
 	}
 	p.finishAccountManagementRestorePostSync()

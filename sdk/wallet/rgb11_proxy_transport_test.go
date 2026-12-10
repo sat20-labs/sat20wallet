@@ -620,6 +620,27 @@ func TestRGB11ProxyDefersNackUntilBitcoinEvidenceIsAvailable(t *testing.T) {
 	}
 }
 
+// The flow indexer only models local UTXOs. Represent its already verified
+// location with a canonical checkpoint in this sender's active RGB scope.
+func seedRGB11ProxyFlowAnchor(t *testing.T, sender *Manager, evidence *rgb11AddressEvidence) {
+	t.Helper()
+	observed, err := evidence.GetTip()
+	if err != nil || observed == nil || observed.Height != 1 || observed.BlockHash == "" {
+		t.Fatalf("expected a one-block synthetic chain: %v", err)
+	}
+	genesis, err := evidence.GetGenesisHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip := RGB11L1ChainPoint(l1CarrierFixturePoint(observed.Height, observed.BlockHash))
+	if err := sender.rgbManager.saveRGB11L1MonitorCheckpoint(&rgb11L1MonitorCheckpoint{
+		Version: rgb11L1MonitorCheckpointVersion, Tip: tip,
+		Blocks: []RGB11L1ChainPoint{{Height: 0, Hash: genesis}, tip},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRGB11ProxyDeliveryWaitsForAckBeforeBroadcast(t *testing.T) {
 	state := &rgb11ProxyTestServer{}
 	server := httptest.NewServer(http.HandlerFunc(state.serveHTTP))
@@ -629,6 +650,7 @@ func TestRGB11ProxyDeliveryWaitsForAckBeforeBroadcast(t *testing.T) {
 	manager, recipient, issued, evidence, _ := newRGB11GenericSendFixture(t)
 	manager.rgbManager.scopeStates.stopReconciliations()
 	recipient.rgbManager.scopeStates.stopReconciliations()
+	seedRGB11ProxyFlowAnchor(t, manager, evidence)
 	request, err := recipient.CreateRGB11Invoice(RGB11InvoiceRequest{
 		Mode: "witness", TransportMode: RGB11ProxyTransport, ContractID: issued.ContractID,
 		TransportEndpoints: []string{"rpc://" + strings.TrimPrefix(server.URL, "http://")},

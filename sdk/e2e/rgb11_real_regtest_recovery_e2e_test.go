@@ -33,6 +33,7 @@ import (
 	"github.com/sat20-labs/sat20wallet/sdk/account"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
+	dkvscore "github.com/sat20-labs/sat20wallet/sdk/wallet/dkvs"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	walletutils "github.com/sat20-labs/sat20wallet/sdk/wallet/utils"
 	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
@@ -268,9 +269,17 @@ func (p *rgb11RegtestProxy) object(recipientID string) (rgb11RegtestProxyObject,
 	return result, true
 }
 
+// To exercise PendingReceiveColdReopen on a new real fixture, select the
+// existing sdk-rgb-closed-loop workspace stage with SAT20_REAL_RGB_PENDING_REOPEN=1.
+// The default stage retains its original standard/recovery/direct runtime.
 func TestSDKPWARealRegtestRGB11StandardRecoveryDirectReturn(t *testing.T) {
+	if os.Getenv("SAT20_REAL_RGB_PROXY_COLD") == "1" {
+		t.Run("ProxyColdRestartThenAck", runRGBProxyColdRepro)
+		return
+	}
+	pendingReopen := os.Getenv("SAT20_REAL_RGB_PENDING_REOPEN") == "1"
 	network := prepareSDKPWARegtestNodes(t)
-	ordinaryA, ordinaryB, mineL1 := prepareSDKPWARegtestAssets(t, true)
+	ordinaryA, ordinaryB, mineL1, closeWallet := prepareSDKPWARegtestAssetsWithClose(t, true)
 	attachRGB11RegtestWallet(t, ordinaryA, network)
 	attachRGB11RegtestWallet(t, ordinaryB, network)
 
@@ -388,7 +397,7 @@ func TestSDKPWARealRegtestRGB11StandardRecoveryDirectReturn(t *testing.T) {
 	assertRGB11RegtestAutopayReady(t, ordinaryA)
 	assertRGB11RegtestAutopayReady(t, ordinaryB)
 
-	aPackage, _, _ := ensureRGB11RegtestRecoveryPackage(t, ordinaryA, aAuth)
+	aPackage, aUserSharePath, aPublicLocator := ensureRGB11RegtestRecoveryPackage(t, ordinaryA, aAuth)
 	bPackage, bUserSharePath, bPublicLocator := ensureRGB11RegtestRecoveryPackage(t, ordinaryB, bAuth)
 	require.Equal(t, wallet.AccountStoragePaid, ordinaryA.GetAccountManagementStatus().StorageMode)
 	require.Equal(t, wallet.AccountStoragePaid, ordinaryB.GetAccountManagementStatus().StorageMode)
@@ -482,6 +491,10 @@ func TestSDKPWARealRegtestRGB11StandardRecoveryDirectReturn(t *testing.T) {
 	require.True(t, (aBalance == 300 && bBalance == 0) ||
 		(aBalance == 200 && bBalance == 100) || (aBalance == 250 && bBalance == 50),
 		"resume only from the unstarted, post-standard, or completed real state; got A=%d B=%d", aBalance, bBalance)
+	if pendingReopen {
+		require.True(t, aBalance == 300 && bBalance == 0 && resumePrepared == nil,
+			"PendingReceiveColdReopen requires a fresh standard/direct fixture, not a retained transfer")
+	}
 
 	var standard, standardSender, direct rgb11RegtestTransferEvidence
 	var standardHash string
@@ -667,9 +680,18 @@ func TestSDKPWARealRegtestRGB11StandardRecoveryDirectReturn(t *testing.T) {
 	require.NoError(t, err)
 
 	if balanceBeforeRestore == 100 {
-		direct, directValidationHash = sendRGB11RegtestDirectReturn(t, recoveredB,
-			ordinaryA, network, mineL1, asset)
+		var reopen func(*testing.T, rgb11RegtestTransferEvidence) *wallet.Manager
+		if pendingReopen {
+			reopen = func(leaf *testing.T, ev rgb11RegtestTransferEvidence) *wallet.Manager {
+				return rgb11RegtestPendingReopen(leaf, t, func() { closeWallet(ordinaryA) },
+					ordinaryA, recoveredB, network, aPackage.Envelope.Locator, aUserSharePath,
+					defaults.AutopayContract, aPublicLocator, asset, ev)
+			}
+		}
+		direct, directValidationHash, ordinaryA = sendRGB11RegtestDirectReturn(t, recoveredB,
+			ordinaryA, network, mineL1, asset, reopen)
 	} else {
+		require.False(t, pendingReopen, "PendingReceiveColdReopen must run on the new direct return")
 		require.Equal(t, uint64(50), balanceBeforeRestore,
 			"only an already-confirmed completed direct return may resume with B=50")
 	}
@@ -1471,6 +1493,27 @@ func restoreRGB11RegtestAccount(t *testing.T, network *realSatoshiNet,
 	locator account.Locator, userSharePath string, location wallet.AccountIndexerLocation,
 	autopayContract, publicLocator string) *wallet.Manager {
 	t.Helper()
+	manager, _, _ := restoreRGB11RegtestDevice(t, t, network,
+		locator, userSharePath, location, autopayContract, publicLocator, nil)
+	attachRGB11RegtestWallet(t, manager, network)
+	require.NoError(t, manager.SyncAccountManagementState(context.Background()))
+	status := manager.GetAccountManagementStatus()
+	require.True(t, status.Active)
+	require.True(t, status.RecoveryConfigured)
+	require.Equal(t, locator.AccountID, status.AccountID)
+	require.Equal(t, wallet.AccountStoragePaid, status.StorageMode)
+	rootID, err := manager.RootAccountID()
+	require.NoError(t, err)
+	require.Equal(t, status.AccountID, rootID)
+	return manager
+}
+
+// Native account recovery takes place before a local action monitor is needed.
+func restoreRGB11RegtestDevice(t, lifetime *testing.T, network *realSatoshiNet, locator account.Locator,
+	userSharePath string, location wallet.AccountIndexerLocation, autopayContract, publicLocator string,
+	verify func(*wallet.RecoveredAccountManagementState, []byte)) (
+	*wallet.Manager, func() (*wallet.Manager, func() error), func() error) {
+	t.Helper()
 	l1, err := urlForRGB11RegtestIndexer(os.Getenv("SAT20_REAL_L1_INDEXER"))
 	require.NoError(t, err)
 	require.NotEmpty(t, location.Scheme)
@@ -1490,11 +1533,28 @@ func restoreRGB11RegtestAccount(t *testing.T, network *realSatoshiNet,
 	require.True(t, filepath.IsAbs(runtimeDir))
 	deviceDir, err := os.MkdirTemp(runtimeDir, "rgb-restored-device-")
 	require.NoError(t, err)
-	database := indexerdb.NewKVDB(deviceDir)
-	require.NotNil(t, database)
-	manager := wallet.NewManager(config, database)
-	require.NotNil(t, manager)
-	t.Cleanup(func() { manager.Close(); database.Close() })
+	open := func() (*wallet.Manager, func() error) {
+		database := indexerdb.NewKVDB(deviceDir)
+		require.NotNil(t, database)
+		manager := wallet.NewManager(config, database)
+		require.NotNil(t, manager)
+		var once sync.Once
+		var closeErr error
+		close := func() error {
+			once.Do(func() {
+				manager.Close()
+				closeErr = database.Close()
+			})
+			return closeErr
+		}
+		lifetime.Cleanup(func() {
+			if err := close(); err != nil {
+				lifetime.Errorf("close restored RGB device database: %v", err)
+			}
+		})
+		return manager, close
+	}
+	manager, close := open()
 	loaded, err := manager.LoadAccountRecoveryPackage(location, locator)
 	require.NoError(t, err)
 	require.Equal(t, locator, loaded.Envelope.Locator)
@@ -1506,23 +1566,16 @@ func restoreRGB11RegtestAccount(t *testing.T, network *realSatoshiNet,
 	recoveredState, err := manager.LoadAccountManagementStateForRecovery(
 		location, locator, secret, string(recoveredBackup.Wallets[0].Secret))
 	require.NoError(t, err)
+	if verify != nil {
+		verify(recoveredState, secret)
+	}
 	_, err = manager.RestoreAccountManagementState(*recoveredState, secret,
 		rgb11RegtestWalletPassword, locator, wallet.AccountManagementRestoreOptions{
 			Location: location, StorageMode: wallet.AccountStoragePaid,
 			AutopayContract: autopayContract, PublicLocator: publicLocator,
 		})
 	require.NoError(t, err)
-	attachRGB11RegtestWallet(t, manager, network)
-	require.NoError(t, manager.SyncAccountManagementState(context.Background()))
-	status := manager.GetAccountManagementStatus()
-	require.True(t, status.Active)
-	require.True(t, status.RecoveryConfigured)
-	require.Equal(t, locator.AccountID, status.AccountID)
-	require.Equal(t, wallet.AccountStoragePaid, status.StorageMode)
-	rootID, err := manager.RootAccountID()
-	require.NoError(t, err)
-	require.Equal(t, status.AccountID, rootID)
-	return manager
+	return manager, open, close
 }
 
 func urlForRGB11RegtestIndexer(raw string) (*url.URL, error) {
@@ -1556,8 +1609,9 @@ func awaitRGBRegtestIndexTip(t *testing.T, managers ...*wallet.Manager) {
 }
 
 func sendRGB11RegtestDirectReturn(t *testing.T, sender, receiver *wallet.Manager,
-	network *realSatoshiNet, mineL1 func(address string, blocks int), asset rgb11RegtestNIA) (
-	rgb11RegtestTransferEvidence, string) {
+	network *realSatoshiNet, mineL1 func(address string, blocks int), asset rgb11RegtestNIA,
+	reopen func(*testing.T, rgb11RegtestTransferEvidence) *wallet.Manager) (
+	rgb11RegtestTransferEvidence, string, *wallet.Manager) {
 	t.Helper()
 	receiverEndpoint, err := receiver.EnableConfiguredRGB11AddressReceive(wallet.RGB11ReceiveCapabilityOptions{})
 	require.NoError(t, err)
@@ -1605,41 +1659,97 @@ func sendRGB11RegtestDirectReturn(t *testing.T, sender, receiver *wallet.Manager
 	// In both branches prove the exact durable receiver ACK and sender accepted
 	// ACK/broadcast below; a successful return alone never proves delivery.
 
-	require.Eventually(t, func() bool {
-		_, receiveSyncErr := receiver.SyncConfiguredRGB11AddressMailbox(context.Background(),
-			dkvsindexer.RecordVerificationOptions{})
-		if receiveSyncErr != nil {
-			return false
+	ctx, cancel := context.WithTimeout(t.Context(), rpcReadyTimeout)
+	defer cancel()
+	checkDelivery := func() error {
+		if _, err := receiver.SyncConfiguredRGB11AddressMailbox(ctx, dkvsindexer.RecordVerificationOptions{}); err != nil {
+			return fmt.Errorf("receiver mailbox sync: %w", err)
 		}
-		receiveState, receiveStateErr := rgb11RegtestFindTransferState(receiver, prepared.State.TransferID)
-		if receiveStateErr != nil || receiveState == nil ||
-			receiveState.Direction != "receive" || receiveState.AckStatus != "ack-sent" ||
+		receiveState, err := rgb11RegtestFindTransferState(receiver, prepared.State.TransferID)
+		if err != nil {
+			return fmt.Errorf("read receiver transfer: %w", err)
+		}
+		if receiveState == nil {
+			return errors.New("receiver transfer not found")
+		}
+		if receiveState.Direction != "receive" || receiveState.AckStatus != "ack-sent" ||
 			!receiveState.DeliveryAcknowledged || receiveState.WitnessTxID != prepared.TxID ||
 			receiveState.ConsignmentHash != consignmentHash {
-			return false
+			return fmt.Errorf("receiver transfer direction=%q ACK=%q acknowledged=%t txid_matches=%t consignment_matches=%t",
+				receiveState.Direction, receiveState.AckStatus, receiveState.DeliveryAcknowledged,
+				receiveState.WitnessTxID == prepared.TxID, receiveState.ConsignmentHash == consignmentHash)
 		}
-		_, sendSyncErr := sender.SyncConfiguredRGB11AddressMailbox(context.Background(),
-			dkvsindexer.RecordVerificationOptions{})
-		if sendSyncErr != nil {
-			return false
+		if _, err := sender.SyncConfiguredRGB11AddressMailbox(ctx, dkvsindexer.RecordVerificationOptions{}); err != nil {
+			return fmt.Errorf("sender mailbox sync: %w", err)
 		}
-		sendState, sendStateErr := rgb11RegtestFindTransferState(sender, prepared.State.TransferID)
-		if sendStateErr != nil || sendState == nil || sendState.Direction != "send" ||
-			sendState.Status != "broadcast" || sendState.AckStatus != "accepted" ||
+		sendState, err := rgb11RegtestFindTransferState(sender, prepared.State.TransferID)
+		if err != nil {
+			return fmt.Errorf("read sender transfer: %w", err)
+		}
+		if sendState == nil {
+			return errors.New("sender transfer not found")
+		}
+		// Reconciliation can project an already broadcast transaction as pending.
+		// The original transaction must still be present in the real mempool.
+		if sendState.Direction != "send" || (sendState.Status != "broadcast" && sendState.Status != "pending") ||
+			sendState.AckStatus != "accepted" ||
 			!sendState.DeliveryAcknowledged || sendState.WitnessTxID != prepared.TxID ||
 			sendState.ConsignmentHash != consignmentHash {
-			return false
+			return fmt.Errorf("sender transfer direction=%q status=%q ACK=%q acknowledged=%t txid_matches=%t consignment_matches=%t",
+				sendState.Direction, sendState.Status, sendState.AckStatus, sendState.DeliveryAcknowledged,
+				sendState.WitnessTxID == prepared.TxID, sendState.ConsignmentHash == consignmentHash)
+		}
+		raw, err := runRegtestCLI(ctx, os.Getenv("SAT20_REAL_BITCOIN_CLI"), os.Getenv("SAT20_REAL_BITCOIN_DATADIR"),
+			os.Getenv("SAT20_REAL_BITCOIN_RPC_PORT"), "getrawmempool")
+		if err != nil {
+			return err
 		}
 		var mempool []string
-		if json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool) != nil {
-			return false
+		if err := json.Unmarshal(raw, &mempool); err != nil {
+			return fmt.Errorf("decode Bitcoin mempool: %w", err)
 		}
-		return containsString(mempool, prepared.TxID)
-	}, rpcReadyTimeout, 200*time.Millisecond,
-		"the exact receiver ACK, sender broadcast state, and original txid did not converge")
+		if !containsString(mempool, prepared.TxID) {
+			return fmt.Errorf("original txid %s is missing from the Bitcoin mempool", prepared.TxID)
+		}
+		return nil
+	}
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	// Run checks in the test goroutine so teardown cannot close Pebble while
+	// a mailbox sync is still returning after the deadline.
+	var lastCheck error
+	for ctx.Err() == nil {
+		err := checkDelivery()
+		if ctx.Err() != nil && lastCheck != nil {
+			break
+		}
+		lastCheck = err
+		if lastCheck == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	require.NoError(t, ctx.Err(), "receiver ACK, sender broadcast state, and original txid did not converge (last check: %v)", lastCheck)
+	cancel()
 
-	confirmRGB11RegtestL1Tx(t, sender, prepared.TxID,
-		sender.GetWallet().GetAddressByIndex(1), mineL1)
+	evidence := rgb11RegtestTransferEvidence{
+		TransferID: prepared.State.TransferID, TxID: prepared.TxID,
+		ConsignmentHash: consignmentHash,
+	}
+	if reopen == nil {
+		confirmRGB11RegtestL1Tx(t, sender, prepared.TxID,
+			sender.GetWallet().GetAddressByIndex(1), mineL1)
+	} else {
+		ran := false
+		require.True(t, t.Run("PendingReceiveColdReopen", func(leaf *testing.T) {
+			ran = true
+			receiver = reopen(leaf, evidence)
+		}), "the pending cold-reopen leaf failed")
+		require.True(t, ran, "the requested PendingReceiveColdReopen leaf must be selected")
+	}
 	receipt, err := receiver.ValidateRGB11Consignment(context.Background(), rawConsignment)
 	require.NoError(t, err)
 	validationHash := rgb11RegtestAssertReceipt(t, receipt, asset.AssetName, asset.ContractID,
@@ -1651,15 +1761,356 @@ func sendRGB11RegtestDirectReturn(t *testing.T, sender, receiver *wallet.Manager
 	require.NoError(t, err)
 	require.NoError(t, sender.SyncAccountManagementState(context.Background()))
 	require.NoError(t, receiver.SyncAccountManagementState(context.Background()))
-	evidence := rgb11RegtestTransferEvidence{
-		TransferID: prepared.State.TransferID, TxID: prepared.TxID,
-		ConsignmentHash: consignmentHash,
-	}
 	rgb11RegtestAssertSettledTransfer(t, sender, asset, evidence, "send", true)
 	rgb11RegtestAssertSettledTransfer(t, receiver, asset, evidence, "receive", true)
 	rgb11RegtestAssertReceiptProof(t, receiver, asset, evidence,
 		validationHash, rgb11RegtestReturnAmount)
-	return evidence, validationHash
+	return evidence, validationHash, receiver
+}
+
+// This leaf runs only on the fresh fixture with SAT20_REAL_RGB_PENDING_REOPEN=1.
+// Its first opened device uses the ordinary native recovery API before starting
+// the wallet runtime. Neither device is allowed to synthesize a checkpoint.
+func rgb11RegtestPendingReopen(t, lifetime *testing.T, closeOriginal func(),
+	receiver, peer *wallet.Manager, network *realSatoshiNet, locator account.Locator,
+	userSharePath, autopayContract, publicLocator string, asset rgb11RegtestNIA,
+	ev rgb11RegtestTransferEvidence) *wallet.Manager {
+	t.Helper()
+	rootID := mustRGB11RegtestRootID(t, receiver)
+	address := receiver.GetWallet().GetAddress()
+	accountIndex := receiver.GetCurrentAccountId()
+	location, err := receiver.AccountIndexerLocation()
+	require.NoError(t, err)
+
+	var snapshot *rgb11wallet.TransferState
+	require.Eventually(t, func() bool {
+		state, err := rgb11RegtestFindTransferState(receiver, ev.TransferID)
+		if err != nil || state == nil || state.Status != "pending" {
+			return false
+		}
+		snapshot = state
+		return true
+	}, rpcReadyTimeout, 200*time.Millisecond, "the exact ACKed mempool transfer must be pending before backup")
+	require.Len(t, snapshot.OutputOutPoints, 1)
+	point := snapshot.OutputOutPoints[0]
+	require.True(t, strings.HasPrefix(point, ev.TxID+":"))
+	rgb11RegtestPendingLock(t, receiver, asset, ev, point)
+	ctx, cancel := context.WithTimeout(t.Context(), rpcReadyTimeout)
+	defer cancel()
+	// Explicit backup preparation may wake the normal account worker. It
+	// is not evidence about the background startup on the reopened device.
+	require.NoError(t, receiver.WaitAccountBackup(ctx, "", ""),
+		"prepare and acknowledge the receiver's live DKVS backup before recovery")
+	var mempool []string
+	require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
+	require.Contains(t, mempool, ev.TxID, "the exact pending witness must still be in real Core before closing A")
+	t.Logf("RGB pending backup preparation completed: txid=%s outpoint=%s lock=%s", ev.TxID, point, sdkcommon.UtxoLockRGBPending)
+	closeOriginal()
+
+	var scope, recordKey, recordHash string
+	var recordSeq uint64
+	verifyBackup := func(recovered *wallet.RecoveredAccountManagementState, secret []byte) {
+		scope = (wallet.AccountManagedDataScope{Network: "regtest", WalletFingerprint: recovered.State.RootFingerprint, AccountIndex: accountIndex}).ID()
+		for _, copy := range recovered.Copies {
+			if copy.Entry.Provider != "rgb11" || copy.Entry.Scope != scope {
+				continue
+			}
+			require.NotNil(t, copy.Record, "read the signed, selected live DKVS record, not the local source DB")
+			blob, err := wallet.DecodeDKVSBlobValue(copy.Value)
+			require.NoError(t, err)
+			require.Empty(t, blob.Metadata)
+			module, err := account.OpenManagedModule(secret, rootID, "regtest", copy.Entry.Key, blob.Data)
+			require.NoError(t, err)
+			defer clearBytes(module.Payload)
+			require.Equal(t, copy.Entry.Provider, module.Provider)
+			require.Equal(t, copy.Entry.Scope, module.Scope)
+			require.Equal(t, copy.Entry.Codec, module.Codec)
+			pkg, err := rgb11wallet.DecodeRecoveryPackage(module.Payload)
+			require.NoError(t, err)
+			transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(pkg.ProjectionRecords)
+			require.NoError(t, err)
+			for _, state := range transfers {
+				if state != nil && state.TransferID == ev.TransferID {
+					require.Equal(t, "pending", state.Status)
+					require.Equal(t, ev.TxID, state.WitnessTxID)
+					require.Equal(t, ev.ConsignmentHash, state.ConsignmentHash)
+					require.Equal(t, []string{point}, state.OutputOutPoints)
+					require.Equal(t, "ack-sent", state.AckStatus)
+					require.True(t, state.DeliveryAcknowledged)
+					recordKey, recordSeq = copy.Entry.Key, copy.Record.Seq
+					recordHash = dkvsindexer.RecordHash(copy.Record).String()
+					t.Logf("RGB pending DKVS verified: txid=%s record_seq=%d record_hash=%s", ev.TxID, recordSeq, recordHash)
+					return
+				}
+			}
+			break
+		}
+		t.Fatal("the verified remote RGB backup must contain the exact pending transfer")
+	}
+	standby, openDevice, closeStandby := restoreRGB11RegtestDevice(t, lifetime, network,
+		locator, userSharePath, location, autopayContract, publicLocator, verifyBackup)
+	require.Equal(t, rootID, mustRGB11RegtestRootID(t, standby))
+	require.Equal(t, address, standby.GetWallet().GetAddress())
+	rgb11RegtestPendingLock(t, standby, asset, ev, point)
+	rgb11RegtestNoL1Checkpoint(t, standby)
+	require.NoError(t, closeStandby(), "the restored DB must actually close before the physical reopen")
+
+	reopened, _ := openDevice()
+	_, err = reopened.UnlockWallet(rgb11RegtestWalletPassword)
+	require.NoError(t, err)
+	require.Equal(t, rootID, mustRGB11RegtestRootID(t, reopened))
+	require.Equal(t, address, reopened.GetWallet().GetAddress())
+	rgb11RegtestNoL1Checkpoint(t, reopened)
+	require.False(t, reopened.GetAccountManagementStatus().WriteAllowed,
+		"the new manager must obtain current write qualification from its own account worker")
+	attachRGB11RegtestWallet(t, reopened, network)
+	accountCtx, cancelAccount := context.WithTimeout(t.Context(), rpcReadyTimeout)
+	defer cancelAccount()
+	tickAccount := time.NewTicker(200 * time.Millisecond)
+	defer tickAccount.Stop()
+accountReady:
+	for {
+		err := rgb11RegtestSameBackup(reopened, rootID, scope, recordKey, recordHash, recordSeq)
+		if err == nil {
+			break accountReady
+		}
+		select {
+		case <-accountCtx.Done():
+			require.NoError(t, err, "before mining, the ordinary account worker must verify the same target RGB backup")
+		case <-tickAccount.C:
+		}
+	}
+	rgb11RegtestPendingLock(t, reopened, asset, ev, point)
+	t.Logf("RGB pending cold open: txid=%s outpoint=%s prior_checkpoint=absent unchanged_verified_backup_seq=%d hash=%s",
+		ev.TxID, point, recordSeq, recordHash)
+
+	mempool = nil
+	require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
+	require.Contains(t, mempool, ev.TxID, "the normal miner must not have confirmed the original tx before reopen")
+	// The fixture's normal mineL1 closure captures the original, closed A.
+	// Here the same Core CLI and Electrs check run independently of that
+	// manager, and transaction/indexer observations use the reopened wallet.
+	confirmRGB11RegtestL1Tx(t, reopened, ev.TxID, peer.GetWallet().GetAddressByIndex(1),
+		func(address string, blocks int) { mineSDKPWARegtestL1WithoutWalletManager(t, address, blocks) })
+	t.Logf("RGB pending Core confirmed: txid=%s", ev.TxID)
+	awaitRGBRegtestIndexTip(t, reopened)
+	// Only read the existing monitor's outputs. Do not run Validate, Refresh,
+	// account sync or mailbox sync on the reopened receiver before this check.
+	var status string
+	require.Eventually(t, func() bool {
+		state, err := rgb11RegtestFindTransferState(reopened, ev.TransferID)
+		if err != nil || state == nil {
+			return false
+		}
+		status = state.Status
+		return status == "settled"
+	}, rpcReadyTimeout, 200*time.Millisecond, "the ordinary monitor must settle the original transfer")
+	state, err := rgb11RegtestFindTransferState(reopened, ev.TransferID)
+	require.NoError(t, err)
+	require.NotNil(t, state)
+	require.Equal(t, ev.TxID, state.WitnessTxID)
+	require.Equal(t, ev.ConsignmentHash, state.ConsignmentHash)
+	require.Equal(t, []string{point}, state.OutputOutPoints)
+	require.Equal(t, "receive", state.Direction)
+	require.True(t, state.AddressMode)
+	locks, err := reopened.GetLockedUtxoList(address)
+	require.NoError(t, err)
+	require.NotNil(t, locks[point], "ordinary BTC operations must never see the confirmed RGB carrier unlocked")
+	require.Contains(t, []string{sdkcommon.UtxoLockRGBPending, sdkcommon.UtxoLockRGB}, locks[point].Reason)
+	t.Logf("RGB pending monitor settled: txid=%s outpoint=%s lock=%s", ev.TxID, point, locks[point].Reason)
+
+	endpoint, err := peer.EnableConfiguredRGB11AddressReceive(wallet.RGB11ReceiveCapabilityOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, endpoint)
+	// A owned 200 before this receive. Previewing all 250 cannot pass by
+	// quietly selecting only an unrelated, already usable carrier.
+	// A tick may publish the settled row just before clearing cold protection.
+	// Let the normal read-only view catch up, then attempt Preview even if it
+	// never does, so the two distinct failures remain visible in the log.
+	timer := time.NewTimer(rpcReadyTimeout)
+	defer timer.Stop()
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+waitView:
+	for {
+		view, readErr := reopened.GetRGB11State()
+		if readErr == nil {
+			available, findErr := view.AvailableAssets.Find(&asset.AssetName)
+			if findErr == nil && available.Amount.Value != nil && available.Amount.Value.Uint64() == 250 {
+				break
+			}
+		}
+		select {
+		case <-timer.C:
+			t.Log("RGB pending monitor has settled, but wallet availability still has not caught up")
+			break waitView
+		case <-t.Context().Done():
+			t.Fatal("test cancelled before ordinary RGB preview")
+		case <-tick.C:
+		}
+	}
+	// The pending lock may not carry a cached BTC value. After real
+	// confirmation compare the ordinary lock with the exact Core output,
+	// before Preview can reserve that carrier. Still run Preview on a
+	// mismatch so its separate result remains visible.
+	outpoint, parseErr := btcwire.NewOutPointFromString(point)
+	if parseErr != nil || outpoint.Hash.String() != ev.TxID {
+		t.Error("confirmed RGB lock was not bound to the original witness output")
+	} else {
+		value, _, confirmed := bitcoinUnspentAt(t, ev.TxID, outpoint.Index)
+		locks, lockErr := reopened.GetLockedUtxoList(address)
+		lock := locks[point]
+		switch {
+		case !confirmed || value <= 0:
+			t.Error("the original RGB output must be confirmed and unspent in Core with positive BTC value")
+		case lockErr != nil || lock == nil || lock.Reason != sdkcommon.UtxoLockRGB || lock.ReservationID != "":
+			t.Error("the confirmed output must still have its ordinary RGB lock before preview")
+		case lock.Value != value:
+			t.Error("the ordinary RGB lock must carry the confirmed Core output's BTC value")
+		}
+	}
+	previewCtx, cancelPreview := context.WithTimeout(t.Context(), rpcReadyTimeout)
+	defer cancelPreview()
+	preview, err := reopened.PreviewAssetSend(previewCtx, peer.GetWallet().GetAddress(),
+		asset.AssetName.String(), "250", 2)
+	require.NoError(t, err, "transfer already settled; newly confirmed RGB must be usable in an ordinary preview")
+	require.NotNil(t, preview)
+	require.NotEmpty(t, preview.ID)
+	reopened.DiscardAssetSendPreview(preview.ID)
+	require.Equal(t, "exact", preview.Mode)
+	require.NotEmpty(t, preview.TxID)
+	t.Logf("RGB pending ordinary preview succeeded and was discarded; no new transaction was sent")
+	return reopened
+}
+
+// Check the public, read-only account and replica views. Matching receipts
+// show no new backup for this scope; they do not expose a private sync notice.
+func rgb11RegtestSameBackup(manager *wallet.Manager, rootID, scope, key, hash string, seq uint64) error {
+	status := manager.GetAccountManagementStatus()
+	if status.AccountID != rootID || !status.WriteAllowed {
+		return errors.New("reopened account is not writable under the original root")
+	}
+	healthyModule := func(value wallet.AccountManagementStatus) bool {
+		for _, module := range value.Modules {
+			if module.Provider == "rgb11" && module.Scope == scope {
+				return module.WriteAllowed && module.BackupState == "backed_up" &&
+					module.LastError == "" && module.LastErrorCode == ""
+			}
+		}
+		return false
+	}
+	if !healthyModule(status) {
+		return errors.New("the selected RGB module does not have a healthy confirmed backup")
+	}
+	collection, err := dkvsindexer.CollectionPathForKey(key)
+	if err != nil || !strings.HasPrefix(collection, "/blob/"+rootID+"/") {
+		return errors.New("the signed RGB backup key is not in the original root's blob collection")
+	}
+	onlineStatus := func(value string) bool {
+		return value == wallet.DKVSSubscriptionReady || value == wallet.DKVSSubscriptionSyncing
+	}
+	// restoreRGB11RegtestDevice creates this manager's dev/regtest fixture.
+	const namespace = "dev:regtest"
+	replica := dkvscore.NewReplicaStore(manager.GetDB())
+	activeScope := dkvsindexer.ActiveScope{Prefix: collection}
+	firstMeta, err := replica.LoadActiveMeta(namespace, activeScope)
+	if err != nil {
+		return errors.New("the selected RGB backup collection has not completed verified receiving")
+	}
+	opts := wallet.AccountDKVSInspectOptions{Limit: 50}
+	for {
+		view, err := manager.InspectCurrentAccountDKVS(opts)
+		if err != nil {
+			return err
+		}
+		snapshot := view.Snapshot
+		if view.Scope.AccountID != rootID || !onlineStatus(snapshot.Status) ||
+			snapshot.EndpointID != firstMeta.EndpointID || snapshot.VerifiedAtMS == 0 ||
+			!containsString(snapshot.CoveredPrefixes, collection) {
+			return errors.New("the reopened account has not verified coverage of the selected RGB backup collection")
+		}
+		for _, record := range view.Records {
+			if record.Key != key {
+				continue
+			}
+			if record.Decoded.Status != "verified" || record.Decoded.Type != "managed_module" ||
+				!containsString(record.Decoded.Providers, "rgb11") || !containsString(record.Decoded.Subscopes, scope) {
+				return errors.New("the selected cached record is not the verified RGB module")
+			}
+			if record.RecordHash != hash || record.Seq != seq {
+				return fmt.Errorf("the selected RGB backup changed: expected seq %d, observed %d", seq, record.Seq)
+			}
+			// Match the inspection's immutable cache snapshot against the
+			// current subscription; the two reads can race a sync commit.
+			subscription, err := manager.GetDKVSSubscriptionStatus()
+			if err != nil {
+				return err
+			}
+			if subscription == nil || !onlineStatus(subscription.Status) ||
+				subscription.EndpointID != snapshot.EndpointID || subscription.ViewHeight != snapshot.CacheHeight ||
+				subscription.LastSyncAtMS != snapshot.VerifiedAtMS {
+				return errors.New("the selected RGB backup inspection no longer matches the current subscription")
+			}
+			generation, found := subscription.Generations[collection]
+			if !found || generation != firstMeta.Generation || !containsString(subscription.Prefixes, collection) {
+				return errors.New("the selected RGB backup collection has no matching verified subscription generation")
+			}
+			registered, err := replica.LoadRegisteredPrefixes(namespace)
+			if err != nil || !containsString(registered, collection) {
+				return errors.New("the selected RGB backup collection is not registered")
+			}
+			lastMeta, err := replica.LoadActiveMeta(namespace, activeScope)
+			if err != nil || lastMeta.EndpointID != firstMeta.EndpointID ||
+				lastMeta.Generation != firstMeta.Generation || lastMeta.Root != firstMeta.Root ||
+				lastMeta.ViewHeight != firstMeta.ViewHeight {
+				return errors.New("the selected RGB backup collection changed during inspection")
+			}
+			current := manager.GetAccountManagementStatus()
+			if current.AccountID != rootID || !current.WriteAllowed || !current.DKVSWriteAllowed || !healthyModule(current) {
+				return errors.New("the original root and selected RGB module are no longer writable")
+			}
+			return nil
+		}
+		if view.NextCursor == "" || view.NextCursor == opts.Cursor {
+			return errors.New("the original signed RGB backup is not in the verified replica")
+		}
+		opts.Cursor = view.NextCursor
+	}
+}
+
+func rgb11RegtestPendingLock(t *testing.T, manager *wallet.Manager, asset rgb11RegtestNIA,
+	ev rgb11RegtestTransferEvidence, point string) {
+	t.Helper()
+	state, err := rgb11RegtestFindTransferState(manager, ev.TransferID)
+	require.NoError(t, err)
+	require.NotNil(t, state, "the exact pending receiver transfer must exist")
+	require.Equal(t, "pending", state.Status)
+	require.Equal(t, "receive", state.Direction)
+	require.True(t, state.AddressMode)
+	require.Equal(t, "ack-sent", state.AckStatus)
+	require.True(t, state.DeliveryAcknowledged)
+	require.Equal(t, ev.TxID, state.WitnessTxID)
+	require.Equal(t, ev.ConsignmentHash, state.ConsignmentHash)
+	require.Equal(t, []string{point}, state.OutputOutPoints)
+	require.Equal(t, asset.AssetName, state.Asset.Name)
+	require.NotNil(t, state.Asset.Amount.Value)
+	require.Equal(t, rgb11RegtestReturnAmount, state.Asset.Amount.Value.Uint64())
+	address := manager.GetWallet().GetAddress()
+	locks, err := manager.GetLockedUtxoList(address)
+	require.NoError(t, err)
+	require.NotNil(t, locks[point], "the exact received carrier must be locked while pending")
+	require.Equal(t, sdkcommon.UtxoLockRGBPending, locks[point].Reason)
+	require.True(t, manager.IsLocked(address, point), "ordinary BTC selection must not use the pending RGB carrier")
+}
+
+func rgb11RegtestNoL1Checkpoint(t *testing.T, manager *wallet.Manager) {
+	t.Helper()
+	store := rgb11wallet.NewProjectionStore(manager.GetDB(), nil)
+	scope := fmt.Sprintf("wallet-%d-account-%d-rgb11v2", manager.GetCurrentWalletId(), manager.GetCurrentAccountId())
+	require.NoError(t, store.SetScope(scope))
+	_, err := store.LoadLocalMetadata("dev-regtest-l1-monitor-v1")
+	require.ErrorIs(t, err, indexercommon.ErrKeyNotFound,
+		"only a naturally absent device-local regtest checkpoint covers this cold-start branch")
 }
 
 func containsString(values []string, target string) bool {

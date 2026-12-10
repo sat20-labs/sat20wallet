@@ -233,10 +233,19 @@ func (p *rgb11Manager) requireRGB11DurableDispatch(pending *rgb11wallet.PendingT
 	return p.checkRGB11DurableDispatch(pending)
 }
 
-// Caller holds the reservation read gate. This is an exact-key local check,
-// not a projection reload; include every recipient sharing the same witness.
-// Preparation and an already confirmed observation do not run this check.
 func (p *rgb11Manager) checkRGB11DurableDispatch(pending *rgb11wallet.PendingTransfer) error {
+	return p.checkRGB11Dispatch(pending, nil)
+}
+
+type rgb11DirectDispatch struct {
+	expected []*rgb11wallet.PendingTransfer
+	current  []*rgb11wallet.PendingTransfer
+	complete bool
+}
+
+// The read gate covers the exact private and common rows for every recipient.
+// Direct also uses this observation as its post-sign state for completion.
+func (p *rgb11Manager) checkRGB11Dispatch(pending *rgb11wallet.PendingTransfer, direct *rgb11DirectDispatch) error {
 	ids := pending.State.BatchTransferIDs
 	if len(ids) == 0 {
 		ids = []string{pending.State.TransferID}
@@ -244,9 +253,20 @@ func (p *rgb11Manager) checkRGB11DurableDispatch(pending *rgb11wallet.PendingTra
 	if !slices.Contains(ids, pending.State.TransferID) {
 		return ErrRGB11Inconsistent
 	}
+	if direct != nil {
+		if err := p.checkRGB11OperationSource(); err != nil {
+			return err
+		}
+		if len(direct.expected) != len(ids) {
+			return ErrRGB11Inconsistent
+		}
+		direct.current = make([]*rgb11wallet.PendingTransfer, len(ids))
+		direct.complete = true
+	}
+	keepsLocks := true
 	seen := make(map[string]bool, len(ids))
 	scope := p.rgb11ScopeKey()
-	for _, id := range ids {
+	for i, id := range ids {
 		if id == "" || seen[id] {
 			return ErrRGB11Inconsistent
 		}
@@ -274,9 +294,32 @@ func (p *rgb11Manager) checkRGB11DurableDispatch(pending *rgb11wallet.PendingTra
 			return ErrRGB11ConflictNeedsReview
 		}
 		same, _, err := rgb11wallet.CompareReservationState(&private.State, common.State)
-		if err != nil || !same || !rgb11TransferKeepsInputsLocked(&private.State) {
+		if err != nil || !same {
 			return ErrRGB11ConflictNeedsReview
 		}
+		locked := rgb11TransferKeepsInputsLocked(&private.State)
+		if direct == nil {
+			if !locked {
+				return ErrRGB11ConflictNeedsReview
+			}
+			continue
+		}
+		expected := direct.expected[i]
+		if !sameRGB11BroadcastIntent(expected, private) {
+			return ErrRGB11ConflictNeedsReview
+		}
+		complete := rgb11BroadcastCompleteStatus(private.State.Status)
+		if !complete && (private.State.Status != rgb11StatusBroadcastAttempted || !rgbDeliveryReady(private)) {
+			return ErrRGB11ConflictNeedsReview
+		}
+		// The references and seals still match the material read before signing.
+		private.PreservedChanges = expected.PreservedChanges
+		direct.current[i] = private
+		direct.complete = direct.complete && complete
+		keepsLocks = keepsLocks && locked
+	}
+	if direct != nil && !direct.complete && !keepsLocks {
+		return ErrRGB11ConflictNeedsReview
 	}
 	return nil
 }

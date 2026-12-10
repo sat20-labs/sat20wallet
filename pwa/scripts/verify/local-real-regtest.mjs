@@ -9,6 +9,7 @@ import { constants as fsConstants } from 'node:fs'
 import { createServer } from 'node:net'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
 
 export const regtestCorePubKey = '0367f26af23dc40fdad06752c38264fe621b7bbafb1d41ab436b87ded192f1336e'
@@ -213,8 +214,116 @@ async function requirePortFree(port, label, host = '127.0.0.1') {
   })
 }
 
-function spawnLogged({ command, args, cwd, env, logPath, onClose }) {
+// Application output stays on stdout/stderr. Only the supervisor can write
+// to the bounded private receipt pipe, which is never inherited by the command.
+export function startLinuxOwned(command, { cwd, env, stdio, mode, graceMs, onUnconfirmed }) {
+  const script = fileURLToPath(new URL('./workspace-linux-owner.py', import.meta.url))
+  const args = mode === 'batch' ? command : [String(graceMs / 1000), ...command]
+  const helper = spawn('/usr/bin/python3', ['-I', '-B', script, mode, ...args], {
+    cwd, env, detached: mode === 'batch', stdio: [...stdio, 'pipe', 'pipe'],
+  })
+  const control = helper.stdio[3]
+  const output = helper.stdio[4]
+  let startedResolve, doneResolve
+  const started = new Promise(resolve => { startedResolve = resolve })
+  const done = new Promise(resolve => { doneResolve = resolve })
+  let closing, exitTimer, settled = false
+  let bytes = 0, pending = '', admission, result
+  const stop = () => {
+    if (settled || closing) return
+    control.end('STOP\n')
+    closing = setTimeout(() => fail('supervisor cleanup deadline elapsed'), graceMs + 8000)
+  }
+  const finish = outcome => {
+    if (settled) return
+    settled = true
+    clearTimeout(launchTimer)
+    clearTimeout(closing)
+    clearTimeout(exitTimer)
+    startedResolve(admission?.pid ?? null)
+    control.destroy()
+    output.destroy()
+    helper.unref()
+    if (!outcome.sealed) onUnconfirmed?.(outcome.error)
+    doneResolve({ ...outcome, started: admission?.pid != null })
+  }
+  const fail = error => finish({ exitCode: null, signal: null, sealed: false, error })
+  const launchTimer = setTimeout(() => fail('supervisor startup receipt missing'), 5000)
+  control.on('error', () => {}) // Terminal wait or the bounded deadline decides the outcome.
+  output.on('error', () => fail('supervisor receipt pipe failed'))
+  output.on('end', () => {
+    if (pending || !admission || !result) fail(result?.error ?? 'supervisor receipt incomplete')
+  })
+  output.on('data', chunk => {
+    bytes += chunk.length
+    if (bytes > 2048) { fail('supervisor receipt too large'); return }
+    pending += chunk.toString('utf8')
+    let end
+    while ((end = pending.indexOf('\n')) !== -1) {
+      const line = pending.slice(0, end)
+      pending = pending.slice(end + 1)
+      let record
+      try { record = JSON.parse(line) }
+      catch { fail('malformed supervisor receipt'); return }
+      if (!admission && !result && record?.event === 'started' && Object.keys(record).length === 2 &&
+          (record.pid === null || (Number.isSafeInteger(record.pid) && record.pid > 0))) {
+        admission = record
+        clearTimeout(launchTimer)
+        startedResolve(record.pid)
+      } else if (!result && record?.event === 'terminal' && Object.keys(record).length === 5 &&
+          typeof record.sealed === 'boolean' &&
+          (record.exitCode === null || (Number.isInteger(record.exitCode) && record.exitCode >= 0 && record.exitCode <= 255)) &&
+          (record.signal === null || (typeof record.signal === 'string' && /^SIG[A-Z0-9]+$/.test(record.signal))) &&
+          (record.error === null || (typeof record.error === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(record.error)))) {
+        if (!record.sealed || !admission) {
+          fail(!record.sealed ? record.error ?? 'supervisor exit or cleanup not confirmed' : 'terminal receipt before startup')
+          return
+        }
+        result = record
+        exitTimer = setTimeout(() => fail('supervisor did not exit after its receipt'), 2000)
+      } else { fail('unexpected supervisor receipt'); return }
+    }
+  })
+  helper.once('error', () => fail('supervisor could not start'))
+  helper.once('close', (code, signal) => {
+    if (pending || !admission || !result || code !== 0 || signal !== null || !result.sealed) {
+      fail(result?.error ?? 'supervisor exit or cleanup not confirmed')
+      return
+    }
+    const terminal = Number(result.exitCode !== null) + Number(result.signal !== null)
+    if ((admission.pid === null && (terminal !== 0 || !result.error)) ||
+        (admission.pid !== null && (terminal !== 1 || result.error !== null))) {
+      fail('wait receipt does not match command startup'); return
+    }
+    const { event: _event, ...outcome } = result
+    finish(outcome)
+  })
+  return { started, done, stop }
+}
+
+function spawnLogged({ command, args, cwd, env, logPath, onClose, role, linuxOwner }) {
   const logFD = openSync(logPath, 'wx', 0o600)
+  if (linuxOwner) {
+    try {
+      const owned = startLinuxOwned([command, ...args], { cwd, env, stdio: ['ignore', logFD, logFD],
+        mode: 'service', graceMs: 20_000, onUnconfirmed: linuxOwner.fail })
+      const child = { exitCode: null, signalCode: null }
+      const entry = { command: [command, ...args], cwd, logPath, pid: null,
+        startedAt: new Date().toISOString(), endedAt: null, exitCode: null, signal: null }
+      const ready = owned.started.then(pid => { entry.pid = pid; return pid })
+      const done = owned.done.then(outcome => {
+        if (outcome.sealed) {
+          child.exitCode = entry.exitCode = outcome.exitCode
+          child.signalCode = entry.signal = outcome.signal
+        }
+        entry.endedAt = new Date().toISOString()
+        if (outcome.error) entry.spawnError = outcome.error
+        onClose?.(entry)
+        return outcome
+      })
+      return { child, entry, owned, ready, done }
+    } finally { closeSync(logFD) }
+  }
   let child
   try {
     child = spawn(command, args, { cwd, env, stdio: ['ignore', logFD, logFD] })
@@ -227,16 +336,86 @@ function spawnLogged({ command, args, cwd, env, logPath, onClose }) {
     command: [command, ...args], cwd, logPath, pid: child.pid,
     startedAt: new Date().toISOString(), endedAt: null, exitCode: null, signal: null,
   }
+  const receipt = role ? { role, spawned: false, ready: false, close: null } : null
+  if (receipt) {
+    child.once('spawn', () => { receipt.spawned = true })
+    child.on('error', () => { receipt.error = true })
+  }
   child.once('close', (code, signal) => {
     entry.endedAt = new Date().toISOString()
     entry.exitCode = code
     entry.signal = signal
+    if (receipt) receipt.close = { code, signal }
     onClose?.(entry)
   })
-  return { child, entry }
+  return { child, entry, receipt }
 }
 
-function runLogged({ command, args, cwd, env, logPath }) {
+function waitDirectClose({ child, receipt }, milliseconds, signal) {
+  if (receipt.close || signal?.aborted) return Promise.resolve(Boolean(receipt.close))
+  return new Promise(resolvePromise => {
+    const close = () => finish(true)
+    const abort = () => finish(false)
+    const timer = setTimeout(abort, milliseconds)
+    const finish = observed => {
+      clearTimeout(timer)
+      child.off('close', close)
+      signal?.removeEventListener('abort', abort)
+      resolvePromise(observed)
+    }
+    child.once('close', close)
+    signal?.addEventListener('abort', abort, { once: true })
+  })
+}
+
+async function stopReadinessChild(processEntry) {
+  const { receipt, child } = processEntry
+  const running = () => child.pid && child.exitCode === null && child.signalCode === null
+  if (!receipt.close && running()) {
+    try { receipt.stopRequested = child.kill('SIGINT') } catch { receipt.error = true }
+  }
+  if (await waitDirectClose(processEntry, 20_000)) return
+  receipt.timedOut = true
+  if (running()) {
+    try { receipt.forced = child.kill('SIGKILL') } catch { receipt.error = true }
+  }
+  if (!await waitDirectClose(processEntry, 2000)) child.unref()
+}
+
+function normalDirectClose(receipt) {
+  return receipt.spawned && receipt.close?.code === 0 && receipt.close.signal === null &&
+    !receipt.error && !receipt.timedOut && !receipt.forced
+}
+
+function markReadiness({ child, receipt }) {
+  if (!receipt) return
+  assert.ok(receipt.spawned && !receipt.error && !receipt.close &&
+    child.exitCode === null && child.signalCode === null, 'owned L1 service exited before readiness')
+  receipt.ready = true
+}
+
+async function runReadinessIndexerBuild(options, signal) {
+  signal.throwIfAborted()
+  const build = spawnLogged({ ...options, role: 'indexer-build' })
+  if (!await waitDirectClose(build, 60 * 60_000, signal)) {
+    await stopReadinessChild(build)
+    throw new Error('readiness indexer build did not complete within its run')
+  }
+  signal.throwIfAborted()
+  assert.ok(normalDirectClose(build.receipt), 'readiness indexer build did not close successfully')
+  return build.receipt
+}
+
+function runLogged({ command, args, cwd, env, logPath, linuxOwner }) {
+  if (linuxOwner) {
+    const { entry, done } = spawnLogged({ command, args, cwd, env, logPath, linuxOwner })
+    return done.then(outcome => {
+      if (!outcome.sealed || outcome.exitCode !== 0) {
+        throw new Error(`owned command failed; complete log: ${logPath}; ${outcome.error ?? outcome.exitCode ?? outcome.signal}`)
+      }
+      return entry
+    })
+  }
   return new Promise((resolvePromise, reject) => {
     const { child, entry } = spawnLogged({ command, args, cwd, env, logPath })
     child.once('error', error => reject(new Error(`command could not start; complete log: ${logPath}; ${error.message}`)))
@@ -251,6 +430,11 @@ function runLogged({ command, args, cwd, env, logPath }) {
 
 async function stopOwnedProcess(processEntry, graceMs = 20_000) {
   const { child, entry } = processEntry
+  if (processEntry.owned) {
+    processEntry.owned.stop()
+    if (!(await processEntry.done).sealed) throw new Error('local regtest subtree exit is unconfirmed')
+    return
+  }
   if (child.exitCode !== null || child.signalCode !== null) return
   const wait = milliseconds => new Promise(resolvePromise => {
     let settled = false
@@ -471,7 +655,8 @@ export function discardLocalRealRegtestData({ runDirectory, dataDirectories, wal
   return true
 }
 
-export async function startLocalRealRegtest({ directory, workspaceRoot, env = process.env, artifactsDirectory, indexerPubKey }) {
+export async function startLocalRealRegtest({ directory, workspaceRoot, env = process.env, artifactsDirectory, indexerPubKey, readinessSignal, linuxOwner }) {
+  readinessSignal?.throwIfAborted()
   const runDir = privateTmpPath(directory, 'directory')
   prepareRunDirectory(runDir)
   const artifactsDir = privateTmpPath(artifactsDirectory ?? join(runDir, 'artifacts'), 'artifactsDirectory')
@@ -566,8 +751,17 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
   writeManifest(manifestPath, manifest)
   const processes = []
   let closed = false
+  let readinessClose
   const persist = () => writeManifest(manifestPath, manifest)
+  const closeReadiness = async () => {
+    for (const entry of [...processes].reverse()) await stopReadinessChild(entry)
+    closed = processes.every(({ receipt }) => receipt.stopRequested && normalDirectClose(receipt))
+    if (closed) manifest.closedAt = new Date().toISOString()
+    persist()
+    assert.ok(closed, 'readiness L1 processes lack a normal direct-close receipt')
+  }
   const close = async () => {
+    if (readinessSignal) return readinessClose ??= closeReadiness()
     if (closed) return
     closed = true
     const stopErrors = []
@@ -579,6 +773,7 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
     if (stopErrors.length) throw new AggregateError(stopErrors, 'one or more local regtest children did not stop cleanly')
   }
   const discardData = async () => {
+    linuxOwner?.check()
     return discardLocalRealRegtestData({
       runDirectory: runDir,
       dataDirectories: [coreDir, indexerDataDir, electrsDataDir, runtimeDir],
@@ -590,32 +785,47 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
     })
   }
 
-  const startProcess = ({ command, args, cwd, env: childEnv, logName }) => {
+  const startProcess = async ({ command, args, cwd, env: childEnv, logName, role }) => {
+    linuxOwner?.check()
+    readinessSignal?.throwIfAborted()
     const logPath = join(logsDir, logName)
-    const processEntry = spawnLogged({ command, args, cwd, env: childEnv, logPath, onClose: persist })
+    const processEntry = spawnLogged({ command, args, cwd, env: childEnv, logPath, linuxOwner,
+      ...(readinessSignal ? { role } : { onClose: persist }) })
     processes.push(processEntry)
-    manifest.processes.push(processEntry.entry)
+    manifest.processes.push(processEntry.receipt ?? processEntry.entry)
     persist()
-    processEntry.child.once('error', error => {
-      processEntry.entry.spawnError = error.message
+    if (readinessSignal) return processEntry
+    if (processEntry.owned) {
+      if (await processEntry.ready === null) {
+        const outcome = await processEntry.done
+        throw new Error(`local regtest command did not start: ${outcome.error ?? 'missing receipt'}`)
+      }
       persist()
-    })
+    } else {
+      processEntry.child.once('error', error => {
+        processEntry.entry.spawnError = error.message
+        persist()
+      })
+    }
     return processEntry
   }
 
   try {
     const indexerBinary = manifest.indexerBinary
+    if (readinessSignal) assert.ok(!existsSync(indexerBinary), 'readiness requires an indexer built in this run')
     if (!existsSync(indexerBinary)) {
       const partialBinary = `${indexerBinary}.building-${randomBytes(6).toString('hex')}`
       const buildEnv = { ...env }
-      delete buildEnv.GOFLAGS
-      const build = await runLogged({
+      if (!readinessSignal) delete buildEnv.GOFLAGS
+      const command = {
         command: dependencies.go,
         args: ['build', '-mod=readonly', '-o', partialBinary, '.'],
         cwd: dependencies.indexerRoot,
         env: buildEnv,
-        logPath: join(logsDir, 'indexer-build.log'),
-      })
+        logPath: join(logsDir, 'indexer-build.log'), linuxOwner,
+      }
+      const build = await (readinessSignal ? runReadinessIndexerBuild(command, readinessSignal) : runLogged(command))
+      readinessSignal?.throwIfAborted()
       chmodSync(partialBinary, 0o700)
       renameSync(partialBinary, indexerBinary)
       manifest.build = { ...build, reused: false }
@@ -625,15 +835,17 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
     }
     persist()
 
-    const core = startProcess({
+    const core = await startProcess({
       command: dependencies.bitcoind,
       args: [`-datadir=${coreDir}`, `-conf=${coreConfigPath}`, '-regtest', '-daemon=0', '-printtoconsole=1'],
       cwd: coreDir,
       env: safeEnv(env, { SAT20_REAL_BITCOIN_DATADIR: coreDir }),
       logName: 'bitcoind.log',
+      role: 'bitcoin',
     })
     await prepareCoreInitialSync(dependencies, coreDir, rpcPort, core.entry.logPath, manifest, persist)
     assert.equal(core.child.exitCode, null, 'owned Bitcoin Core exited before readiness')
+    markReadiness(core)
 
     const cookie = readCookie(coreCookiePath)
     const indexerConfig = renderIndexerConfig({
@@ -649,12 +861,13 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
     })
     writePrivate(indexerConfigPath, indexerConfig)
 
-    const indexer = startProcess({
+    const indexer = await startProcess({
       command: indexerBinary,
       args: ['-env', indexerConfigPath],
       cwd: dependencies.indexerRoot,
       env: safeEnv(env, { SAT20_REAL_BITCOIN_DATADIR: coreDir }),
       logName: 'indexer-process.log',
+      role: 'indexer',
     })
     const indexerURL = `http://127.0.0.1:${apiPort}/btc/regtest`
     await waitIndexer(indexerURL, indexer.entry.logPath)
@@ -662,9 +875,10 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
     manifest.indexerPeer = { addr: indexerPeer.addr, addrbind: indexerPeer.addrbind, subver: indexerPeer.subver }
     persist()
     assert.equal(indexer.child.exitCode, null, 'owned L1 indexer exited before readiness')
+    markReadiness(indexer)
 
     const coreTipHash = bitcoinCLI(dependencies, coreDir, rpcPort, ['getbestblockhash'])
-    const electrs = startProcess({
+    const electrs = await startProcess({
       command: dependencies.electrs,
       args: [
         '--network', 'regtest', '--jsonrpc-import', '--daemon-dir', coreDir,
@@ -677,10 +891,13 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
       cwd: runDir,
       env: safeEnv(env, { SAT20_REAL_BITCOIN_DATADIR: coreDir }),
       logName: 'electrs.log',
+      role: 'electrs',
     })
     const electrsURL = `http://127.0.0.1:${electrsHTTPPort}`
     await waitElectrs(electrsURL, coreTipHash, electrs.entry.logPath)
     assert.equal(electrs.child.exitCode, null, 'owned Electrs exited before readiness')
+    markReadiness(electrs)
+    readinessSignal?.throwIfAborted()
 
     manifest.endpoints = { coreRPC: `127.0.0.1:${rpcPort}`, indexer: indexerURL, esplora: electrsURL }
     manifest.readyAt = new Date().toISOString()
@@ -697,7 +914,14 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
       SAT20_REAL_ESPLORA: electrsURL,
       SAT20_REAL_REGTEST_RUNTIME: runtimeDir,
     })
-    return { env: ownedEnv, close, discardData, manifest }
+    linuxOwner?.check()
+    const checkLive = () => {
+      linuxOwner?.check()
+      assert.ok(!closed && manifest.readyAt && processes.length === 3 && processes.every(({ child, entry }) =>
+        entry.pid > 0 && !entry.endedAt && !entry.spawnError && child.exitCode === null && child.signalCode === null),
+      'original owned Bitcoin services are no longer available')
+    }
+    return { env: ownedEnv, close, discardData, manifest, checkLive }
   } catch (error) {
     try { await close() } catch (closeError) {
       error.message += `; cleanup failed: ${closeError.message}`

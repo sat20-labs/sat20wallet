@@ -78,7 +78,7 @@
                 :href="txLink(transfer.tx_id, Chain.BTC)" class="text-primary underline" target="_blank" rel="noopener noreferrer">{{ transfer.tx_id }}</a>
               <span v-else>{{ transfer.tx_id }}</span>
             </p>
-            <Button v-if="canOpenRgb(transfer)" variant="outline" size="sm" @click="openTransfer(transfer.id)">
+            <Button v-if="canOpenLogRgb(record, transfer)" variant="outline" size="sm" @click="openTransfer(transfer.id)">
               {{ t('rgb11Transfer.viewTransfer') }}
             </Button>
           </template>
@@ -193,6 +193,11 @@ const openTransfer = (id: string) => {
 }
 const canOpenRgb = (transfer: RGBTransferView) =>
   (transfer.status === 'completed' && transfer.can_export) || canResumeRgb(transfer)
+const canOpenLogRgb = (record: OperationView, transfer: RGBTransferView) =>
+  canOpenRgb(transfer) || (
+    record.kind === 'send_asset_l1' && !!transfer.id && record.rgb_transfer_id === transfer.id &&
+    transfer.status === 'prepared' && transfer.can_confirm && !transfer.needs_receipts
+  )
 const rgbStatus = (transfer: RGBTransferView) => {
   if (transfer.status === 'awaiting_receipts' && !transfer.needs_receipts) return t('rgb11Transfer.broadcastUnknown')
   const key = `walletComponents.states_${transfer.status.replace(/-/g, '_')}`

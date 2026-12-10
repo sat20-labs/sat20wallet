@@ -727,6 +727,7 @@ func newExpectedRawSpendFixture(t *testing.T, background bool) rgb11ExpectedRawS
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedRGB11ProxyFlowAnchor(t, sender, chain)
 	prepared, err := sender.PrepareRGB11Transfer(context.Background(), RGB11SendRequest{
 		Invoice: request.Invoice, FeeRate: 2, MinConfirmations: 1,
 	})

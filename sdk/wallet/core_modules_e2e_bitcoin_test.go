@@ -2,10 +2,13 @@ package wallet
 
 import (
 	"bytes"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/btcsuite/btcd/txscript"
@@ -230,4 +233,122 @@ func (p *coreE2EL1Indexer) GetBlockHash(height int) (string, error) {
 		return tip.BlockHash, nil
 	}
 	return fmt.Sprintf("%064x", height), nil
+}
+
+// This endpoint is used only during the physical database reopen's cold
+// check. The real adapter pins its batch to the same source as the tip.
+type coreColdL1Indexer struct {
+	*coreE2EL1Indexer
+	batches atomic.Int32
+}
+
+func (*coreColdL1Indexer) Host() string { return "core-e2e-cold-bitcoin" }
+
+func (p *coreColdL1Indexer) Ping() error {
+	_, err := p.chain.GetTip()
+	return err
+}
+
+func (p *coreColdL1Indexer) GetBitcoinUTXOStatuses(points []string) (map[string]*indexerwire.BitcoinUTXOStatus, error) {
+	p.batches.Add(1)
+	p.chain.mu.Lock()
+	defer p.chain.mu.Unlock()
+	rows := make(map[string]*indexerwire.BitcoinUTXOStatus, len(points))
+	for _, point := range points {
+		rows[point] = p.utxoStatusLocked(point)
+	}
+	return rows, nil
+}
+
+// Only a transaction explicitly removed by the fixture proves absence.
+// Unknown or missing rows for active transactions are not spend evidence.
+func (p *coreColdL1Indexer) utxoStatusLocked(point string) *indexerwire.BitcoinUTXOStatus {
+	row := &indexerwire.BitcoinUTXOStatus{Outpoint: point}
+	outpoint, err := wire.NewOutPointFromString(point)
+	if err != nil {
+		row.Error = "invalid controlled Bitcoin outpoint"
+		return row
+	}
+	status, known := p.chain.status[outpoint.Hash.String()]
+	if known && !status.Confirmed && !status.InMempool {
+		return row
+	}
+	output := p.chain.outputs[point]
+	if !known || output == nil {
+		row.Error = "controlled Bitcoin output unavailable"
+		return row
+	}
+	row.Exists = true
+	row.Unspent = p.chain.spent[point] == ""
+	row.Value = output.OutValue.Value
+	row.PkScript = hex.EncodeToString(output.OutValue.PkScript)
+	row.Confirmations = status.Confirmations
+	row.BlockHash = status.BlockHash
+	return row
+}
+
+func (p *coreColdL1Indexer) GetBitcoinUTXOStatus(point string) (*indexerwire.BitcoinUTXOStatus, error) {
+	p.chain.mu.Lock()
+	defer p.chain.mu.Unlock()
+	row := p.utxoStatusLocked(point)
+	if row.Error != "" {
+		return nil, errors.New(row.Error)
+	}
+	return row, nil
+}
+
+func (p *coreColdL1Indexer) GetBitcoinRawTx(id string) (*indexerwire.BitcoinRawTx, error) {
+	raw, err := p.chain.GetRawTx(id)
+	if err != nil {
+		return nil, err
+	}
+	return &indexerwire.BitcoinRawTx{TxID: id, RawTx: hex.EncodeToString(raw)}, nil
+}
+
+func (p *coreColdL1Indexer) GetBitcoinTxStatus(id string) (*indexerwire.BitcoinTxStatus, error) {
+	status, err := p.chain.GetTxStatus(id)
+	if err != nil {
+		return nil, err
+	}
+	return &indexerwire.BitcoinTxStatus{TxID: id, Exists: status.Confirmed || status.InMempool,
+		InMempool: status.InMempool, Confirmed: status.Confirmed, BlockHeight: status.BlockHeight,
+		BlockHash: status.BlockHash, Confirmations: status.Confirmations}, nil
+}
+
+func (p *coreColdL1Indexer) GetBitcoinOutspend(point string) (*indexerwire.BitcoinOutspend, error) {
+	p.chain.mu.Lock()
+	defer p.chain.mu.Unlock()
+	row := p.utxoStatusLocked(point)
+	if row.Error != "" {
+		return nil, errors.New(row.Error)
+	}
+	spend := &indexerwire.BitcoinOutspend{Outpoint: point, Exists: row.Exists, Spent: row.Exists && !row.Unspent}
+	if spender := p.chain.spent[point]; spend.Spent && p.chain.status[spender].InMempool {
+		spend.SpendingTx = spender
+	}
+	return spend, nil
+}
+
+func (p *coreColdL1Indexer) GetBitcoinTip() (*indexerwire.BitcoinTip, error) {
+	tip, err := p.chain.GetTip()
+	if err != nil {
+		return nil, err
+	}
+	return &indexerwire.BitcoinTip{Height: tip.Height, BlockHash: tip.BlockHash}, nil
+}
+
+func (p *coreColdL1Indexer) BroadcastBitcoinTx(raw []byte) (string, error) {
+	return p.chain.Broadcast(raw)
+}
+
+func (*coreColdL1Indexer) GetBitcoinTxStatuses([]string) (map[string]*indexerwire.BitcoinTxStatus, error) {
+	return nil, errRGB11BulkUnsupported
+}
+
+func (*coreColdL1Indexer) GetBitcoinRawTxs([]string) (map[string]*indexerwire.BitcoinRawTx, error) {
+	return nil, errRGB11BulkUnsupported
+}
+
+func (*coreColdL1Indexer) GetBitcoinOutspends([]string) (map[string]*indexerwire.BitcoinOutspend, error) {
+	return nil, errRGB11BulkUnsupported
 }

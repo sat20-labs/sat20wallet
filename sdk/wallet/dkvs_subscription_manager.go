@@ -38,6 +38,8 @@ type dkvsManager struct {
 	pendingNotifies          map[string]struct{}
 	pendingNotifyKeys        map[string]struct{}
 	pendingAccountWatch      *accountWatchView
+	accountAlignedEcho       map[string]*accountScopeResult // Undelivered account notices; guarded by mu.
+	accountEchoEpoch         uint64
 	notifyQueued             bool
 	jobs                     map[string]func(*dkvsStore) error
 	jobDue                   map[string]time.Time
@@ -87,6 +89,7 @@ type dkvsValue struct {
 	Hash        string
 	Signer      []byte
 	record      *swire.DKVSRecord
+	freshACK    bool // Returned only by a fully applied, durably finished fresh account CAS.
 }
 type dkvsValueMutation struct {
 	Key         string
@@ -1092,13 +1095,13 @@ func (m *dkvsManager) putBatchCASLocked(client *SatsNetDKVSClient, mutations []d
 	if len(mutations) == 0 || mutations[0].Record == nil {
 		return nil, dkvsindexer.ErrInvalidRecord
 	}
-	return m.putBatchCASLockedWithOrigin(client, mutations, dkvsOutboxOrigin{Key: mutations[0].Record.Key})
+	return m.putBatchCASLockedWithOrigin(client, mutations, dkvsOutboxOrigin{Key: mutations[0].Record.Key}, nil)
 }
-func (m *dkvsManager) putBatchCASLockedWithOrigin(client *SatsNetDKVSClient, mutations []dkvsindexer.CASMutation, origin dkvsOutboxOrigin, endpoints ...string) (*DKVSBatchCASResult, error) {
+func (m *dkvsManager) putBatchCASLockedWithOrigin(client *SatsNetDKVSClient, mutations []dkvsindexer.CASMutation, origin dkvsOutboxOrigin, durable *bool, endpoints ...string) (*DKVSBatchCASResult, error) {
 	if m == nil || client == nil || len(mutations) == 0 {
 		return nil, dkvsindexer.ErrInvalidRecord
 	}
-	result, err := client.putRecordBatchCASWithOrigin(mutations, origin, endpoints...)
+	result, err := client.putRecordBatchCASWithOrigin(mutations, origin, durable, endpoints...)
 	if err != nil {
 		return nil, err
 	}
@@ -1355,7 +1358,8 @@ func (m *dkvsManager) updateValuesCoordinated(client *SatsNetDKVSClient, keys []
 			}
 			cas = append(cas, dkvsindexer.CASMutation{Record: record, Precondition: precondition})
 		}
-		result, err := m.putBatchCASLockedWithOrigin(client, cas, origin, verifiedEndpoint)
+		var durable bool
+		result, err := m.putBatchCASLockedWithOrigin(client, cas, origin, &durable, verifiedEndpoint)
 		if origin.Domain == accountKVOutboxDomain {
 			Log.Infof("account rebase diagnostic: at_ns=%d manager=%d phase=submit-result key_tag=%s attempt=%d error_code=%s error_type=%T",
 				time.Now().UnixNano(), m.owner.debugID, accountTraceScope(origin.Key), attempt+1, dkvsSyncErrorCode(err), err)
@@ -1408,7 +1412,13 @@ func (m *dkvsManager) updateValuesCoordinated(client *SatsNetDKVSClient, keys []
 		}
 		output := make([]*dkvsValue, 0, len(result.Records))
 		for _, record := range result.Records {
-			output = append(output, cloneDKVSValue(record))
+			value := cloneDKVSValue(record)
+			if value != nil && durable && origin.Domain == accountKVOutboxDomain &&
+				len(cas) == 1 && result.Applied == 1 && len(result.Records) == 1 &&
+				record.Key == origin.Key && dkvsindexer.RecordHash(record) == dkvsindexer.RecordHash(cas[0].Record) {
+				value.freshACK = true
+			}
+			output = append(output, value)
 		}
 		return output, nil
 	}
@@ -1565,6 +1575,9 @@ func (m *dkvsManager) markNotReady(scope string) {
 		return
 	}
 	m.mu.Lock()
+	if m.ready[scope] != nil && strings.HasPrefix(scope, "write\x00") {
+		m.invalidateAccountEchoLocked()
+	}
 	delete(m.ready, scope)
 	m.mu.Unlock()
 }
@@ -2034,6 +2047,7 @@ func (m *dkvsManager) stopAndWait() {
 		return
 	}
 	m.mu.Lock()
+	m.invalidateAccountEchoLocked()
 	m.recheckOnOnline = false
 	stop, done := m.stop, m.done
 	if m.cancelRequests != nil {
@@ -2193,6 +2207,7 @@ func (m *dkvsManager) revokeOnlineGrants(disconnected bool) {
 		return
 	}
 	m.mu.Lock()
+	m.invalidateAccountEchoLocked()
 	if disconnected {
 		m.rootOnline = nil
 	}

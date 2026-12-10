@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +35,28 @@ func TestSDKPWARealRegtestRGBDerivedSpliceAndSiblingRecipient(t *testing.T) {
 		Schema: "NIA", Ticker: "SPLCWIT", Name: "Regtest derived splice receipt", Amounts: []uint64{100}})
 	require.NoError(t, err)
 	require.NotNil(t, issue)
+	require.Len(t, issue.OutPoints, 1)
+	issuePoint, err := wallet.UtxoToWireOutpoint(issue.OutPoints[0])
+	require.NoError(t, err)
+	issueTxID := issuePoint.Hash.String()
+	// Read the new durable marker before any explicit refresh or use. The
+	// value reference is the exact confirmed Bitcoin Core output.
+	lockDB := a.GetDB()
+	issueLock, err := lockDB.Read([]byte(wallet.GetLockedUtxoKey(wallet.L1_NETWORK_BITCOIN, issue.OutPoints[0])))
+	require.NoError(t, err)
+	var issueRow wallet.LockedUtxo
+	require.NoError(t, wallet.DecodeFromBytes(issueLock, &issueRow))
+	var issueStatus struct {
+		Confirmations int64 `json:"confirmations"`
+	}
+	require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawtransaction", issueTxID, "true"), &issueStatus))
+	require.Positive(t, issueStatus.Confirmations)
+	issueTx, err := wallet.DecodeMsgTx(strings.TrimSpace(string(realRegtestBitcoinCLI(t, "getrawtransaction", issueTxID, "false"))))
+	require.NoError(t, err)
+	require.Equal(t, issueTxID, issueTx.TxID())
+	require.Less(t, uint64(issuePoint.Index), uint64(len(issueTx.TxOut)))
+	require.Positive(t, issueTx.TxOut[issuePoint.Index].Value)
+	require.Equal(t, issueTx.TxOut[issuePoint.Index].Value, issueRow.Value, "first issued marker must contain the exact confirmed BTC face value")
 	chainAsset, err := a.RGB11ChainAsset(&issue.AssetName, true)
 	require.NoError(t, err)
 	asset := &wallet.AssetName{AssetName: *chainAsset}
@@ -209,6 +232,12 @@ func TestSDKPWARealRegtestRGBDerivedSpliceAndSiblingRecipient(t *testing.T) {
 	require.NoError(t, err)
 	require.Less(t, uint64(point.Index), uint64(len(spliceTx.TxOut)))
 	require.Equal(t, primary, spliceTx.TxOut[point.Index].PkScript, "the exact RGB output must pay the linked BTC account")
+	rawLock, err := a.GetDB().Read([]byte(wallet.GetLockedUtxoKey(wallet.L1_NETWORK_BITCOIN, linkedPoint)))
+	require.NoError(t, err)
+	var row wallet.LockedUtxo
+	require.NoError(t, wallet.DecodeFromBytes(rawLock, &row))
+	require.Positive(t, spliceTx.TxOut[point.Index].Value)
+	require.Equal(t, spliceTx.TxOut[point.Index].Value, row.Value, "first stored splice lock must carry the exact BTC face value")
 
 	reopen()
 	require.Equal(t, active, a.GetWallet().GetAddress())

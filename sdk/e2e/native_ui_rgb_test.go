@@ -266,6 +266,7 @@ func runNativeRGBManual(t *testing.T, f *nativeIfaceChain) {
 	nativeUIBalance(t, receiver, asset, "12.75")
 	nativeUIBalance(t, owner, asset, "89.75")
 	invoice := nativeUIInvoice(t, receiver, asset, "1", "witness", "")
+	broadcasts := owner.http.broadcasts.Load()
 	pending, err := owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Invoices: []string{invoice.Invoice}, FeeRate: 2})
 	require.NoError(t, err)
 	root := owner.mgr.GetCurrentWalletId()
@@ -293,21 +294,31 @@ func runNativeRGBManual(t *testing.T, f *nativeIfaceChain) {
 	cancelled, err := owner.mgr.CancelRGBTransfer(ctx, pending.ID)
 	require.NoError(t, err)
 	require.Equal(t, "cancelled", cancelled.Status)
+	require.NotEmpty(t, cancelled.TxID)
+	require.Equal(t, pending.TxID, cancelled.TxID)
 	owner.http.l1Offline.Store(true)
 	owner.reopen(t)
 	nativeUIReady(t, owner.mgr)
+	localStatus := owner.mgr.GetAccountManagementStatus()
+	require.True(t, localStatus.LocalOnly)
+	require.False(t, localStatus.RecoveryConfigured)
+	require.Equal(t, "inactive", localStatus.DiscoveryStatus)
 	saved, err := owner.mgr.GetRGBView()
 	require.NoError(t, err)
 	found := false
 	for _, a := range saved.Assets {
 		if a.Asset == asset.Asset {
-			require.Equal(t, "0", a.Available)
-			require.Equal(t, "89.75", a.Pending, "last local amount must remain visible offline")
-			require.False(t, a.CanSend, "unchecked carriers are not spendable")
+			require.Equal(t, "89.75", a.Available, "local allocation must remain visible offline")
+			require.Equal(t, "0", a.Pending)
+			require.True(t, a.CanSend, "the view derives CanSend from the local available balance")
 			found = true
 		}
 	}
 	require.True(t, found, "local saved allocation must be readable without L1 refresh")
+	stored := nativeUITransfer(t, owner, pending.ID)
+	require.Equal(t, "cancelled", stored.Status)
+	require.Equal(t, cancelled.TxID, stored.TxID)
+	nativeUINoBroadcast(t, f, owner, broadcasts, stored.TxID)
 	owner.http.l1Offline.Store(false)
 	receiver.reopen(t)
 	nativeUIReady(t, receiver.mgr)

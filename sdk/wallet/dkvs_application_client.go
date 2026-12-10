@@ -331,7 +331,7 @@ func (p *SatsNetDKVSClient) sendDKVSBatch(mutations []dkvsindexer.CASMutation, e
 	return resp.Data, nil
 }
 
-func (p *SatsNetDKVSClient) putRecordBatchCASWithOrigin(mutations []dkvsindexer.CASMutation, origin dkvsOutboxOrigin, endpoints ...string) (*dkvsindexer.WriteResult, error) {
+func (p *SatsNetDKVSClient) putRecordBatchCASWithOrigin(mutations []dkvsindexer.CASMutation, origin dkvsOutboxOrigin, durable *bool, endpoints ...string) (*dkvsindexer.WriteResult, error) {
 	if p == nil || len(mutations) == 0 {
 		return nil, dkvsindexer.ErrInvalidRecord
 	}
@@ -427,6 +427,9 @@ func (p *SatsNetDKVSClient) putRecordBatchCASWithOrigin(mutations []dkvsindexer.
 	}()
 	if err != nil {
 		return nil, err
+	}
+	if durable != nil {
+		*durable = true // Verified response, persisted ACK and local cleanup all succeeded.
 	}
 	return result, nil
 }

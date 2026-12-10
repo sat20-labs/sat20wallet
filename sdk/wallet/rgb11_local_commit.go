@@ -11,6 +11,10 @@ var _ rgb11wallet.ReservationCommitMetadata = (*rgb11Manager)(nil)
 // as its RGB data. Business qualification belongs to the operation boundary;
 // already authorized reconciliation must still be able to commit local facts.
 func (p *rgb11Manager) StageReservationMetadata(batch indexer.WriteBatch, scope string) (func(bool), error) {
+	return p.stageRGB11Metadata(batch, scope, nil)
+}
+
+func (p *rgb11Manager) stageRGB11Metadata(batch indexer.WriteBatch, scope string, notifyLater func()) (func(bool), error) {
 	owner := p.accountManagementOwner()
 	if owner == nil {
 		return nil, nil
@@ -25,7 +29,25 @@ func (p *rgb11Manager) StageReservationMetadata(batch indexer.WriteBatch, scope 
 	if err := owner.CheckAccountRestore(rgb11AccountManagedProviderID, accountScope); err != nil {
 		return nil, err
 	}
-	finish, err := owner.StageAccountChange(batch, rgb11AccountManagedProviderID, accountScope)
+	var finish func(bool)
+	if notifyLater == nil {
+		finish, err = owner.StageAccountChange(batch, rgb11AccountManagedProviderID, accountScope)
+	} else {
+		// The combined first checkpoint publishes RAM/Locker before the
+		// account notification. Retain the usual catalog mutex until Flush.
+		owner.mutex.Lock()
+		err = owner.stageAccountChange(batch, rgb11AccountManagedProviderID, accountScope)
+		if err != nil {
+			owner.mutex.Unlock()
+		} else {
+			finish = func(committed bool) {
+				owner.mutex.Unlock()
+				if committed {
+					notifyLater()
+				}
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -47,14 +69,19 @@ func (s *rgb11SnapshotReservations) StageReservationMetadata(batch indexer.Write
 	if !s.localMutation {
 		return nil, nil
 	}
-	finish, err := s.manager.StageReservationMetadata(batch, scope)
-	if err != nil || finish == nil || !s.depositHandoff {
+	var notifyLater func()
+	if s.firstAnchor {
+		notifyLater = func() { s.notifyFirst = true }
+	}
+	finish, err := s.manager.stageRGB11Metadata(batch, scope, notifyLater)
+	s.catalogHeld = err == nil && finish != nil
+	if err != nil || finish == nil || (!s.depositHandoff && !s.firstAnchor) {
 		return finish, err
 	}
 	s.finishDepositMetadata = finish
 	return func(committed bool) {
 		if !committed {
-			// This also covers errors before the deposit completion
+			// This also covers errors before the local completion
 			// callback has acquired its local protection locks.
 			s.completeDepositMetadata(false)
 		}

@@ -125,10 +125,14 @@ func prepareSDKPWARegtestChannelPrerequisites(t *testing.T, feature string,
 	}
 
 	if strings.Contains(feature, "v2-asset-splice") {
-		require.Equal(t, "32", os.Getenv("SATOSHINET_RPCTEST_POS_V2_HEIGHT"),
-			"attach the already-activated POS32 environment; this helper does not change node configuration")
-		require.Equal(t, sdkPWARegtestPOSV2ActivationHeight, wallet.GetChainParam_SatsNet().POSV2Height,
-			"SDK and attached POS32 network must agree")
+		activationHeight := sdkPWARegtestPOSV2ActivationHeight
+		if pwaPOSFromFirst(t) {
+			activationHeight = pwaFirstPOSHeight
+		}
+		require.Equal(t, strconv.Itoa(int(activationHeight)), os.Getenv("SATOSHINET_RPCTEST_POS_V2_HEIGHT"),
+			"reuse the already-activated fixture without changing node configuration")
+		require.Equal(t, activationHeight, wallet.GetChainParam_SatsNet().POSV2Height,
+			"SDK and V2 fixture must agree on the activation height")
 		active, activeErr := ordinary1.AnchorOutputsActive()
 		require.NoError(t, activeErr)
 		require.True(t, active, "the attached network must already have activated POS v2")

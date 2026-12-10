@@ -67,6 +67,7 @@ func TestRGB11LockPlanMovesAndRetiresOnlySelectedReservationOwners(t *testing.T)
 	database := newMemoryKVDB()
 	locker := NewUtxoLocker(database, nil, L1_NETWORK_BITCOIN)
 	const outpoint = "00000000000000000000000000000000000000000000000000000000000012d0:0"
+	const directChange = "00000000000000000000000000000000000000000000000000000000000012d0:3"
 	if err := locker.LockUtxo(outpoint, sdkcommon.UtxoLockRGB); err != nil {
 		t.Fatal(err)
 	}
@@ -98,11 +99,26 @@ func TestRGB11LockPlanMovesAndRetiresOnlySelectedReservationOwners(t *testing.T)
 		return nil
 	}
 
+	assertSettled := func(point string, want int64) {
+		t.Helper()
+		raw, err := database.Read([]byte(GetLockedUtxoKey(L1_NETWORK_BITCOIN, point)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row LockedUtxo
+		if err := DecodeFromBytes(raw, &row); err != nil || row.Value != want ||
+			row.Reason != sdkcommon.UtxoLockRGB || row.ReservationID != "" ||
+			row.ReservationPreviousReason != "" {
+			t.Fatalf("carrier %s lock=%+v want value=%d err=%v", point, row, want, err)
+		}
+	}
 	if err := apply(rgb11LockPlan{
 		ReplacedOwners: map[string]struct{}{"old-owner": {}},
 		DesiredOwners: map[string]rgb11ReservationLockTarget{
-			outpoint: {ReservationID: "new-owner", PreviousReason: sdkcommon.UtxoLockRGB},
+			outpoint:     {ReservationID: "new-owner", PreviousReason: sdkcommon.UtxoLockRGB},
+			directChange: {ReservationID: "new-owner"},
 		},
+		carrierValues: map[string]int64{directChange: 546},
 	}); err != nil {
 		t.Fatalf("replace old reservation owner in staged commit: %v", err)
 	}
@@ -113,16 +129,54 @@ func TestRGB11LockPlanMovesAndRetiresOnlySelectedReservationOwners(t *testing.T)
 		t.Fatalf("replacement lock=%+v", lock)
 	}
 
+	if lock = locker.GetLockedUtxoList()[directChange]; lock == nil ||
+		lock.Reason != sdkcommon.UtxoLockRGBPending || lock.ReservationID != "new-owner" ||
+		lock.ReservationPreviousReason != "" || lock.Value != 0 {
+		t.Fatalf("reserved Direct change=%+v", lock)
+	}
+
 	if err := apply(rgb11LockPlan{
 		ReplacedOwners: map[string]struct{}{"new-owner": {}},
-		Reasons:        map[string]string{outpoint: sdkcommon.UtxoLockRGB},
+		Reasons: map[string]string{
+			outpoint: sdkcommon.UtxoLockRGB, directChange: sdkcommon.UtxoLockRGB,
+		},
+		carrierValues: map[string]int64{outpoint: 546, directChange: 546},
 	}); err != nil {
-		t.Fatalf("retire cancelled reservation owner: %v", err)
+		t.Fatalf("settle reservation and record carrier value in one commit: %v", err)
 	}
-	lock = locker.GetLockedUtxoList()[outpoint]
-	if lock == nil || lock.ReservationID != "" || lock.Reason != sdkcommon.UtxoLockRGB ||
-		lock.ReservationPreviousReason != "" {
-		t.Fatalf("retired lock=%+v", lock)
+	assertSettled(outpoint, 546)
+	assertSettled(directChange, 546)
+
+	const newPoint = "00000000000000000000000000000000000000000000000000000000000012d0:1"
+	const released = "00000000000000000000000000000000000000000000000000000000000012d0:2"
+	if err := locker.LockUtxo(released, sdkcommon.UtxoLockRGB); err != nil {
+		t.Fatal(err)
+	}
+	original := locker.GetLockedUtxoList()[released]
+	override, err := EncodeToBytes(settingsUTXOOverride{
+		Scope: "test-release", Reason: original.Reason, ReleasedAt: time.Now().Unix(),
+		Incarnation: settingsUTXORowIdentity(original, true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Match a durable release even before this Manager reloads it into RAM.
+	if err := database.Write([]byte(locker.settingsOverridePrefix()+released), override); err != nil {
+		t.Fatal(err)
+	}
+	next := rgb11LockPlan{
+		Reasons:       map[string]string{outpoint: sdkcommon.UtxoLockRGB, newPoint: sdkcommon.UtxoLockRGB, released: sdkcommon.UtxoLockRGB},
+		carrierValues: map[string]int64{outpoint: 546, newPoint: 600, released: 700},
+	}
+	if err := apply(next); err != nil {
+		t.Fatalf("record verified RGB carrier values: %v", err)
+	}
+	next.carrierValues[outpoint] = 999
+	if err := apply(next); err != nil {
+		t.Fatalf("repeat verified RGB update: %v", err)
+	}
+	for point, want := range map[string]int64{outpoint: 546, newPoint: 600, released: 0} {
+		assertSettled(point, want)
 	}
 }
 

@@ -190,15 +190,11 @@ func (p *Manager) resumeRGB11Send(ctx context.Context, transferID string) (*wire
 				result.done = true
 				return result, nil
 			}
-			for _, item := range batch {
-				if item.State.Status == "prepared" || needsRGBRedelivery(item) {
-					if _, err := manager.deliverRGBAddress(item.State.TransferID); err != nil {
-						if errors.Is(err, errRGBMailboxPending) {
-							return result, nil
-						}
-						return result, err
-					}
+			if _, err := manager.deliverRGBAddressBatch(batch, ""); err != nil {
+				if errors.Is(err, errRGBMailboxPending) {
+					return result, nil
 				}
+				return result, err
 			}
 			_, err = manager.BroadcastRGB11AddressTransfer(transferID)
 			if errors.Is(err, ErrRGB11AddressDeliveryRequired) {

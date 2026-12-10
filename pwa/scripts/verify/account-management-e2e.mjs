@@ -1,6 +1,10 @@
+import { pwaNodeRoleCases, pwaNodeRoleEnv, runPwaNodeRoles } from './pwa-node-role-regtest-e2e.mjs'
+import { pwaFaucetCase, pwaFaucetEnv, runPwaFaucet } from './pwa-faucet-regtest-e2e.mjs'
+import { pwaRgbExpandCase, pwaRgbExpandEnv, runPwaRgbExpand } from './pwa-rgb-expand-e2e.mjs'
 import { registerOwnedBrowser } from './pwa-owned-browser.mjs'
+import { rgbOfflineCloseCase } from './rgb-offline-recovery-e2e.mjs'
 import { createRunnerResources } from './pwa-runner-resources.mjs'
-import { walletPWARuntimeCases as requiredWalletRuntimeCases } from './wallet-pwa-groups.mjs'
+import { regtestChannelCases, walletPWARuntimeCases as requiredWalletRuntimeCases } from './wallet-pwa-groups.mjs'
 import assert from 'node:assert/strict'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -19,21 +23,24 @@ import {
   waitForAccountWrite,
 } from './account-management-usage-e2e.mjs'
 import { requiredPwaBiometricCases, runPwaBiometricCases } from './wallet-biometric-e2e.mjs'
-import { requiredPwaPosCases, requiredPwaRgbCrossLayerCases, optionalPwaEscapeCases, runPwaPosCases } from './pos-pwa-e2e.mjs'
+import { requiredPwaPosCases, requiredPwaRgbCrossLayerCases, optionalPwaRgbMarketCases, optionalRgbLaunchCase, optionalRgbAmmCase, optionalPwaEscapeCases, rgbPriL2Case, mainWalletCases, mainWalletLanes, rgbMarketLimitPartialCase, rgbMarketAmmLiquidityCase, runPwaPosCases } from './pos-pwa-e2e.mjs'
 import { requiredPwaL1ProtocolCases, runPwaL1ProtocolCases } from './wallet-l1-assets-e2e.mjs'
 import { requiredPwaWalletBasicCases, runPwaWalletBasicCases } from './wallet-basic-e2e.mjs'
 import { requiredPwaRegtestSPCases, requiredPwaSilentPayCases, runPwaSilentPayCases } from './silentpay-e2e.mjs'
-import { createPwaIntegrationDapp, requiredPwaIntegrationCases, runPwaIntegrationCases } from './wallet-integrations-e2e.mjs'
+import { createPwaIntegrationDapp, regtestPwaDappCases, requiredPwaIntegrationCases, runPwaIntegrationCases } from './wallet-integrations-e2e.mjs'
 import { regtestCorePubKey } from './local-real-regtest.mjs'
 import { requiredPwaMiningCases, requiredPwaRegtestMiningCases, runPwaMiningCases } from './wallet-mining-e2e.mjs'
 import { requiredPwaNodeCases, runPwaNodeCases } from './wallet-node-e2e.mjs'
 import { requiredPwaToolsCases, runPwaToolsCases } from './wallet-tools-e2e.mjs'
-import { requiredPwaMintCases, runPwaMintCases } from './wallet-mint-e2e.mjs'
+import { requiredPwaMintCases, runeOpenMintCase, runPwaMintCases } from './wallet-mint-e2e.mjs'
+import { runeOpenFailure } from './wallet-runes-mint-e2e.mjs'
 import { requiredSDKWASMCases, runSDKWASMCases } from './sdk-wasm-e2e.mjs'
 import { sdkUICases as sdkJourneys, sdkAccountCases as accountJourneys, sdkUIRoles as journeyRoles, runSDKUICases } from './sdk-ui-e2e.mjs'
 import { setupAccount, restoreAccount, waitAccountBackup } from './account-fixture-e2e.mjs'
 import { autopayPageCase, runAutopayPageCase } from './autopay-page-e2e.mjs'
 import { accountPageCases, runAccountPageCases } from './account-pages-e2e.mjs'
+import { rgbScopeCase, rgbPriBackupCase, rgbOfficialOutCase, rgbOfficialAcceptCase, rgbColdProbeCases, rgbColdCheckpointCase, runPwaRgbCases } from './wallet-rgb-e2e.mjs'
+import { rgbChildInvoiceCase } from './rgb-child-invoice-e2e.mjs'
 const sdkUICases = [...sdkJourneys, ...accountPageCases]
 const sdkAccountCases = [...accountJourneys, ...accountPageCases]
 const sdkUIRoles = { ...journeyRoles, ...Object.fromEntries(accountPageCases.map(name => [name, []])) }
@@ -327,7 +334,103 @@ const regtestBrowserPort = regtestMode
 const posFixture = regtestMode && (focusedWalletCases || sdkWASM)
   ? { ...regtestWalletFixture, config: regtestConfig }
   : legacyPosFixture
-const rgbCrossLayerFixture = regtestMode && focusedWalletCases?.some(name => requiredPwaRgbCrossLayerCases.includes(name))
+const localRegtest = regtestMode && process.env.SAT20_E2E_LOCAL_REAL === '1'
+const runeOpenSelected = focusedWalletCases?.includes(runeOpenMintCase) === true
+const runeOpenActor = regtestWalletFixture?.runeOpenWallet
+if (runeOpenSelected || runeOpenActor !== undefined) {
+  assert.ok(runeOpenSelected && focusedWalletCases.length === 1 && localRegtest && !sdkWASM &&
+    regtestFixture?.remoteAttach === false && !regtestWalletFixture.existingPwaURL &&
+    typeof process.env.SAT20_REAL_PWA_SHARED_REQUEST === 'string' &&
+    isAbsolute(process.env.SAT20_REAL_PWA_SHARED_REQUEST) &&
+    process.env.SAT20_REAL_PWA_SHARED_REQUEST.endsWith('/request.json') &&
+    regtestWalletFixture.realBitcoinControl === true && typeof regtestWalletFixture.control_url === 'string',
+  'Runes requires the exact single case and its original owned shared Regtest request')
+  const controller = new URL(regtestWalletFixture.control_url)
+  assert.ok(controller.protocol === 'http:' && controller.hostname === '127.0.0.1' && controller.port &&
+    !controller.username && !controller.password && !controller.search && !controller.hash, 'Runes requires the owned Bitcoin controller')
+  const bootAddress = regtestFixture.anchorEvidence?.l2Credit?.recipientAddress
+  assert.ok(typeof bootAddress === 'string' && bootAddress === regtestWalletFixture.basicWallet?.address &&
+    typeof runeOpenActor?.address === 'string' && /^bcrt1p[0-9a-z]+$/.test(runeOpenActor.address) &&
+    runeOpenActor.address !== bootAddress && /^5120[0-9a-f]{64}$/.test(runeOpenActor.pk_script ?? '') &&
+    typeof runeOpenActor.mnemonic === 'string' && runeOpenActor.mnemonic.length > 0 &&
+    typeof runeOpenActor.password === 'string' && runeOpenActor.password.length > 0,
+  'Runes wallet must be the funded independent actor, not the original H2 wallet')
+}
+const rgbBackupOnly = regtestWalletFixture?.rgbPriorityBackupOnly === true
+const rgbPriCases = rgbBackupOnly ? [rgbPriBackupCase] : [rgbPriL2Case, rgbPriBackupCase]
+const rgbPriReady = regtestWalletFixture?.rgbPriority === true && localRegtest && !sdkWASM &&
+  regtestFixture?.remoteAttach === false && regtestWalletFixture.realBitcoinControl === true &&
+  regtestWalletFixture.node_count === 2 &&
+  (rgbBackupOnly
+    ? Boolean(regtestWalletFixture.rgbPriorityBackup) && !regtestWalletFixture.asset?.key && !regtestWalletFixture.rgbPriorityL2Indexers
+    : regtestWalletFixture.realSatoshiNetFunds === true) &&
+  focusedWalletCases?.length === rgbPriCases.length &&
+  focusedWalletCases.every((name, index) => name === rgbPriCases[index])
+if (regtestWalletFixture?.rgbPriority === true) {
+  assert.ok(rgbPriReady, 'run the exact selected RGB priority cases on the runner-owned chains')
+  assert.ok(!regtestWalletFixture.rgbCrossLayer && !regtestWalletFixture.marketRoot &&
+    !regtestWalletFixture.existingPwaURL, 'priority cases need no Market or existing wallet')
+  assert.ok(regtestWalletFixture.asset?.key || regtestWalletFixture.rgbPriorityBackup, 'no prepared priority lane')
+}
+const sharedMarketLanes = [[optionalPwaRgbMarketCases[0], rgbMarketLimitPartialCase],
+  [optionalRgbAmmCase, rgbMarketAmmLiquidityCase]]
+const sharedMarketCases = sharedMarketLanes.flat()
+const marketShared = regtestWalletFixture?.rgbMarketShared === true
+const marketSharedReady = marketShared && localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+  regtestWalletFixture?.rgbCrossLayer === true && regtestWalletFixture.realSatoshiNetFunds === true &&
+  regtestWalletFixture.realBitcoinControl === true &&
+  focusedWalletCases?.length === sharedMarketCases.length &&
+  focusedWalletCases.every((name, index) => name === sharedMarketCases[index])
+if (marketShared) {
+  assert.ok(marketSharedReady, 'shared Market requires its exact four cases on runner-owned chains')
+  const { rgbMarketLimit: limit, rgbMarketAmm: amm, rgbMarketBlocked: blocked } = regtestWalletFixture
+  assert.ok(blocked && Object.keys(blocked).every(lane => lane === 'limit' || lane === 'amm'))
+  assert.equal(Boolean(limit), !blocked.limit, 'Limit fixture readiness must be explicit')
+  assert.equal(Boolean(amm), !blocked.amm, 'AMM fixture readiness must be explicit')
+  assert.ok(limit || amm, 'at least one safe native Market fixture is required')
+  if (limit && amm) {
+    assert.notEqual(limit.asset, amm.asset)
+    assert.notEqual(limit.contract, amm.contract)
+  }
+}
+const marketLimitSelected = focusedWalletCases?.some(name => optionalPwaRgbMarketCases.includes(name)) === true
+const marketLimitReady = marketLimitSelected && localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+  regtestWalletFixture?.rgbCrossLayer === true && regtestWalletFixture.realSatoshiNetFunds === true &&
+  Boolean(regtestWalletFixture.rgbMarketLimit)
+if (marketLimitSelected && !marketSharedReady) {
+  assert.ok(marketLimitReady && focusedWalletCases.length === 1,
+    'Market Limit requires just its selected case and the funded, runner-owned RGB Regtest fixture')
+}
+const marketLaunchSelected = focusedWalletCases?.includes(optionalRgbLaunchCase) === true
+const marketLaunchReady = marketLaunchSelected && localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+  regtestWalletFixture?.rgbCrossLayer === true && regtestWalletFixture.realSatoshiNetFunds === true &&
+  Boolean(regtestWalletFixture.rgbMarketLaunchpool)
+if (marketLaunchSelected) {
+  assert.ok(marketLaunchReady && focusedWalletCases.length === 1,
+    'Market Launchpool requires just its selected case and the funded, runner-owned RGB Regtest fixture')
+}
+const marketAmmSelected = focusedWalletCases?.includes(optionalRgbAmmCase) === true
+const marketAmmReady = marketAmmSelected && localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+  regtestWalletFixture?.rgbCrossLayer === true && regtestWalletFixture.realSatoshiNetFunds === true &&
+  Boolean(regtestWalletFixture.rgbMarketAmm)
+if (marketAmmSelected && !marketSharedReady) {
+  assert.ok(marketAmmReady && focusedWalletCases.length === 1,
+    'Market AMM requires just its selected case and the funded, runner-owned RGB Regtest fixture')
+}
+const rgbOfflineCloseSelected = focusedWalletCases?.includes(rgbOfflineCloseCase) === true
+const rgbOfflineCloseEnv = 'SAT20_REAL_PWA_RGB_OFFLINE_CLOSE'
+if (rgbOfflineCloseSelected || regtestWalletFixture?.rgbOfflineClose || process.env[rgbOfflineCloseEnv] !== undefined) {
+  assert.deepEqual(focusedWalletCases, [rgbOfflineCloseCase], 'offline recovery requires the exact selected leaf')
+  assert.ok(rgbOfflineCloseSelected && process.env[rgbOfflineCloseEnv] === '1' &&
+    localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+    regtestWalletFixture?.rgbOfflineClose && regtestWalletFixture.rgbPrivateCoreReady === true &&
+    regtestWalletFixture.rgbCrossLayer === true && regtestWalletFixture.node_count === 2 &&
+    regtestWalletFixture.realSatoshiNetFunds === true && regtestWalletFixture.realBitcoinControl === true &&
+    regtestWalletFixture.realChannel === true && regtestWalletFixture.resumePrivateChannel === true &&
+    !regtestWalletFixture.marketRoot && !regtestWalletFixture.existingPwaURL,
+  'offline recovery requires its original owned real Regtest, not Market or an attached wallet')
+}
+const rgbCrossLayerFixture = !rgbOfflineCloseSelected && (regtestMode && focusedWalletCases?.some(name => requiredPwaRgbCrossLayerCases.includes(name)) || marketLimitReady || marketLaunchReady || marketAmmReady)
   ? regtestWalletFixture : null
 const rgbFixture = regtestMode && focusedRGBCases
   ? { ...(regtestFixture?.rgbFixture || {}), config: regtestConfig }
@@ -371,24 +474,228 @@ const nodeAPIOrigins = [...new Set([
 for (const origin of nodeAPIOrigins) {
   assert.ok(['127.0.0.1', 'localhost'].includes(new URL(origin).hostname), 'fixture endpoints must be loopback')
 }
-const localRegtest = regtestMode && process.env.SAT20_E2E_LOCAL_REAL === '1'
+const officialInvoiceOut = localRegtest && !sdkWASM && Boolean(regtestWalletFixture?.officialInvoiceOutPath) &&
+  focusedWalletCases?.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase].includes(focusedWalletCases[0])
+const officialOutPrivacy = officialInvoiceOut && focusedWalletCases[0] === rgbOfficialAcceptCase
+const officialInvoiceCase = 'RGB PWA: official CLI witness invoice validates before broadcast and completes on chain'
+const officialInvoice = localRegtest && !sdkWASM && Boolean(regtestWalletFixture?.officialInvoicePath) &&
+  focusedWalletCases?.length === 1 && focusedWalletCases[0] === officialInvoiceCase
+const accountScopeRgb = localRegtest && !sdkWASM && !regtestFixture?.remoteAttach &&
+  regtestWalletFixture?.rgbAccountScope === true && regtestWalletFixture.realBitcoinControl === true &&
+  focusedWalletCases?.length === 1 && focusedWalletCases[0] === rgbScopeCase
+const childInvoiceRgb = localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+  Boolean(regtestWalletFixture?.childInvoiceWallets) && regtestWalletFixture.realBitcoinControl === true &&
+  focusedWalletCases?.length === 1 && focusedWalletCases[0] === rgbChildInvoiceCase
+const accountProxy = regtestWalletFixture?.rgbAccountSync && regtestWalletFixture?.rgbProxyWallets
+  ? Object.assign({}, await import('./rgb-account-sync-e2e.mjs'), await import('./rgb-proxy-invoice-e2e.mjs')) : null
+const accountProxyRecheck = process.env.SAT20_REAL_PWA_ACCOUNT_PROXY_RECHECK
+const rgbManualColdFull = accountProxyRecheck === 'manual-cold-full'
+const rgbManualColdOfficial = accountProxyRecheck === 'manual-cold-official'
+const rgbManualColdBlind = accountProxyRecheck === 'manual-cold-blind'
+const rgbManualCold = accountProxyRecheck === 'manual-cold' || rgbManualColdFull || rgbManualColdOfficial || rgbManualColdBlind
+if (rgbManualCold) Object.assign(accountProxy ?? {}, await import('./rgb-manual-cold-e2e.mjs'))
+if (accountProxyRecheck !== undefined) {
+  assert.ok(accountProxyRecheck === '1' || accountProxyRecheck === 'account-only' || rgbManualCold, 'unsupported account/Proxy recheck')
+  assert.ok(accountProxy, 'the recheck requires the dedicated account and Proxy fixture')
+}
+const accountOnly = accountProxyRecheck === 'account-only'
+const standardProxy = Boolean(accountProxy) && accountProxyRecheck === undefined
+const accountProxyCases = rgbManualCold ? (rgbManualColdOfficial ? [accountProxy.rgbManualOfficialCase]
+  : rgbManualColdFull ? [accountProxy.rgbManualFullColdCase] : rgbManualColdBlind ? [accountProxy.rgbManualColdBlindCase]
+    : accountProxy.rgbManualColdCases) : accountProxy ? [accountProxy.rgbAccountSyncCase, ...accountProxy.rgbProxyInvoiceCases
+  .slice(0, accountOnly ? 0 : accountProxyRecheck ? 1 : accountProxy.rgbProxyInvoiceCases.length),
+  ...(standardProxy ? accountProxy.rgbBlindGroupCases : [])] : []
+if (accountProxy) {
+  assert.ok(localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+    regtestWalletFixture.realBitcoinControl === true && regtestWalletFixture.rgbProxy && regtestWalletFixture.rgbProxyEsplora &&
+    regtestWalletFixture.rgbProxyWallets.length === accountProxy.rgbProxyInvoiceCases.length,
+  'RGB account and Proxy cases require the dedicated owned Regtest fixture')
+  if (standardProxy) {
+    assert.deepEqual(Object.keys(regtestWalletFixture.rgbBlindWallets ?? {}).sort(),
+      ['blind-cold', 'blind-prepared', 'isolation-batch', 'isolation-prepared', 'isolation-relayed', 'witness-batch'])
+  }
+  assert.deepEqual(focusedWalletCases, accountProxyCases)
+}
+if (rgbManualCold || regtestWalletFixture?.rgbManualCold || regtestWalletFixture?.rgbManualColdWallets) {
+  assert.ok(rgbManualCold && accountProxy && regtestWalletFixture?.rgbManualCold === true &&
+    process.platform === 'linux' && !regtestWalletFixture.existingPwaURL && !process.env.SAT20_REAL_SATOSHINET_ATTACH &&
+    !process.env.SAT20_REAL_SDK_WALLET_DIR && !process.env.SAT20_REAL_PWA_SHARED_REQUEST)
+  const actors = regtestWalletFixture.rgbManualColdWallets
+  assert.equal(Boolean(regtestWalletFixture.officialInvoiceOutPath), rgbManualColdOfficial)
+  const count = rgbManualColdFull || rgbManualColdOfficial || rgbManualColdBlind ? 1 : 2
+  assert.ok(actors?.length === count)
+  if (rgbManualColdBlind) assert.match(actors[0]?.receiver?.plain_funding_txid ?? '', /^[0-9a-f]{64}$/)
+  const all = actors.flatMap(({ sender, receiver }) => [sender, receiver])
+  assert.ok(all.length === 2 * count && all.every(actor => /^bcrt1[a-z0-9]+$/.test(actor?.address ?? '') &&
+    /^5120[0-9a-f]{64}$/.test(actor?.pk_script ?? '') && actor?.mnemonic && actor?.password) &&
+    new Set(all.map(actor => actor.address)).size === all.length, 'selected cases require actual independent test funding')
+}
+const mainWalletFunds = regtestWalletFixture?.mainWalletFunds === true
+if (mainWalletFunds || process.env.SAT20_REAL_PWA_MAIN_WALLET) {
+  assert.ok(mainWalletFunds && process.env.SAT20_REAL_PWA_MAIN_WALLET === '1' &&
+    localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+    !regtestWalletFixture.existingPwaURL && !regtestWalletFixture.rgbCrossLayer &&
+    !process.env.SAT20_REAL_SATOSHINET_ATTACH && regtestWalletFixture.realChannel === true &&
+    regtestWalletFixture.realSatoshiNetFunds === true && regtestWalletFixture.realBitcoinFunds === true &&
+    regtestWalletFixture.realBitcoinControl === true && regtestWalletFixture.node_count === 2 &&
+    regtestWalletFixture.pos_v2_active === true && regtestWalletFixture.activation_height === 1 &&
+    regtestWalletFixture.resumePrivateChannel === true &&
+    typeof regtestWalletFixture.privateChannelID === 'string' && /^bcrt1[a-z0-9]+$/.test(regtestWalletFixture.privateChannelID) &&
+    regtestWalletFixture.asset?.key === 'ordx:f:pwapos',
+  'main-wallet funds requires its exact own H1 and original real channel')
+  assert.deepEqual(focusedWalletCases, mainWalletCases)
+  const keys = ['::', 'ordx:f:pwapos']
+  assert.deepEqual(Object.keys(regtestWalletFixture.publicContracts ?? {}).sort(), keys)
+  assert.deepEqual(Object.keys(regtestWalletFixture.publicBridgeEvidence ?? {}).sort(), keys)
+  for (const key of keys) {
+    const route = regtestWalletFixture.publicContracts[key]
+    const witness = regtestWalletFixture.publicBridgeEvidence[key]
+    assert.ok(typeof route === 'string' && route.length > 0 && route.length < 256 &&
+      /^[0-9a-f]{64}$/.test(witness?.enable_txid ?? '') && /^[0-9a-f]{64}$/.test(witness.enable_block_hash) &&
+      witness.withdraw_amount === (key === '::' ? 4000 : 400) &&
+      Number.isSafeInteger(witness.planned_invoke_fee) && witness.planned_invoke_fee > 0,
+    'the original native stages must prove both independent active public routes')
+  }
+}
+const rgbColdProbe = regtestWalletFixture?.rgbColdProbe === true
+const rgbColdCheckpoint = regtestWalletFixture?.rgbColdCheckpoint === true
+const coldProbeMode = process.env.SAT20_REAL_PWA_RGB_COLD_PROBE
+const coldCases = new Map([
+  ['1', rgbColdProbeCases],
+  ['checkpoint-only', [rgbColdCheckpointCase]],
+  ['no-checkpoint-only', [rgbColdProbeCases[0]]],
+  ['two-relayed-only', [rgbColdProbeCases[1]]],
+]).get(coldProbeMode)
+const coldProbeSelection = focusedWalletCases?.some(name => name === rgbColdCheckpointCase || rgbColdProbeCases.includes(name)) === true
+if (rgbColdProbe || rgbColdCheckpoint || coldProbeSelection || coldProbeMode) {
+  assert.ok(rgbColdProbe && coldProbeSelection && coldCases &&
+    rgbColdCheckpoint === (coldProbeMode === 'checkpoint-only') &&
+    localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+    !regtestWalletFixture.existingPwaURL && !accountProxy && !regtestWalletFixture.rgbPriority &&
+    !regtestWalletFixture.rgbCrossLayer && regtestWalletFixture.realBitcoinControl === true &&
+    !process.env.SAT20_REAL_SATOSHINET_ATTACH,
+  'RGB cold probe must use the dedicated owned Regtest fixtures and browser')
+  assert.deepEqual(focusedWalletCases, coldCases)
+  const first = regtestWalletFixture.rgbPriorityBackup
+  const actors = [first?.owner, first?.peer]
+  if (rgbColdCheckpoint) {
+    assert.ok(['rgbProxy', 'rgbProxyEsplora', 'rgbProxyWallets'].every(key => !Object.hasOwn(regtestWalletFixture, key)),
+      'the independent checkpoint companion must not prepare or select the Proxy leaf')
+  } else {
+    assert.ok(typeof regtestWalletFixture.rgbProxy === 'string' && typeof regtestWalletFixture.rgbProxyEsplora === 'string' &&
+      regtestWalletFixture.rgbProxyWallets?.length === 1)
+    const pair = regtestWalletFixture.rgbProxyWallets[0]
+    assert.match(pair?.sender?.pk_script ?? '', /^5120[0-9a-f]{64}$/)
+    actors.push(pair?.sender, pair?.receiver)
+  }
+  assert.ok(actors.every(actor => /^bcrt1[a-z0-9]+$/.test(actor?.address ?? '') &&
+    typeof actor.mnemonic === 'string' && actor.mnemonic.length > 0 &&
+    typeof actor.password === 'string' && actor.password.length > 0) &&
+    new Set(actors.map(actor => actor.address)).size === actors.length,
+  'each selected cold-probe leaf must use independently prepared Regtest actors')
+}
+const coldProbeCleanups = new Map()
+const coldRelayReasons = new Set([
+  'fixture-or-cleanup', 'fixture-not-ready', 'traffic-observer-unverified', 'cold-cohort-not-established',
+  'both-real-acks-not-proven', 'broadcast-count-or-order', 'post-ack-window-unverified', 'settlement-unverified',
+  'chain-or-custody-unverified', 'both-acks-zero-broadcast-locks-held', 'zero-broadcast-locks-changed',
+  'one-of-two-broadcast', 'broadcast-chain-observations-disagree',
+])
+const faucetSelected = focusedWalletCases?.includes(pwaFaucetCase) === true
+const faucetReady = process.platform === 'linux' && localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+  !regtestWalletFixture?.existingPwaURL && !process.env.SAT20_REAL_SATOSHINET_ATTACH &&
+  !process.env.SAT20_REAL_PWA_SHARED_REQUEST && regtestWalletFixture?.realBitcoinControl === true &&
+  regtestWalletFixture?.activation_height === 1 && regtestWalletFixture?.node_count === 2 &&
+  regtestWalletFixture?.pos_v2_active === true && Boolean(regtestWalletFixture?.faucetRegtest) &&
+  Boolean(regtestWalletFixture?.faucetBuyer) && typeof regtestWalletFixture?.control_url === 'string'
+if (faucetSelected || regtestWalletFixture?.faucetRegtest || regtestWalletFixture?.faucetBuyer || process.env[pwaFaucetEnv] !== undefined) {
+  assert.ok(faucetSelected && faucetReady && process.env[pwaFaucetEnv] === '1',
+    'Faucet requires its original owned two-node Regtest fixture and exact runner marker')
+  assert.deepEqual(focusedWalletCases, [pwaFaucetCase], 'Faucet requires only its exact browser case')
+}
+const nodeRoleSelected = focusedWalletCases?.some(name => pwaNodeRoleCases.includes(name)) === true
+const nodeRoleReady = process.platform === 'linux' && localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+  !regtestWalletFixture?.existingPwaURL && !regtestWalletFixture?.marketRoot && !regtestWalletFixture?.rgbCrossLayer &&
+  !process.env.SAT20_REAL_SATOSHINET_ATTACH && !process.env.SAT20_REAL_PWA_SHARED_REQUEST &&
+  !process.env.SAT20_PWA_DARWIN_RGB_OWNER && regtestWalletFixture?.realBitcoinControl === true &&
+  regtestWalletFixture?.activation_height === 1 && regtestWalletFixture?.node_count === 2 &&
+  regtestWalletFixture?.pos_v2_active === true && Boolean(regtestWalletFixture?.nodeRoleRegtest) &&
+  Boolean(regtestWalletFixture?.nodeRoleActors) && typeof regtestWalletFixture?.control_url === 'string' &&
+  typeof regtestWalletFixture?.nodeRoleProof === 'string'
+if (nodeRoleSelected || regtestWalletFixture?.nodeRoleRegtest || regtestWalletFixture?.nodeRoleActors ||
+  regtestWalletFixture?.nodeRoleProof || process.env[pwaNodeRoleEnv] !== undefined) {
+  assert.ok(nodeRoleSelected && nodeRoleReady && process.env[pwaNodeRoleEnv] === '1',
+    'Settings node roles require their owned two-node Regtest fixture and exact runner marker')
+  assert.deepEqual(focusedWalletCases, pwaNodeRoleCases, 'Settings node role dependencies must run in the original order')
+}
+const dappSatsSelected = focusedWalletCases?.some(name => regtestPwaDappCases.includes(name)) === true
+const macOfflineGroup = process.env.SAT20_PWA_DARWIN_OFFLINE_GROUP === '1'
+const privateRgbOutput = macOfflineGroup || nodeRoleSelected || faucetSelected || rgbOfflineCloseSelected || dappSatsSelected || officialOutPrivacy || Boolean(accountProxy) || rgbColdProbe || mainWalletFunds ||
+  focusedWalletCases?.includes(pwaRgbExpandCase) === true
+const sharedRgbSpliceRecheck = regtestWalletFixture?.rgbSharedSpliceRecheck === true
+const sharedRgbCases = sharedRgbSpliceRecheck ? requiredPwaRgbCrossLayerCases
+  : [...requiredPwaRgbCrossLayerCases, rgbScopeCase, rgbChildInvoiceCase]
+const sharedRgbReady = localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+  regtestWalletFixture?.rgbSharedJourney === true && regtestWalletFixture.realBitcoinControl === true &&
+  regtestWalletFixture.rgbCrossLayer === true && regtestWalletFixture.rgbAccountScope === true &&
+  Boolean(regtestWalletFixture.directWallets && regtestWalletFixture.childInvoiceWallets) &&
+  focusedWalletCases?.length === sharedRgbCases.length &&
+  focusedWalletCases.every((name, index) => name === sharedRgbCases[index])
+if (regtestWalletFixture?.rgbSharedJourney === true || sharedRgbSpliceRecheck) {
+  assert.ok(sharedRgbReady, 'the shared fixture requires its exact planned UI leaves')
+}
+const rgbExpandSelected = focusedWalletCases?.includes(pwaRgbExpandCase) === true
+const rgbExpandReady = localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+  !regtestWalletFixture?.existingPwaURL && !process.env.SAT20_REAL_SATOSHINET_ATTACH &&
+  regtestWalletFixture?.realBitcoinControl === true && Boolean(regtestWalletFixture?.rgbExpandPage)
+if (rgbExpandSelected || regtestWalletFixture?.rgbExpandPage) {
+  assert.ok(rgbExpandSelected && rgbExpandReady && process.env[pwaRgbExpandEnv] === '1',
+    'RGB Expand requires its original owned Regtest fixture and exact runner marker')
+  assert.deepEqual(focusedWalletCases, [pwaRgbExpandCase], 'RGB Expand cannot share its synthetic local device handoff')
+}
+const dappSatsFixture = regtestWalletFixture?.dappSatsPSBT
+if (dappSatsSelected || dappSatsFixture) {
+  assert.deepEqual(focusedWalletCases, regtestPwaDappCases, 'SatoshiNet DApp must select only its exact signing case')
+  assert.ok(localRegtest && !sdkWASM && regtestFixture?.remoteAttach === false &&
+    !regtestWalletFixture?.existingPwaURL && !process.env.SAT20_REAL_SATOSHINET_ATTACH &&
+    regtestWalletFixture?.realBitcoinControl === true && regtestWalletFixture?.dappWallet?.mnemonic &&
+    regtestWalletFixture?.dappRecipient?.address && typeof dappSatsFixture?.psbt === 'string' &&
+    typeof regtestWalletFixture?.control_url === 'string', 'SatoshiNet DApp requires its owned real two-node fixture')
+}
 const executable = process.env.SAT20_BROWSER_EXECUTABLE || (localRegtest ? undefined : [
   '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
 ].find(existsSync))
 if (regtestMode && focusedWalletCases) {
   const currentlyRegtestReadyCases = new Set([...requiredPwaWalletBasicCases, ...requiredPwaBiometricCases,
+    ...(rgbPriReady ? rgbPriCases : []),
+    ...(officialInvoice ? [officialInvoiceCase] : []),
+    ...(officialInvoiceOut ? [focusedWalletCases[0]] : []),
+    ...(accountScopeRgb ? [rgbScopeCase] : []),
+    ...(marketSharedReady ? sharedMarketLanes[0] : marketLimitReady ? optionalPwaRgbMarketCases : []),
+    ...(marketLaunchReady ? [optionalRgbLaunchCase] : []),
+    ...(marketSharedReady ? sharedMarketLanes[1] : marketAmmReady ? [optionalRgbAmmCase] : []),
+    ...(childInvoiceRgb ? [rgbChildInvoiceCase] : []),
+    ...accountProxyCases,
+    ...(rgbColdProbe ? coldCases : []),
+    ...(mainWalletFunds ? mainWalletCases : []),
+    ...(sharedRgbReady && !sharedRgbSpliceRecheck ? [rgbScopeCase, rgbChildInvoiceCase] : []),
     ...(regtestWalletFixture?.realBitcoinControl ? requiredPwaIntegrationCases.filter(name => name.startsWith("RGB PWA:")) : []),
     ...(regtestWalletFixture?.dappWallet ? requiredPwaIntegrationCases.filter(name => name.startsWith("DApp PWA:")) : []),
+    ...(dappSatsSelected ? regtestPwaDappCases : []),
+    ...(faucetReady ? [pwaFaucetCase] : []),
+    ...(nodeRoleReady ? pwaNodeRoleCases : []),
+    ...(rgbExpandReady ? [pwaRgbExpandCase] : []),
+    ...(rgbOfflineCloseSelected ? [rgbOfflineCloseCase] : []),
     ...requiredPwaRegtestMiningCases,
     ...(regtestWalletFixture?.silentPay && regtestWalletFixture?.realBitcoinControl &&
       regtestWalletFixture?.control_url ? requiredPwaRegtestSPCases : []),
     ...(regtestWalletFixture?.realBitcoinControl ? requiredPwaMintCases : []),
+    ...(runeOpenSelected ? [runeOpenMintCase] : []),
     ...(regtestWalletFixture?.protocolWallets ? requiredPwaL1ProtocolCases : []),
     ...(regtestWalletFixture?.realBitcoinFunds ? [requiredPwaPosCases[9], requiredPwaPosCases[10], requiredPwaPosCases[11], requiredPwaPosCases[24]] : []),
     ...(regtestWalletFixture?.realSatoshiNetFunds ? [requiredPwaPosCases[12]] : []),
-    ...(regtestWalletFixture?.realChannel ? [requiredPwaPosCases[0], requiredPwaPosCases[1], requiredPwaPosCases[14], requiredPwaPosCases[16], ...requiredPwaPosCases.slice(20, 23)] : []),
-    ...(regtestWalletFixture?.realChannel && regtestWalletFixture?.realBitcoinControl ? [requiredPwaPosCases[23], requiredPwaPosCases[25]] : []),
+    ...regtestChannelCases(regtestWalletFixture),
     ...(regtestWalletFixture?.realChannel && regtestWalletFixture?.realBitcoinControl ? [optionalPwaEscapeCases[0]] : []),
     ...(regtestWalletFixture?.realChannel && regtestWalletFixture?.pos_activation_scheduled === true ? [requiredPwaPosCases[2]] : []),
     ...(regtestWalletFixture?.realChannel && regtestWalletFixture?.pos_v2_active === true ? [requiredPwaPosCases[3]] : []),
@@ -400,9 +707,11 @@ if (regtestMode && focusedWalletCases) {
       regtestWalletFixture.realSatoshiNetFunds && regtestWalletFixture.realChannel &&
       regtestWalletFixture.resumePrivateChannel,
     'RGB cross-layer cases require the existing real Bitcoin, SatoshiNet, and READY private-channel fixture')
-    assert.ok(regtestWalletFixture.marketRoot && regtestWalletFixture.marketURL &&
-      regtestWalletFixture.marketOrigin && Number(regtestWalletFixture.marketPort) === 3006,
-    'RGB cross-layer cases require the isolated local Market fixture')
+    if (!rgbOfflineCloseSelected) {
+      assert.ok(regtestWalletFixture.marketRoot && regtestWalletFixture.marketURL &&
+        regtestWalletFixture.marketOrigin && Number(regtestWalletFixture.marketPort) === 3006,
+      'RGB cross-layer cases require the isolated local Market fixture')
+    }
   }
   const sdkWASMSelector = sdkWASM && focusedWalletCases.length > 0
   const sdkWASMFixtureReady = sdkWASMSelector &&
@@ -428,8 +737,45 @@ if (regtestMode && focusedWalletCases) {
   assert.ok(!focusedWalletCases.includes(requiredPwaWalletBasicCases[12]) || focusedWalletCases.includes(requiredPwaWalletBasicCases[0]),
     'the no-owned-name negative case must include its page-created wallet prerequisite')
 }
-const runnerResources = createRunnerResources()
+const darwinOwnedRGB = process.env.SAT20_PWA_DARWIN_RGB_OWNER === '1'
+const crossExpand = regtestWalletFixture?.crossExpand
+if (crossExpand) {
+  assert.ok(localRegtest && !regtestFixture.remoteAttach && !regtestWalletFixture.existingPwaURL &&
+    !darwinOwnedRGB && regtestWalletFixture.rgbCrossLayer === true && /^[0-9a-f-]{36}$/.test(crossExpand.token) &&
+    typeof crossExpand.probe === 'boolean', 'CrossLayer evidence requires the owned local browser fixture')
+  assert.deepEqual(focusedWalletCases, requiredPwaRgbCrossLayerCases)
+}
+let darwinOwners
+if (macOfflineGroup) assert.ok(darwinOwnedRGB, 'Mac offline group requires the private browser owner')
+if (darwinOwnedRGB) {
+  assert.equal(process.platform, 'darwin')
+  assert.ok(localRegtest && posFixture && !sdkWASM && !storageWasm && !regtestFixture.remoteAttach &&
+    !regtestWalletFixture.existingPwaURL && regtestWalletFixture.realBitcoinControl === true,
+  'owned offline RGB browser requires the original local real-chain fixture')
+  if (macOfflineGroup) {
+    const opening = ['POS PWA: opening confirms the signed Anchor after pending reload',
+      'POS PWA: existing READY channel survives page reload without a new funding']
+    assert.ok(focusedWalletCases?.length === 1 && (rgbOfflineCloseSelected || opening.includes(focusedWalletCases[0])),
+      'Mac private owner admits only the original opening prerequisite and offline recovery')
+  } else assert.deepEqual(focusedWalletCases, ['RGB PWA: local NIA balance survives an unavailable public Bitcoin summary'])
+  assert.ok(!Object.hasOwn(process.env, 'SAT20_PWA_BROWSER_OWNER_FD') &&
+    !Object.hasOwn(process.env, 'NODE_OPTIONS') && !Object.hasOwn(process.env, 'ESBUILD_BINARY_PATH') &&
+    process.execArgv.length === 0, 'owned offline RGB browser cannot inherit owner or runtime overrides')
+  const [{ startOwnedPipeBrowser }, { createOwnedVite }] = await Promise.all([
+    import('./pwa-owned-browser.mjs'), import('./pwa-runner-resources.mjs'),
+  ])
+  assert.ok(typeof startOwnedPipeBrowser === 'function' && typeof createOwnedVite === 'function',
+    'owned offline RGB browser requires the Darwin browser and Vite owners')
+  darwinOwners = { startOwnedPipeBrowser, createOwnedVite }
+}
+const runnerResources = createRunnerResources(darwinOwnedRGB ? {
+  preserveOnUnconfirmed: true, retainEvidence: true, expected: { browser: 'browser', vite: 'vite' },
+} : undefined)
 let runnerPrimaryError
+let crossBusinessAssertion
+let crossBusinessChannel
+let crossFailureVerified = false
+let ownedBusinessPass = false
 async function startRgbCrossLayerMarket(fixture, networkConfig) {
   assert.ok(fixture?.rgbCrossLayer === true, 'RGB Market fixture must be explicitly enabled')
   const root = fixture.marketRoot
@@ -486,11 +832,20 @@ async function startRgbCrossLayerMarket(fixture, networkConfig) {
   try {
     const deadline = Date.now() + 180000
     let ready = false
+    const readinessPath = fixture.rgbMarketLimit ? '/limitOrder/' : fixture.rgbMarketLaunchpool ? '/launchpool/' : fixture.rgbMarketAmm ? '/swap/' : '/transcend'
+    const paths = fixture.rgbMarketShared && fixture.rgbMarketLimit && fixture.rgbMarketAmm
+      ? ['/limitOrder/', '/swap/'] : [readinessPath]
     while (Date.now() < deadline) {
       if (exited) throw new Error(`Market dev server exited before readiness (${exitInfo})\n${output}`)
       try {
-        const response = await fetch(`${origin}/transcend?network=regtest`, { signal: AbortSignal.timeout(3000) })
-        if (response.ok) { ready = true; break }
+        // Either live route can admit the shared server; each original leaf
+        // still grades its own route and can fail independently.
+        await Promise.any(paths.map(async path => {
+          const response = await fetch(`${origin}${path}?network=regtest`, { signal: AbortSignal.timeout(3000) })
+          assert.ok(response.ok)
+        }))
+        ready = true
+        break
       } catch {}
       await new Promise(resolve => setTimeout(resolve, 500))
     }
@@ -502,7 +857,7 @@ async function startRgbCrossLayerMarket(fixture, networkConfig) {
   }
 }
 try {
-const integrationDapp = posFixture && !rgbCrossLayerFixture
+const integrationDapp = posFixture && !rgbCrossLayerFixture && !officialInvoice && !officialInvoiceOut && !darwinOwnedRGB && !childInvoiceRgb && !rgbPriReady && !accountProxy && !runeOpenSelected && !rgbColdProbe && !mainWalletFunds && !rgbExpandSelected && !rgbOfflineCloseSelected && !faucetSelected && !nodeRoleSelected
   ? runnerResources.own('dapp', await createPwaIntegrationDapp(expectedNetwork)) : null
 const marketServer = rgbCrossLayerFixture
   ? runnerResources.own('market', await startRgbCrossLayerMarket(rgbCrossLayerFixture, regtestConfig)) : null
@@ -519,10 +874,7 @@ if (existingPwaURL) {
   existingReleaseId = (await response.text()).match(/"releaseId"\s*:\s*"([^"]+)"/)?.[1]
   assert.ok(existingReleaseId, 'existing PWA release ID must be read from its actual integrity module')
 }
-const server = existingPwaURL ? {
-  resolvedUrls: { local: [existingPwaURL] },
-  listen: async () => {}, close: async () => {},
-} : runnerResources.own('vite', await createServer({
+const viteOptions = {
   cacheDir: runnerResources.cacheDir,
   ...(regtestMode || posFixture?.silentPay ? { mode: 'regtest' } : {}),
   server: {
@@ -535,7 +887,18 @@ const server = existingPwaURL ? {
     'import.meta.env.VITE_SAT20_MARKET_URL': JSON.stringify((marketServer || integrationDapp).url),
     'import.meta.env.VITE_SAT20_DAPP_ALLOWED_ORIGINS': JSON.stringify((marketServer || integrationDapp).origin),
   } } : {}),
-}))
+}
+const viteOwner = darwinOwners ? runnerResources.own('vite', darwinOwners.createOwnedVite()) : undefined
+const browserOwner = darwinOwners ? runnerResources.own('browser', darwinOwners.startOwnedPipeBrowser({
+  executablePath: executable,
+  profileDir: join(runnerResources.rootDir, 'profile'),
+  artifactsDir: join(runnerResources.rootDir, 'artifacts'),
+})) : undefined
+const server = existingPwaURL ? {
+  resolvedUrls: { local: [existingPwaURL] },
+  listen: async () => {}, close: async () => {},
+} : viteOwner ? await viteOwner.start(() => createServer(viteOptions), instance => instance.listen())
+  : runnerResources.own('vite', await createServer(viteOptions))
 // SDK browser tests use the current SDK compiled into Go's temporary directory. The
 // production loader still verifies the actual bytes, MIME, size and SHA-256.
 const walletWasmPath = storageWasm ? null : (regtestWalletFixture?.wasmPath ?? posFixture?.wasmPath ?? process.env.SAT20_PWA_E2E_WASM)
@@ -550,11 +913,255 @@ const walletRuntimeManifest = walletWasmPath ? {
   releaseId: existingReleaseId ?? `${JSON.parse(server.config.define.__SAT20_APP_VERSION__)}-${JSON.parse(server.config.define.__SAT20_BUILD_ID__)}`,
   assets: walletRuntimeAssets.map(({ bytes, ...asset }) => ({ ...asset, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') })),
 } : null
+// As in the original Limit grader, decimal histories can encode whole
+// RGB units or price sats at either their own scale or as scalar strings.
+function wholeMarketUnits(value) {
+  if (value && typeof value === 'object') {
+    const { Precision, Value } = value
+    assert.ok(Number.isInteger(Precision) && Precision >= 0 && Precision <= 64)
+    if (typeof Value === 'number') assert.ok(Number.isSafeInteger(Value), 'unsafe market amount')
+    assert.match(String(Value), /^\d+$/)
+    const divisor = 10n ** BigInt(Precision)
+    assert.equal(BigInt(Value) % divisor, 0n, 'expected whole market units')
+    return BigInt(Value) / divisor
+  }
+  if (typeof value === 'number') assert.ok(Number.isSafeInteger(value), 'unsafe market amount')
+  assert.match(String(value), /^\d+(?:\.0+)?$/)
+  return BigInt(String(value).split('.')[0])
+}
+
+// A failed Limit leaf may continue to a different asset only if the shared
+// buyer has no unsettled order. The only accepted venue states are empty
+// or the exact same fully escrowed seller-only order on both live STP peers.
+async function idleLimitAfterError(fixture, completedFull = false) {
+  const limit = fixture.rgbMarketLimit
+  const quantity = wholeMarketUnits(limit.amount)
+  const price = wholeMarketUnits(limit.unitPrice)
+  assert.ok(quantity > 0n && price > 0n)
+  const expectedTotal = quantity * price
+  const peers = fixture.config.Peers
+  assert.equal(peers.length, 2)
+  assert.deepEqual(peers.map(peer => peer.split('@')[0]).sort(), ['b', 's'])
+  const rows = await Promise.all(peers.map(async peer => {
+    const stp = new URL(peer.split('@').at(-1))
+    assert.ok(stp.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(stp.hostname) &&
+      stp.port && !stp.username && !stp.password)
+    const url = new URL('/regtest/info/contract/history/' + encodeURIComponent(limit.contract) + '?start=0&limit=100', stp)
+    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10000) })
+    assert.ok(response.ok)
+    const body = await response.json()
+    assert.equal(body.code, 0)
+    const result = typeof body.status === 'string' ? JSON.parse(body.status) : body.status
+    const data = result.data ?? []
+    assert.ok(Array.isArray(data))
+    assert.equal(result.total, data.length, 'Limit state is paginated or incomplete')
+    let current = data
+    let previousSettlement = ''
+    if (completedFull) {
+      const finished = data.filter(row => [1, 2].includes(row.OrderType) && row.Done === 1 && row.Reason === '' &&
+        row.AssetName === limit.asset && row.FromL1 === false && row.ToL1 === false &&
+        wholeMarketUnits(row.ExpectedAmt) === quantity && wholeMarketUnits(row.UnitPrice) === price)
+      const fullSell = finished.filter(row => row.OrderType === 1 && row.Address === limit.sellerAddress)
+      const fullBuy = finished.filter(row => row.OrderType === 2 && row.Address === limit.buyerAddress)
+      assert.equal(fullSell.length, 1)
+      assert.equal(fullBuy.length, 1)
+      assert.match(fullSell[0].OutTxId, /^[0-9a-f]{64}$/)
+      assert.equal(fullSell[0].OutTxId, fullBuy[0].OutTxId)
+      assert.equal(wholeMarketUnits(fullSell[0].RemainingAmt ?? '0'), 0n)
+      assert.equal(wholeMarketUnits(fullBuy[0].RemainingValue), 0n)
+      assert.equal(wholeMarketUnits(fullSell[0].OutValue), expectedTotal)
+      assert.equal(wholeMarketUnits(fullBuy[0].OutAmt), quantity)
+      previousSettlement = fullSell[0].OutTxId
+      current = data.filter(row => row !== fullSell[0] && row !== fullBuy[0])
+    }
+    if (current.length === 0) return { resting: '', previousSettlement }
+    assert.equal(current.length, 1)
+    const sell = current[0]
+    assert.equal(sell.OrderType, 1)
+    assert.equal(sell.Done, 0)
+    assert.equal(sell.FromL1, false)
+    assert.equal(sell.Address, limit.sellerAddress)
+    assert.equal(sell.AssetName, limit.asset)
+    assert.equal(sell.Reason, '')
+    assert.ok(!sell.OutTxId && /^[0-9a-f]{64}:[0-9]+$/.test(sell.InUtxo))
+    const placedAmount = wholeMarketUnits(sell.ExpectedAmt)
+    const placedPrice = wholeMarketUnits(sell.UnitPrice)
+    const restingAmount = wholeMarketUnits(sell.RemainingAmt)
+    assert.equal(placedAmount, quantity, 'resting Sell must have the original expected RGB amount')
+    assert.equal(placedPrice, price, 'resting Sell must have the original sats per RGB')
+    assert.equal(restingAmount, quantity, 'resting Sell must retain the full original escrow')
+    assert.equal(placedAmount * placedPrice, expectedTotal, 'resting Sell must have the original total sats')
+    return { resting: sell.InUtxo, previousSettlement }
+  }))
+  assert.deepEqual(rows[0], rows[1], 'both real peers must agree on the same untouched Limit order state')
+  return rows[0].resting
+}
+
+async function sharedMarketRead(controller, path, body = {}) {
+  const response = await fetch(new URL(path, controller), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    redirect: 'error', signal: AbortSignal.timeout(10000),
+  })
+  assert.ok(response.ok)
+  return response.json()
+}
+
+async function sharedMarketTip(controller) {
+  const { l1, height, hash, nodes, market_pending_by_node: pools } =
+    await sharedMarketRead(controller, '/snapshot?market_shared=1')
+  assert.ok(Number.isSafeInteger(l1?.height) && /^[0-9a-f]{64}$/.test(l1.hash) &&
+    Array.isArray(l1.pending_txids), 'shared Bitcoin snapshot is incomplete')
+  assert.ok(Number.isSafeInteger(height) && /^[0-9a-f]{64}$/.test(hash) && nodes?.length === 2 &&
+    nodes.every(node => node.height === height && node.api_height === height && node.hash === hash),
+    'both SatoshiNet nodes and indexers must be aligned')
+  assert.ok(pools?.length === 2 && pools.every(count => Number.isSafeInteger(count) && count >= 0))
+  return { l1: l1.hash, l2: hash, height, pending: l1.pending_txids.length > 0 || pools.some(count => count > 0) }
+}
+
+async function settledLimitAfterError(fixture, controller, completedFull) {
+  const resting = await idleLimitAfterError(fixture, completedFull)
+  if (!resting) return
+  const [txid, vout] = resting.split(':')
+  const tx = await sharedMarketRead(controller, '/transaction', { txid })
+  assert.equal(tx.txid, txid)
+  assert.ok(tx.confirmations >= 1 && /^[0-9a-f]{64}$/.test(tx.blockhash))
+  assert.ok(tx.vout?.some(output => output.n === Number(vout)), 'the resting Sell must identify an actual confirmed output')
+}
+
+const mainWalletPrivateRoundTrip = mainWalletLanes[0][1]
+let mainWalletLockProof
+
+async function runMainWalletFunds(fixture) {
+  const controller = new URL(fixture.control_url)
+  assert.ok(controller.protocol === 'http:' && controller.hostname === '127.0.0.1' && controller.port &&
+    controller.pathname === '/' && !controller.username && !controller.password && !controller.search && !controller.hash)
+  const helpers = { check, device, ready, unlock, catalog, walletCall, accountCall, questions, answers, nodeAPIOrigins }
+  let drained = true
+  let uncertainB0Write = false
+  for (const [index, selectedCases] of mainWalletLanes.entries()) {
+    let reason
+    if (uncertainB0Write) reason = 'earlier-B0-operation-lifecycle-unverified'
+    else if (!drained || !browser.isConnected()) reason = 'owned-browser-unavailable'
+    else {
+      try {
+        if ((await sharedMarketTip(controller)).pending) reason = 'unresolved-shared-chain-transactions'
+      } catch { reason = 'owned-controller-unavailable' }
+    }
+    if (reason) {
+      for (const name of selectedCases) sharedReasons.set(name, reason)
+      continue
+    }
+    const before = new Set(browser.contexts())
+    try {
+      // Public deposit/withdrawal never requires a READY private-channel
+      // read on the fresh browser. The node and funded B0 stay identical.
+      let submitted = false
+      const laneCheck = async (name, action) => {
+        if (!selectedCases.includes(name)) return
+        submitted = false
+        if (name === mainWalletPrivateRoundTrip) mainWalletLockProof = { phase: 'before-relock' }
+        try { await check(name, action) }
+        catch (error) {
+          uncertainB0Write ||= submitted
+          throw error
+        }
+      }
+      await runPwaPosCases({ ...helpers, check: laneCheck, selectedCases,
+        markMainWalletSubmit: () => { submitted = true },
+        markMainWalletLock: index === 0 ? (phase, facts) => {
+          mainWalletLockProof = { ...mainWalletLockProof, ...facts, phase }
+        } : undefined },
+      index === 0 ? fixture : { ...fixture, resumePrivateChannel: false })
+    } catch {
+      process.exitCode = 1
+      console.error(JSON.stringify({ event: 'main-wallet-lane-failed', lane: ['private-ordx', 'public-btc', 'public-ordx'][index] }))
+    }
+    drained = browser.isConnected() && browser.contexts().every(context => before.has(context))
+    if (!drained) process.exitCode = 1
+    let predecessorFailed = false
+    for (const name of selectedCases) {
+      if (!completedCases.has(name)) sharedReasons.set(name,
+        predecessorFailed ? 'depends-on-earlier-main-wallet-case' : 'phase-did-not-reach-case')
+      predecessorFailed ||= completedCases.get(name) !== 'pass'
+    }
+  }
+  assert.equal((await sharedMarketTip(controller)).pending, false,
+    'main-wallet teardown must observe no pending transactions in either actual chain')
+  assert.deepEqual(pageErrors, [], 'main-wallet browser recorded unhandled page errors')
+}
+
+async function runSharedMarket(fixture) {
+  const helpers = { check, device, ready, unlock, catalog, walletCall, accountCall, questions, answers,
+    nodeAPIOrigins, integrationDapp, preserveBrowserFailureState }
+  const controller = new URL(fixture.control_url)
+  assert.ok(controller.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(controller.hostname) &&
+    controller.port && !controller.username && !controller.password)
+  let contextsDrained = true
+  let limitFailed = false
+  const runPhase = async (lane, selectedCases) => {
+    const before = new Set(browser.contexts())
+    try {
+      await runPwaPosCases({ ...helpers, selectedCases }, fixture)
+    } catch (error) {
+      if (lane === 'limit') limitFailed = true
+      process.exitCode = 1
+      console.error(JSON.stringify({ event: 'shared-market-phase-failure', lane, message: error.message }))
+    }
+    contextsDrained = browser.isConnected() && browser.contexts().every(context => before.has(context))
+    if (!contextsDrained) process.exitCode = 1
+  }
+  for (const [index, lane] of ['limit', 'amm'].entries()) {
+    const names = sharedMarketLanes[index]
+    let blocked = fixture.rgbMarketBlocked[lane]
+    if (!blocked && (!contextsDrained || !browser.isConnected())) blocked = 'owned-browser-unavailable'
+    let tip
+    if (!blocked) {
+      try {
+        tip = await sharedMarketTip(controller)
+        if (tip.pending) blocked = 'unresolved-shared-market-transactions'
+      } catch { blocked = 'owned-controller-unavailable' }
+    }
+    if (!blocked && lane === 'amm' && limitFailed && completedCases.get(rgbMarketLimitPartialCase) !== 'pass') {
+      try {
+        await settledLimitAfterError(fixture, controller, completedCases.get(sharedMarketLanes[0][0]) === 'pass')
+        // Do not interpret history from a different chain state as safe.
+        assert.deepEqual(await sharedMarketTip(controller), tip)
+      } catch { blocked = 'unresolved-shared-limit-order' }
+    }
+    if (blocked) {
+      for (const name of names) sharedReasons.set(name, blocked)
+      continue
+    }
+    console.log(JSON.stringify({ event: 'shared-market-tip', lane, l1: tip.l1, l2: tip.l2, height: tip.height }))
+    await runPhase(lane, names)
+    const [predecessor, companion] = names
+    if (lane === 'limit' && contextsDrained && completedCases.get(predecessor) !== 'pass' &&
+        !completedCases.has(companion)) {
+      // This isn't a retry: the second leaf hasn't submitted anything.
+      // Admit it only if both real peers prove the first leaf didn't leave
+      // an order and neither chain changed since before the first attempt.
+      let independent = false
+      try {
+        assert.deepEqual(await sharedMarketTip(controller), tip)
+        if (!(await idleLimitAfterError(fixture))) {
+          assert.deepEqual(await sharedMarketTip(controller), tip)
+          independent = true
+        }
+      } catch {}
+      if (independent) await runPhase(lane, [companion])
+    }
+    if (!completedCases.has(predecessor)) sharedReasons.set(predecessor, 'phase-did-not-reach-case')
+    if (!completedCases.has(companion)) sharedReasons.set(companion,
+      completedCases.get(predecessor) === 'pass' ? 'phase-did-not-reach-case' : 'depends-on-unverified-market-state')
+    if (lane === 'limit') limitFailed ||= names.some(name => completedCases.get(name) !== 'pass')
+  }
+}
+
 let browser
 let browserFailureSnapshotSequence = 0
 const savedFailureContexts = new WeakSet()
 async function preserveBrowserFailureState() {
-  if (!regtestMode) return
+  if (!regtestMode || privateRgbOutput || runeOpenSelected) return
   try {
     const runtimeDir = process.env.SAT20_REAL_REGTEST_RUNTIME
     if (!runtimeDir || !isAbsolute(runtimeDir) || !existsSync(runtimeDir) || !statSync(runtimeDir).isDirectory()) {
@@ -611,16 +1218,34 @@ const requiredAccountCases = [...runtimeAccountCases, ...accountPageCases, ...re
 ]
 const requiredRGBCases = ['RGB PWA: cold remote import retry keeps unfinished local channel visible', autopayPageCase]
 const completedCases = new Map()
+const sharedReasons = new Map()
 
 // Explicit local reruns use the same browser, WASM and node fixture. The
 // ordinary Go gate remains the complete required-case ledger above.
 if (focusedWalletCases) {
   assert.ok(posFixture && focusedWalletCases.length, 'wallet rerun requires the existing wallet fixture and exact cases')
   const known = sdkWASM ? [...requiredSDKWASMCases, ...sdkUICases] : [...requiredPwaPosCases, ...optionalPwaEscapeCases, ...requiredPwaL1ProtocolCases, ...requiredPwaWalletBasicCases, ...requiredPwaBiometricCases, ...requiredPwaMintCases,
+    ...(rgbPriReady ? rgbPriCases : []),
+    ...(officialInvoice ? [officialInvoiceCase] : []),
+    ...(officialInvoiceOut ? [focusedWalletCases[0]] : []),
+    ...(accountScopeRgb ? [rgbScopeCase] : []),
+    ...(marketSharedReady ? sharedMarketLanes[0] : marketLimitReady ? optionalPwaRgbMarketCases : []),
+    ...(marketLaunchReady ? [optionalRgbLaunchCase] : []),
+    ...(marketSharedReady ? sharedMarketLanes[1] : marketAmmReady ? [optionalRgbAmmCase] : []),
+    ...(childInvoiceRgb ? [rgbChildInvoiceCase] : []),
+    ...accountProxyCases,
+    ...(rgbColdProbe ? coldCases : []),
+    ...(mainWalletFunds ? mainWalletCases : []),
+    ...(sharedRgbReady && !sharedRgbSpliceRecheck ? [rgbScopeCase, rgbChildInvoiceCase] : []),
     ...requiredPwaRgbCrossLayerCases,
     ...(regtestMode ? requiredPwaRegtestMiningCases : requiredPwaMiningCases),
-    ...requiredPwaNodeCases, ...requiredPwaIntegrationCases, ...requiredPwaToolsCases, ...requiredPwaSilentPayCases,
-    ...requiredWalletRuntimeCases]
+    ...requiredPwaNodeCases, ...requiredPwaIntegrationCases, ...(dappSatsSelected ? regtestPwaDappCases : []),
+    ...(faucetReady ? [pwaFaucetCase] : []),
+    ...(nodeRoleReady ? pwaNodeRoleCases : []),
+    ...(rgbExpandReady ? [pwaRgbExpandCase] : []),
+    ...(rgbOfflineCloseSelected ? [rgbOfflineCloseCase] : []),
+    ...requiredPwaToolsCases, ...requiredPwaSilentPayCases,
+    ...(runeOpenSelected ? [runeOpenMintCase] : []), ...requiredWalletRuntimeCases]
   assert.ok(focusedWalletCases.every(name => known.includes(name)), 'unknown wallet case')
   assert.equal(new Set(focusedWalletCases).size, focusedWalletCases.length)
 }
@@ -665,11 +1290,116 @@ async function check(name, action) {
   recordProgress(name, 'running', 0)
   console.log(JSON.stringify({ case: name, status: 'running', started_at, duration_ms: 0 }))
   let metrics
+  const proxyRegression = standardProxy && accountProxy.rgbBlindGroupCases.includes(name)
+  const pageErrorCount = rgbColdProbe || mainWalletFunds || proxyRegression || rgbManualCold ? pageErrors.length : 0
   try {
     metrics = (await action())?.metrics
+    if (mainWalletFunds && pageErrors.length !== pageErrorCount) throw new Error('MAIN_WALLET_PAGE_ERROR')
+    if (rgbColdProbe && pageErrors.length !== pageErrorCount) throw new Error('RGB_COLD_PROBE_PAGE_ERROR')
+    if (proxyRegression && pageErrors.length !== pageErrorCount) throw new Error('BLIND_COLD_PAGE_ERROR')
+    if (rgbManualCold && pageErrors.length !== pageErrorCount) throw new Error('RGB_MANUAL_COLD_PAGE_ERROR')
   } catch (error) {
+    if (rgbManualCold) {
+      const code = error?.manualColdCode
+      const pageClean = pageErrors.length === pageErrorCount
+      const status = !pageClean ? 'invalid' :
+        code === 'RGB_MANUAL_COLD_REPRODUCED' ? 'fail' :
+          code === 'RGB_MANUAL_COLD_PREIMAGE_NOT_HIT' ? 'not-hit' : 'invalid'
+      completedCases.set(name, status)
+      recordProgress(name, status, Date.now() - startedAt)
+      console.error(JSON.stringify({ case: name, status, started_at, duration_ms: Date.now() - startedAt,
+        error_code: status === 'fail' ? 'RGB_MANUAL_COLD_REPRODUCED' :
+          status === 'not-hit' ? 'RGB_MANUAL_COLD_PREIMAGE_NOT_HIT' : 'RGB_MANUAL_COLD_UNVERIFIED' }))
+      throw new Error('RGB manual cold browser acceptance did not pass')
+    }
+    if (proxyRegression) {
+      const pageClean = pageErrors.length === pageErrorCount
+      const reason = error?.message
+      const reproduced = name === accountProxy.rgbBlindColdCase && reason === 'BLIND_COLD_REAL_ACK_ZERO_BROADCAST' ||
+        name === accountProxy.rgbWitnessBatchCase && reason === 'PROXY_WITNESS_BATCH_ACK_ZERO_BROADCAST'
+      const preparedRefusal = name === accountProxy.rgbBlindPreparedCase &&
+        ['PROXY_PREPARED_CONTINUE_UNAVAILABLE', 'PROXY_PREPARED_CONFIRM_REFUSED',
+          'PROXY_PREPARED_ACK_ZERO_BROADCAST'].includes(reason)
+      const otherAssetHeld = name === accountProxy.rgbBlindAssetCase && reason === 'PROXY_OTHER_CONFIRMED_ASSET_READ_ONLY'
+      const hit = pageClean && (reproduced || preparedRefusal || otherAssetHeld)
+      const miss = pageClean && reason === 'BLIND_COLD_NOT_HIT'
+      const status = hit ? 'fail' : miss ? 'not-hit' : 'invalid'
+      completedCases.set(name, status)
+      recordProgress(name, status, Date.now() - startedAt)
+      const fixed = ['isolation-prepared', 'isolation-relayed', 'isolation-batch']
+      const phases = name === accountProxy.rgbBlindAssetCase && Array.isArray(error?.isolationPhases) &&
+        error.isolationPhases.length === fixed.length && error.isolationPhases.every((item, i) =>
+          item?.phase === fixed[i] && ['pass', 'fail', 'not-hit', 'invalid', 'not-run'].includes(item.status))
+        ? error.isolationPhases.map(({ phase, status }) => ({ phase, status: pageClean ? status : 'invalid' })) : null
+      console.error(JSON.stringify({ case: name, status, started_at, duration_ms: Date.now() - startedAt,
+        error_code: hit ? reason : miss ? 'BLIND_COLD_NOT_HIT' : 'BLIND_COLD_UNVERIFIED',
+        ...(phases ? { isolationPhases: phases } : {}) }))
+      throw new Error('Proxy Invoice cold recovery did not pass')
+    }
+    if (rgbColdProbe) {
+      const first = name === rgbColdProbeCases[0] || name === rgbColdCheckpointCase
+      const hadPageErrors = pageErrors.length !== pageErrorCount
+      const notHit = first ? error?.message === 'FIRST_WITNESS_RECEIVE_NOT_HIT' : error?.coldRelayStatus === 'NOT_HIT'
+      const failed = first ? error?.message === 'FIRST_WITNESS_RECEIVE_FAILED' : error?.coldRelayStatus === 'FAIL'
+      const status = hadPageErrors ? 'invalid' : notHit ? 'not-hit' : failed ? 'fail' : 'invalid'
+      completedCases.set(name, status)
+      recordProgress(name, status, Date.now() - startedAt)
+      console.error(JSON.stringify({ case: name, status, started_at, duration_ms: Date.now() - startedAt,
+        error_code: status === 'not-hit' ? 'RGB_COLD_PREIMAGE_NOT_HIT' :
+          status === 'fail' ? 'RGB_COLD_REPLICATED_FAILURE' : 'RGB_COLD_OBSERVATION_INVALID',
+        ...(!hadPageErrors && !first && coldRelayReasons.has(error?.coldRelayReason) ? { reason: error.coldRelayReason } : {}) }))
+      return
+    }
     completedCases.set(name, 'fail')
+    if (crossExpand && (error !== crossBusinessAssertion || !requiredPwaRgbCrossLayerCases.includes(name) ||
+        !browser.isConnected() || pageErrors.length !== 0)) crossBusinessAssertion = undefined
     recordProgress(name, 'fail', Date.now() - startedAt)
+    if (runeOpenSelected && name === runeOpenMintCase) {
+      // Playwright errors can contain the value passed to fill(). The
+      // runner's private PASS metrics are separate and remain unchanged.
+      console.error(JSON.stringify({ case: name, status: 'fail', started_at, duration_ms: Date.now() - startedAt,
+        error_code: 'RUNE_OPEN_CASE_FAILED', ...runeOpenFailure(error) }))
+      throw new Error('Runes open etch and mint case failed')
+    }
+    if (mainWalletFunds) {
+      console.error(JSON.stringify({ case: name, status: 'fail', started_at, duration_ms: Date.now() - startedAt,
+        error_code: 'MAIN_WALLET_CASE_FAILED',
+        ...(name === mainWalletPrivateRoundTrip ? { private_ordx_lock: {
+          ...mainWalletLockProof, page_error_seen: pageErrors.length !== pageErrorCount,
+        } } : {}) }))
+      throw new Error('Main-wallet browser case failed')
+    }
+    if (nodeRoleSelected) {
+      const phase = /^[a-z-]+$/.test(error?.rolePhase ?? '') ? error.rolePhase : undefined
+      console.error(JSON.stringify({ case: name, status: 'fail', started_at, duration_ms: Date.now() - startedAt,
+        error_code: 'PWA_NODE_ROLE_CASE_FAILED', ...(phase ? { phase } : {}) }))
+      throw new Error('owned Settings node role browser case failed')
+    }
+    if (faucetSelected) {
+      const phase = /^owned Faucet case failed at ([a-z-]+)$/.exec(error?.message)?.[1]
+      console.error(JSON.stringify({ case: name, status: 'fail', started_at, duration_ms: Date.now() - startedAt,
+        error_code: 'PWA_FAUCET_CASE_FAILED', ...(phase ? { phase } : {}) }))
+      throw new Error('owned Faucet browser case failed')
+    }
+    if (rgbOfflineCloseSelected) {
+      const phase = /^owned private RGB offline recovery failed at ([a-z-]+)$/.exec(error?.message)?.[1]
+      console.error(JSON.stringify({ case: name, status: 'fail', started_at, duration_ms: Date.now() - startedAt,
+        error_code: 'RGB_OFFLINE_RECOVERY_CASE_FAILED', ...(phase ? { phase } : {}) }))
+      throw new Error('offline RGB recovery browser case failed')
+    }
+    if (macOfflineGroup) {
+      console.error(JSON.stringify({ case: name, status: 'fail', started_at, duration_ms: Date.now() - startedAt,
+        error_code: 'MAC_OFFLINE_PREPARATION_FAILED' }))
+      throw new Error('Mac offline browser preparation failed')
+    }
+    if (privateRgbOutput) {
+      const errorCode = dappSatsSelected ? 'DAPP_SATS_CASE_FAILED' : rgbExpandSelected ? 'RGB_EXPAND_CASE_FAILED' :
+        accountProxy ? 'RGB_ACCOUNT_PROXY_CASE_FAILED' : 'OFFICIAL_INVOICE_OUT_CASE_FAILED'
+      console.error(JSON.stringify({ case: name, status: 'fail', started_at, duration_ms: Date.now() - startedAt,
+        error_code: errorCode }))
+      throw new Error(dappSatsSelected ? 'SatoshiNet DApp signing case failed' : rgbExpandSelected ? 'RGB Expand case failed' :
+        accountProxy ? 'RGB account or Proxy case failed' : 'official CLI invoice-out acceptance failed')
+    }
     console.error(JSON.stringify({ case: name, status: 'fail', started_at, duration_ms: Date.now() - startedAt, message: error.message,
       ...(error.metrics ? { metrics: error.metrics } : {}) }))
     for (const context of browser.contexts()) {
@@ -815,6 +1545,8 @@ const safePageErrorStack = stack => String(stack ?? '').split('\n').slice(0, 32)
 let accountDiagnosticDevice = 0
 
 async function device(sharedContext, waitForReady = true, beforeGoto, diagnosticRole = 'unassigned', storageState) {
+  if (runeOpenSelected) assert.ok(!sharedContext && storageState === undefined,
+    'the Runes case must use a fresh browser context without restored authentication state')
   if (storageState) {
     assert.ok(sdkUIOnly && Object.values(regtestWalletFixture.uiResumeStates || {}).includes(storageState))
     assert.equal(statSync(storageState).mode & 0o077, 0, 'restored browser state must remain private')
@@ -971,6 +1703,8 @@ async function device(sharedContext, waitForReady = true, beforeGoto, diagnostic
   })
   let goStackStarted = false, goStackLines = 0, goStackBytes = 0, runtimeEvents = 0, pageErrorEvents = 0
   page.on('console', message => {
+    if (macOfflineGroup) return
+    if (privateRgbOutput || runeOpenSelected) return
     const text = message.text()
     const observed_at = new Date().toISOString()
     if (/^(Wallet entry failed while holding the instance lock:|Wallet instance lock request failed:|SAT20 Wallet startup failed:)/.test(text)) {
@@ -1022,6 +1756,20 @@ async function device(sharedContext, waitForReady = true, beforeGoto, diagnostic
     }
   })
   page.on('pageerror', error => {
+    if (runeOpenSelected) {
+      pageErrors.push('RUNE_OPEN_PAGE_ERROR')
+      return
+    }
+    if (macOfflineGroup) {
+      pageErrors.push('MAC_OFFLINE_PAGE_ERROR')
+      return
+    }
+    if (privateRgbOutput) {
+      pageErrors.push(nodeRoleSelected ? 'PWA_NODE_ROLE_PAGE_ERROR' : faucetSelected ? 'PWA_FAUCET_PAGE_ERROR' : mainWalletFunds ? 'MAIN_WALLET_PAGE_ERROR' : rgbColdProbe ? 'RGB_COLD_PROBE_PAGE_ERROR' :
+        dappSatsSelected ? 'DAPP_SATS_PAGE_ERROR' : rgbExpandSelected ? 'RGB_EXPAND_PAGE_ERROR' :
+        rgbOfflineCloseSelected ? 'RGB_OFFLINE_RECOVERY_PAGE_ERROR' : accountProxy ? 'RGB_ACCOUNT_PROXY_PAGE_ERROR' : 'OFFICIAL_INVOICE_OUT_PAGE_ERROR')
+      return
+    }
     pageErrors.push(error.message)
     if (pageErrorEvents++ < 20) console.error(JSON.stringify({ event: 'pwa-page-error',
       observed_at: new Date().toISOString(), device_id: diagnosticDeviceId,
@@ -1155,10 +1903,30 @@ async function runRootImport(rootStep = check) {
     assert.equal(error, undefined)
     rootMnemonic = mnemonic
     root = (await catalog(owner))[0]
-    const status = await accountCall(owner, 'getAccountView')
-    assert.equal(status.state, 'local')
-    assert.equal(status.backup_risk, 'notConfigured')
-    assert.equal(status.account_id, root.accounts[0].account_id)
+    const rootAccountID = root?.accounts?.[0]?.account_id
+    assert.ok(rootAccountID, 'created wallet must expose its root account identity')
+    const started = Date.now()
+    let initial, latest
+    try {
+      await expect.poll(async () => {
+        const view = await accountCall(owner, 'getAccountView')
+        latest = {
+          state: view.state,
+          discovery_status: view.discovery_status,
+          error_code: view.error_code ?? '',
+          backup_risk: view.backup_risk,
+          same_account: view.account_id === rootAccountID,
+        }
+        initial ??= latest
+        assert.equal(latest.same_account, true, 'account view must retain the created root identity')
+        assert.equal(latest.error_code, '', 'account discovery reported an error')
+        return latest
+      }, { timeout: 90000, message: 'created root must finish discovery before import setup continues' })
+        .toMatchObject({ state: 'local', discovery_status: 'inactive', error_code: '' })
+      assert.equal(latest.backup_risk, 'notConfigured')
+    } finally {
+      console.log(JSON.stringify({ rootCreationDiscovery: { initial, latest, elapsed_ms: Date.now() - started } }))
+    }
   })
   for (const [method, args] of [
     ['updateWalletName', [String(root.id), 'Rejected name']],
@@ -1562,6 +2330,131 @@ async function runAccountGate() {
   assert.deepEqual(pageErrors, [], 'PWA must not produce unhandled page errors')
 }
 
+// Time from the trusted browser click, not from Playwright locating a button.
+// A DOM response (disabled, replaced, or hidden control) is distinct from
+// the actionable next state. If no earlier feedback is visible, say so.
+async function rgbPriClick(button, phase, actionable) {
+  const mark = await button.evaluateHandle(el => {
+    const now = () => performance.timeOrigin + performance.now()
+    const state = { clicked: null, feedback: null, stop: null }
+    const watch = new MutationObserver(() => {
+      if (state.clicked !== null && state.feedback === null &&
+        (el.disabled || el.getAttribute('aria-disabled') === 'true' || !el.isConnected || !el.getClientRects().length)) {
+        state.feedback = now()
+      }
+    })
+    function clicked(event) {
+      if (event.isTrusted && state.clicked === null) state.clicked = now()
+    }
+    el.addEventListener('click', clicked, true)
+    watch.observe(el.ownerDocument, { subtree: true, childList: true, attributes: true, attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class', 'style'] })
+    state.stop = () => { watch.disconnect(); el.removeEventListener('click', clicked, true) }
+    return state
+  })
+  let available = false
+  try {
+    await button.click()
+    assert.ok(await mark.evaluate(({ clicked }) => clicked !== null), 'the real control did not receive a trusted click')
+    await actionable()
+    available = true
+  } finally {
+    const ended = Date.now()
+    const timing = await mark.evaluate(({ clicked, feedback, stop }) => {
+      stop()
+      return { clicked, feedback }
+    }).catch(() => null)
+    await mark.dispose().catch(() => {})
+    const elapsed = timing?.clicked == null ? null : Math.max(0, Math.round(ended - timing.clicked))
+    const feedback = timing?.feedback == null ? null : Math.max(0, Math.round(timing.feedback - timing.clicked))
+    console.log(JSON.stringify({ event: 'rgb-priority-ui', phase, trusted_click: timing?.clicked != null,
+      first_feedback_ms: feedback ?? (available ? elapsed : null),
+      feedback_observed: feedback != null ? 'control-change' : available ? 'actionable-state' : 'none',
+      actionable_ms: available ? elapsed : null, elapsed_after_click_ms: elapsed,
+      latency: elapsed == null ? 'not-measured' : elapsed > 10000 ? 'over-10s' : elapsed > 5000 ? 'over-5s' : 'within-5s' }))
+  }
+}
+
+async function rgbPriImport(page, actor, phase, requireBackedUp = false) {
+  // No app storage is copied into this context. The browser's normal
+  // onboarding link and form own import. Do not surface input values in a
+  // Playwright call log even on error.
+  assert.equal((await walletCall(page, 'getWalletCatalog')).wallets.length, 0, 'the new browser must start without a wallet')
+  const link = page.locator('a[href="#/import"]').filter({ visible: true })
+  await expect(link).toHaveCount(1)
+  await rgbPriClick(link, phase + '-open', () =>
+    expect(page.getByRole('textbox', { name: 'Recovery Phrase', exact: true })).toBeVisible())
+  try {
+    await page.getByRole('textbox', { name: 'Recovery Phrase', exact: true }).fill(actor.mnemonic)
+    await page.getByLabel('New Wallet Password', { exact: true }).fill(actor.password)
+    await page.getByLabel('Confirm Password', { exact: true }).fill(actor.password)
+  } catch { throw new Error('The recovery import form was not usable') }
+  await rgbPriClick(page.getByRole('button', { name: 'Import Wallet', exact: true }), phase, async () => {
+    await expect(page.getByRole('tab', { name: 'Bitcoin', exact: true })).toBeVisible({ timeout: 180000 })
+    if (requireBackedUp) {
+      await expect.poll(async () => {
+        const recovered = await accountCall(page, 'getAccountView')
+        return recovered.active && recovered.state === 'ready' && recovered.backup_state === 'backed_up' &&
+          recovered.modules?.some(module => module.name === 'rgb11' && module.can_write)
+      }, { timeout: 180000 }).toBe(true)
+    } else await waitForAccountWrite(page, accountCall)
+  })
+  const identity = await walletCall(page, 'getWalletAddress', 0)
+  assert.equal(identity.address, actor.address, 'import restored a different Regtest address')
+}
+
+async function runRgbPriority(fixture) {
+  const controller = new URL(fixture.control_url)
+  assert.ok(controller.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(controller.hostname) &&
+    controller.port && !controller.username && !controller.password)
+  const helpers = { check, device, ready, unlock, catalog, walletCall, accountCall, questions, answers,
+    nodeAPIOrigins, rgbPriClick, rgbPriImport }
+  let drained = true
+  for (const [name, hasFixture, run] of [
+    [rgbPriL2Case, Boolean(fixture.asset?.key), runPwaPosCases],
+    [rgbPriBackupCase, Boolean(fixture.rgbPriorityBackup), runPwaRgbCases],
+  ].filter(([name]) => rgbPriCases.includes(name))) {
+    let reason
+    if (!hasFixture) reason = 'native-fixture-failed'
+    else if (!drained || !browser.isConnected()) reason = 'owned-browser-unavailable'
+    else {
+      try {
+        const state = await sharedMarketRead(controller, '/snapshot?market_shared=1')
+        assert.ok(Number.isSafeInteger(state.l1?.height) && /^[0-9a-f]{64}$/.test(state.l1.hash) &&
+          Array.isArray(state.l1.pending_txids))
+        assert.ok(Number.isSafeInteger(state.height) && /^[0-9a-f]{64}$/.test(state.hash) &&
+          state.nodes?.length === 2 && state.nodes.every(node =>
+            node.height === state.height && node.api_height === state.height && node.hash === state.hash))
+        if (state.l1.pending_txids.length) reason = 'unresolved-shared-bitcoin-transactions'
+        if (name === rgbPriL2Case) {
+          assert.ok(state.market_pending_by_node?.length === 2 && state.market_pending_by_node.every(count =>
+            Number.isSafeInteger(count) && count >= 0))
+          if (state.market_pending_by_node.some(count => count > 0)) reason ||= 'unresolved-shared-satoshinet-transactions'
+        }
+        // The backup case uses separately funded L1 actors and does not
+        // spend through SatoshiNet, so an L2-only pending tx does not block it.
+        if (!reason) console.log(JSON.stringify({ event: 'rgb-priority-tip', case: name,
+          l1: state.l1.hash, l2: state.hash, height: state.height }))
+      } catch { reason = 'owned-controller-unavailable' }
+    }
+    if (reason) {
+      sharedReasons.set(name, reason)
+      continue
+    }
+    const before = new Set(browser.contexts())
+    try { await run({ ...helpers, selectedCases: [name] }, fixture) }
+    catch {
+      process.exitCode = 1
+      if (!completedCases.has(name)) {
+        sharedReasons.set(name, 'phase-did-not-reach-case')
+        console.error(JSON.stringify({ event: 'rgb-priority-phase-failure', case: name }))
+      }
+    } finally {
+      drained = browser.isConnected() && browser.contexts().every(context => before.has(context))
+      if (!drained) process.exitCode = 1
+    }
+  }
+}
+
 let runFailed = false
 
 async function prepareBiometricRoot() {
@@ -1581,9 +2474,12 @@ async function prepareBiometricRoot() {
 }
 
 try {
-  await server.listen()
-  browser = runnerResources.own('browser', await chromium.launch({ headless: true, ...(executable ? { executablePath: executable } : {}) }))
-  await registerOwnedBrowser(browser)
+  if (browserOwner) browser = await browserOwner.connect(chromium)
+  else {
+    await server.listen()
+    browser = runnerResources.own('browser', await chromium.launch({ headless: true, ...(executable ? { executablePath: executable } : {}) }))
+    await registerOwnedBrowser(browser)
+  }
   if (storageWasm) await runIndexedDBStorageGate()
   else if (sdkWASM) {
     if (posFixture.uiBusinessOnly) {
@@ -1594,18 +2490,198 @@ try {
       await runSDKWASMCases({ check, device, pageErrors, preserveBrowserFailureState }, posFixture)
     }
   }
+  else if (rgbOfflineCloseSelected) {
+    assert.ok(posFixture && !marketServer && !integrationDapp, 'offline recovery starts no unrelated services')
+    const helpers = { check, device, ready, unlock, catalog, walletCall, accountCall, selectedCases: focusedWalletCases }
+    try {
+      await runPwaPosCases(helpers, posFixture)
+    } catch {
+      throw new Error('owned offline RGB recovery browser failed')
+    }
+    assert.deepEqual(pageErrors, [], 'offline recovery must not produce an unhandled page error')
+  }
+  else if (nodeRoleSelected) {
+    assert.ok(posFixture && !marketServer && !integrationDapp, 'Settings node roles start no unrelated services')
+    await runPwaNodeRoles({ check, device, catalog, walletCall, accountCall }, posFixture)
+    assert.deepEqual(pageErrors, [], 'Settings node roles must not produce an unhandled page error')
+  }
+  else if (faucetSelected) {
+    assert.ok(posFixture && !marketServer && !integrationDapp, 'Faucet starts no unrelated services')
+    await runPwaFaucet({ check, device, catalog, walletCall, accountCall }, posFixture)
+    assert.deepEqual(pageErrors, [], 'Faucet must not produce an unhandled page error')
+  }
+  else if (rgbExpandSelected) {
+    assert.ok(posFixture && !marketServer && !integrationDapp, 'RGB Expand starts no unrelated services')
+    await runPwaRgbExpand({ check, device, ready, unlock, catalog, walletCall, accountCall }, posFixture)
+    assert.deepEqual(pageErrors, [], 'RGB Expand must not produce an unhandled page error')
+  }
+  else if (mainWalletFunds) {
+    assert.ok(posFixture && !marketServer && !integrationDapp, 'main-wallet funds must not start unrelated services')
+    await runMainWalletFunds(posFixture)
+  }
+  else if (rgbColdProbe) {
+    assert.ok(!marketServer && !integrationDapp && posFixture, 'RGB cold probe uses only the dedicated owned services')
+    const controller = new URL(posFixture.control_url)
+    assert.ok(controller.protocol === 'http:' && controller.hostname === '127.0.0.1' && controller.port &&
+      controller.pathname === '/' && !controller.username && !controller.password && !controller.search && !controller.hash)
+    const helpers = { check, device, ready, unlock, catalog, walletCall, accountCall, rgbPriClick, rgbPriImport, rgbColdProbe }
+    let drained = true
+    for (const name of coldCases) {
+      if (!drained || !browser.isConnected()) {
+        sharedReasons.set(name, 'owned-browser-unavailable')
+        continue
+      }
+      // An unrelated assertion does not stop the other leaf. An unobserved
+      // or pending shared BTC operation does: never mine another leaf's tx.
+      let safeTip = false
+      try {
+        const response = await fetch(new URL('/snapshot', controller), {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+          redirect: 'error', signal: AbortSignal.timeout(10000),
+        })
+        const l1 = (await response.json()).l1
+        safeTip = response.ok && Number.isSafeInteger(l1?.height) && l1.height > 0 &&
+          /^[0-9a-f]{64}$/.test(l1.hash) && Array.isArray(l1.pending_txids) && l1.pending_txids.length === 0
+      } catch {}
+      if (!safeTip) {
+        sharedReasons.set(name, 'owned-bitcoin-state-unavailable-or-pending')
+        continue
+      }
+      const before = new Set(browser.contexts())
+      let caseReturned = false
+      try {
+        await runPwaRgbCases({ ...helpers, selectedCases: [name] }, posFixture)
+        caseReturned = true
+      } catch { process.exitCode = 1 }
+      drained = browser.isConnected() && browser.contexts().every(context => before.has(context))
+      coldProbeCleanups.set(name, caseReturned && drained)
+      if (!drained) process.exitCode = 1
+      if (!completedCases.has(name)) sharedReasons.set(name, 'phase-did-not-reach-case')
+    }
+  }
+  else if (accountProxy) {
+    assert.ok(!marketServer && !integrationDapp, 'RGB account and Proxy cases use only the dedicated owned services')
+    const { runPwaRgbCases } = await import('./wallet-rgb-e2e.mjs')
+    const controller = new URL(posFixture.control_url)
+    assert.ok(controller.protocol === 'http:' && controller.hostname === '127.0.0.1' && controller.port &&
+      controller.pathname === '/' && !controller.username && !controller.password && !controller.search && !controller.hash)
+    const helpers = { check, device, ready, unlock, catalog, walletCall, accountCall,
+      rgbPriClick, rgbPriImport, preserveBrowserFailureState, accountProxy, rgbManualCold }
+    let drained = true
+    for (const name of accountProxyCases) {
+      if (!drained || !browser.isConnected()) {
+        sharedReasons.set(name, 'owned-browser-unavailable')
+        continue
+      }
+      let quiet = false
+      try {
+        const response = await fetch(new URL('/snapshot', controller), {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+          redirect: 'error', signal: AbortSignal.timeout(10000),
+        })
+        const l1 = (await response.json()).l1
+        quiet = response.ok && l1 && Number.isSafeInteger(l1.height) && l1.height > 0 &&
+          /^[0-9a-f]{64}$/.test(l1.hash) && Array.isArray(l1.pending_txids) && l1.pending_txids.length === 0
+      } catch {}
+      if (!quiet) {
+        sharedReasons.set(name, 'owned-bitcoin-state-unavailable-or-pending')
+        continue
+      }
+      const before = new Set(browser.contexts())
+      try { await runPwaRgbCases({ ...helpers, selectedCases: [name] }, posFixture) }
+      catch { process.exitCode = 1 }
+      drained = browser.isConnected() && browser.contexts().every(context => before.has(context))
+      if (!drained) process.exitCode = 1
+      if (!completedCases.has(name)) sharedReasons.set(name, 'phase-did-not-reach-case')
+    }
+    assert.deepEqual(pageErrors, [], 'RGB account and Proxy cases must not produce unhandled page errors')
+  }
+  else if (rgbPriReady) {
+    assert.ok(!marketServer && !integrationDapp, 'priority UI starts no extra service')
+    await runRgbPriority(posFixture)
+    assert.deepEqual(pageErrors, [], 'RGB priority must not produce unhandled page errors')
+  }
+  else if (marketSharedReady) {
+    assert.ok(marketServer, 'shared Market needs its one real Market service')
+    await runSharedMarket(posFixture)
+    assert.deepEqual(pageErrors, [], 'shared Market must not produce unhandled page errors')
+  }
+  else if (sharedRgbReady) {
+    assert.ok(marketServer, 'the one shared journey requires the existing real Market process')
+    const helpers = { check, device, ready, unlock, catalog, walletCall, accountCall, questions, answers,
+      nodeAPIOrigins, integrationDapp, preserveBrowserFailureState }
+    const controller = new URL(posFixture.control_url)
+    assert.ok(controller.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(controller.hostname) &&
+      controller.port && !controller.username && !controller.password)
+    const phases = [[requiredPwaRgbCrossLayerCases, runPwaPosCases]]
+    if (!sharedRgbSpliceRecheck) {
+      const { runPwaRgbCases } = await import('./wallet-rgb-e2e.mjs')
+      phases.push([[rgbScopeCase], runPwaRgbCases], [[rgbChildInvoiceCase], runPwaRgbCases])
+    }
+    let contextsDrained = true
+    for (const [selectedCases, run] of phases) {
+      let blocked
+      if (!contextsDrained || !browser.isConnected()) blocked = 'owned-browser-unavailable'
+      else {
+        try {
+          const response = await fetch(new URL('/snapshot', controller), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+            redirect: 'error', signal: AbortSignal.timeout(10000),
+          })
+          const snapshot = (await response.json()).l1
+          assert.ok(response.ok && Number.isSafeInteger(snapshot?.height) && /^[0-9a-f]{64}$/.test(snapshot.hash) &&
+            Array.isArray(snapshot.pending_txids), 'shared Bitcoin read-only snapshot is incomplete')
+          if (snapshot.pending_txids.length) blocked = 'unresolved-shared-bitcoin-transactions'
+        } catch { blocked = 'owned-controller-unavailable' }
+      }
+      if (blocked) {
+        for (const name of selectedCases) sharedReasons.set(name, blocked)
+        continue
+      }
+
+      const before = new Set(browser.contexts())
+      try {
+        await run({ ...helpers, selectedCases }, posFixture)
+      } catch (error) {
+        process.exitCode = 1
+        console.error(JSON.stringify({ event: 'shared-rgb-phase-failure', cases: selectedCases, message: error.message }))
+      }
+      contextsDrained = browser.isConnected() && browser.contexts().every(context => before.has(context))
+      if (!contextsDrained) process.exitCode = 1
+      for (const name of selectedCases) {
+        if (!completedCases.has(name)) sharedReasons.set(name,
+          name === requiredPwaRgbCrossLayerCases[1] && completedCases.get(requiredPwaRgbCrossLayerCases[0]) !== 'pass'
+            ? 'depends-on-successful-public-rgb-asset' : 'phase-did-not-reach-case')
+      }
+    }
+    assert.deepEqual(pageErrors, [], 'shared RGB must not produce unhandled page errors')
+  }
   else if (posFixture) {
     const helpers = { check, device, ready, unlock, catalog, walletCall, accountCall, questions, answers, nodeAPIOrigins, integrationDapp, selectedCases: focusedWalletCases, preserveBrowserFailureState }
+    if (crossExpand) helpers.crossAssertion = (error, channel) => {
+      if (channel?.status !== 16 || !channel.assetActionsReady || channel.pendingSplicing ||
+        typeof channel.channelId !== 'string' || !channel.channelId ||
+        !/^[0-9a-f]{64}:[0-9]+$/.test(channel.chanPoint) ||
+        !Number.isSafeInteger(channel.commitHeight) || channel.commitHeight < 0) return
+      crossBusinessAssertion = error
+      crossBusinessChannel = createHash('sha256').update(`${channel.channelId}\0${channel.chanPoint}\0${channel.commitHeight}`).digest('hex')
+    }
+    if (officialInvoice || officialInvoiceOut || accountScopeRgb || childInvoiceRgb) {
+      const { runPwaRgbCases } = await import('./wallet-rgb-e2e.mjs')
+      await runPwaRgbCases(helpers, posFixture)
+    }
     // Independent feature groups use fresh browser stores and continue after
     // another group fails; the required-case ledger still fails the whole gate.
-    for (const [run, names] of [[runPwaSilentPayCases, requiredPwaSilentPayCases], [runPwaPosCases, [...requiredPwaPosCases, ...requiredPwaRgbCrossLayerCases, ...optionalPwaEscapeCases]], [runPwaL1ProtocolCases, requiredPwaL1ProtocolCases], [runPwaWalletBasicCases, requiredPwaWalletBasicCases],
-      [runPwaIntegrationCases, requiredPwaIntegrationCases], [runPwaToolsCases, requiredPwaToolsCases],
-      [runPwaMintCases, requiredPwaMintCases], [runPwaMiningCases, regtestMode ? requiredPwaRegtestMiningCases : requiredPwaMiningCases],
+    for (const [run, names] of [[runPwaSilentPayCases, requiredPwaSilentPayCases], [runPwaPosCases, [...requiredPwaPosCases, ...requiredPwaRgbCrossLayerCases, ...(marketLimitReady ? optionalPwaRgbMarketCases : []), ...(marketLaunchReady ? [optionalRgbLaunchCase] : []), ...(marketAmmReady ? [optionalRgbAmmCase] : []), ...optionalPwaEscapeCases]], [runPwaL1ProtocolCases, requiredPwaL1ProtocolCases], [runPwaWalletBasicCases, requiredPwaWalletBasicCases],
+      [runPwaIntegrationCases, dappSatsSelected ? regtestPwaDappCases : requiredPwaIntegrationCases],
+      [runPwaToolsCases, requiredPwaToolsCases],
+      [runPwaMintCases, runeOpenSelected ? [runeOpenMintCase] : requiredPwaMintCases], [runPwaMiningCases, regtestMode ? requiredPwaRegtestMiningCases : requiredPwaMiningCases],
       [runPwaNodeCases, requiredPwaNodeCases]]) {
       if (run === runPwaSilentPayCases && !posFixture.silentPay) continue
       if (focusedWalletCases && !names.some(name => focusedWalletCases.includes(name))) continue
       try { await run(helpers, posFixture) }
       catch (error) {
+        if (runeOpenSelected) throw new Error('Runes browser suite failed')
         console.error(JSON.stringify({ suite: run.name, status: 'fail', message: error.message }))
         if (focusedWalletCases) throw error
         process.exitCode = 1
@@ -1653,24 +2729,59 @@ try {
 } finally {
   const required = storageWasm ? [] : sdkWASM ? focusedWalletCases ?? requiredSDKWASMCases : posFixture ? focusedWalletCases ?? [...requiredPwaPosCases, ...requiredPwaL1ProtocolCases, ...requiredPwaWalletBasicCases, ...requiredPwaIntegrationCases, ...requiredPwaToolsCases, ...requiredPwaMintCases, ...requiredPwaMiningCases, ...requiredPwaNodeCases, ...requiredWalletRuntimeCases] : rgbFixture ? focusedRGBCases ?? requiredRGBCases : focusedUsageCases ?? requiredAccountCases
   for (const name of required) {
-    if (!completedCases.has(name)) console.log(JSON.stringify({ case: name, status: 'not-run' }))
+    if (!completedCases.has(name)) console.log(JSON.stringify({ case: name, status: 'not-run', reason: sharedReasons.get(name) }))
   }
   const complete = required.every(name => completedCases.get(name) === 'pass')
   const summary = { required: required.length, pass: [...completedCases.values()].filter(status => status === 'pass').length,
     fail: [...completedCases.values()].filter(status => status === 'fail').length,
-    not_run: required.filter(name => !completedCases.has(name)).length }
-  if (required.length) console.log(JSON.stringify({ caseSummary: summary, scope: focusedUsageCases || focusedWalletCases || focusedRGBCases ? 'focused-rerun' : 'full-gate' }))
-  if (regtestMode && required.length && (runFailed || Number(process.exitCode ?? 0) !== 0 || !complete)) {
+    not_run: required.filter(name => !completedCases.has(name)).length,
+    ...((rgbColdProbe || standardProxy || rgbManualCold) ? { not_hit: [...completedCases.values()].filter(status => status === 'not-hit').length,
+      invalid: [...completedCases.values()].filter(status => status === 'invalid').length } : {}) }
+  if (required.length) console.log(JSON.stringify({ caseSummary: summary,
+    ...(rgbColdProbe ? { coldProbeCleanups: Object.fromEntries(coldCases.map(name => [name, coldProbeCleanups.get(name) === true])) } : {}),
+    ...(accountOnly ? { leaf: { case: accountProxy.rgbAccountSyncCase,
+      status: completedCases.get(accountProxy.rgbAccountSyncCase) ?? 'not-run' }, notSelected: accountProxy.rgbProxyInvoiceCases }
+      : accountProxyRecheck && !rgbManualCold ? { notSelected: [accountProxy.rgbProxyInvoiceCases[1]] } : {}),
+    scope: rgbManualCold ? (rgbManualColdOfficial ? 'pwa-rgb-manual-cold-official' : rgbManualColdFull ? 'pwa-rgb-manual-cold-full'
+      : rgbManualColdBlind ? 'pwa-rgb-manual-cold-blind' : 'pwa-rgb-manual-cold') : mainWalletFunds ? 'pwa-main-wallet-funds' : rgbColdProbe ? 'pwa-rgb-cold-probe' : accountOnly ? 'pwa-rgb-account-sync-recheck' : accountProxyRecheck ? 'pwa-rgb-account-proxy-recheck' : rgbPriReady ? (rgbBackupOnly ? 'rgb-priority-backup-recheck' : 'shared-rgb-priority') : marketSharedReady ? 'shared-rgb-market'
+    : sharedRgbSpliceRecheck && sharedRgbReady
+    ? 'shared-rgb-splice-recheck' : focusedUsageCases || focusedWalletCases || focusedRGBCases ? 'focused-rerun' : 'full-gate' }))
+  if (!rgbManualCold && regtestMode && required.length && (runFailed || Number(process.exitCode ?? 0) !== 0 || !complete)) {
     await preserveBrowserFailureState()
   }
   if (required.length && !complete) process.exitCode = 1
   assert.equal(new Set(required).size, required.length, 'required case names must be unique')
   assert.ok([...completedCases.keys()].every(name => required.includes(name)), 'required case registry is incomplete')
+  crossFailureVerified = Boolean(crossExpand && crossBusinessAssertion && runFailed && browser.isConnected() &&
+    [...completedCases.values()].filter(status => status === 'fail').length === 1 && pageErrors.length === 0)
+  if (darwinOwnedRGB) ownedBusinessPass = required.length === 1 && complete && !runFailed && Number(process.exitCode ?? 0) === 0
 }
 
 } catch (error) {
-  runnerPrimaryError = error
-  throw error
+  runnerPrimaryError = macOfflineGroup ? new Error('Mac offline browser stage failed')
+    : runeOpenSelected ? new Error('Runes browser acceptance failed')
+    : rgbManualCold ? new Error('RGB manual cold browser acceptance failed')
+    : rgbColdProbe ? new Error('RGB cold probe browser acceptance failed')
+    : mainWalletFunds ? new Error('Main-wallet browser acceptance failed')
+      : dappSatsSelected ? new Error('SatoshiNet DApp browser acceptance failed')
+        : faucetSelected ? new Error('owned Faucet browser acceptance failed')
+          : nodeRoleSelected ? new Error('owned Settings node roles browser acceptance failed') : error
+  throw runnerPrimaryError
 } finally {
-  await runnerResources.close(runnerPrimaryError)
+  const business = ownedBusinessPass && !runnerPrimaryError ? 'pass' : 'unconfirmed'
+  const crossFailed = crossFailureVerified && runnerPrimaryError === crossBusinessAssertion
+  // For this edge, a cleanup error must prevent the receipt even if the
+  // browser assertion already failed. The original failure is in the log.
+  const closeRunner = runnerResources.close(crossFailed ? undefined : runnerPrimaryError || (darwinOwnedRGB && business !== 'pass'))
+  const receipt = runeOpenSelected || rgbColdProbe || mainWalletFunds || dappSatsSelected ? await closeRunner.catch(() => {
+    throw new Error(runeOpenSelected ? 'Runes browser cleanup failed'
+      : rgbColdProbe ? 'RGB cold probe browser cleanup failed'
+        : dappSatsSelected ? 'SatoshiNet DApp browser cleanup failed' : 'Main-wallet browser cleanup failed')
+  }) : await closeRunner
+  if (crossFailed) console.log(JSON.stringify({ event: 'cross-expand-browser-closed', token: crossExpand.token, channel: crossBusinessChannel }))
+  if (darwinOwnedRGB) {
+    const resources = receipt?.status === 'confirmed' && receipt.mayHoldRunnerOpen === false ? 'confirmed' : 'unconfirmed'
+    console.log(JSON.stringify({ event: 'darwin-owned-rgb-close', business, resources }))
+    if (business !== 'pass' || resources !== 'confirmed') process.exitCode = 1
+  }
 }

@@ -1,0 +1,4 @@
+{
+  "cli": "/absolute/path/to/pinned-inbound-rgb-cli",
+  "schema": "/absolute/path/to/pinned-nia-schema"
+}

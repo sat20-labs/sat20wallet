@@ -118,7 +118,10 @@ func TestRGB11DepositHandoffKeepsExactReceiveAndSurvivesRestart(t *testing.T) {
 		}
 		return result
 	}
-	point := wire.OutPoint{Hash: parse(raw).MsgBlock().Transactions[0].TxHash(), Index: 0}
+	tx := parse(raw).MsgBlock().Transactions[0]
+	point := wire.OutPoint{Hash: tx.TxHash(), Index: 0}
+	face := indexer.NewTxOutput(tx.TxOut[point.Index].Value)
+	face.OutPointStr = point.String()
 	key, receive := rgb11DepositKey("receive", point.String()), []byte("immutable exact receive bytes")
 	cfg := &sdkcommon.Config{Mode: SERVER_NODE, Chain: "testnet"}
 
@@ -160,7 +163,7 @@ func TestRGB11DepositHandoffKeepsExactReceiveAndSurvivesRestart(t *testing.T) {
 			}
 			handoff := &rgb11DepositHandoff{obligation: l1ApplyObligation{Block: block, ParentHash: parent.Hash},
 				view: view, receiptKey: key, receipt: receive, outpoint: point.String(), scope: "fixture",
-				contractURL: "public/fixture", witness: []byte(raw)}
+				contractURL: "public/fixture", witness: []byte(raw), sourceMaterial: &RGB11ChannelSource{Output: face}}
 			if name == "same-checkpoint-aba" {
 				if err := owner.RewindL1State(parent.Height); err != nil {
 					t.Fatal(err)
@@ -201,6 +204,9 @@ func TestRGB11DepositHandoffKeepsExactReceiveAndSurvivesRestart(t *testing.T) {
 			}
 			owner = restart()
 			saved := owner.status.L1PendingEffects
+			if row := owner.utxoLockerL1.GetLockedUtxoList()[point.String()]; row == nil || face.Value() <= 0 || row.Value != face.Value() {
+				t.Fatal("first durable deposit lock did not retain the verified BTC value")
+			}
 			if saved == nil || saved.Block != block || len(saved.Proofs) != 1 ||
 				owner.status.SyncHeightL1 != int(parent.Height) || !owner.utxoLockerL1.IsLocked(point.String()) {
 				t.Fatalf("deposit protection and effect were not durable without advancing Core: %+v", saved)

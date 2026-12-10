@@ -3,12 +3,18 @@ package wallet
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
+	coreconsignment "github.com/sat20-labs/rgb11/consignment"
+	corewallet "github.com/sat20-labs/rgb11/wallet"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
@@ -385,10 +391,84 @@ func (p *rgb11Manager) applyLocalRGB11CarrierCheck(ctx context.Context, observed
 	return p.applyRGB11CarrierObservations(ctx, observed, height, issues, holdBlind)
 }
 
-// Cold start checks the union of all locally managed accounts on this L1
-// network. Each scope then applies only its own rows from that observation.
+// Arm before exposing the unlocked wallet or starting the resumed monitor.
+func (p *Manager) armRGB11ColdStartup(accounts []localRGB11Account) {
+	if p.IsServerMode() || p.rgbManager == nil || p.rgbManager.scopeStates == nil {
+		return
+	}
+	p.l1CarrierFrontierMu.Lock()
+	defer p.l1CarrierFrontierMu.Unlock()
+	for _, account := range accounts {
+		p.rgbManager.scopeStates.startColdStartup(rgb11StorageScope(account.WalletID, account.AccountIndex))
+	}
+}
+
+func (p *Manager) driveRGB11ColdStartup() {
+	if p.IsServerMode() || p.rgbManager == nil || p.rgbManager.scopeStates == nil {
+		return
+	}
+	p.finishLocalRGB11ColdStartup(false)
+	p.startReadyRGB11ColdCheck()
+}
+
+// A verified local-only wallet has already rebuilt its carrier protection at
+// unlock. End only the account wait, without recording a Bitcoin observation.
+func (p *Manager) finishLocalRGB11ColdStartup(afterDiscovery bool) {
+	if p.IsServerMode() || p.rgbManager == nil || p.rgbManager.scopeStates == nil {
+		return
+	}
+	r := p.rgbManager.scopeStates
+	if !r.hasColdStartup(rgb11ColdAwaitAccount) {
+		return
+	}
+	if changed := func() bool {
+		p.mutex.RLock()
+		defer p.mutex.RUnlock()
+		profile := p.accountProfile
+		if p.wallet == nil || p.accountDBFailure() != nil ||
+			profile != nil && (profile.RecoveryConfigured || profile.Activation != nil) {
+			return false
+		}
+		root, rootErr := p.accountDiscoveryRootLocked()
+		if afterDiscovery {
+			// A missing linked package can return the same error as a missing
+			// root. Require this session's inactive observation of the root.
+			check := p.rootCheck
+			if rootErr != nil || p.dkvs == nil || check.active || check.generation != p.accountGeneration {
+				return false
+			}
+			client, clientErr := p.dkvs.primaryClient()
+			key, keyErr := accountRootWrapperKey(root)
+			if clientErr != nil || keyErr != nil || !check.matches(client, key) {
+				return false
+			}
+		}
+		service, _ := p.accountServiceStateForRootLocked(root, rootErr)
+		if !p.accountLocalOnlyLocked(service) || afterDiscovery && service != "inactive" {
+			return false
+		}
+		changed := false
+		for _, account := range rgb11AccountsForWallets(p.walletInfoMap, nil) {
+			key := rgb11StorageScope(account.WalletID, account.AccountIndex)
+			changed = r.moveColdStartup(key, rgb11ColdAwaitAccount, 0) || changed
+		}
+		return changed
+	}(); changed {
+		p.queueLocalL1AssetUpdate()
+	}
+}
+
+func (p *Manager) startReadyRGB11ColdCheck() {
+	if rgb11BrowserOffline() || !p.rgbManager.scopeStates.hasColdStartup(rgb11ColdReady) {
+		return
+	}
+	p.startRGB11CarrierCheck(p.localRGB11Accounts(), false, true)
+}
+
+// Check the union of this batch's carriers on one L1 source. Each scope
+// applies only its own rows from that observation.
 func (p *Manager) startRGB11ColdCheck(accounts []localRGB11Account) {
-	p.startRGB11CarrierCheck(accounts, false)
+	p.startRGB11CarrierCheck(accounts, false, false)
 }
 
 // Only explicitly requested RGB reconciliation can retry a previously failed
@@ -402,18 +482,32 @@ func (p *Manager) retryRGB11ColdCheck() {
 	if !r.allowColdRetry() {
 		return
 	}
-	p.startRGB11CarrierCheck(p.localRGB11Accounts(), true)
+	p.startRGB11CarrierCheck(p.localRGB11Accounts(), true, false)
 }
 
-func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFailed bool) {
+func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFailed, startup bool) {
 	if p.rgbManager == nil || p.rgbManager.scopeStates == nil || len(accounts) == 0 {
 		return
 	}
 	r := p.rgbManager.scopeStates
+	var expected map[string]*rgb11ColdAuth
 	if onlyFailed {
+		expected = make(map[string]*rgb11ColdAuth)
+	}
+	if onlyFailed || startup {
 		accounts = slices.DeleteFunc(accounts, func(account localRGB11Account) bool {
-			status := r.load(rgb11StorageScope(account.WalletID, account.AccountIndex)).ColdCarrierCheck
-			return status != "error" && status != "partial"
+			key := rgb11StorageScope(account.WalletID, account.AccountIndex)
+			state := r.load(key)
+			if startup {
+				return state.coldStartup != rgb11ColdReady
+			}
+			if state.coldStartup != 0 || (state.ColdCarrierCheck != "error" && state.ColdCarrierCheck != "partial" && state.coldRetry == nil) {
+				return true
+			}
+			if state.coldAligned != nil {
+				expected[key] = state.coldAligned
+			}
+			return false
 		})
 		if len(accounts) == 0 {
 			return
@@ -428,18 +522,29 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 	if client {
 		p.l1CarrierFrontierMu.Lock()
 	}
-	for _, account := range accounts {
+	auths := make(map[string]*rgb11ColdAuth)
+	accounts = slices.DeleteFunc(accounts, func(account localRGB11Account) bool {
 		key := rgb11StorageScope(account.WalletID, account.AccountIndex)
-		if r.load(key).ColdCarrierCheck != "partial" {
-			r.setColdCarrierCheck(key, "syncing")
+		started, auth := r.beginColdCheck(key, startup, expected[key])
+		if auth != nil {
+			auths[key] = auth
 		}
-	}
+		return !started
+	})
 	if client {
 		p.l1CarrierFrontierMu.Unlock()
 	}
 	stop := worker.stop
 	go func() {
-		defer r.finishReconciliation(job, worker)
+		var retryOnTick bool
+		defer func() {
+			r.finishReconciliation(job, worker)
+			if client && !retryOnTick {
+				// A notice during the batch leaves that scope queued. Check
+				// again after releasing the job so a concurrent start can win.
+				p.startReadyRGB11ColdCheck()
+			}
+		}()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		defer func() {
@@ -448,8 +553,10 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 			// after resume, never turn cancellation into a healthy result.
 			for _, account := range accounts {
 				key := rgb11StorageScope(account.WalletID, account.AccountIndex)
-				if r.load(key).ColdCarrierCheck == "syncing" {
-					r.setColdCarrierCheck(key, "error")
+				if auth := auths[key]; auth != nil {
+					r.doneColdAligned(key, auth, false, false)
+				} else {
+					r.abortColdCheck(key)
 				}
 			}
 		}()
@@ -460,10 +567,37 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 			case <-ctx.Done():
 			}
 		}()
+		waitForSync := false
+		if startup && runtime.GOOS != "js" {
+			p.actionMonitorLock.Lock()
+			waitForSync = !p.actionMonitorRunning
+			p.actionMonitorLock.Unlock()
+		}
+		if waitForSync {
+			// Native callers without an L1 tick need the original batch to
+			// survive the same pass's remaining imports.
+			p.accountSyncMu.Lock()
+			done := p.accountSyncDone
+			p.accountSyncMu.Unlock()
+			if done != nil {
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+		}
 		type carrierScope struct {
 			manager *rgb11Manager
 			points  []string
 			before  *rgb11L1MonitorCheckpoint
+			auth    *rgb11ColdAuth
+			aligned *rgb11AlignedEvidence
+			branch  []RGB11L1ChainPoint
+			busy    bool
 		}
 		scopes := make([]carrierScope, 0, len(accounts))
 		points := make(map[string]struct{})
@@ -473,6 +607,22 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 		}
 		for _, account := range accounts {
 			scoped, err := p.newScopedRGB11Manager(account)
+			if err == nil && startup {
+				err = scoped.checkRGB11LocalCatalogIdentity()
+			}
+			key := rgb11StorageScope(account.WalletID, account.AccountIndex)
+			if auth := auths[key]; auth != nil {
+				if err == nil {
+					aligned, err := scoped.readAlignedCarriers(auth, locks)
+					if err == nil || errors.Is(err, errColdFrontierBusy) {
+						scopes = append(scopes, carrierScope{manager: scoped, auth: auth, aligned: aligned,
+							busy: errors.Is(err, errColdFrontierBusy)})
+					} else {
+						Log.Warningf("RGB startup could not inspect aligned scope %s: %v", key, err)
+					}
+				}
+				continue
+			}
 			if err == nil {
 				var carriers []string
 				carriers, err = scoped.rgb11CarrierPoints(locks)
@@ -503,7 +653,7 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 		var observed rgb11CarrierObservation
 		var batchErr error
 		var tip *bitcoinMonitorTip
-		if len(outpoints) != 0 && ctx.Err() == nil {
+		if (len(points) != 0 || len(auths) != 0) && ctx.Err() == nil {
 			// Use one source for the entire cold observation. Explicit
 			// refresh can retry an unavailable result.
 			tip, batchErr = p.prepareL1CarrierColdFrontier(ctx)
@@ -511,7 +661,27 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 				var observe func([]string) (rgb11CarrierObservation, error)
 				observe, batchErr = p.l1ColdObserver(ctx, tip)
 				if batchErr == nil {
-					observed, batchErr = observe(outpoints)
+					if tip != nil {
+						hashAt := shareRGB11HistoricalHashes(tip.point.Height, tip.hashAt)
+						for i := range scopes {
+							task := &scopes[i]
+							if task.aligned == nil || task.busy {
+								continue
+							}
+							_, err := compareRGB11ColdBranch(task.aligned.checkpoint, tip.point, hashAt)
+							if err != nil { // only the original monitor may latch an actual fork
+								task.aligned = nil
+								continue
+							}
+							for point := range task.aligned.inputs {
+								points[point] = struct{}{}
+							}
+						}
+					}
+					outpoints = slices.Sorted(maps.Keys(points))
+					if len(outpoints) != 0 {
+						observed, batchErr = observe(outpoints)
+					}
 				}
 			}
 		}
@@ -519,6 +689,23 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 			return
 		}
 		unavailable, batchErr := classifyRGB11ColdRows(outpoints, observed, batchErr)
+		var branch map[int64]string
+		if tip != nil && len(auths) != 0 && batchErr == nil {
+			var used []RGB11L1ChainPoint
+			for i := range scopes {
+				task := &scopes[i]
+				if task.aligned == nil || task.busy {
+					continue
+				}
+				if checkpoint := task.aligned.checkpoint; checkpoint != nil {
+					task.branch = []RGB11L1ChainPoint{checkpoint.Tip}
+					used = append(used, checkpoint.Tip)
+				}
+			}
+			// Recheck the exact heights before short local CAS. A source can
+			// return to the expected tip after serving a different history.
+			branch, _ = readRGB11ColdBranch(ctx, tip, used)
+		}
 		if batchErr != nil {
 			Log.Warningf("batch check local RGB carriers failed: %v", batchErr)
 		}
@@ -532,6 +719,14 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 			}
 			scope := task.manager
 			key := scope.rgb11ScopeKey()
+			if task.auth != nil {
+				if task.busy && branch != nil {
+					r.deferColdAligned(key, task.auth, rgb11ColdRetry{tip: tip.point, frontier: task.aligned.frontier, active: true})
+				} else if task.aligned != nil && branch != nil && rgb11ColdBranchMatches(branch, task.branch) {
+					scope.completeAlignedCarriers(ctx, task.auth, task.aligned, observed, tip.point)
+				}
+				continue
+			}
 			if len(task.points) == 0 {
 				r.setColdCarrierCheck(key, "")
 				scope.scheduleRGB11ChainReconciliation()
@@ -556,6 +751,10 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 				}
 			}
 			status, err := scope.applyRGB11ColdRows(ctx, task.points, observed, unavailable, holdBlind)
+			if startup && errors.Is(err, ErrAccountManagedDataImportIncomplete) && r.moveColdStartup(key, 0, rgb11ColdReady) {
+				retryOnTick = true
+				continue
+			}
 			if err != nil {
 				r.setColdCarrierCheck(key, "error")
 				Log.Warningf("RGB startup observation could not update scope %s: %v", key, err)
@@ -570,7 +769,521 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 	}()
 }
 
+// Chain-owned phases still belong to the regular monitor, not an unpublished
+// input proof. The rule does not depend on the invoice or delivery transport.
+func rgb11ChainPendingSend(state *rgb11wallet.TransferState) bool {
+	return state.Direction == "send" && (state.Status == rgb11StatusBroadcastAttempted ||
+		state.Status == "broadcast" || state.Status == "pending")
+}
+
+var errColdFrontierBusy = errors.New("RGB cold check is waiting for the active chain publication")
+
+type rgb11ColdAuth struct {
+	notice accountSyncNotice
+}
+
+type rgb11ColdInput struct {
+	prev    *wire.TxOut
+	depth   int64
+	carrier bool
+}
+
+type rgb11ColdSend struct {
+	first    *rgb11wallet.PendingTransfer
+	tx       *wire.MsgTx
+	bindings []rgb11BoundSpendInput
+}
+
+type rgb11AlignedEvidence struct {
+	snapshot     *RGB11WalletSnapshot
+	frontier     l1PublicationView
+	checkpoint   *rgb11L1MonitorCheckpoint
+	inputs       map[string]rgb11ColdInput
+	sends        map[string]rgb11ColdSend // exact witness ID
+	changes      map[string]string        // future RGB change to original reservation ID
+	chainPending bool
+	pendingCoins map[string]rgb11ColdCoin
+	retired      map[string]bool
+}
+
+func (p *rgb11Manager) coldAlignedCurrent(auth accountSyncNotice) bool {
+	owner := p.accountManagementOwner()
+	return auth.outcome == accountSyncAligned && owner.cfg != nil && owner.rgbManager != nil &&
+		owner.rgbManager.scopeStates == p.scopeStates && owner.accountNoticeCurrentLocked(auth) &&
+		p.checkRGB11CatalogIDLocked(owner) == nil &&
+		accountWalletHasScope(owner.walletInfoMap[p.status.CurrentWallet], owner.cfg.Chain, auth.scope)
+}
+
+func (p *rgb11Manager) readAlignedCarriers(auth *rgb11ColdAuth, locks map[string]*LockedUtxo) (*rgb11AlignedEvidence, error) {
+	owner := p.accountManagementOwner()
+	if p.utxoLockerL1 == nil {
+		return nil, errRGB11StaleLocal
+	}
+	id, err := p.RGB11WalletID()
+	if err != nil {
+		return nil, err
+	}
+	release := p.beginRGB11ReservationRead()
+	defer release()
+	owner.mutex.RLock()
+	defer owner.mutex.RUnlock()
+	if !p.coldAlignedCurrent(auth.notice) {
+		p.scopeStates.resetColdAligned(p.rgb11ScopeKey(), auth)
+		return nil, ErrRGB11OperationScopeChanged
+	}
+	if !owner.coldSignedAligned(auth.notice) {
+		return nil, errRGB11StaleLocal
+	}
+	snapshot, err := p.readRGB11LocalLocked(id)
+	if err != nil {
+		return nil, err
+	}
+	owner.l1CarrierFrontierMu.Lock()
+	frontier, err := owner.l1PublicationViewLocked()
+	busy := owner.l1CarrierApplyActive != 0
+	unstable := frontier.core || frontier.pending.valid() || owner.l1CarrierRewinds != 0
+	checkpoint, cpErr := p.loadRGB11L1MonitorCheckpoint()
+	owner.l1CarrierFrontierMu.Unlock()
+	if err != nil || unstable || cpErr != nil && !errors.Is(cpErr, indexer.ErrKeyNotFound) {
+		return nil, errRGB11StaleLocal
+	}
+	if busy {
+		return &rgb11AlignedEvidence{frontier: frontier}, errColdFrontierBusy
+	}
+	e := &rgb11AlignedEvidence{snapshot: snapshot, frontier: frontier, checkpoint: checkpoint,
+		inputs: make(map[string]rgb11ColdInput), sends: make(map[string]rgb11ColdSend),
+		changes: make(map[string]string), pendingCoins: make(map[string]rgb11ColdCoin), retired: make(map[string]bool)}
+	view, err := rgb11wallet.SplitLocalProjection(snapshot.ProjectionRecords)
+	if err != nil || len(view.Faults) != 0 {
+		return nil, errRGB11StaleLocal
+	}
+	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
+	if err != nil {
+		return nil, err
+	}
+	states, err := rgb11wallet.TransfersFromProjectionSnapshot(view.Records)
+	if err != nil {
+		return nil, err
+	}
+	active, pendingInputs := make(map[string]bool), make(map[string]bool)
+	pendingTxs := make(map[string]bool)
+	receivesByRef := make(map[rgb11RecvRef][]*rgb11wallet.TransferState)
+	for _, state := range states {
+		if rgb11ChainPendingSend(state) {
+			if !canonicalSettlementTxID(state.WitnessTxID) {
+				return nil, errRGB11StaleLocal
+			}
+			pendingTxs[state.WitnessTxID] = true
+			for _, point := range state.InputOutPoints {
+				pendingInputs[point] = true
+			}
+			e.chainPending = true
+		} else if state.Direction == "receive" && (state.Status == "awaiting_broadcast" || state.Status == "pending") {
+			e.chainPending = true
+		}
+		if state.Direction == "receive" && (state.Status == "settled" || state.Status == "pending" || state.Status == "awaiting_broadcast") {
+			for _, point := range state.OutputOutPoints {
+				ref := rgb11RecvRef{point, state.ConsignmentHash, state.Asset.Name}
+				receivesByRef[ref] = append(receivesByRef[ref], state)
+			}
+		}
+		if rgb11TransferKeepsInputsLocked(state) {
+			active[state.TransferID] = true
+		}
+	}
+	required, receives := rgb11ProofConfirmationRequirements(states), rgb11ReceiveWitnesses(states)
+	var receipts map[string]*rgb11wallet.ValidationReceipt
+	carriers := make(map[string]struct{})
+	for _, proof := range proofs {
+		if proof == nil {
+			return nil, errRGB11StaleLocal
+		}
+		point := proof.OutPoint
+		if proof.Status == "orphaned" {
+			continue
+		}
+		if proof.Status == "spending" && !isRGB11CarrierLock(locks[point]) {
+			e.retired[point] = true
+			continue
+		}
+		if proof.Status == "inconsistent" {
+			return nil, errRGB11StaleLocal
+		}
+		ref := rgb11ProofRecvRef(proof)
+		witness, linked := receives[ref]
+		if pendingInputs[point] {
+			// Existing active sends keep these input points unavailable to all assets even
+			// when the backend already sees their spend. Do not probe them for unspentness.
+			carriers[point] = struct{}{}
+			continue
+		}
+		available := rgb11ProofIsAvailable(proof, required)
+		if pendingTxs[allocationOutpointTxID(point)] {
+			// The original projection must already keep this exact output/assignment
+			// unavailable. A healthy sibling assignment may still use this same seal.
+			if available {
+				return nil, errRGB11StaleLocal
+			}
+			continue
+		}
+		out := view.Outputs[point]
+		if out == nil {
+			return nil, errRGB11StaleLocal
+		}
+		if rgb11ProofIsCurrent(proof) && !available {
+			lock := locks[point]
+			coin := rgb11ColdCoin{value: out.OutValue.Value, zeroDepth: proof.Confirmations == 0}
+			if old, exists := e.pendingCoins[point]; exists && !old.zeroDepth {
+				coin.zeroDepth = false
+			}
+			if proof.Status != "valid" || proof.Confirmations < 0 || proof.CarrierBinding == nil ||
+				proof.CarrierBinding.OutPoint != point || len(out.OutValue.PkScript) == 0 ||
+				!bytes.Equal(out.OutValue.PkScript, proof.CarrierBinding.ActualPkScript) ||
+				!coldPendingCoin(lock, coin) {
+				return nil, errRGB11StaleLocal
+			}
+			// The original Locker and proof-depth checks still protect this
+			// coin whether or not a transfer row has been allocated yet.
+			e.pendingCoins[point] = coin
+			e.chainPending = true
+			carriers[point] = struct{}{}
+			continue
+		}
+		depth := max(int64(1), required[point])
+		e.inputs[point] = rgb11ColdInput{prev: &out.OutValue, depth: depth, carrier: true}
+		carriers[point] = struct{}{}
+		candidates := receivesByRef[ref]
+		lag := slices.ContainsFunc(candidates, func(state *rgb11wallet.TransferState) bool { return state.Status != "settled" })
+		if available && (lag || linked && witness != allocationOutpointTxID(point)) {
+			if receipts == nil {
+				receipts, err = rgb11wallet.ValidationReceiptsFromProjectionSnapshot(view.Records)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if e.checkpoint == nil || len(candidates) != 1 ||
+				!coldReceiveWitness(snapshot, candidates[0], proof, receipts[proof.ConsignmentHash], witness) {
+				// An exact local binding does not claim new chain inclusion.
+				return nil, errRGB11StaleLocal
+			}
+		}
+	}
+	for point := range e.pendingCoins {
+		delete(e.inputs, point)
+	}
+	plan, err := p.rgb11StartupSendReservations(snapshot.ProjectionRecords, locks, carriers)
+	if err != nil || len(plan.frozen) != 0 {
+		return nil, errRGB11StaleLocal
+	}
+	held, owners := make(map[string]bool), make(map[string]bool)
+	for _, pending := range plan.pending {
+		state, token := &pending.State, pending.ReservationID
+		if !active[state.TransferID] {
+			continue // existing terminal send history
+		}
+		delete(active, state.TransferID)
+		if rgb11ChainPendingSend(state) {
+			continue // same snapshot private/common authority; monitor owns B
+		}
+		witness := state.WitnessTxID
+		group, seen := e.sends[witness]
+		if !seen {
+			if token == "" || owners[token] {
+				return nil, errRGB11StaleLocal
+			}
+			tx, bindings, err := rgb11PendingSpendBindings(pending)
+			if err != nil {
+				return nil, err
+			}
+			for _, input := range bindings {
+				point := input.point
+				fact, exists := e.inputs[point]
+				if _, pending := e.pendingCoins[point]; pending || pendingInputs[point] || held[point] || input.prev == nil || exists && (fact.prev.Value != input.prev.Value ||
+					!bytes.Equal(fact.prev.PkScript, input.prev.PkScript)) {
+					return nil, errRGB11StaleLocal
+				}
+				if !exists {
+					e.inputs[point] = rgb11ColdInput{prev: input.prev, depth: 1} // may be a plain fee input
+				}
+				held[point] = true
+			}
+			owners[token] = true
+			group = rgb11ColdSend{first: pending, tx: tx, bindings: bindings}
+			e.sends[witness] = group
+		} else if group.first.ReservationID != token ||
+			!slices.Contains(group.first.State.BatchTransferIDs, state.TransferID) {
+			return nil, errRGB11StaleLocal
+		}
+		for _, point := range rgb11PendingChangeOutpoints(pending) {
+			out, err := wire.NewOutPointFromString(point)
+			if err != nil || out == nil || out.String() != point || out.Hash.String() != witness ||
+				uint64(out.Index) >= uint64(len(group.tx.TxOut)) {
+				return nil, errRGB11StaleLocal
+			}
+			if old := e.changes[point]; old != "" && old != token {
+				return nil, errRGB11StaleLocal
+			}
+			e.changes[point] = token
+		}
+	}
+	if len(active) != 0 || len(e.inputs) == 0 && len(e.pendingCoins) == 0 {
+		return nil, errRGB11StaleLocal
+	}
+	// A future output may never be queried or serve as an existing input.
+	for point := range e.inputs {
+		out, err := wire.NewOutPointFromString(point)
+		if _, future := e.sends[allocationOutpointTxID(point)]; err != nil || out == nil || out.String() != point || future || e.changes[point] != "" {
+			return nil, errRGB11StaleLocal
+		}
+	}
+	return e, nil
+}
+
+// Only the new generic path requires the exact non-dirty signed revision.
+func (p *Manager) coldSignedAligned(n accountSyncNotice) bool {
+	r := n.aligned
+	return r.rowGeneration != 0 && r.rowGeneration == r.confirmed &&
+		r.rowGeneration == r.captured && p.alignedNoticeCurrentLocked(n)
+}
+
+type rgb11ColdCoin struct {
+	value     int64
+	zeroDepth bool
+}
+
+func coldPendingCoin(lock *LockedUtxo, coin rgb11ColdCoin) bool {
+	// An original unconfirmed carrier can have a zero-value marker until
+	// firstLockValues fills it. It is never a candidate for spending here.
+	return lock != nil && lock.Owner == nil && lock.ManualWalletID == 0 &&
+		lock.Reason == sdkcommon.UtxoLockRGBPending && lock.ReservationID == "" &&
+		(lock.Value == coin.value || coin.zeroDepth && lock.Value == 0)
+}
+
+func coldReceiveWitness(snapshot *RGB11WalletSnapshot, state *rgb11wallet.TransferState,
+	proof *rgb11wallet.AllocationProof, receipt *rgb11wallet.ValidationReceipt, witness string) bool {
+	if receipt == nil || receipt.ConsignmentHash != proof.ConsignmentHash {
+		return false
+	}
+	index := slices.IndexFunc(receipt.Allocations, func(a rgb11wallet.ValidatedAllocation) bool {
+		return a.OutPoint == proof.OutPoint && a.AssetName == proof.AssetName && a.OperationID == proof.OperationID &&
+			a.AssignmentType == proof.AssignmentType && a.AssignmentIndex == proof.AssignmentIndex
+	})
+	if index < 0 {
+		return false
+	}
+	allocation := receipt.Allocations[index]
+	if !canonicalSettlementTxID(witness) || state.WitnessTxID != witness {
+		return false
+	}
+	request, err := rgb11ReceiveRequestFromSnapshot(snapshot.EngineRecords, state.ReceiveRequestID)
+	if err != nil || request.TransferID != state.TransferID || request.ObjectHash != state.ConsignmentHash ||
+		request.ObjectHash != proof.ConsignmentHash || request.Status != corewallet.ReceiveAccepted &&
+		request.Status != corewallet.ReceiveSettled {
+		return false
+	}
+	if request.WitnessTxID != "" {
+		return request.WitnessTxID == witness
+	}
+	var secrets [][32]byte
+	var outpoints []coreconsignment.Outpoint
+	switch request.Mode {
+	case corewallet.ReceiveBlind:
+		if request.Seal.TxID == nil ||
+			(wire.OutPoint{Hash: chainhash.Hash(*request.Seal.TxID), Index: request.Seal.Vout}).String() != proof.OutPoint {
+			return false
+		}
+		secret, err := request.Seal.Conceal()
+		if err != nil {
+			return false
+		}
+		secrets = append(secrets, secret)
+	case corewallet.ReceiveWitness:
+		point, err := wire.NewOutPointFromString(proof.OutPoint)
+		if err != nil || point.String() != proof.OutPoint || point.Hash.String() != witness ||
+			!allocation.WitnessTxPtr || len(request.WitnessScript) == 0 || proof.CarrierBinding == nil ||
+			!bytes.Equal(request.WitnessScript, proof.CarrierBinding.ActualPkScript) {
+			return false
+		}
+		outpoints = append(outpoints, coreconsignment.Outpoint{TxID: [32]byte(point.Hash), Vout: point.Index})
+	default:
+		return false
+	}
+	raw := rgb11SnapshotObject(snapshot.ProjectionRecords, request.ObjectHash)
+	if len(raw) == 0 || rgbGroupProofHash(raw) != request.ObjectHash {
+		return false
+	}
+	container, err := coreconsignment.Decode(raw)
+	if err != nil {
+		return false
+	}
+	matches, err := container.AssignmentsTo(secrets, outpoints)
+	if err != nil {
+		return false
+	}
+	count := 0
+	for _, match := range matches {
+		ref := match.Reference
+		if hex.EncodeToString(ref.OperationID[:]) != proof.OperationID || ref.AssignmentType != uint64(proof.AssignmentType) ||
+			uint32(ref.Index) != proof.AssignmentIndex {
+			continue
+		}
+		if match.WitnessTxID == ([32]byte{}) || chainhash.Hash(match.WitnessTxID).String() != witness {
+			return false
+		}
+		count++
+	}
+	return count == 1
+}
+
+func readRGB11ColdBranch(ctx context.Context, tip *bitcoinMonitorTip, points []RGB11L1ChainPoint) (map[int64]string, error) {
+	if tip == nil || tip.hashAt == nil || tip.point.Height < 0 || ctx.Err() != nil || !canonicalSettlementTxID(tip.point.Hash) {
+		return nil, errL1BranchRecoveryInProgress
+	}
+	past := make(map[int64]struct{})
+	for _, point := range points {
+		if point.Height >= 0 && point.Height < tip.point.Height {
+			past[point.Height] = struct{}{}
+		}
+	}
+	actual := make(map[int64]string, len(past)+1)
+	for _, height := range slices.Sorted(maps.Keys(past)) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if hash, err := tip.hashAt(height); err == nil && canonicalSettlementTxID(hash) {
+			actual[height] = hash
+		}
+	}
+	latest, err := tip.hashAt(tip.point.Height)
+	if err != nil || latest != tip.point.Hash {
+		return nil, errL1BranchRecoveryInProgress
+	}
+	actual[tip.point.Height] = latest
+	return actual, ctx.Err()
+}
+
+func rgb11ColdBranchMatches(actual map[int64]string, points []RGB11L1ChainPoint) bool {
+	for _, point := range points {
+		if hash, ok := actual[point.Height]; !ok || hash != point.Hash {
+			return false
+		}
+	}
+	return true
+}
+
+// Only local observations under the original lock order; no publish, re-sign,
+// rebroadcast, new backup, checkpoint write or Locker changes.
+func (p *rgb11Manager) completeAlignedCarriers(ctx context.Context, auth *rgb11ColdAuth,
+	e *rgb11AlignedEvidence, observed rgb11CarrierObservation, tip RGB11L1ChainPoint) {
+	for point, fact := range e.inputs {
+		row := observed[point]
+		if row == nil || row.OutPoint != point || row.Confirmations < fact.depth ||
+			row.Value != fact.prev.Value || !bytes.Equal(row.PkScript, fact.prev.PkScript) {
+			return
+		}
+	}
+	owner := p.accountManagementOwner()
+	if !owner.rgbManagedExecutionMu.TryRLock() {
+		return
+	}
+	defer owner.rgbManagedExecutionMu.RUnlock()
+	release := p.beginRGB11ReservationRead()
+	defer release()
+	owner.mutex.RLock()
+	defer owner.mutex.RUnlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if !p.coldAlignedCurrent(auth.notice) {
+		p.scopeStates.resetColdAligned(p.rgb11ScopeKey(), auth)
+		return
+	}
+	if !owner.coldSignedAligned(auth.notice) ||
+		owner.checkAccountRestore("wallets", AccountManagedDataGlobalScope) != nil ||
+		owner.checkAccountWriteLocked(auth.notice.provider, auth.notice.scope) != nil {
+		return
+	}
+	locker := p.utxoLockerL1
+	locker.mutex.Lock()
+	defer locker.mutex.Unlock()
+	if locker.reload() != nil {
+		return
+	}
+	owner.l1CarrierFrontierMu.Lock()
+	defer owner.l1CarrierFrontierMu.Unlock()
+	now, err := owner.l1PublicationViewLocked()
+	if err != nil || now.reorg != e.frontier.reorg || now.pending.valid() || owner.l1CarrierRewinds != 0 {
+		return
+	}
+	if now != e.frontier || owner.l1CarrierApplyActive != 0 {
+		p.scopeStates.deferColdAligned(p.rgb11ScopeKey(), auth,
+			rgb11ColdRetry{tip: tip, frontier: e.frontier, active: owner.l1CarrierApplyActive != 0})
+		return
+	}
+	checkpoint, cpErr := p.loadRGB11L1MonitorCheckpoint()
+	if e.checkpoint == nil && !errors.Is(cpErr, indexer.ErrKeyNotFound) ||
+		e.checkpoint != nil && (cpErr != nil || checkpoint.Version != e.checkpoint.Version ||
+			checkpoint.Tip != e.checkpoint.Tip || !slices.Equal(checkpoint.Blocks, e.checkpoint.Blocks)) {
+		return
+	}
+	actual, err := p.readRGB11LocalLocked(e.snapshot.WalletID)
+	if err != nil || rgb11SnapshotChanged(e.snapshot, actual) {
+		return
+	}
+	held := make(map[string]bool)
+	for _, send := range e.sends {
+		if p.checkRGB11Dispatch(send.first, nil) != nil ||
+			p.checkRGB11SpendInputsLocked(send.bindings, send.first.ReservationID, true) != nil {
+			return
+		}
+		for _, input := range send.bindings {
+			held[input.point] = true
+		}
+	}
+	for point, token := range e.changes {
+		row := locker.lockmap[point]
+		if row == nil || row.Owner != nil || row.ManualWalletID != 0 ||
+			row.Reason != sdkcommon.UtxoLockRGBPending || row.ReservationID != token || locker.confirmedL1InputSpent(point) {
+			return
+		}
+	}
+	for point, fact := range e.inputs {
+		if !fact.carrier || held[point] {
+			continue
+		}
+		row := locker.lockmap[point]
+		if row == nil || row.Owner != nil || row.ManualWalletID != 0 || row.Value != fact.prev.Value ||
+			row.Reason != sdkcommon.UtxoLockRGB || row.ReservationID != "" ||
+			locker.protectedInputActive(point) || locker.confirmedL1InputSpent(point) {
+			return
+		}
+	}
+	for point, value := range e.pendingCoins {
+		if !coldPendingCoin(locker.lockmap[point], value) || locker.protectedInputActive(point) ||
+			locker.confirmedL1InputSpent(point) {
+			return
+		}
+	}
+	for point := range e.retired {
+		if isRGB11CarrierLock(locker.lockmap[point]) {
+			return
+		}
+	}
+	if ctx.Err() == nil {
+		p.scopeStates.doneColdAligned(p.rgb11ScopeKey(), auth, true, e.chainPending)
+	}
+}
+
 func (p *rgb11Manager) checkRGB11ColdBranch(previous *rgb11L1MonitorCheckpoint, tip RGB11L1ChainPoint,
+	hashAt func(int64) (string, error)) (bool, error) {
+	hold, err := compareRGB11ColdBranch(previous, tip, hashAt)
+	if errors.Is(err, errL1BranchRecoveryInProgress) {
+		p.markRGB11ClientFork()
+	}
+	return hold, err
+}
+
+func compareRGB11ColdBranch(previous *rgb11L1MonitorCheckpoint, tip RGB11L1ChainPoint,
 	hashAt func(int64) (string, error)) (bool, error) {
 	if previous == nil {
 		return true, nil // no checkpoint covers an already saved blind assignment
@@ -587,7 +1300,6 @@ func (p *rgb11Manager) checkRGB11ColdBranch(previous *rgb11L1MonitorCheckpoint, 
 		}
 	}
 	if hash != previous.Tip.Hash {
-		p.markRGB11ClientFork()
 		return true, errL1BranchRecoveryInProgress
 	}
 	// An extension proves the saved tip is still present. The checkpoint

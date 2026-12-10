@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sat20-labs/sat20wallet/sdk/account"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
@@ -599,6 +600,7 @@ func coreRGB11SameRootCASLoserE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2
 	casRelease := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseCAS := func() { releaseOnce.Do(func() { close(casRelease) }) }
+	casClients := make(map[*Manager]*SatsNetDKVSClient, 2)
 	priorHTTP := make(map[*Manager]HttpClient, 2)
 	restoreTransports := func() {
 		for device, transport := range priorHTTP {
@@ -632,6 +634,7 @@ func coreRGB11SameRootCASLoserE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2
 		}
 		coreAssert(t, config.EndpointID == endpointID, "R09 participants are bound to different Core endpoints")
 		transport := store.client.Http
+		casClients[device] = store.client
 		priorHTTP[device] = transport
 		gate := &coreE2EDirtyCASBarrierHTTP{
 			HttpClient: transport, owner: device, arrivals: casArrivals, release: casRelease, results: casReplies,
@@ -830,14 +833,13 @@ func coreRGB11SameRootCASLoserE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2
 	losingTransfer := &losingPending.State
 	coreAssert(t, overlapsRGB11Outpoints(winnerPending.State.InputOutPoints, losingPending.State.InputOutPoints),
 		"R09 selected and private operations no longer compete for the actual input")
-	// Let the real client finish its outcome before stopping/rewiring transport.
+	// The one-shot barrier has released both original CAS requests. Keep the
+	// losing session warm for this cancellation; teardown restores transports
+	// only after both participants have stopped.
 	coreRGB11RetireDevice(t, winnerDevice)
-	loser.device.StopDKVSSync()
 	attemptsWG.Wait()
-	restoreTransports()
 
 	remoteBeforeWinnerCancel := coreManagedRemoteRecords(t, deviceA, cfg)
-	coreRequire(t, "resume private R09 loser for the active-winner negative control", loser.device.StartDKVSSync())
 	conflictErr := loser.device.SyncAccountManagementState(ctx)
 	coreAssert(t, errors.Is(conflictErr, dkvsindexer.ErrWriteConflict),
 		"private R09 loser did not retain a definite conflict against the active winner")
@@ -880,6 +882,34 @@ func coreRGB11SameRootCASLoserE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2
 	// Use a third independent database to adopt and explicitly cancel the
 	// selected winner. This leaves the authoritative input free while the losing
 	// device still holds its never-exposed private signed intent.
+	// Distinguish a cold session refusal from the already verified conflict.
+	// Read only the original CAS client, fixed paths and in-memory grant.
+	device := loser.device
+	coord, casClient := device.dkvs, casClients[device]
+	coreAssert(t, coord != nil && casClient != nil, "R09 lost the original CAS client")
+	wrapperKey, keyErr := dkvsindexer.AccountPersonalKey(rootID, accountRootWrapperPath)
+	coreRequire(t, "derive R09 public wrapper key", keyErr)
+	indexKey, keyErr := account.ManagedIndexKey(rootID)
+	coreRequire(t, "derive R09 public directory key", keyErr)
+	fixed := []string{wrapperKey, indexKey}
+	casScope := coord.sessionKey(casClient, "account-write:"+rootID)
+	readGrant := func() (chan struct{}, bool) {
+		device.mutex.RLock()
+		defer device.mutex.RUnlock()
+		coreAssert(t, device.dkvs == coord && device.accountProfile != nil &&
+			device.accountProfile.RecoveryConfigured && device.accountProfile.AccountID == rootID,
+			"R09 lost the restored account during private conflict review")
+		coreAssert(t, coord.sessionKey(casClient, "account-write:"+rootID) == casScope,
+			"R09 account endpoint changed during conflict review")
+		service := device.cfg.IndexerL2
+		coord.mu.Lock()
+		defer coord.mu.Unlock()
+		coreAssert(t, coord.clients[dkvsEndpointKey(service.Scheme, service.Host, service.Proxy)] == casClient &&
+			coord.done != nil && !coord.stopping, "R09 did not have the pinned active CAS session")
+		return coord.done, coord.ready[casScope] != nil
+	}
+	warmRun, wasGranted := readGrant()
+	coreAssert(t, wasGranted, "R09 losing session was not qualified before its explicit restart")
 	loser.device.StopDKVSSync() // Its unpublished losing intent cannot be backed up.
 	coreRGB11UseDevice(t, deviceA)
 	coreRequire(t, "third R09 device cancels selected winner", deviceA.CancelRGB11OutOfBandTransfer(winner.State.TransferID))
@@ -891,14 +921,23 @@ func coreRGB11SameRootCASLoserE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2
 	// intent was never delivered or broadcast. Neither background backup
 	// nor the explicit Cancel may discard its private recovery material.
 	coreRequire(t, "resume R09 losing device for conflict review", loser.device.StartDKVSSync())
+	coldRun, grantedAtStart := readGrant()
+	coreAssert(t, coldRun != warmRun, "R09 did not replace the losing account session")
+	coreAssert(t, !grantedAtStart, "R09 cold losing session was already qualified before its conflict sync")
 	syncErr := loser.device.SyncAccountManagementState(ctx)
 	if !errors.Is(syncErr, dkvsindexer.ErrWriteConflict) || !errors.Is(syncErr, ErrRGB11ConflictNeedsReview) {
 		t.Fatalf("R09 after withdrawal must show an actionable conflict: %v", syncErr)
 	}
+	syncedRun, grantedAfterSync := readGrant()
+	coreAssert(t, syncedRun == coldRun, "R09 lost the new worker during its conflict sync")
+	coreAssert(t, !grantedAfterSync, "R09 cold losing session obtained a grant despite unresolved sync conflict")
+	coreRequire(t, "verify R09 fixed paths before private cancellation", coord.requireOnlineGroup(casClient, fixed))
 	cancelErr := loser.device.CancelRGB11OutOfBandTransfer(losingTransfer.TransferID)
-	if !errors.Is(cancelErr, dkvsindexer.ErrWriteConflict) || !errors.Is(cancelErr, ErrRGB11ConflictNeedsReview) {
-		t.Fatalf("R09 after withdrawal did not request manual review: %v", cancelErr)
-	}
+	afterRun, grantedAfterCancel := readGrant()
+	coreAssert(t, afterRun == coldRun, "R09 lost the new worker across private cancellation")
+	coreAssert(t, !grantedAfterCancel, "R09 cold losing session obtained a grant across rejected cancellation")
+	coreAssert(t, cancelErr == ErrDKVSPathNotSynced,
+		"R09 unqualified session did not return only the account-sync refusal")
 	retainedAfter, loadErr := loser.device.rgbManager.projectionStore.LoadPendingTransfer(losingTransfer.TransferID)
 	coreRequire(t, "reload R09 private pending after conflict review", loadErr)
 	coreAssert(t, coreDigest(retainedAfter) == coreDigest(losingPending), "R09 conflict changed private transaction/consignment")

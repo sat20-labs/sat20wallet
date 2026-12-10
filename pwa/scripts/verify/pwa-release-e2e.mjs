@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdir, readFile, readdir, stat, symlink } from 'node:fs/promises'
+import { mkdir, readFile, readdir, realpath, stat, symlink } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium, expect } from '@playwright/test'
+import { createRunnerResources } from './pwa-runner-resources.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const [temporary] = process.argv.slice(2)
@@ -17,6 +18,31 @@ if (previousDist) assert.ok(!regtestMode && isAbsolute(previousDist), 'previous 
 const pageErrorsOnly = process.argv.includes('--page-errors-only')
 const continueAfterBuild = pageErrorsOnly || process.argv.includes('--continue-after-build')
 assert.ok(!continueAfterBuild || regtestMode, 'focused continuation is only for the existing regtest gate')
+const fundedPath = process.env.SAT20_PWA_FUNDED_RELEASE_FIXTURE
+const ownedFunded = process.argv.includes('--owned-funded')
+const fundedMarker = process.env.SAT20_REAL_PWA_FUNDED_RELEASE
+const fundedAdmission = 'owned funded release requires its exact workspace stage and prepared fixture'
+const fundedCase = 9
+if (ownedFunded || fundedPath !== undefined || fundedMarker !== undefined) {
+  assert.ok(ownedFunded && fundedPath && fundedMarker === '1', fundedAdmission)
+  assert.ok(regtestMode && !previousDist && !continueAfterBuild && isAbsolute(fundedPath),
+    'funded release requires the ordinary same-source A/B regtest build with a private fixture')
+  assert.ok(!process.env.PWDEBUG && !process.env.DEBUG && process.env.NODE_DEBUG == null,
+    'disable API/debug tracing for synthetic wallet credentials')
+  const runtime = process.env.SAT20_REAL_REGTEST_RUNTIME ?? ''
+  assert.ok(process.env.SAT20_E2E_LOCAL_REAL === '1' && !process.env.SAT20_REAL_SATOSHINET_ATTACH &&
+    isAbsolute(runtime), fundedAdmission)
+  const privateFixture = await (async () => {
+    const [ownedRoot, file] = await Promise.all([realpath(runtime), realpath(fundedPath)])
+    const under = relative(ownedRoot, file)
+    if (file !== fundedPath || !under || under === '..' || under.startsWith('..' + sep) || isAbsolute(under)) return false
+    const [dir, info] = await Promise.all([stat(ownedRoot), stat(file)])
+    return dir.isDirectory() && dir.uid === process.getuid() && !(dir.mode & 0o077) &&
+      info.isFile() && info.uid === process.getuid() && !(info.mode & 0o077) &&
+      info.nlink === 1 && info.size > 0 && info.size <= 8192
+  })().catch(() => false)
+  assert.ok(privateFixture, fundedAdmission)
+}
 assert.ok(isAbsolute(temporary), 'release output directory must be absolute')
 const required = [
   'Release PWA: current production WASM passes the ordinary typechecked release build',
@@ -29,11 +55,18 @@ const required = [
   'Release PWA: production online offline and update flows have no unhandled page errors',
   'Release PWA: current release CSS keeps Tools Confirm reachable at 375x564',
 ]
+if (fundedPath) required.push('Release PWA: funded child and its spendable output survive a same-source A/B update')
 const activeRequired = pageErrorsOnly ? [required[7]] : continueAfterBuild ? required.slice(1) : required
 const verdicts = new Map()
 const errors = []
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
-let browser, server, dist, tamper = false, tamperedWasmRequests = 0
+let browser, server, dist, origin, tamper = false, tamperedWasmRequests = 0
+const resources = ownedFunded ? createRunnerResources() : null
+const closeServer = () => new Promise((resolve, reject) => {
+  if (!server || !server.listening) { resolve(); return }
+  server.close(error => error ? reject(error) : resolve())
+  server.closeAllConnections()
+})
 const mime = path => path.endsWith('.wasm') ? 'application/wasm' : path.endsWith('.js') ? 'text/javascript' :
   path.endsWith('.css') ? 'text/css' : path.endsWith('.html') ? 'text/html' :
   path.endsWith('.json') || path.endsWith('.webmanifest') ? 'application/json' :
@@ -52,7 +85,9 @@ const check = async (index, action) => {
     console.log(JSON.stringify({ case: name, status: 'pass', duration_ms: Date.now() - started }))
   } catch (error) {
     verdicts.set(name, 'fail')
-    console.error(JSON.stringify({ case: name, status: 'fail', duration_ms: Date.now() - started, message: error.stack }))
+    console.error(JSON.stringify({ case: name, status: 'fail', duration_ms: Date.now() - started,
+      message: index === fundedCase ? error.message : error.stack }))
+    if (index === fundedCase) throw error // Do not print any funded page contents.
     for (const context of browser?.contexts() ?? []) for (const page of context.pages()) {
       const observation = await page.evaluate(async () => {
         const registration = await navigator.serviceWorker.getRegistration()
@@ -119,7 +154,7 @@ const boot = async (page, release) => {
   assert.equal(await page.evaluate(() => typeof window.__SAT20_PWA_VERIFY__), 'undefined')
   await expect(page.locator('#app')).not.toBeEmpty()
 }
-const newContext = async () => {
+const newContext = async (extraOrigins = []) => {
   const context = await browser.newContext()
   context.setDefaultTimeout(60000)
   if (regtestMode) await context.addInitScript(() => {
@@ -132,9 +167,15 @@ const newContext = async () => {
       return post.call(this, message, ...args)
     }
   })
-  await context.route('**/*', route => ['localhost', '127.0.0.1'].includes(new URL(route.request().url()).hostname)
-    ? route.continue() : route.abort('blockedbyclient'))
-  context.on('page', page => page.on('pageerror', error => errors.push(error.message)))
+  const allowed = fundedPath ? new Set([new URL(origin).origin, ...extraOrigins]) : null
+  await context.route('**/*', route => {
+    const url = new URL(route.request().url())
+    const local = allowed ? allowed.has(url.origin) : ['localhost', '127.0.0.1'].includes(url.hostname)
+    return local ? route.continue() : route.abort('blockedbyclient')
+  })
+  if (fundedPath) await context.routeWebSocket('**/*', ws => ws.close())
+  context.on('page', page => page.on('pageerror', error =>
+    errors.push(extraOrigins.length ? 'Unhandled funded release page error' : error.message)))
   return context
 }
 const cacheKeys = page => page.evaluate(() => caches.keys())
@@ -169,8 +210,33 @@ const readCatalog = async (page, unlock = false) => page.evaluate(async ({unlock
   if (result.code !== 0) throw new Error('wallet catalog unavailable')
   return result.data
 }, { unlock, password })
+const switchRelease = async (page, context, releaseA, releaseB) => {
+  assert.notEqual(releaseB.releaseId, releaseA.releaseId)
+  await page.evaluate(async () => { const registration = await navigator.serviceWorker.ready; await registration.update() })
+  await expect.poll(() => page.evaluate(async () => Boolean((await navigator.serviceWorker.ready).waiting)), { timeout: 120000 }).toBe(true)
+  assert.equal(await runningPageRelease(page), releaseA.releaseId)
+  // Follow the same worker object observed by usePwaUpdate. The old page's
+  // controller deliberately remains the previous release until restart.
+  await page.evaluate(async () => {
+    const registration = await navigator.serviceWorker.getRegistration()
+    window.__sat20ReleaseTestWorker = registration.waiting
+    if (!window.__sat20ReleaseTestWorker) throw new Error('waiting update worker missing')
+    window.__sat20ReleaseTestWorker.postMessage({ type: 'SAT20_ACTIVATE_UPDATE' })
+  })
+  await expect.poll(() => page.evaluate(() => window.__sat20ReleaseTestWorker.state), { timeout: 120000 }).toBe('activated')
+  await expect.poll(async () => (await state(page, true)).releaseId, { timeout: 120000 }).toBe(releaseB.releaseId)
+  assert.equal(await runningPageRelease(page), releaseA.releaseId)
+  assert.ok((await cacheKeys(page)).includes(cacheName(releaseA)), 'old cache retired before new page READY')
+  await page.close(); page = await context.newPage(); await page.goto(origin); await boot(page, releaseB)
+  await expect.poll(async () => (await cacheKeys(page)).includes(cacheName(releaseA)), { timeout: 60000 }).toBe(false)
+  assert.ok((await cacheKeys(page)).includes(cacheName(releaseB)))
+  await verifyExports(page)
+  return page
+}
+
+let primary
 try {
-  let releaseA, context, page, origin, catalog, candidateDist
+  let releaseA, releaseB, context, page, catalog, candidateDist, nextDist
   const prepareBuild = async () => { candidateDist = dist = await build(previousDist ? 'b' : 'a') }
   if (continueAfterBuild) {
     await prepareBuild()
@@ -207,13 +273,26 @@ try {
       response.writeHead(200, { 'Content-Type': mime(path), 'Cache-Control': 'no-store' }); response.end(bytes)
     } catch { response.writeHead(404).end() }
   })
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  let port = 0
+  if (ownedFunded) {
+    const raw = process.env.SAT20_PWA_E2E_PORT
+    assert.match(raw ?? '', /^\d+$/)
+    port = Number(raw)
+    assert.ok(port > 1023 && port <= 65535 && ![30143, 30262, 30253, 30263].includes(port),
+      'funded release requires the original owned browser port')
+  }
+  if (resources) resources.own('release-server', { close: closeServer })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen({ host: '127.0.0.1', port, exclusive: true }, resolve)
+  })
   origin = `http://127.0.0.1:${server.address().port}/pwa/`
   const executable = process.env.SAT20_BROWSER_EXECUTABLE || [
     '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   ].find(existsSync)
   browser = await chromium.launch({ headless: true, ...(executable ? { executablePath: executable } : {}) })
+  if (resources) resources.own('release-browser', browser)
   await check(2, async () => {
     context = await newContext(); page = await context.newPage(); await page.goto(origin); await boot(page, releaseA)
     if (!previousDist) await verifyExports(page)
@@ -250,27 +329,8 @@ try {
   })
   await check(5, async () => {
     const next = previousDist ? candidateDist : await build('b')
-    const releaseB = await manifests(next); dist = next
-    assert.notEqual(releaseB.releaseId, releaseA.releaseId)
-    await page.evaluate(async () => { const registration = await navigator.serviceWorker.ready; await registration.update() })
-    await expect.poll(() => page.evaluate(async () => Boolean((await navigator.serviceWorker.ready).waiting)), { timeout: 120000 }).toBe(true)
-    assert.equal(await runningPageRelease(page), releaseA.releaseId)
-    // Follow the same worker object observed by usePwaUpdate. The old page's
-    // controller deliberately remains the previous release until restart.
-    await page.evaluate(async () => {
-      const registration = await navigator.serviceWorker.getRegistration()
-      window.__sat20ReleaseTestWorker = registration.waiting
-      if (!window.__sat20ReleaseTestWorker) throw new Error('waiting update worker missing')
-      window.__sat20ReleaseTestWorker.postMessage({ type: 'SAT20_ACTIVATE_UPDATE' })
-    })
-    await expect.poll(() => page.evaluate(() => window.__sat20ReleaseTestWorker.state), { timeout: 120000 }).toBe('activated')
-    await expect.poll(async () => (await state(page, true)).releaseId, { timeout: 120000 }).toBe(releaseB.releaseId)
-    assert.equal(await runningPageRelease(page), releaseA.releaseId)
-    assert.ok((await cacheKeys(page)).includes(cacheName(releaseA)), 'old cache retired before new page READY')
-    await page.close(); page = await context.newPage(); await page.goto(origin); await boot(page, releaseB)
-    await expect.poll(async () => (await cacheKeys(page)).includes(cacheName(releaseA)), { timeout: 60000 }).toBe(false)
-    assert.ok((await cacheKeys(page)).includes(cacheName(releaseB)))
-    await verifyExports(page)
+    releaseB = await manifests(next); dist = next; nextDist = next
+    page = await switchRelease(page, context, releaseA, releaseB)
     assert.deepEqual(await readCatalog(page, true), catalog)
     await context.setOffline(true); await page.close(); page = await context.newPage()
     await page.goto(origin); await boot(page, releaseB)
@@ -294,11 +354,47 @@ try {
     } finally { await broken.close(); tamper = false }
   })
   await check(7, async () => assert.deepEqual(errors, []))
+  if (fundedPath) await check(fundedCase, async () => {
+    const { runFundedRelease } = await import('./pwa-release-funded-e2e.mjs')
+    await context.close()
+    dist = candidateDist
+    const baselineErrors = errors.length
+    try {
+      await runFundedRelease({
+        fixturePath: fundedPath, origin, openContext: newContext,
+        releaseIds: [releaseA.releaseId, releaseB.releaseId],
+        bootA: async ctx => {
+          const fresh = await ctx.newPage()
+          await fresh.goto(origin)
+          await boot(fresh, releaseA)
+          await expect.poll(() => fresh.evaluate(() => Boolean(navigator.serviceWorker.controller)),
+            { timeout: 60000 }).toBe(true)
+          return fresh
+        },
+        update: async (oldPage, ctx) => {
+          dist = nextDist
+          return switchRelease(oldPage, ctx, releaseA, releaseB)
+        },
+      })
+      assert.equal(errors.length, baselineErrors, 'funded release has unhandled page errors')
+    } finally { dist = nextDist }
+  })
+} catch (error) {
+  primary = error
+  throw error
 } finally {
   for (const name of activeRequired) if (!verdicts.has(name)) console.log(JSON.stringify({ case: name, status: 'not-run' }))
   console.log(JSON.stringify({ caseSummary: { required: activeRequired.length, pass: [...verdicts.values()].filter(value => value === 'pass').length,
     fail: [...verdicts.values()].filter(value => value === 'fail').length, not_run: activeRequired.filter(name => !verdicts.has(name)).length } }))
-  await browser?.close()
-  await new Promise(resolve => { if (!server) return resolve(); server.close(resolve); server.closeAllConnections() })
+  if (resources) {
+    try { await resources.close(primary) }
+    catch (error) {
+      console.error(JSON.stringify({ event: 'runner-cleanup-errors', count: 1, primary_preserved: false }))
+      throw error
+    }
+  }
+  else {
+    try { await browser?.close() } finally { await closeServer() }
+  }
   if (activeRequired.some(name => verdicts.get(name) !== 'pass')) process.exitCode = 1
 }

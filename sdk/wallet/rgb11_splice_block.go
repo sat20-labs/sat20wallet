@@ -259,6 +259,10 @@ func (p *rgb11Manager) publishSpliceBlockReceipt(ctx context.Context, before, ca
 	}
 	reasons := map[string]string{point: reason}
 	plan := rgb11LockPlan{Reasons: reasons, LocalObservation: true, spliceUnspent: map[string]bool{point: true}}
+	if evidence, ok := p.evidence.(*spliceBlockEvidence); ok && evidence.output != nil && evidence.output.OutPoint == point &&
+		reason == sdkcommon.UtxoLockRGB && evidence.output.Value > 0 {
+		plan.firstLockValues = map[string]int64{point: evidence.output.Value}
+	}
 	resolved := &rgb11ResolvedRecoveryProjection{snapshot: candidate, recoveryEpoch: badge.epoch,
 		spendObservation: badge.observation, lockReasons: reasons, preserveFaults: true, faults: faults}
 	ctx, err = p.pinRGB11RecoverySpends(ctx, before, resolved, &plan, nil)

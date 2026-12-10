@@ -19,6 +19,33 @@ import (
 // the verified remote backup intact. It is never an instruction to retry a send.
 var ErrRGB11ConflictNeedsReview = errors.New("RGB wallet changes need manual review; both records and existing locks were kept; do not resend")
 
+// Compare decrypted payloads of the same account module. Distinct outer
+// encodings may wrap the same canonical RGB recovery records.
+func sameRGB11RecoveryPayload(left, right []byte) bool {
+	if bytes.Equal(left, right) {
+		return true
+	}
+	const tag = len("R11K")
+	if len(left) <= tag || len(right) <= tag {
+		return false
+	}
+	if left[tag] == 2 && right[tag] == 1 {
+		left, right = right, left
+	}
+	if left[tag] != 1 || right[tag] != 2 {
+		return false
+	}
+	a, err := rgb11wallet.DecodeRecoveryPackage(left)
+	if err != nil {
+		return false
+	}
+	b, err := rgb11wallet.DecodeRecoveryPackage(right)
+	return err == nil && a.Version == b.Version && a.WalletID == b.WalletID &&
+		a.AccountIndex == b.AccountIndex && a.EngineBuildID == b.EngineBuildID &&
+		sameRGB11SnapshotRecords(a.ProjectionRecords, b.ProjectionRecords) &&
+		sameRGB11SnapshotRecords(a.EngineRecords, b.EngineRecords)
+}
+
 func rgb11ManualConflict(localTx, remoteTx, point string) error {
 	validTxID := func(text string) string {
 		hash, err := chainhash.NewHashFromStr(text)

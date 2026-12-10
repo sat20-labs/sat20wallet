@@ -712,6 +712,9 @@ func (p *rgb11Manager) rgb11ReceiveReservationUsed(requestID string) (bool, erro
 type rgb11SnapshotReservations struct {
 	localMutation         bool
 	depositHandoff        bool
+	catalogHeld           bool
+	firstAnchor           bool
+	notifyFirst           bool
 	finishDepositMetadata func(bool) // actual Manager write-lock ownership, when staged
 	manager               *rgb11Manager
 	requests              []*corewallet.ReceiveRequest
@@ -784,7 +787,8 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 	}
 	stage := &rgb11SnapshotReservations{manager: p, records: make(map[int64]*RGB11TransferReservation),
 		localMutation:  localMutation && expected != nil && rgb11SnapshotChanged(expected, snapshot),
-		depositHandoff: rgb11DepositHandoffFrom(ctx) != nil}
+		depositHandoff: rgb11DepositHandoffFrom(ctx) != nil,
+		firstAnchor:    rgb11FirstAnchorFrom(ctx) != nil}
 	for _, record := range snapshot.EngineRecords {
 		request, err := corewallet.DecodeReceiveRequest(record.Value)
 		if err != nil {
@@ -851,7 +855,12 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 	if err != nil {
 		return err
 	}
-	defer unlockLocal()
+	defer func() {
+		unlockLocal()
+		if stage.notifyFirst {
+			p.accountManagementOwner().NotifyAccountChanged()
+		}
+	}()
 	// Serialize the final local identity check with other ticker writers.
 	// Evidence reads have already completed; this lock covers no RPC.
 	if len(tickerInfos) != 0 {
@@ -924,6 +933,30 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 		var finishLocks func(bool)
 		publication := rgb11PublishFrontierFromCtx(ctx)
 		handoff := rgb11DepositHandoffFrom(ctx)
+		first := rgb11FirstAnchorFrom(ctx)
+		owner := p.accountManagementOwner()
+		var releaseFirstCatalog func()
+		keepFirstCatalog := false
+		if first != nil {
+			if lockPlan == nil || publication == nil || handoff != nil || swap != nil || local == nil {
+				return nil, ErrRGB11Inconsistent
+			}
+			if !stage.catalogHeld {
+				owner.mutex.RLock()
+				releaseFirstCatalog = owner.mutex.RUnlock
+				defer func() {
+					if !keepFirstCatalog {
+						releaseFirstCatalog()
+					}
+				}()
+			}
+			if !p.firstRGB11AnchorCurrent(first) {
+				if !first.pending {
+					return nil, ErrRGB11OperationScopeChanged
+				}
+				first = nil // stale first-anchor qualification cannot stop an ordinary settlement
+			}
+		}
 		keepInventory := false
 		var releaseCatalog func()
 		if handoff != nil {
@@ -963,8 +996,14 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 			recovery, _ = ctx.Value(rgb11RecoveryFrontierKey{}).(*rgb11RecoveryFrontier)
 		}
 		var lockPublication *rgb11LockPublication
-		if publication != nil {
+		if publication != nil || local != nil && len(local.directValues) != 0 {
 			lockPublication = &rgb11LockPublication{}
+			if first != nil {
+				lockPublication.firstCarriers = local.carrierValues
+			}
+			if local != nil {
+				lockPublication.directValues = local.directValues
+			}
 		}
 		if lockPlan != nil {
 			var err error
@@ -1014,10 +1053,24 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 		if local != nil {
 			forkCommit = local.forkCommit
 		}
-		owner := p.accountManagementOwner()
 		repairCore := swap != nil && swap.undo && owner.IsServerMode() && len(swap.from.spliceReanchors) != 0
-		if lockPublication == nil || !lockPublication.newCarrier {
+		newCarrier := lockPublication != nil && lockPublication.newCarrier
+		if first != nil && !lockPublication.firstCarriersOK {
+			if !first.pending {
+				if finishLocks != nil {
+					finishLocks(false)
+				}
+				return nil, errRGB11FirstAnchorPending
+			}
+			first = nil
+		}
+		if !newCarrier && first == nil {
 			publication = nil
+		}
+		if first != nil {
+			commit := *first
+			commit.newCarrier = newCarrier
+			first = &commit
 		}
 		if handoff != nil {
 			var err error
@@ -1032,7 +1085,7 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 			if forkCommit != nil {
 				releaseFrontier, err = p.stageRGB11ForkCommit(batch, forkCommit)
 			} else {
-				releaseFrontier, err = p.stageRGB11CommitFrontier(batch, publication, recovery)
+				releaseFrontier, err = p.stageRGB11CommitFrontier(batch, publication, recovery, first)
 			}
 			if err != nil {
 				if finishLocks != nil {
@@ -1064,11 +1117,12 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 			}
 			reanchored = recovery.spliceReanchors
 		}
+		keepFirstCatalog = true
 		return func(committed bool) {
 			if committed && len(coreRepairs) != 0 {
 				owner.updateCoreSpliceTracks(coreRepairs, "")
 			}
-			if forkCommit != nil && finishLocks != nil {
+			if (forkCommit != nil || stage.firstAnchor) && finishLocks != nil {
 				finishLocks(committed) // expose the exact spend in RAM before lifting the scope gate
 				finishLocks = nil
 			}
@@ -1078,11 +1132,16 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 			if finishLocks != nil {
 				finishLocks(committed)
 			}
+			if releaseFirstCatalog != nil {
+				releaseFirstCatalog()
+			}
 			if handoff != nil {
 				rgb11ChannelInventoryMu.Unlock()
 				if releaseCatalog != nil {
 					releaseCatalog()
 				}
+				stage.completeDepositMetadata(committed)
+			} else if stage.firstAnchor {
 				stage.completeDepositMetadata(committed)
 			}
 			if !committed {

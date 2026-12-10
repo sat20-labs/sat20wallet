@@ -5,6 +5,7 @@ package e2e
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -19,11 +20,39 @@ import (
 )
 
 func TestSDKPWARealRegtestRGBExpand(t *testing.T) {
+	continuation := readCrossExpandRequest(t)
+	var baseline *crossExpandBaseline
+	if continuation != nil {
+		baseline = continuation.load(t)
+		for _, role := range []string{"bootstrap", "core"} {
+			require.DirExists(t, filepath.Join(baseline.Runtime, "nodes-anchor", role, "data"),
+				"resume requires the original on-disk SatoshiNet node data")
+		}
+	}
 	configureSDKPWARegtestPOSV2(t)
 	network := prepareSDKPWARegtestNodes(t)
 	// The browser advances ordinary-2's channel in its own wallet store.
-	manager, _, mineL1 := prepareSDKPWARegtestAssets(t)
+	var manager, peer *wallet.Manager
+	var mineL1 func(string, int)
+	if continuation == nil {
+		manager, _, mineL1 = prepareSDKPWARegtestAssets(t)
+	} else {
+		manager, peer, mineL1 = prepareSDKPWARegtestAssets(t, true)
+	}
+	checkBaseline := func() {
+		t.Helper()
+		current, err := sampleCrossExpand(t.Context(), continuation, network, manager, peer, baseline.Stake)
+		require.NoError(t, err, "no Expand action is allowed before the same owned baseline is re-established")
+		require.True(t, current != nil && *baseline == *current, "CrossLayer's protected baseline changed before Expand")
+	}
+	if continuation != nil {
+		checkBaseline() // read both stores before starting the ordinary-1 runtime
+	}
 	attachRGB11RegtestWallet(t, manager, network)
+	if continuation != nil {
+		checkBaseline()
+		t.Log("cross_expand_baseline_reopened")
+	}
 	channel := ensureRGB11RegtestChannel(t, manager, network, mineL1)
 	ensureRGB11RegtestAccountManagement(t, manager)
 	if !manager.GetAccountManagementStatus().RecoveryConfigured {

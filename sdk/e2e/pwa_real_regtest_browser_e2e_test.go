@@ -18,6 +18,8 @@ import (
 	indexercommon "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
 	"github.com/sat20-labs/sat20wallet/sdk/wire"
+	"github.com/sat20-labs/satoshinet/blockchain"
+	"github.com/sat20-labs/satoshinet/btcutil"
 	satschaincfg "github.com/sat20-labs/satoshinet/chaincfg"
 	sindexercommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/stretchr/testify/require"
@@ -383,12 +385,27 @@ func configureSDKPWARegtestPOSV2(t *testing.T) {
 }
 
 func TestSDKPWARealRegtestV2AssetPreparation(t *testing.T) {
-	configureSDKPWARegtestPOSV2(t)
+	if !pwaPOSFromFirst(t) {
+		configureSDKPWARegtestPOSV2(t)
+	}
 	network := prepareSDKPWARegtestNodes(t)
 	a, b, mine := prepareSDKPWARegtestAssets(t, true)
+	require.NoError(t, joinBlocks(network.Nodes), "both nodes must share the same V2 tip")
+	waitSDKPWARegtestIndexes(t, network)
+	tip, height, err := network.Bootstrap.Client.GetBestBlock()
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, height, int32(3), "V2 preparation reuses the existing H1/H2/H3 chain")
+	coreTip, coreHeight, err := network.Core.Client.GetBestBlock()
+	require.NoError(t, err)
+	require.Equal(t, height, coreHeight)
+	require.Equal(t, *tip, *coreTip)
+	require.True(t, satschaincfg.RegressionNetParams.POSV2Active(height))
+	block := blockAtHeight(t, network.Bootstrap, height)
+	require.Equal(t, *tip, block.BlockHash())
+	require.NoError(t, blockchain.ValidatePOSWitnessCommitment(btcutil.NewBlock(block), false), "the shared tip must contain a confirmed V2 witness")
 	active, err := b.AnchorOutputsActive()
 	require.NoError(t, err)
-	require.True(t, active, "the activation case in this group must finish before V2 asset preparation")
+	require.True(t, active, "V2 asset preparation requires active Anchor outputs")
 	attachRGB11RegtestWallet(t, a, network)
 	requireE2EAccountWrite(t, a)
 	prepareSDKPWARegtestChannelV2Asset(t, a, b, mine)

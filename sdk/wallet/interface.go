@@ -162,8 +162,9 @@ func (p *Manager) Start() {
 	}
 	p.startStatusBootstrap()
 	if !p.IsServerMode() && p.rgbManager != nil && p.rgbManager.scopeStates.resumeReconciliations() {
-		p.startRGB11ColdCheck(p.localRGB11Accounts())
-		p.rgbManager.scheduleRGB11ChainReconciliation()
+		p.mutex.RLock()
+		p.armRGB11ColdStartup(rgb11AccountsForWallets(p.walletInfoMap, nil))
+		p.mutex.RUnlock()
 	}
 	p.startActionMonitor()
 	p.startChannelHeartbeat()
@@ -694,6 +695,7 @@ func (p *Manager) UnlockWallet(password string) (opValue0 int64, opErr error) {
 	defer func() {
 		if coldStartup && opErr == nil {
 			p.startAccountRuntime(true)
+			p.driveRGB11ColdStartup()
 		}
 	}()
 
@@ -763,7 +765,9 @@ func (p *Manager) UnlockWallet(password string) (opValue0 int64, opErr error) {
 		if recoveryErr := p.rehydratePendingRemoteActionRuntime(true); recoveryErr != nil {
 			Log.Warningf("restore pending remote action signers failed: %v", recoveryErr)
 		}
-		p.startRGB11ColdCheck(p.localRGB11Accounts())
+		if p.IsServerMode() {
+			p.startRGB11ColdCheck(p.localRGB11Accounts())
+		}
 		if refreshErr := p.refreshDKVSRegistrations(); refreshErr != nil {
 			Log.Warningf("refresh DKVS registrations after unlock failed: %v", refreshErr)
 		}
@@ -875,14 +879,7 @@ func (p *Manager) unlockWallet(password string) (int64, error) {
 	if err := p.restoreLocalRGB11CarrierLocks(accounts); err != nil {
 		return -1, fmt.Errorf("restore local RGB carrier locks: %w", err)
 	}
-	if !p.IsServerMode() && p.rgbManager != nil && p.rgbManager.scopeStates != nil {
-		p.l1CarrierFrontierMu.Lock()
-		for _, account := range accounts {
-			key := rgb11StorageScope(account.WalletID, account.AccountIndex)
-			p.rgbManager.scopeStates.setColdCarrierCheck(key, "syncing")
-		}
-		p.l1CarrierFrontierMu.Unlock()
-	}
+	p.armRGB11ColdStartup(accounts)
 	p.applyWalletCredentialCacheLocked(storedCredentials)
 	for id, walletInfo := range p.walletInfoMap {
 		walletInfo.Wallet = preparedWallets[id]

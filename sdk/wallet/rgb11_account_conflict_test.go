@@ -225,6 +225,7 @@ func TestRGB11AccountSyncConfirmedWitnessRetiresCarrierAtTrustedFrontier(t *test
 	ctx := context.Background()
 	f := newRGB11ConflictFixture(t, false)
 	owner := f.sender
+	owner.cfg.Mode = LIGHT_NODE
 	runtime := owner.rgbManager
 	signed := f.journal(t)
 	signed.State.Status, signed.State.AckStatus = rgb11StatusBroadcastAttempted, "accepted-out-of-band"
@@ -234,8 +235,6 @@ func TestRGB11AccountSyncConfirmedWitnessRetiresCarrierAtTrustedFrontier(t *test
 	if err := runtime.signRGB11OrdinaryBatch([]*rgb11wallet.PendingTransfer{signed}); err != nil {
 		t.Fatal(err)
 	}
-	var tokenCheck *accountSettlementChain
-	var priorRGB *rgb11ImportState
 	if err := owner.SyncAccountManagementState(ctx); err != nil {
 		t.Fatalf("publish baseline before on-chain observation: %v", err)
 	}
@@ -247,6 +246,17 @@ func TestRGB11AccountSyncConfirmedWitnessRetiresCarrierAtTrustedFrontier(t *test
 	if !ok {
 		t.Fatal("fixture lacks the account's verified DKVS endpoint")
 	}
+	anchor := l1CarrierPoint{Height: 10, Hash: strings.Repeat("a", 64)}
+	ancestor := l1CarrierPoint{Height: 9, Hash: strings.Repeat("9", 64)}
+	txid := signed.State.WitnessTxID
+	setInclusion := func(hash string) {
+		f.evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true,
+			Confirmations: 1, BlockHeight: anchor.Height, BlockHash: hash})
+	}
+
+	var pendingSnapshot *RGB11WalletSnapshot
+	var sourceLocks map[string]*LockedUtxo
+	var settledRaw []byte
 	if err := owner.runAccountOperation(ctx, func() error {
 		// Hold account application dispatch only while installing the two
 		// independently valid device images. The real DKVS and import flows
@@ -259,17 +269,15 @@ func TestRGB11AccountSyncConfirmedWitnessRetiresCarrierAtTrustedFrontier(t *test
 		if pending.State.Status != "pending" && pending.State.Status != "broadcast" {
 			t.Fatalf("unexpected local pre-confirmation state: %s", pending.State.Status)
 		}
-		if lock := owner.utxoLockerL1.GetLockedUtxoList()[f.carrier]; lock == nil || lock.ReservationID != pending.ReservationID {
+		sourceLocks = owner.utxoLockerL1.GetLockedUtxoList()
+		if lock := sourceLocks[f.carrier]; lock == nil || lock.ReservationID != pending.ReservationID {
 			t.Fatal("fixture lost the previous carrier owner")
 		}
-		current := f.snapshot(t)
-		priorRGB = &rgb11ImportState{snapshot: current, locks: map[string]*LockedUtxo{
-			f.carrier: owner.utxoLockerL1.GetLockedUtxoList()[f.carrier],
-		}}
-		selected := *current
+		pendingSnapshot = f.snapshot(t)
+		selected := *pendingSnapshot
 		witness := *pending
 		witness.State.Status = "settled"
-		selected.ProjectionRecords, err = rgb11wallet.UpsertProjectionSnapshotPending(current.ProjectionRecords, &witness)
+		selected.ProjectionRecords, err = rgb11wallet.UpsertProjectionSnapshotPending(pendingSnapshot.ProjectionRecords, &witness)
 		if err != nil {
 			return err
 		}
@@ -277,7 +285,7 @@ func TestRGB11AccountSyncConfirmedWitnessRetiresCarrierAtTrustedFrontier(t *test
 		if err != nil {
 			return err
 		}
-		payload, err := rgb11wallet.EncodeRecoveryPackage(pkg)
+		settledRaw, err = rgb11wallet.EncodeRecoveryPackage(pkg)
 		if err != nil {
 			return err
 		}
@@ -292,7 +300,7 @@ func TestRGB11AccountSyncConfirmedWitnessRetiresCarrierAtTrustedFrontier(t *test
 		if err != nil {
 			return err
 		}
-		encoded, err := sealAccountPayload(accountSnapshot.secret, accountSnapshot.profile.AccountID, accountSnapshot.network, entry, payload)
+		encoded, err := sealAccountPayload(accountSnapshot.secret, accountSnapshot.profile.AccountID, accountSnapshot.network, entry, settledRaw)
 		if err != nil {
 			return err
 		}
@@ -320,49 +328,35 @@ func TestRGB11AccountSyncConfirmedWitnessRetiresCarrierAtTrustedFrontier(t *test
 		if peer == nil || !bytes.Equal(peer.Value, encoded) {
 			t.Fatal("fixture failed to publish and preserve the other device's actual record")
 		}
-
-		blockHash := strings.Repeat("a", 64)
-		tip := rgb11wallet.BitcoinTip{Height: 10, BlockHash: blockHash}
-		ancestor := l1CarrierPoint{Height: 9, Hash: strings.Repeat("9", 64)}
-		branch := seedAccountSettlementFrontier(t, owner, ancestor, l1CarrierPoint{Height: tip.Height, Hash: tip.BlockHash})
-		oldCursor := *branch.cursor
-		tokenCheck = &accountSettlementChain{rgb11AddressEvidence: f.evidence, tip: tip}
-		runtime.evidence = tokenCheck
-		txid := signed.State.WitnessTxID
 		f.exposeSignedWitness(t, signed.SignedTx, 1)
-		f.evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true, Confirmations: 1, BlockHeight: tip.Height, BlockHash: strings.Repeat("c", 64)})
-		locks := owner.utxoLockerL1.GetLockedUtxoList()
+		setInclusion(anchor.Hash)
 		beforeAccount, err := owner.readAccountLocal(accountSnapshot.profile.AccountID, entry.Provider, entry.Scope)
 		if err != nil || beforeAccount == nil || beforeAccount.Baseline == nil {
 			t.Fatalf("fixture lost its actual local account backup baseline: %v", err)
 		}
-		assertPendingUntouched := func() {
+		assertManualLock := func() {
 			t.Helper()
-			if rgb11SnapshotChanged(current, f.snapshot(t)) || !reflect.DeepEqual(locks, owner.utxoLockerL1.GetLockedUtxoList()) {
+			if rgb11SnapshotChanged(pendingSnapshot, f.snapshot(t)) || !reflect.DeepEqual(sourceLocks, owner.utxoLockerL1.GetLockedUtxoList()) {
 				t.Fatal("unproven settlement changed the source journal, amount or lock")
 			}
-			local, err := owner.readAccountLocal(accountSnapshot.profile.AccountID, entry.Provider, entry.Scope)
-			if err != nil || local == nil || local.Restoring || local.Generation != beforeAccount.Generation ||
-				local.Baseline == nil || dkvsindexer.RecordHash(local.Baseline) != dkvsindexer.RecordHash(beforeAccount.Baseline) ||
-				!bytes.Equal(local.Value, beforeAccount.Value) {
+			row, err := owner.readAccountLocal(accountSnapshot.profile.AccountID, entry.Provider, entry.Scope)
+			if err != nil || row == nil || row.Deleted || row.Restoring || row.Generation != beforeAccount.Generation ||
+				row.Baseline == nil || row.Baseline.Seq != beforeAccount.Baseline.Seq ||
+				dkvsindexer.RecordHash(row.Baseline) != dkvsindexer.RecordHash(beforeAccount.Baseline) ||
+				!bytes.Equal(row.Value, beforeAccount.Value) {
 				t.Fatalf("unproven settlement left a new restore receipt or replaced old account bytes: %v", err)
 			}
+			if !hasRGB11ManualReview(row) || !bytes.Equal(row.ConflictValue, peer.Value) {
+				t.Fatal("sync discarded the durable manual review or peer bytes")
+			}
+			if err := owner.CheckAccountWrite(entry.Provider, entry.Scope); !errors.Is(err, dkvsindexer.ErrWriteConflict) {
+				t.Fatalf("sync reopened the conflicted scope: %v", err)
+			}
 		}
-		// The client has no locally linked history for an automatic merge.
-		// Core may use only its exact current consumed block as authority.
 		if err := owner.syncAccountModules(ctx); !errors.Is(err, ErrRGB11ConflictNeedsReview) {
 			t.Fatalf("client resolved a backup disagreement from status alone: %v", err)
 		}
-		assertPendingUntouched()
-		owner.cfg.Mode = SERVER_NODE
-		if err := owner.SaveBlockMonitorProgress(true, int(tip.Height), tip.BlockHash, 12); err != nil {
-			return err
-		}
-		// Stable tip by itself does not authenticate this tx's block.
-		if err := owner.syncAccountModules(ctx); !errors.Is(err, ErrRGB11ConflictNeedsReview) {
-			t.Fatalf("noncanonical inclusion escaped real sync: %v", err)
-		}
-		assertPendingUntouched()
+		assertManualLock()
 		visible := false
 		for _, module := range owner.GetAccountManagementStatus().Modules {
 			if module.Provider == entry.Provider && module.Scope == entry.Scope {
@@ -372,121 +366,8 @@ func TestRGB11AccountSyncConfirmedWitnessRetiresCarrierAtTrustedFrontier(t *test
 		if !visible {
 			t.Fatal("background account status did not expose the stable manual-review code")
 		}
-		f.evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true, Confirmations: 1, BlockHeight: tip.Height, BlockHash: blockHash})
-		tokenCheck.target = txid
-		tokenCheck.missingRaw = allocationOutpointTxID(f.carrier)
-		if err := owner.syncAccountModules(ctx); !errors.Is(err, ErrRGB11ConflictNeedsReview) || tokenCheck.missingReads == 0 {
-			t.Fatalf("a mid-validation missing historical raw producer did not preserve the conflict: raw reads=%d err=%v", tokenCheck.missingReads, err)
-		}
-		assertPendingUntouched()
-		local, err := owner.readAccountLocal(accountSnapshot.profile.AccountID, entry.Provider, entry.Scope)
-		if err != nil || local == nil || !local.Conflict || local.LastErrorCode != accountManualReviewRequired ||
-			!bytes.Equal(local.ConflictValue, peer.Value) {
-			t.Fatalf("mid-validation raw failure did not preserve the peer ciphertext: %v", err)
-		}
-		if err := owner.CheckAccountWrite(entry.Provider, entry.Scope); !errors.Is(err, dkvsindexer.ErrWriteConflict) {
-			t.Fatalf("mid-validation raw failure reopened the conflicted scope: %v", err)
-		}
-		tokenCheck.missingRaw, tokenCheck.targetReads = "", 0
-		tokenCheck.replacement = changedAccountSettlementWitness(t, signed.SignedTx, txid)
-		// Selection and the resolver see the same atomic chain record. Only
-		// the final combined source read substitutes the signed witness.
-		tokenCheck.replaceOn = 3
-		if err := owner.syncAccountModules(ctx); !errors.Is(err, ErrRGB11ConflictNeedsReview) || tokenCheck.targetReads < tokenCheck.replaceOn {
-			t.Fatalf("same txid with different bytes not rejected by actual import: atomic reads=%d err=%v", tokenCheck.targetReads, err)
-		}
-		assertPendingUntouched()
-		tokenCheck.replaceOn, tokenCheck.targetReads = 0, 0
-		tokenCheck.advanceAtFinal = true
-		if err := owner.syncAccountModules(ctx); !errors.Is(err, ErrRGB11ConflictNeedsReview) {
-			t.Fatalf("a later tip did not preserve the unresolved account conflict: %v", err)
-		}
-		assertPendingUntouched()
-		blocked, err := owner.readAccountLocal(accountSnapshot.profile.AccountID, entry.Provider, entry.Scope)
-		if err != nil || blocked == nil || !blocked.Conflict || blocked.LastErrorCode != accountManualReviewRequired ||
-			!bytes.Equal(blocked.ConflictValue, peer.Value) {
-			t.Fatalf("evidence race lost the duplicate remote record or stable conflict: %v", err)
-		}
-		if err := owner.CheckAccountWrite(entry.Provider, entry.Scope); !errors.Is(err, dkvsindexer.ErrWriteConflict) {
-			t.Fatalf("evidence race reopened the conflicted scope: %v", err)
-		}
-		tokenCheck.advanceAtFinal, tokenCheck.targetReads = false, 0
-		rewound := false
-		tokenCheck.beforeApply = func() {
-			// This GetTip already has its original response. The verified
-			// branch can be retired before the import acquires its local
-			// final publication gates, even with identical projection bytes.
-			conflict := l1CarrierPoint{Height: oldCursor.last().Height, Hash: strings.Repeat("f", 64)}
-			if err := branch.stageRewind(&ancestor, conflict, "same-source"); err != nil {
-				t.Fatal(err)
-			}
-			if err := branch.finishRewind(ctx, l1CarrierEffects{rewind: owner.RewindL1State}); err != nil {
-				t.Fatal(err)
-			}
-			rewound = true
-			// Model the same original branch later replaying its window.
-			// Persisted hashes alone now look identical; the epoch must
-			// still invalidate the response captured before the rewind.
-			if err := branch.saveGuarded(oldCursor, oldCursor.last(), "confirmed branch returned in fixture"); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := owner.syncAccountModules(ctx); !rewound || !errors.Is(err, ErrRGB11ConflictNeedsReview) {
-			t.Fatalf("import restored a spent marker after a real prior rewind: rewound=%v err=%v", rewound, err)
-		}
-		assertPendingUntouched()
-		assertManualLock := func() {
-			t.Helper()
-			assertPendingUntouched()
-			row, err := owner.readAccountLocal(accountSnapshot.profile.AccountID, entry.Provider, entry.Scope)
-			if err != nil || row == nil || !hasRGB11ManualReview(row) || !bytes.Equal(row.ConflictValue, peer.Value) {
-				t.Fatalf("the failed exact import discarded its durable manual review or peer bytes: %v", err)
-			}
-			if err := owner.CheckAccountWrite(entry.Provider, entry.Scope); !errors.Is(err, dkvsindexer.ErrWriteConflict) {
-				t.Fatalf("a failed import reopened the conflicted scope: %v", err)
-			}
-		}
-		state, err := runtime.GetRGB11State()
-		if err != nil || state == nil || len(state.TickerInfos) != 1 {
-			t.Fatalf("fixture needs its original public registration: %+v %v", state, err)
-		}
-		id, err := rgb11wallet.RGB11ContractIDHex(state.TickerInfos[0].ContractID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		registryKey, err := rgb11wallet.RGB11RegistryKey(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rc.mu.Lock()
-		registration := rc.records[registryKey]
-		delete(rc.records, registryKey)
-		rc.mu.Unlock()
-		if registration == nil {
-			t.Fatal("missing independently authenticated public registration in control")
-		}
-		tokenCheck.targetReads = 0
-		missingPublic := owner.syncAccountModules(ctx)
-		rc.mu.Lock()
-		rc.records[registryKey] = registration
-		rc.mu.Unlock()
-		if !errors.Is(missingPublic, ErrRGB11PublicRegistrationRequired) {
-			t.Fatalf("lost public registration did not fail the actual selected import before proof resolution: %v", missingPublic)
-		}
-		assertManualLock()
-		tokenCheck.targetReads = 0
-		fail := &rgb11ExactImportFlushDB{KVDB: owner.db, prefix: []byte("rgb11-" + runtime.rgb11ScopeKey() + "-")}
-		owner.db = fail
-		flushErr := owner.syncAccountModules(ctx)
-		owner.db = fail.KVDB
-		if !fail.failed || !errors.Is(flushErr, errRGB11ExactImportFlush) || tokenCheck.targetReads < 3 {
-			t.Fatalf("actual business flush failure was replaced with a generic verdict: reads=%d hit=%v cause=%v",
-				tokenCheck.targetReads, fail.failed, flushErr)
-		}
-		assertManualLock()
-		// Positive: this device merely mirrored an older directory delete.
-		// On a later active directory and exact canonical witness, the
-		// business may settle and the new live directory is not rewritten.
+
+		// The verified directory can change independently of this conflict.
 		directoryKey, err := account.ManagedIndexKey(accountSnapshot.profile.AccountID)
 		if err != nil {
 			return err
@@ -510,74 +391,248 @@ func TestRGB11AccountSyncConfirmedWitnessRetiresCarrierAtTrustedFrontier(t *test
 		if reopened <= tombstone {
 			t.Fatal("test must publish a newer active directory")
 		}
-		tokenCheck.targetReads = 0
-		if err := owner.syncAccountModules(ctx); err != nil {
-			return err
+		if err := owner.syncAccountModules(ctx); !errors.Is(err, ErrRGB11ConflictNeedsReview) {
+			t.Fatalf("reopening the signed directory resolved the business conflict: %v", err)
 		}
 		requireFixtureRGB11DirectoryVersion(t, owner, accountSnapshot, entry, directoryKey, reopened, false)
-		row, err := owner.readAccountLocal(accountSnapshot.profile.AccountID, entry.Provider, entry.Scope)
-		if err != nil || row == nil || row.Baseline == nil || row.Restoring || row.Conflict ||
-			row.LastErrorCode != "" || len(row.ConflictValue) != 0 || row.Generation != row.Confirmed || row.Baseline.Seq != peer.Seq ||
-			dkvsindexer.RecordHash(row.Baseline) != dkvsindexer.RecordHash(peer) {
-			t.Fatalf("did not import and confirm the exact existing backup revision: %v", err)
-		}
+		assertManualLock()
 		rc.mu.Lock()
 		after := cloneRGB11DKVSRecord(rc.records[entry.Key])
 		rc.mu.Unlock()
-		if after == nil || after.Seq != peer.Seq || dkvsindexer.RecordHash(after) != dkvsindexer.RecordHash(peer) {
-			t.Fatal("adopting an already confirmed same-witness remote entry rewrote its CAS")
+		if after == nil || after.Seq != peer.Seq || dkvsindexer.RecordHash(after) != dkvsindexer.RecordHash(peer) ||
+			!bytes.Equal(after.Value, peer.Value) {
+			t.Fatal("directory changes rewrote the peer's signed module")
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if j := f.journal(t); j.State.Status != "settled" || !bytes.Equal(j.SignedTx, signed.SignedTx) {
-		t.Fatal("sync did not install exact confirmed witness")
+
+	state, err := runtime.GetRGB11State()
+	if err != nil || state == nil || len(state.TickerInfos) != 1 {
+		t.Fatalf("fixture needs its original public registration: %+v %v", state, err)
 	}
-	if spent, unavailable := owner.utxoLockerL1.l1InputState(f.carrier); !spent || !unavailable ||
-		owner.utxoLockerL1.GetLockedUtxoList()[f.carrier] != nil {
-		t.Fatal("sync must atomically retire and remember the carrier that Core already proved spent")
+	id, err := rgb11wallet.RGB11ContractIDHex(state.TickerInfos[0].ContractID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Restore the pre-import business snapshot using the account provider's
-	// rollback entry. A later local restore failure cannot reverse a Bitcoin
-	// spend read on an unchanged canonical branch.
-	confirmed := f.snapshot(t)
+	registryKey, err := rgb11wallet.RGB11RegistryKey(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.mu.Lock()
+	registration := cloneRGB11DKVSRecord(rc.records[registryKey])
+	rc.mu.Unlock()
+	if registration == nil {
+		t.Fatal("missing independently authenticated public registration in control")
+	}
+
+	// Core starts from the same local evidence and locks in its own database.
+	// Its endpoint carries only the signed public record, with no personal backup.
+	public := newRGB11MemoryDKVSHTTP()
+	public.records[registryKey] = registration
+	chain := &accountSettlementChain{rgb11AddressEvidence: f.evidence, target: txid,
+		tip: rgb11wallet.BitcoinTip{Height: anchor.Height, BlockHash: anchor.Hash}}
+	core := newRGB11FlowManagerAt(t, owner.wallet.Clone(), f.rpc, chain, owner.status.CurrentWallet, t.TempDir(), accountGroupUnprepared)
+	configureRGB11DKVSTestManager(core, public)
+	core.cfg.Mode = SERVER_NODE
+	useRGB11TestCoreAuthority(t, core)
+	coreRGB := core.rgbManager
+	coreRGB.scopeStates.stopReconciliations()
+	if err := coreRGB.restoreRGB11AccountSnapshotIfCurrentMode(pendingSnapshot, nil, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	for point := range core.utxoLockerL1.GetLockedUtxoList() {
+		if sourceLocks[point] == nil {
+			t.Fatal("local Core snapshot seeded an unexpected protected output")
+		}
+	}
+	core.utxoLockerL1.mutex.Lock()
+	err = core.utxoLockerL1.persistReservationChangesLocked(sourceLocks, nil)
+	core.utxoLockerL1.mutex.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, point := range []l1CarrierPoint{ancestor, anchor} {
+		if err := core.SaveBlockMonitorProgress(true, int(point.Height), point.Hash, 12); err != nil {
+			t.Fatal(err)
+		}
+	}
+	catalog, err := core.accountManagedDataCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err = accountScopeCatalog(catalog, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &rgb11AccountManagedDataProvider{owner: core}
+	local, err := provider.Export(catalog)
+	if err != nil || len(local) != 1 || local[0].Scope != scope {
+		t.Fatalf("export the local Core recovery scope: %v", err)
+	}
+	coreSnapshot := func() *RGB11WalletSnapshot {
+		t.Helper()
+		snapshot, _, err := coreRGB.exportRGB11WalletSnapshot(pendingSnapshot.WalletID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snapshot
+	}
+	priorRGB := &rgb11ImportState{snapshot: coreSnapshot(), locks: map[string]*LockedUtxo{f.carrier: sourceLocks[f.carrier]}}
+	priorStatus := coreRGB.consistencyStatus
+	assertCorePending := func() {
+		t.Helper()
+		spent, unavailable := core.utxoLockerL1.l1InputState(f.carrier)
+		if rgb11SnapshotChanged(pendingSnapshot, coreSnapshot()) ||
+			!reflect.DeepEqual(sourceLocks, core.utxoLockerL1.GetLockedUtxoList()) ||
+			spent || !unavailable || coreRGB.consistencyStatus != priorStatus || core.accountProfile != nil {
+			t.Fatal("unproven settlement changed Core projection, lock or status")
+		}
+	}
+	assertCorePending()
+
+	apply := func() (bool, error) {
+		chain.targetReads = 0
+		selected, token, err := provider.mergeConfirmedWitness(catalog, scope, local[0].Payload, settledRaw)
+		if err != nil {
+			return false, err
+		}
+		if token == nil || !bytes.Equal(selected, settledRaw) {
+			t.Fatal("Core did not select the exact existing signed witness")
+		}
+		if err := core.verifyRGB11PublicRecoveryReferences(account.ManagedDataBundle{Items: []account.ManagedDataItem{
+			{Provider: rgb11AccountManagedProviderID, Scope: scope, Payload: selected},
+		}}); err != nil {
+			return false, err
+		}
+		return provider.importSelected(catalog, []AccountManagedDataPayload{{Scope: scope, Payload: selected}}, token, false)
+	}
+
+	// A stable tip does not authenticate inclusion in a different block.
+	setInclusion(strings.Repeat("c", 64))
+	if changed, err := apply(); changed || !errors.Is(err, ErrRGB11ConflictNeedsReview) || chain.targetReads != 1 {
+		t.Fatalf("Core accepted noncanonical inclusion: reads=%d err=%v", chain.targetReads, err)
+	}
+	assertCorePending()
+
+	setInclusion(anchor.Hash)
+	chain.missingRaw = allocationOutpointTxID(f.carrier)
+	if changed, err := apply(); changed || !errors.Is(err, ErrRGB11ConflictNeedsReview) || chain.missingReads == 0 {
+		t.Fatalf("missing historical producer escaped validation: raw reads=%d err=%v", chain.missingReads, err)
+	}
+	assertCorePending()
+	chain.missingRaw = ""
+
+	// Selection and resolution see the original witness. The final read
+	// substitutes different signed bytes for the same transaction ID.
+	chain.replacement = changedAccountSettlementWitness(t, signed.SignedTx, txid)
+	chain.replaceOn = 3
+	if changed, err := apply(); changed || !errors.Is(err, ErrRGB11ConflictNeedsReview) || chain.targetReads < chain.replaceOn {
+		t.Fatalf("same txid with different bytes escaped the import: reads=%d err=%v", chain.targetReads, err)
+	}
+	assertCorePending()
+	chain.replaceOn = 0
+
+	chain.advanceAtFinal = true
+	if changed, err := apply(); changed || !errors.Is(err, ErrRGB11ConflictNeedsReview) || chain.targetReads < 3 {
+		t.Fatalf("later tip escaped the import: reads=%d err=%v", chain.targetReads, err)
+	}
+	assertCorePending()
+	chain.advanceAtFinal = false
+
+	epoch := core.l1CarrierReorgEpoch.Load()
+	rewound := false
+	chain.beforeApply = func() {
+		if err := core.RewindL1State(ancestor.Height); err != nil {
+			t.Fatal(err)
+		}
+		if err := core.SaveBlockMonitorProgress(true, int(anchor.Height), anchor.Hash, 12); err != nil {
+			t.Fatal(err)
+		}
+		rewound = true
+	}
+	changed, rewindErr := apply()
+	fork, accepted := core.coreL1BranchState()
+	if changed || !rewound || !errors.Is(rewindErr, ErrRGB11ConflictNeedsReview) ||
+		core.l1CarrierReorgEpoch.Load() == epoch || accepted != anchor || fork != nil || core.requireCoreL1Branch() != nil {
+		t.Fatalf("unchanged anchor failed to reject pre-rewind evidence: rewound=%v err=%v", rewound, rewindErr)
+	}
+	assertCorePending()
+
+	public.mu.Lock()
+	delete(public.records, registryKey)
+	public.mu.Unlock()
+	changed, missingPublic := apply()
+	public.mu.Lock()
+	public.records[registryKey] = registration
+	public.mu.Unlock()
+	if changed || !errors.Is(missingPublic, ErrRGB11PublicRegistrationRequired) || chain.targetReads != 1 {
+		t.Fatalf("missing public registration did not reject the selected import before proof resolution: %v", missingPublic)
+	}
+	assertCorePending()
+
+	fail := &rgb11ExactImportFlushDB{KVDB: core.db, prefix: []byte("rgb11-" + coreRGB.rgb11ScopeKey() + "-")}
+	core.db = fail
+	changed, flushErr := apply()
+	core.db = fail.KVDB
+	if changed || !fail.failed || !errors.Is(flushErr, errRGB11ExactImportFlush) || chain.targetReads < 3 {
+		t.Fatalf("actual business flush failure was replaced with a generic verdict: reads=%d hit=%v cause=%v",
+			chain.targetReads, fail.failed, flushErr)
+	}
+	assertCorePending()
+
+	if changed, err := apply(); err != nil || !changed || chain.targetReads < 3 {
+		t.Fatalf("Core did not commit the exact confirmed witness: reads=%d err=%v", chain.targetReads, err)
+	}
+	journal, err := coreRGB.projectionStore.LoadPendingTransfer(signed.State.TransferID)
+	if err != nil || journal.State.Status != "settled" || !bytes.Equal(journal.SignedTx, signed.SignedTx) {
+		t.Fatalf("import did not install the exact confirmed witness: %v", err)
+	}
+	if spent, unavailable := core.utxoLockerL1.l1InputState(f.carrier); !spent || !unavailable ||
+		core.utxoLockerL1.GetLockedUtxoList()[f.carrier] != nil {
+		t.Fatal("import must atomically retire and remember the carrier Core proved spent")
+	}
+	// A later local restore failure cannot reverse a Bitcoin spend read on
+	// an unchanged canonical branch.
+	confirmed := coreSnapshot()
 	applied := &rgb11ImportState{snapshot: confirmed, locks: map[string]*LockedUtxo{f.carrier: nil}}
-	if err := runtime.restoreRGB11AccountSnapshotIfCurrentMode(priorRGB.snapshot, confirmed, false,
+	if err := coreRGB.restoreRGB11AccountSnapshotIfCurrentMode(priorRGB.snapshot, confirmed, false,
 		&rgb11ImportSwap{from: applied, to: priorRGB, undo: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := runtime.reconcileRGB11Reservations(); err != nil {
+	if err := coreRGB.reconcileRGB11Reservations(); err != nil {
 		t.Fatal(err)
 	}
-	if spent, unavailable := owner.utxoLockerL1.l1InputState(f.carrier); !spent || !unavailable ||
-		owner.utxoLockerL1.GetLockedUtxoList()[f.carrier] != nil {
+	if spent, unavailable := core.utxoLockerL1.l1InputState(f.carrier); !spent || !unavailable ||
+		core.utxoLockerL1.GetLockedUtxoList()[f.carrier] != nil {
 		t.Fatal("restoring old account pending state reversed the confirmed spend or resurrected an owner")
 	}
+
 	// Simulate the old ordinary index returning the now spent outpoint.
 	old := f.originals[f.carrier]
 	f.rpc.outputs[f.carrier] = indexer.NewTxOutput(old.Value)
 	f.rpc.outputs[f.carrier].OutPointStr = f.carrier
 	f.rpc.outputs[f.carrier].OutValue.PkScript = bytes.Clone(old.PkScript)
-	if err := owner.utxoLockerL1.TryReserve([]string{f.carrier}, "ordinary", "stale-indexer"); err == nil {
+	if err := core.utxoLockerL1.TryReserve([]string{f.carrier}, "ordinary", "stale-indexer"); err == nil {
 		t.Fatal("ordinary coin selection claimed the locally retired RGB input")
 	}
-	// A proven rewind before the containing block restores protection, not
-	// immediate white-coin spendability while the new branch is being checked.
+	// A proven rewind restores protection while the new branch is checked.
 	f.hideSignedWitness(t)
 	f.restoreInputs(t)
-	tokenCheck.tip.BlockHash = strings.Repeat("e", 64)
-	if err := owner.RewindL1State(9); err != nil {
+	chain.tip.BlockHash = strings.Repeat("e", 64)
+	if err := core.RewindL1State(ancestor.Height); err != nil {
 		t.Fatal(err)
 	}
-	if spent, unavailable := owner.utxoLockerL1.l1InputState(f.carrier); spent || !unavailable {
+	if spent, unavailable := core.utxoLockerL1.l1InputState(f.carrier); spent || !unavailable {
 		t.Fatal("rewind did not restore the former carrier as protected, not fungible fee input")
 	}
-	if err := owner.utxoLockerL1.TryReserve([]string{f.carrier}, "ordinary", "still-protected"); err == nil {
+	if err := core.utxoLockerL1.TryReserve([]string{f.carrier}, "ordinary", "still-protected"); err == nil {
 		t.Fatal("rewound RGB proof protection was lost")
 	}
-	if f.evidence.broadcastCount != 0 {
-		t.Fatal("same-witness sync/recovery broadcast a transaction")
+	if core.accountProfile != nil || f.evidence.broadcastCount != 0 {
+		t.Fatal("Core local settlement installed a personal profile or broadcast a transaction")
 	}
 }
 

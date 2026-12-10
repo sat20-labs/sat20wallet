@@ -1576,11 +1576,9 @@ func LocalRecoveryBound(full, preview *RGB11WalletSnapshot) (int, int, error) {
 			n += term
 		}
 	}
-	// Current deflateRecovery writes once at BestCompression, without Flush.
-	// Go's fixed-Huffman alternative costs <=9 bits/input byte (matches consume
-	// >=4 bytes), plus <=10 bits per 16384-token block and final stored header.
-	// The writer selects no larger fixed/dynamic/stored alternative. 2*n+64
-	// safely covers this and both R11K headers; no compression monotonicity is
-	// assumed. Boundary tests compare it with the actual unchanged codec.
+	// The pinned BR6 writer consumes 64 KiB input blocks and may merge them.
+	// It stores a raw metablock if compression costs more than its input plus
+	// four bytes. With one Write and Close, 2*n+64 covers the block and R11K
+	// framing without assuming that adding records preserves compression ratio.
 	return n, 2*n + 64, nil
 }

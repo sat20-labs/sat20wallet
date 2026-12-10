@@ -77,6 +77,8 @@ type rgb11LockPlan struct {
 	OwnSpendCarriers map[string]bool
 	LocalObservation bool
 	Reasons          map[string]string
+	carrierValues    map[string]int64
+	firstLockValues  map[string]int64 // actual BTC outputs for newly created ordinary markers
 	NewCarriers      map[string]struct{}
 	NewAssignments   map[string][][32]byte
 	spliceUnspent    map[string]bool
@@ -665,7 +667,10 @@ func (p *UtxoLocker) persistLockChangesLocked(puts map[string]*LockedUtxo, delet
 // physical carrier. It must not discover this by reading Locker maps after a
 // no-op stage, which can release the lock immediately.
 type rgb11LockPublication struct {
-	newCarrier bool
+	newCarrier      bool
+	firstCarriers   map[string]int64
+	firstCarriersOK bool
+	directValues    map[string]int64
 }
 
 func (p *UtxoLocker) recordRGB11LockPublication(publication *rgb11LockPublication, point string, before, after *LockedUtxo) {
@@ -790,6 +795,18 @@ func (p *UtxoLocker) stageRGB11LockReasonsForDeposit(batch db.WriteBatch, reason
 		} else {
 			if lock == nil {
 				lock = &LockedUtxo{LockedTime: time.Now().Unix()}
+				if reason == sdkcommon.UtxoLockRGB && p.lockmap[utxo] == nil {
+					// First publication only. Existing rows and all
+					// receipt, Settings and spending gates stay unchanged.
+					if handoff != nil {
+						if source := handoff.sourceMaterial; source != nil && source.Output != nil && source.Output.Value() > 0 {
+							lock.Value = source.Output.Value()
+						}
+					} else if _, direct := allocations[utxo]; direct && publication != nil &&
+						!p.protectedInputActive(utxo) && !p.confirmedL1InputSpent(utxo) {
+						lock.Value = publication.directValues[utxo]
+					}
+				}
 			}
 			lock.Reason = reason
 		}
@@ -950,6 +967,7 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 	}
 	prefix := []byte(GetDBKeyPrefix() + DB_KEY_LOCKEDUTXO + p.network + "-")
 	current := make(map[string]*LockedUtxo)
+	var carrierValueOwners map[string]bool
 	err := p.db.BatchRead(prefix, false, func(key, raw []byte) error {
 		if !strings.HasPrefix(string(key), string(prefix)) {
 			return fmt.Errorf("invalid UTXO lock key")
@@ -961,6 +979,14 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 		lock := new(LockedUtxo)
 		if err := DecodeFromBytes(raw, lock); err != nil {
 			return err
+		}
+		// Keep a durable owner out of value updates even when the existing
+		// publication code takes an owner from its in-memory row below.
+		if plan.carrierValues[outpoint] > 0 && lock.Owner != nil {
+			if carrierValueOwners == nil {
+				carrierValueOwners = make(map[string]bool)
+			}
+			carrierValueOwners[outpoint] = true
 		}
 		if plan.importSwap == nil {
 			if memory := p.lockmap[outpoint]; memory != nil {
@@ -1091,6 +1117,11 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 
 	puts := make(map[string]*LockedUtxo)
 	deleted := make(map[string]bool)
+	fillCarrierValue := func(point string, lock *LockedUtxo) {
+		if !carrierValueOwners[point] && (plan.importSwap == nil || !plan.importSwap.undo) {
+			p.fillRGB11CarrierValue(point, lock, plan.carrierValues[point])
+		}
+	}
 	setPut := func(point string, lock *LockedUtxo) {
 		for _, assignment := range plan.NewAssignments[point] {
 			if !slices.Contains(lock.RGB11ProtectionIDs, assignment) {
@@ -1256,9 +1287,14 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 				continue
 			}
 			if reason := plan.Reasons[outpoint]; reason != "" {
+				rgbPending := lock.Reason == sdkcommon.UtxoLockRGBPending &&
+					(lock.ReservationPreviousReason == "" || rgb11CarrierLockReason(lock.ReservationPreviousReason))
 				lock.Reason = reason
 				lock.ReservationID = ""
 				lock.ReservationPreviousReason = ""
+				if rgbPending {
+					fillCarrierValue(outpoint, lock)
+				}
 				setPut(outpoint, lock)
 			} else if lock.ReservationPreviousReason != "" {
 				if rgb11CarrierLockReason(lock.ReservationPreviousReason) && p.retiredRGB11CarrierLocked(outpoint) {
@@ -1293,8 +1329,16 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 			}
 			if lock == nil {
 				lock = &LockedUtxo{LockedTime: time.Now().Unix()}
+				if face := plan.firstLockValues[outpoint]; face > 0 && reason == sdkcommon.UtxoLockRGB && p.lockmap[outpoint] == nil {
+					// Splice uses its original exact custody and spend
+					// gates above; issuance gets no new protection.
+					if plan.spliceUnspent[outpoint] || !p.protectedInputActive(outpoint) && !p.confirmedL1InputSpent(outpoint) {
+						lock.Value = face
+					}
+				}
 			}
 			lock.Reason = reason
+			fillCarrierValue(outpoint, lock)
 			setPut(outpoint, lock)
 		}
 	}
@@ -1367,10 +1411,38 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 		unlockOnError = false
 		return func(bool) { p.mutex.Unlock() }, nil
 	}
+	if publication != nil && len(publication.firstCarriers) != 0 {
+		publication.firstCarriersOK = true
+		for point, value := range publication.firstCarriers {
+			next := puts[point]
+			if next == nil || deleted[point] || next.Value != value || next.Owner != nil ||
+				next.Reason != sdkcommon.UtxoLockRGB || next.ReservationID != "" || p.protectedInputActive(point) {
+				publication.firstCarriersOK = false
+				break
+			}
+		}
+	}
 	for point, next := range puts {
 		p.recordRGB11LockPublication(publication, point, current[point], next)
 	}
 	return stage(puts, deletes)
+}
+
+// This fills only a value slot on an ordinary, otherwise unchanged Bitcoin
+// RGB marker. The caller holds Locker and already checked the plan's exclusions.
+func (p *UtxoLocker) fillRGB11CarrierValue(point string, lock *LockedUtxo, value int64) {
+	if value <= 0 || p.network != L1_NETWORK_BITCOIN || lock.Value != 0 || lock.Reason != sdkcommon.UtxoLockRGB ||
+		lock.Owner != nil || lock.ReservationID != "" || lock.ReservationPreviousReason != "" || lock.RGB11CarrierReason != "" ||
+		lock.ManualWalletID != 0 || lock.ManualL1Scope != "" || lock.ManualLabel != "" ||
+		lock.ModuleScope != "" || lock.ModuleLockID != 0 || lock.ModuleActionID != "" ||
+		p.rgbSpendPins[point] != "" || p.confirmedL1InputSpent(point) || p.protectedInputActive(point) {
+		return
+	}
+	// Settings hashes the whole durable row, including Value. A possibly
+	// stale RAM snapshot must not invalidate an existing release incarnation.
+	if _, err := p.db.Read([]byte(p.settingsOverridePrefix() + point)); errors.Is(err, db.ErrKeyNotFound) {
+		lock.Value = value
+	}
 }
 
 // The caller owns the locker; only a non-nil callback takes over its release.

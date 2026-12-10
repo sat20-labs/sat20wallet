@@ -15,8 +15,10 @@ import (
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	"github.com/sat20-labs/rgb11/issuance"
 	"github.com/sat20-labs/rgb11/schemas"
+	"github.com/sat20-labs/sat20wallet/sdk/account"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sat20-labs/satoshinet/btcec"
+	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
 type rgb11L1MonitorIndexer struct {
@@ -511,6 +513,164 @@ func TestRGBColdKeepsOriginalAnchor(t *testing.T) {
 			}
 		})
 	}
+	t.Run("settled first checkpoint is atomic", func(t *testing.T) {
+		f := newRGB11NamingIssueFixture(t)
+		manager := f.manager
+		ctx := context.Background()
+		issued, err := manager.IssueRGB11Asset(ctx, RGB11IssueRequest{
+			Schema: "NIA", Ticker: "NAMING", Name: "Settled before the first checkpoint", Amounts: []uint64{1000},
+		})
+		if err != nil || issued == nil || issued.Projected != 1 || len(issued.OutPoints) != 1 || issued.OutPoints[0] != f.outpoint {
+			t.Fatalf("fixture needs one authentic issued carrier: %+v %v", issued, err)
+		}
+		m := manager.rgbManager
+		anchor := l1CarrierFixturePoint(12, "first verified RGB checkpoint")
+		mined := l1CarrierFixturePoint(1, "original carrier block")
+		hashes := map[int64]string{mined.Height: mined.Hash, anchor.Height: anchor.Hash}
+		for height := anchor.Height - rgb11L1VolatileBlockCount; height < anchor.Height; height++ {
+			hashes[height] = l1CarrierFixturePoint(height, "first checkpoint history").Hash
+		}
+		txid := allocationOutpointTxID(f.outpoint)
+		f.evidence.mu.Lock()
+		status := f.evidence.txStatuses[txid]
+		utxo := f.evidence.utxos[f.outpoint]
+		if status == nil || !status.Confirmed || status.Confirmations != 6 || utxo == nil || utxo.Confirmations != 6 {
+			f.evidence.mu.Unlock()
+			t.Fatal("fixture needs six confirmed observations of the same producer and UTXO")
+		}
+		status.BlockHeight, status.BlockHash = mined.Height, mined.Hash
+		initialHeight := mined.Height + status.Confirmations - 1
+		f.evidence.mu.Unlock()
+		initial := l1CarrierPoint{Height: initialHeight, Hash: hashes[initialHeight]}
+		source := &rgb11RecoveryAnchorIndexer{evidenceTip: initial, rgb11FirstPublicationIndexer: &rgb11FirstPublicationIndexer{
+			rgb11SummaryBatchIndexer: &rgb11SummaryBatchIndexer{IndexerRPCClient: f.rpc, tip: initial, evidence: f.evidence},
+			hashes:                   hashes,
+		}}
+		m.evidence = newIndexerBitcoinEvidenceProvider(source)
+		// Issuance imports a genuine proof at zero depth. The normal wallet
+		// refresh must confirm that same raw vout before starting this test.
+		if _, err := manager.RefreshRGB11State(ctx); err != nil {
+			t.Fatalf("settle the original issued carrier through normal refresh: %v", err)
+		}
+		if _, err := m.loadRGB11L1MonitorCheckpoint(); !errors.Is(err, indexer.ErrKeyNotFound) {
+			t.Fatalf("fixture refresh must not create a startup checkpoint: %v", err)
+		}
+		m.scopeStates.stopReconciliations()
+		m.scopeStates = newRGB11ScopeStateRegistry()
+		before, err := m.projectionStore.LoadProof(f.outpoint, issued.AssetName)
+		if err != nil || before == nil || before.Status != "settled" || before.Confirmations != initial.Height-mined.Height+1 {
+			t.Fatalf("original settled carrier missing: %+v %v", before, err)
+		}
+		if pending, err := m.hasPendingRGB11ChainReconciliation(); err != nil || pending {
+			t.Fatalf("fixture must not require transfer settlement: %t %v", pending, err)
+		}
+		// Back the observer test with a real signed fixture revision, not
+		// just a valid transport session with unconfirmed local data.
+		installRGB11PublicContractFixture(t, manager, f.remote, issued.ContractID)
+		coreReplayManagedOutbox(t, manager)
+		accountScope, err := m.rgb11AccountManagedScopeID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := manager.dkvs.primaryClient()
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager.mutex.RLock()
+		notice := accountSyncNotice{provider: rgb11AccountManagedProviderID, scope: accountScope, outcome: accountSyncAligned,
+			accountID: manager.accountProfile.AccountID, generation: manager.accountGeneration,
+			walletID: manager.status.CurrentWallet, accountIndex: manager.status.CurrentAccount,
+			manager: manager.dkvs, client: client, session: manager.dkvs.sessionKey(client, "read")}
+		manager.dkvs.mu.Lock()
+		notice.run = manager.dkvs.done
+		manager.dkvs.mu.Unlock()
+		manager.mutex.RUnlock()
+		beforeBackup, err := manager.readAccountLocal(notice.accountID, notice.provider, notice.scope)
+		if err != nil || beforeBackup == nil || beforeBackup.Baseline == nil ||
+			beforeBackup.Generation != beforeBackup.Confirmed || beforeBackup.Captured != beforeBackup.Confirmed {
+			t.Fatalf("fixture needs the confirmed signed RGB account baseline: %v", err)
+		}
+		entry := account.ManagedEntry{Provider: notice.provider, Scope: notice.scope, Key: beforeBackup.Key, Codec: beforeBackup.Codec}
+		notice.aligned = accountAlignRevision(entry, beforeBackup, dkvsindexer.RecordHash(beforeBackup.Baseline).String(), beforeBackup.Baseline.Seq)
+		key := []byte(GetLockedUtxoKey(L1_NETWORK_BITCOIN, f.outpoint))
+		beforeLock, err := manager.db.Read(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		locker := manager.utxoLockerL1
+		beforeRAM := cloneLockedUtxo(locker.GetLockedUtxoList()[f.outpoint])
+		if beforeRAM == nil || !locker.IsLocked(f.outpoint) {
+			t.Fatal("fixture needs the genuine carrier's original input protection")
+		}
+		m.scopeStates.startColdStartup(m.rgb11ScopeKey())
+		// A current transport alone cannot admit an outdated revision.
+		observer := &rgb11AccountManagedDataProvider{owner: manager}
+		stale := notice
+		stale.aligned.seq--
+		observer.onAccountSync([]accountSyncNotice{stale})
+		if !m.coldCarrierCheckPending() || m.rgb11ScopeState().coldStartup != rgb11ColdAwaitAccount {
+			t.Fatal("stale signed revision must leave startup awaiting account alignment")
+		}
+		observer.onAccountSync([]accountSyncNotice{notice})
+		if !m.coldCarrierCheckPending() || m.rgb11ScopeState().coldStartup != rgb11ColdObservePending {
+			t.Fatal("aligned without a checkpoint must admit observation, not spending")
+		}
+		setupReads := source.proofReads
+		f.evidence.mu.Lock()
+		utxo.Confirmations = anchor.Height - mined.Height + 1
+		status.Confirmations = anchor.Height - mined.Height + 1
+		f.evidence.mu.Unlock()
+		source.evidenceTip, source.tip = anchor, anchor
+		tip := &bitcoinMonitorTip{point: RGB11L1ChainPoint(anchor), source: source,
+			hashAt: func(height int64) (string, error) { return source.GetBlockHash(int(height)) }}
+		fault := &rgb11SettlementFaultDB{KVDB: manager.db, failFlush: true}
+		manager.db = fault
+		publication := manager.l1CarrierPublicationGeneration.Load()
+		if err := manager.reconcileRGB11AtTip(ctx, tip); !errors.Is(err, errRGB11SettlementWrite) {
+			t.Fatalf("failed first checkpoint and projection must abort together: %v", err)
+		}
+		failedProof, err := m.projectionStore.LoadProof(f.outpoint, issued.AssetName)
+		if err != nil || failedProof == nil || failedProof.Confirmations != before.Confirmations || !m.coldCarrierCheckPending() {
+			t.Fatalf("failure changed the proof or released the startup hold: %+v %v", failedProof, err)
+		}
+		if _, err := m.loadRGB11L1MonitorCheckpoint(); !errors.Is(err, indexer.ErrKeyNotFound) {
+			t.Fatalf("failed transaction left a checkpoint: %v", err)
+		}
+		failedLock, err := manager.db.Read(key)
+		if err != nil || !bytes.Equal(beforeLock, failedLock) ||
+			!reflect.DeepEqual(beforeRAM, locker.GetLockedUtxoList()[f.outpoint]) || !locker.IsLocked(f.outpoint) {
+			t.Fatalf("failed transaction changed durable/RAM carrier protection: %v", err)
+		}
+		fault.failFlush = false
+		if err := manager.reconcileRGB11AtTip(ctx, tip); err != nil {
+			t.Fatal(err)
+		}
+		if saved, err := m.loadRGB11L1MonitorCheckpoint(); err != nil || saved == nil || saved.Tip != tip.point ||
+			!m.coldCarrierCheckPending() || m.rgb11ScopeState().coldStartup != rgb11ColdObservePending {
+			t.Fatalf("first write must leave Observe until a normal trusted checkpoint tick: %+v %v", saved, err)
+		}
+		// Observe through the ordinary gate; running the existing same-tip
+		// tick a second time must not repeat the first verification.
+		reads := source.proofReads
+		if err := manager.reconcileRGB11AtTip(ctx, tip); err != nil {
+			t.Fatal(err)
+		}
+		proof, err := m.projectionStore.LoadProof(f.outpoint, issued.AssetName)
+		saved, checkpointErr := m.loadRGB11L1MonitorCheckpoint()
+		if err != nil || proof == nil || proof.Confirmations != anchor.Height-mined.Height+1 || checkpointErr != nil ||
+			saved == nil || saved.Tip != tip.point || m.coldCarrierCheckPending() ||
+			reads <= setupReads || source.proofReads != reads || manager.l1CarrierPublicationGeneration.Load() != publication {
+			t.Fatalf("expected one verified local first checkpoint, not a new carrier publication: proof=%+v errors=%v / %v", proof, err, checkpointErr)
+		}
+		afterBackup, err := manager.readAccountLocal(notice.accountID, notice.provider, notice.scope)
+		if err != nil || afterBackup == nil {
+			t.Fatalf("RGB account row unavailable after observation: %v", err)
+		}
+		if afterBackup.Generation != beforeBackup.Generation {
+			t.Fatalf("settled observation changed the original backup generation: %d -> %d",
+				beforeBackup.Generation, afterBackup.Generation)
+		}
+	})
 }
 
 func TestRGBColdUsesCheckpointGate(t *testing.T) {

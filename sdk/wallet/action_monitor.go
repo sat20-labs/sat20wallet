@@ -360,6 +360,7 @@ func actionMonitorInterval(sendTxInL1 bool) time.Duration {
 }
 
 func (p *Manager) monitorL1LocalState(ctx context.Context, consumer *l1CarrierMonitor) {
+	p.driveRGB11ColdStartup()
 	var effects l1CarrierEffects
 	var rewound bool
 	if consumer != nil {

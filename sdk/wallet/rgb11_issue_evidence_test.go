@@ -61,6 +61,8 @@ func TestRGB11IssueUsesThreeQueries(t *testing.T) {
 	}{
 		{name: "mempool"},
 		{name: "confirmed", confirmed: true},
+		{name: "concurrent-claim", confirmed: true, mutate: "claim"},
+		{name: "concurrent-protected-spend", confirmed: true, mutate: "protected-spent"},
 		{name: "spent", wantErr: "spent"},
 		{name: "value-changed", wantErr: "changed or is not plain", mutate: "value"},
 		{name: "locked", wantErr: "already reserved", mutate: "lock"},
@@ -83,6 +85,17 @@ func TestRGB11IssueUsesThreeQueries(t *testing.T) {
 			case "lock":
 				probe.before = func() {
 					require.NoError(t, f.manager.utxoLockerL1.TryReserve([]string{f.outpoint}, "other", "other-owner"))
+				}
+			case "claim", "protected-spent":
+				probe.before = func() {
+					locker := f.manager.utxoLockerL1
+					require.NoError(t, locker.putWithProtectedInputs([]byte("issue-fixture-foreign"), []byte("existing owner"), map[string]struct{}{f.outpoint: {}}))
+					if tc.mutate == "protected-spent" {
+						locker.mutex.Lock()
+						err := locker.persistProtectedSpendsLocked(map[string]int64{f.outpoint: 10})
+						locker.mutex.Unlock()
+						require.NoError(t, err)
+					}
 				}
 			}
 			f.manager.l1IndexerClient = NewIndexerRPCClientMgr()
@@ -118,7 +131,13 @@ func TestRGB11IssueUsesThreeQueries(t *testing.T) {
 			if tc.confirmed {
 				require.Equal(t, int64(1), proof.Confirmations)
 				require.Equal(t, sdkcommon.UtxoLockRGB, lock.Reason)
+				if tc.mutate == "claim" || tc.mutate == "protected-spent" {
+					require.Zero(t, lock.Value, "the face value must not change an independently claimed or consumed input")
+				} else {
+					require.Equal(t, f.rpc.outputs[f.outpoint].Value(), lock.Value)
+				}
 			} else {
+				require.Zero(t, lock.Value)
 				require.Zero(t, proof.Confirmations)
 				require.Equal(t, sdkcommon.UtxoLockRGBPending, lock.Reason)
 			}

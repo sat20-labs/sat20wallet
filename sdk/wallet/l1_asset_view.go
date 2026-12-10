@@ -51,6 +51,7 @@ type l1AssetView struct {
 	channelInventory bool
 	pendingChain     bool
 	pendingProxy     bool
+	pendingSend      bool
 	points           map[string]struct{}
 }
 
@@ -170,13 +171,16 @@ func (p *rgb11Manager) buildL1AssetView() (*l1AssetView, error) {
 		if state == nil {
 			continue
 		}
-		if (state.Direction == "send" && (state.Status == rgb11StatusBroadcastAttempted || state.Status == "broadcast" || state.Status == "pending")) ||
+		if rgb11ChainPendingSend(state) ||
 			(state.Direction == "receive" && (state.Status == "awaiting_broadcast" || state.Status == "pending")) {
 			view.pendingChain = true
 		}
 		if state.Direction == "send" && !state.AddressMode && state.TransportMode == RGB11ProxyTransport &&
 			(state.Status == "prepared" || state.Status == "relayed" || state.Status == rgb11StatusBroadcastAttempted) {
 			view.pendingProxy = true
+		}
+		if rgb11TransferKeepsInputsLocked(state) && !rgb11ChainPendingSend(state) {
+			view.pendingSend = true
 		}
 	}
 	coreSplices := p.accountManagementOwner().cachedCoreSpliceState()
@@ -200,8 +204,9 @@ func (p *rgb11Manager) buildL1AssetView() (*l1AssetView, error) {
 
 	reserved := rgb11ReservedInputOutpoints(transfers)
 	retired := p.retiredRGB11ProjectionPoints(local, reserved)
-	coldCheckPending := p.coldCarrierCheckPending()
-	disputed := p.rgb11ScopeState().ReservationConflicts
+	scopeState := p.rgb11ScopeState()
+	coldCheckPending := rgb11ColdCarrierScopeUnverified(scopeState.ColdCarrierCheck)
+	disputed := scopeState.ReservationConflicts
 	for _, output := range outputs {
 		if output == nil {
 			continue

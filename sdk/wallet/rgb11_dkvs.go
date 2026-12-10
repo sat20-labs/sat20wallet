@@ -82,21 +82,16 @@ func (p *rgb11Manager) DeliverAndBroadcastConfiguredRGB11AddressTransfer(transfe
 	if err != nil {
 		return nil, err
 	}
-	for _, item := range batch {
-		if item.State.Status != "prepared" && !needsRGBRedelivery(item) {
-			continue
-		}
-		delivery, err := p.deliverRGBAddress(item.State.TransferID)
-		if errors.Is(err, errRGBMailboxPending) {
-			result.AwaitingACK = true // waiting for the recipient Core to commit
-			return result, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		if item.State.TransferID == transferID {
-			result = delivery
-		}
+	delivery, err := p.deliverRGBAddressBatch(batch, transferID)
+	if delivery != nil {
+		result = delivery
+	}
+	if errors.Is(err, errRGBMailboxPending) {
+		result.AwaitingACK = true // waiting for the recipient Core to commit
+		return result, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	txID, err := p.BroadcastRGB11AddressTransfer(transferID)
 	if err != nil {
@@ -365,6 +360,40 @@ func rgbDeliveryReady(item *rgb11wallet.PendingTransfer) bool {
 
 func needsRGBRedelivery(item *rgb11wallet.PendingTransfer) bool {
 	return item.State.Status == "delivered" && !rgbDeliveryReady(item)
+}
+
+// The caller has loaded and verified the batch, including each group's ID.
+func (p *rgb11Manager) deliverRGBAddressBatch(batch []*rgb11wallet.PendingTransfer,
+	transferID string) (*RGB11AddressDeliveryResult, error) {
+	groups := make(map[string]*RGB11AddressDeliveryResult)
+	var selected *RGB11AddressDeliveryResult
+	for _, item := range batch {
+		if item.State.Status != "prepared" && !needsRGBRedelivery(item) {
+			continue
+		}
+		grouped := item.State.TransportMode == rgbGroupTransport
+		groupID := item.State.AddressMessageID
+		var delivery *RGB11AddressDeliveryResult
+		if grouped {
+			delivery = groups[groupID]
+		}
+		if delivery == nil {
+			var err error
+			delivery, err = p.deliverRGBAddress(item.State.TransferID)
+			if err != nil {
+				return selected, err
+			}
+			if grouped {
+				groups[groupID] = delivery
+			}
+		}
+		if item.State.TransferID == transferID {
+			result := *delivery
+			result.TransferID = transferID
+			selected = &result
+		}
+	}
+	return selected, nil
 }
 
 func (p *rgb11Manager) deliverRGBAddress(transferID string) (*RGB11AddressDeliveryResult, error) {
@@ -732,6 +761,7 @@ func (p *rgb11Manager) commitDirectReceipt(ctx context.Context, current, next *R
 	}
 	proofs := make(map[string][32]byte, len(allocations))
 	locks := make(map[string]string, len(allocations))
+	faces := make(map[string]int64, len(allocations))
 	for _, allocation := range allocations {
 		if allocation == nil {
 			return ErrRGB11Inconsistent
@@ -744,6 +774,13 @@ func (p *rgb11Manager) commitDirectReceipt(ctx context.Context, current, next *R
 		point := allocation.OutPoint
 		proofs[point] = rgb11SpendAssignmentDigest(rgb11SpendOpoutKey(id, opout))
 		locks[point] = sdkcommon.UtxoLockRGB
+		if mined.prepared != nil {
+			// The prepared outputs were already bound to the selected
+			// outpoints of the verified mined witness.
+			if out := mined.prepared.Outputs[point]; out != nil && out.OutPoint == point && out.Confirmations > 0 && out.Value > 0 {
+				faces[point] = out.Value
+			}
+		}
 	}
 	view, err := rgb11wallet.SplitLocalProjection(next.ProjectionRecords, p.rgb11ScopeState().ProofFaults...)
 	if err != nil {
@@ -764,7 +801,7 @@ func (p *rgb11Manager) commitDirectReceipt(ctx context.Context, current, next *R
 		}
 	}
 	local := &rgb11ResolvedRecoveryProjection{preserveFaults: true, faults: p.rgb11ScopeState().ProofFaults,
-		directAllocations: proofs}
+		directAllocations: proofs, directValues: faces}
 	check := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1678,16 +1715,35 @@ func (p *rgb11Manager) ExportRGB11SettledConsignment(transferID string) (*RGB11P
 	return rgb11RecipientTransferPackage(&selected, recipient)
 }
 
-// This is a local proof-binding check for historical delivery, not a new
-// chain-validation or receive path. No remote evidence or wallet-owned seal is
-// required to hand the original recipient its existing transfer object.
 func rgb11SettledRecipientMatches(pending *rgb11wallet.PendingTransfer,
 	decoded *coreconsignment.Container) error {
+	return rgb11OOBRecipientMatches(pending, decoded, false)
+}
+
+// A zero deadline is only meaningful for a single ordinary witness invoice;
+// the original invoice and recipient proof still need to be checked.
+func rgb11SavedNoExpiry(pending *rgb11wallet.PendingTransfer) bool {
+	s := &pending.State
+	return s.Expiry == 0 && s.RelayExpiry == 0 && s.Direction == "send" &&
+		s.TransportMode == "out-of-band" && !s.AddressMode && pending.ChannelSend == nil &&
+		!s.SyntheticInvoiceRemoved && s.RecipientVout != 0 && s.TransferID != "" &&
+		s.BatchID == "" && s.BatchSize == 1 && len(s.BatchTransferIDs) == 1 &&
+		s.BatchTransferIDs[0] == s.TransferID
+}
+
+// Check the original invoice and recipient object using only local material.
+// Historical export does not check the current time or allow another send.
+func rgb11OOBRecipientMatches(pending *rgb11wallet.PendingTransfer,
+	decoded *coreconsignment.Container, requireNoExpiry bool) error {
 	if pending == nil || decoded == nil || decoded.Armor == nil {
 		return ErrRGB11Inconsistent
 	}
 	invoice, err := invoicing.Parse(pending.State.Invoice)
-	if err != nil {
+	if err != nil || (requireNoExpiry && invoice.Expiry != nil) {
+		return ErrRGB11InvoiceMismatch
+	}
+	allowNoExpiry := invoice.Expiry == nil && rgb11SavedNoExpiry(pending)
+	if allowNoExpiry && decoded.Armor.ID != pending.State.TransferID {
 		return ErrRGB11InvoiceMismatch
 	}
 	storedAmount, err := decimalUint64(&pending.State.Asset.Amount)
@@ -1699,7 +1755,7 @@ func rgb11SettledRecipientMatches(pending *rgb11wallet.PendingTransfer,
 	if err != nil {
 		return ErrRGB11InvoiceMismatch
 	}
-	contract, amount, recipientID, _, _, transport, err := validateRGB11SendInvoice(invoice, &storedContract, &storedAmount)
+	contract, amount, recipientID, _, _, transport, err := validateRGB11InvoiceMode(invoice, &storedContract, &storedAmount, allowNoExpiry)
 	if err != nil || contract.String() != decoded.ContractID || transport != "out-of-band" ||
 		recipientID != pending.State.RecipientID ||
 		nameErr != nil || name != pending.State.Asset.Name {
@@ -1722,18 +1778,7 @@ func rgb11SettledRecipientMatches(pending *rgb11wallet.PendingTransfer,
 	} else if pending.State.RecipientVout != 0 {
 		return ErrRGB11InvoiceMismatch
 	}
-	bundles, ok := decoded.Value.Field("bundles")
-	bundles = bundles.Unwrap()
-	if !ok || bundles.Kind != strict_types.ValueList || len(bundles.Items) == 0 {
-		return ErrRGB11Inconsistent
-	}
-	last := bundles.Items[len(bundles.Items)-1].Unwrap()
-	witness, witnessOK := last.Field("tx")
-	bundleValue, bundleOK := last.Field("bundle")
-	if !witnessOK || !bundleOK || !rgb11EmbeddedWitnessMatches(witness, tx) {
-		return ErrRGB11Inconsistent
-	}
-	bundle, err := operations.CommitBundle(bundleValue)
+	bundle, err := rgb11ExactWitnessBundle(decoded, tx)
 	if err != nil {
 		return ErrRGB11Inconsistent
 	}
@@ -1791,6 +1836,21 @@ func rgb11SettledRecipientMatches(pending *rgb11wallet.PendingTransfer,
 		return ErrRGB11InvoiceMismatch
 	}
 	return nil
+}
+
+func rgb11ExactWitnessBundle(decoded *coreconsignment.Container, tx *wire.MsgTx) (operations.BundleCommitment, error) {
+	bundles, ok := decoded.Value.Field("bundles")
+	bundles = bundles.Unwrap()
+	if !ok || bundles.Kind != strict_types.ValueList || len(bundles.Items) == 0 {
+		return operations.BundleCommitment{}, ErrRGB11Inconsistent
+	}
+	last := bundles.Items[len(bundles.Items)-1].Unwrap()
+	witness, witnessOK := last.Field("tx")
+	bundle, bundleOK := last.Field("bundle")
+	if !witnessOK || !bundleOK || !rgb11EmbeddedWitnessMatches(witness, tx) {
+		return operations.BundleCommitment{}, ErrRGB11Inconsistent
+	}
+	return operations.CommitBundle(bundle)
 }
 
 func rgb11SettledAmountMatches(value strict_types.Value, class string, amount uint64) bool {
@@ -1950,7 +2010,12 @@ func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rg
 		if pending.State.Status != "prepared" && pending.State.Status != rgb11StatusBroadcastAttempted {
 			return "", ErrRGB11BatchAckRequired
 		}
-		if pending.State.Expiry <= time.Now().Unix() {
+		if pending.State.Expiry == 0 {
+			if len(pendingList) != 1 || validate != nil || !rgb11SavedNoExpiry(pending) ||
+				rgb11CheckNoExpiryOOB(pending) != nil {
+				return "", ErrRGB11BatchAckRequired
+			}
+		} else if pending.State.Expiry <= time.Now().Unix() {
 			return "", ErrRGB11BatchAckRequired
 		}
 		pending.State.AckStatus = "accepted-out-of-band"
@@ -1967,6 +2032,22 @@ func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rg
 		return "", err
 	}
 	return p.broadcastRGB11WithObservation(pendingList, nil, validate)
+}
+
+// Recheck the saved invoice and its bindings before accepting a zero deadline.
+// Reuse the pending record's proof; no lookup or chain work is required.
+func rgb11CheckNoExpiryOOB(pending *rgb11wallet.PendingTransfer) error {
+	raw := pending.RecipientConsignment
+	hash := sha256.Sum256(raw)
+	if len(raw) == 0 || pending.RecipientObjectHash != pending.State.ConsignmentHash ||
+		hex.EncodeToString(hash[:]) != pending.RecipientObjectHash {
+		return ErrRGB11Inconsistent
+	}
+	decoded, err := coreconsignment.DecodeArmor(string(raw))
+	if err != nil || decoded == nil || decoded.Armor == nil || decoded.Armor.Type != "transfer" {
+		return ErrRGB11Inconsistent
+	}
+	return rgb11OOBRecipientMatches(pending, decoded, true)
 }
 
 func (p *rgb11Manager) CancelRGB11OutOfBandTransfer(transferID string) error {

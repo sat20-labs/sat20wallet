@@ -109,7 +109,7 @@ Strict 指工作区 `rgb11/strict_encoding`：固定整数为小端，集合/字
 | --- | --- | --- |
 | `wallets/global` | 第 2 节的 ManagedState，单独放在 `account/state`；index 中的 Codec 当前为 `wallets-v1`。 | `account_index_sync.go`、`account/state.go` |
 | `silentpay/<scope>` | 一个字节 `01` 表示该 scope 开启 SilentPay；未开启不输出该项。外层仍为加密 ManagedModule + DKB1。 | `silentpay_account.go` |
-| `rgb11/<scope>` | `RecoveryPackage`：Version、WalletID、AccountIndex、EngineBuildID、ProjectionRecords、EngineRecords；记录为 key/value 数组，携带恢复所需的公开证明、私有材料、活动转换等完整闭包。外部 `R11K` + codec 字节 + DEFLATE，内部紧凑 codec；当前业务 Version=1。 | `rgb11_account_provider.go`、`rgb11/recovery.go`、`rgb11/recovery_codec.go` |
+| `rgb11/<scope>` | `RecoveryPackage`：Version、WalletID、AccountIndex、EngineBuildID、ProjectionRecords、EngineRecords；记录为 key/value 数组，携带恢复所需的公开证明、私有材料、活动转换等完整闭包。外层为 `R11K`、一字节压缩标签和压缩流。默认写 `2`（Brotli level 6），仍可读 `1`（raw DEFLATE level 9）。内层 codec 与业务 Version 均为 `1`。同一作用域的业务内容仅压缩标签不同时，账户同步沿用已有签名记录。 | `rgb11_account_provider.go`、`rgb11/recovery.go`、`rgb11/recovery_codec.go` |
 
 其他模块的 index Codec 当前为 `v1`。这些 Codec 字段是 **value 内容**，不是 DKVS key；内层业务结构由 provider 负责，不能用任意模块 payload 互换。
 

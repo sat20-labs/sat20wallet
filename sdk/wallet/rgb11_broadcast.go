@@ -21,10 +21,18 @@ const rgb11StatusBroadcastAttempted = "broadcast-attempted"
 // Only real RGB transaction paths call this gate. No Bitcoin read is required
 // to identify the inputs and outputs of an already-bound local witness.
 func (p *rgb11Manager) requireUnquarantinedRGB11Witness(tx *wire.MsgTx) error {
+	return p.checkRGB11WitnessQuarantine(tx, false)
+}
+
+func (p *rgb11Manager) checkRGB11WitnessQuarantine(tx *wire.MsgTx, locked bool) error {
 	if p.coldCarrierCheckPending() {
 		return fmt.Errorf("RGB carriers have not passed startup verification")
 	}
-	_, blocked, err := p.readRGB11ProofView()
+	proofView := p.readRGB11ProofView
+	if locked {
+		proofView = p.localRGB11ProofView
+	}
+	_, blocked, err := proofView()
 	if err != nil {
 		return err
 	}
@@ -365,6 +373,16 @@ func (p *rgb11Manager) broadcastRGB11PendingBatch(
 	return p.broadcastRGB11WithObservation(pendingList, onBroadcast, nil)
 }
 
+func ordinaryRGB11DirectBatch(batch []*rgb11wallet.PendingTransfer) bool {
+	for _, pending := range batch {
+		if pending == nil || pending.ChannelSend != nil || !pending.State.AddressMode || pending.State.Direction != "send" ||
+			(pending.State.TransportMode != RGB11AddressTransport && pending.State.TransportMode != rgbGroupTransport) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *rgb11Manager) broadcastRGB11WithObservation(
 	pendingList []*rgb11wallet.PendingTransfer,
 	onBroadcast func(*rgb11wallet.PendingTransfer),
@@ -378,6 +396,7 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 		return "", ErrRGB11Inconsistent
 	}
 	expectedTxID := first.State.WitnessTxID
+	direct := onBroadcast == nil && validate == nil && ordinaryRGB11DirectBatch(pendingList)
 	p.traceRGB11Broadcast("managed-operation-admitted", expectedTxID, nil)
 	allComplete := true
 	intentChanged := false
@@ -484,20 +503,22 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 	}
 	var backendTxID string
 	var broadcastErr error
+	backendEntered := false
 	signedHere, completedElsewhere := false, false
 	unsignedTx, decodeErr := decodeRGB11BroadcastTx(first.SignedTx)
 	if decodeErr != nil {
 		return "", decodeErr
 	}
-	if !visible {
+	needsSigning := !unsignedTx.HasWitness() || first.ChannelSend != nil && !first.ChannelSend.Signed
+	if !visible && (!direct || needsSigning) {
 		if err := p.requireUnquarantinedRGB11Witness(unsignedTx); err != nil {
 			return "", err
 		}
 	}
-	if !visible && (!unsignedTx.HasWitness() || first.ChannelSend != nil && !first.ChannelSend.Signed) {
-		signBaseline := make([]*rgb11wallet.PendingTransfer, 0, len(pendingList))
-		for _, pending := range pendingList {
-			signBaseline = append(signBaseline, cloneRGB11BroadcastIntent(pending))
+	if !visible && needsSigning {
+		var signBaseline []*rgb11wallet.PendingTransfer
+		if !direct {
+			signBaseline = cloneRGB11PendingBatch(pendingList)
 		}
 		p.traceRGB11Broadcast("sign-entered", expectedTxID, nil)
 		if first.ChannelSend != nil {
@@ -513,7 +534,7 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 			if owner := p.accountManagementOwner(); owner != nil {
 				broadcastErr = p.checkRGB11Write()
 			}
-			if broadcastErr == nil {
+			if broadcastErr == nil && !direct {
 				var allCompleteAfterSign bool
 				pendingList, allCompleteAfterSign, broadcastErr =
 					p.reloadRGB11BroadcastIntentWithSigning(signBaseline, true)
@@ -545,15 +566,29 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 	if !visible && broadcastErr == nil {
 		// Signing (and a peer exchange for channel sends) may have taken
 		// time. Recheck the exact witness before the local backend call.
-		if err := p.requireUnquarantinedRGB11Witness(unsignedTx); err != nil {
-			return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: err}
+		if !direct {
+			if err := p.requireUnquarantinedRGB11Witness(unsignedTx); err != nil {
+				return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: err}
+			}
+			broadcastErr = p.checkRGB11OperationSource()
 		}
-		broadcastErr = p.checkRGB11OperationSource()
 		if broadcastErr == nil {
 			backendTxID, broadcastErr = func() (string, error) {
-				release, err := p.pinDurableRGB11Spend(first)
+				var dispatch *rgb11DirectDispatch
+				if direct {
+					dispatch = &rgb11DirectDispatch{expected: pendingList}
+				}
+				release, err := p.pinRGB11Spend(first, true, dispatch)
 				if err != nil {
 					return "", err
+				}
+				if dispatch != nil {
+					pendingList = dispatch.current
+					first = pendingList[0]
+					if dispatch.complete {
+						visible, completedElsewhere = true, true
+						return "", nil
+					}
 				}
 				defer release()
 				if paired != nil {
@@ -571,14 +606,25 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 					}
 				}
 				p.traceRGB11Broadcast("sdk-backend-entered", expectedTxID, nil)
+				backendEntered = true
 				return p.evidence.Broadcast(first.SignedTx)
 			}()
-			p.traceRGB11Broadcast("sdk-backend-returned", expectedTxID, broadcastErr)
+			if !direct || backendEntered {
+				p.traceRGB11Broadcast("sdk-backend-returned", expectedTxID, broadcastErr)
+			}
 		}
-		if broadcastErr == nil && backendTxID != expectedTxID {
+		if broadcastErr == nil && backendEntered && backendTxID != expectedTxID {
 			broadcastErr = fmt.Errorf("RGB11 backend returned witness txid %s, expected %s",
 				backendTxID, expectedTxID)
 		}
+	}
+	if direct && broadcastErr != nil {
+		if !backendEntered {
+			return expectedTxID, broadcastErr
+		}
+		p.accountManagementOwner().NotifyAccountChanged()
+		p.scheduleRGB11ChainReconciliation()
+		return expectedTxID, &RGB11BroadcastResultUnknownError{TxID: expectedTxID, Err: broadcastErr}
 	}
 	if broadcastErr != nil {
 		p.traceRGB11Broadcast("before-result-reconciliation", expectedTxID, broadcastErr)

@@ -2,12 +2,15 @@ package wallet
 
 import (
 	"bytes"
+	"compress/flate"
 	"context"
 	"encoding/json"
 	"reflect"
 	"testing"
 
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRGB11PreparedTransferDoesNotExposeBroadcastableSignedPSBT(t *testing.T) {
@@ -67,7 +70,8 @@ func TestRGB11AccountManagedSyncPublishesActiveRecoveryClosure(t *testing.T) {
 	_chain = "testnet"
 	defer func() { _chain = oldChain }()
 
-	manager := configuredRGB11ManagedOperationTestManager(t)
+	manager, remote, store, _ := accountTTLNoopFixture(t)
+	manager.accountBackgroundWG.Wait()
 	const transferID = "lifecycle-active-transfer-in-stable-closure"
 	saveRGB11StatusTransfer(t, manager, transferID, "prepared")
 
@@ -106,6 +110,95 @@ func TestRGB11AccountManagedSyncPublishesActiveRecoveryClosure(t *testing.T) {
 	if err := manager.SyncAccountManagementState(context.Background()); err != nil {
 		t.Fatalf("repeated stable closure publication must be idempotent: %v", err)
 	}
+
+	// Install the same closure as a real signed v1 record, using the former
+	// R11K writer. The v2 device must keep that authenticated receipt.
+	require.Equal(t, byte(2), payload.Payload[4])
+	raw := coreRecoveryPackageRaw(t, payload.Payload)
+	defer zeroBytes(raw)
+	var legacy bytes.Buffer
+	legacy.WriteString("R11K\x01")
+	writer, err := flate.NewWriter(&legacy, flate.BestCompression)
+	require.NoError(t, err)
+	_, err = writer.Write(raw)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	defer zeroBytes(legacy.Bytes())
+
+	scope := catalog.Scopes[0].ID()
+	entry, err := accountEntry(manager.accountSecret, catalog.AccountID, rgb11AccountManagedProviderID, scope)
+	require.NoError(t, err)
+	current, err := store.GetAuthoritative(entry.Key)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	sealed, err := sealAccountPayload(manager.accountSecret, catalog.AccountID, catalog.Network, entry, legacy.Bytes())
+	require.NoError(t, err)
+	root, err := manager.accountManagementRootWallet()
+	require.NoError(t, err)
+	oldRecord, err := newDKVSAccountSignedRecordWithFreeLocal(root, entry.Key, sealed,
+		dkvsindexer.RecordOptions{Seq: current.Seq + 1, IssueHeight: current.IssueHeight, TTL: current.TTL})
+	require.NoError(t, err)
+	seed := NewSatsNetDKVSClient("http", "dkvs.test", "testnet", remote).WithWriteSigner(root)
+	_, err = seed.PutRecord(oldRecord)
+	require.NoError(t, err)
+	require.NoError(t, manager.dkvs.ensureCurrentSubscription(store.client))
+
+	registry, key := manager.rgbManager.scopeStates, manager.rgbManager.rgb11ScopeKey()
+	assetGeneration := func() uint64 {
+		registry.mu.RLock()
+		defer registry.mu.RUnlock()
+		return registry.assetGenerations[key]
+	}
+	replica := newDKVSReplicaStore(manager.db)
+	outbox, err := replica.LoadOutbox(store.client.replicaNamespace)
+	require.NoError(t, err)
+	assertNoRewrite := func() {
+		t.Helper()
+		before := accountTestRow(t, manager, entry.Provider, entry.Scope)
+		generation := assetGeneration()
+		require.NoError(t, manager.SyncAccountManagementState(context.Background()))
+		require.Equal(t, generation, assetGeneration(), "equal content must not publish an RGB import")
+		installed := accountTestRow(t, manager, entry.Provider, entry.Scope)
+		require.Equal(t, before.Generation, installed.Generation)
+		require.Equal(t, installed.Generation, installed.Confirmed)
+		require.False(t, installed.Conflict || installed.Restoring)
+		require.NotNil(t, installed.Baseline)
+		require.True(t, bytes.Equal(oldRecord.Value, installed.Value))
+		require.Equal(t, dkvsindexer.RecordHash(oldRecord), dkvsindexer.RecordHash(installed.Baseline))
+		retained, err := store.GetAuthoritative(entry.Key)
+		require.NoError(t, err)
+		require.NotNil(t, retained)
+		require.NotNil(t, retained.record)
+		require.Equal(t, oldRecord.Seq, retained.Seq)
+		require.Equal(t, dkvsindexer.RecordHash(oldRecord), dkvsindexer.RecordHash(retained.record))
+		pending, err := replica.LoadOutbox(store.client.replicaNamespace)
+		require.NoError(t, err)
+		require.True(t, reflect.DeepEqual(outbox, pending), "equivalent encoding changed the outbox")
+	}
+	assertNoRewrite() // Clean receipt comparison against the received v1 payload.
+	require.NoError(t, accountTestChange(manager, entry.Provider, entry.Scope))
+	assertNoRewrite() // Dirty export uses v2, but the business closure is unchanged.
+
+	const nextTransfer = "lifecycle-second-active-transfer"
+	saveRGB11StatusTransfer(t, manager, nextTransfer, "prepared")
+	require.NoError(t, accountTestChange(manager, entry.Provider, entry.Scope))
+	require.NoError(t, manager.SyncAccountManagementState(context.Background()))
+	updated, err := store.GetAuthoritative(entry.Key)
+	require.NoError(t, err)
+	require.NotNil(t, updated)
+	require.Equal(t, oldRecord.Seq+1, updated.Seq)
+	updatedPayload, err := openAccountPayload(manager.accountSecret, catalog.AccountID, catalog.Network, entry, updated.Value)
+	require.NoError(t, err)
+	defer zeroBytes(updatedPayload)
+	updatedClosure, err := rgb11wallet.DecodeRecoveryPackage(updatedPayload)
+	require.NoError(t, err)
+	require.Equal(t, byte(2), updatedPayload[4])
+	var pendingKeys []string
+	for _, record := range updatedClosure.ProjectionRecords {
+		pendingKeys = append(pendingKeys, record.Key)
+	}
+	require.Contains(t, pendingKeys, "pending-"+transferID)
+	require.Contains(t, pendingKeys, "pending-"+nextTransfer)
 }
 
 func TestRGB11ManagedNewDoesNotUseActiveTransitionAsAccountWideBusyGate(t *testing.T) {

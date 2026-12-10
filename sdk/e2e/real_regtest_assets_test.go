@@ -401,27 +401,55 @@ func prepareSDKPWARegtestAssetsInternal(t *testing.T, existingOnly ...bool) (*wa
 		require.GreaterOrEqual(t, matureFunds(manager.GetWallet().GetAddress()), int64(100000))
 		balance := manager.GetAssetBalance("", &indexercommon.ASSET_PLAIN_SAT)
 		if balance == nil || balance.Cmp(indexercommon.NewDecimal(100000, 0)) < 0 {
-			// Real coinbases contain uncommon/black sats and are correctly
-			// excluded from PLAIN_SAT. Split only a mature test coinbase using
-			// SDK signing/broadcast. Keep its first sat in the small output;
-			// fee sats are mined to the fixed account-1 sink below.
-			points := matureCoinbases[manager.GetWallet().GetAddress()]
-			require.NotEmpty(t, points)
-			require.False(t, manager.IsLocked(manager.GetWallet().GetAddress(), points[0]), "test funding coinbase must not be reserved")
-			input, err := manager.GetIndexerClient().GetTxOutput(points[0])
-			require.NoError(t, err)
-			require.NotNil(t, input)
-			require.Greater(t, input.OutValue.Value, int64(101330))
-			split := wire.NewMsgTx(2)
-			split.AddTxIn(wire.NewTxIn(input.OutPoint(), nil, nil))
-			split.AddTxOut(wire.NewTxOut(330, input.OutValue.PkScript))
-			split.AddTxOut(wire.NewTxOut(input.OutValue.Value-330-1000, input.OutValue.PkScript))
-			previous := txscript.NewCannedPrevOutputFetcher(input.OutValue.PkScript, input.OutValue.Value)
-			split, err = manager.SignTx(split, previous)
-			require.NoError(t, err, "SDK sign test coinbase split")
-			_, err = manager.BroadcastTx(split)
-			require.NoError(t, err, "actual Core acceptance of SDK-signed funding split")
-			mine(a.GetWallet().GetAddressByIndex(1), 1)
+			address := manager.GetWallet().GetAddress()
+			var input *indexercommon.TxOutput
+			for _, point := range matureCoinbases[address] {
+				candidate, err := manager.GetIndexerClient().GetTxOutput(point)
+				require.NoError(t, err)
+				require.NotNil(t, candidate)
+				if candidate.OutValue.Value <= 101330 || manager.IsLocked(address, point) {
+					continue
+				}
+				// Cut can place assets without offsets in the head. Reject
+				// other asset types before checking the tail for plain sats.
+				onlyRare := true
+				for _, asset := range candidate.Assets {
+					if asset.Name.Protocol != indexercommon.PROTOCOL_NAME_ORDX || asset.Name.Type != indexercommon.ASSET_TYPE_EXOTIC {
+						onlyRare = false
+						break
+					}
+				}
+				if !onlyRare {
+					continue
+				}
+				_, tail, err := candidate.Cut(330)
+				if err != nil || tail == nil || len(tail.Assets) != 0 {
+					continue
+				}
+				input = candidate
+				break
+			}
+			if input == nil {
+				// Mature BTC can include protected RGB change after the root
+				// coinbase was spent. Use the independent account-1 source.
+				if manager == a {
+					prepareSDKPWARegtestRGBBrowserCoinsWithTargets(t, a, b, 1, 0, mine)
+				} else {
+					prepareSDKPWARegtestRGBBrowserCoinsWithTargets(t, a, b, 0, 1, mine)
+				}
+			} else {
+				// Split the mature root coinbase and retain its rare first sat.
+				split := wire.NewMsgTx(2)
+				split.AddTxIn(wire.NewTxIn(input.OutPoint(), nil, nil))
+				split.AddTxOut(wire.NewTxOut(330, input.OutValue.PkScript))
+				split.AddTxOut(wire.NewTxOut(input.OutValue.Value-330-1000, input.OutValue.PkScript))
+				previous := txscript.NewCannedPrevOutputFetcher(input.OutValue.PkScript, input.OutValue.Value)
+				split, err := manager.SignTx(split, previous)
+				require.NoError(t, err, "SDK sign test coinbase split")
+				_, err = manager.BroadcastTx(split)
+				require.NoError(t, err, "actual Core acceptance of SDK-signed funding split")
+				mine(a.GetWallet().GetAddressByIndex(1), 1)
+			}
 			balance = manager.GetAssetBalance("", &indexercommon.ASSET_PLAIN_SAT)
 		}
 		require.NotNil(t, balance)
@@ -459,7 +487,15 @@ func prepareSDKPWARegtestAssetsInternal(t *testing.T, existingOnly ...bool) (*wa
 // here; the paid-storage journey prepares its own AUTOPAY funding separately.
 func TestSDKPWARealRegtestFreshAccountPreparation(t *testing.T) {
 	network := prepareSDKPWARegtestNodes(t)
-	a, b, _ := prepareSDKPWARegtestAssets(t, true)
+	var a, b *wallet.Manager
+	if os.Getenv("SAT20_PWA_IAB_REGTEST") == "1" {
+		// The interactive PWA session must use the funded fixed client wallets,
+		// not an unrelated empty browser-created wallet. Prepare spendable plain
+		// outputs on the runner-owned Regtest before exposing the browser.
+		a, b, _ = prepareSDKPWARegtestAssets(t)
+	} else {
+		a, b, _ = prepareSDKPWARegtestAssets(t, true)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	for _, manager := range []*wallet.Manager{a, b} {
@@ -470,6 +506,12 @@ func TestSDKPWARealRegtestFreshAccountPreparation(t *testing.T) {
 		ensureRGB11RegtestRecoveryPackage(t, manager, authorization)
 		require.NoError(t, manager.SyncAccountManagementState(ctx))
 		require.NoError(t, manager.SyncAccountRootWrapper(ctx))
+	}
+	if os.Getenv("SAT20_PWA_IAB_REGTEST") == "1" {
+		miningAddr := a.GetWallet().GetAddress()
+		a.Stop()
+		b.Stop()
+		holdPWARegtestIAB(t, network, miningAddr)
 	}
 }
 
@@ -485,13 +527,25 @@ func TestSDKPWARealRegtestL1AssetPreparation(t *testing.T) {
 	defer cancel()
 	for i, manager := range []*wallet.Manager{a, b} {
 		role := []string{"ordinary-1", "ordinary-2"}[i]
+		attached := false
+		if state, err := manager.GetRGB11State(); err == nil && state != nil && len(state.Outputs) != 0 {
+			attachRGB11RegtestWallet(t, manager, network)
+			attached = true
+		}
 		_, err := manager.RecoverAccountManagementFromRootMnemonic(ctx, seeds[role], "regtest-acceptance-only")
 		require.NoError(t, err, "synchronize existing RGB ownership before selecting preparation inputs")
 		state, err := manager.GetRGB11State()
 		require.NoError(t, err)
 		if len(state.Outputs) != 0 {
-			attachRGB11RegtestWallet(t, manager, network)
+			if !attached {
+				attachRGB11RegtestWallet(t, manager, network)
+				require.NoError(t, manager.SyncAccountManagementState(ctx), "%s: synchronize restored RGB after starting the wallet", role)
+			}
 			awaitRGBRegtestIndexTip(t, manager)
+			status := manager.GetAccountManagementStatus()
+			require.True(t, status.RecoveryConfigured && status.WriteAllowed,
+				"%s: RGB refresh requires configured recovery and write access (configured=%t, writable=%t, DKVS status=%s)",
+				role, status.RecoveryConfigured, status.WriteAllowed, status.DKVSStatus)
 		}
 		_, err = manager.RefreshRGB11State(ctx)
 		require.NoError(t, err)
@@ -529,6 +583,19 @@ func prepareSDKPWARegtestRGBBrowserCoins(t *testing.T, a, b *wallet.Manager, min
 func prepareSDKPWARegtestRGBBrowserCoinsWithTargets(t *testing.T, a, b *wallet.Manager,
 	targetA, targetB int, mine func(string, int)) {
 	t.Helper()
+	prepareRegtestPlainCoins(t, a, b, targetA, targetB, 100000, mine)
+}
+
+func prepareRegtestPlainCoins(t *testing.T, a, b *wallet.Manager,
+	targetA, targetB int, coinValue int64, mine func(string, int)) {
+	t.Helper()
+	fundRegtestPlainCoins(t, a, a, b, targetA, targetB, coinValue, 1000, 0, mine)
+}
+
+// owner anchors the existing account-1 miner; a and b are the two output wallets.
+func fundRegtestPlainCoins(t *testing.T, owner, a, b *wallet.Manager, targetA, targetB int,
+	coinValue, fee, minFeeRate int64, mine func(string, int)) string {
+	t.Helper()
 	free := func(manager *wallet.Manager) int {
 		count := 0
 		client, ok := manager.GetIndexerClient().(interface {
@@ -537,7 +604,7 @@ func prepareSDKPWARegtestRGBBrowserCoinsWithTargets(t *testing.T, a, b *wallet.M
 		require.True(t, ok, "existing real indexer client must expose Bitcoin UTXO evidence")
 		address := manager.GetWallet().GetAddress()
 		for _, output := range manager.GetIndexerClient().GetUtxoListWithTicker(address, &indexercommon.ASSET_PLAIN_SAT) {
-			if output == nil || output.Value < 100000 || manager.IsLocked(address, output.OutPoint) {
+			if output == nil || output.Value < coinValue || manager.IsLocked(address, output.OutPoint) {
 				continue
 			}
 			status, err := client.GetBitcoinUTXOStatus(output.OutPoint)
@@ -547,16 +614,20 @@ func prepareSDKPWARegtestRGBBrowserCoinsWithTargets(t *testing.T, a, b *wallet.M
 		}
 		return count
 	}
+	miningFixture := miningPlainFixture(t, targetA, targetB, coinValue)
 	neededA, neededB := max(targetA-free(a), 0), max(targetB-free(b), 0)
 	if neededA <= 0 && neededB <= 0 {
-		return
+		if miningFixture {
+			t.Log("BTC mining fixture: existing plain coins are sufficient; no new transaction or confirmation")
+		}
+		return ""
 	}
 	seeds := readSDKPWARegtestMnemonics(t)
 	signer := wallet.NewInternalWalletWithMnemonic(seeds["ordinary-1"], "", wallet.GetChainParam())
 	require.NotNil(t, signer)
 	signer.SetSubAccount(1)
 	sourceAddress := signer.GetAddress()
-	require.Equal(t, a.GetWallet().GetAddressByIndex(1), sourceAddress)
+	require.Equal(t, owner.GetWallet().GetAddressByIndex(1), sourceAddress)
 	descriptors, err := json.Marshal([]string{"addr(" + sourceAddress + ")"})
 	require.NoError(t, err)
 	var scan struct {
@@ -571,24 +642,24 @@ func prepareSDKPWARegtestRGBBrowserCoinsWithTargets(t *testing.T, a, b *wallet.M
 	require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "scantxoutset", "start", string(descriptors)), &scan))
 	require.True(t, scan.Success)
 	var input *indexercommon.TxOutput
-	browserValue := int64(neededA+neededB) * 100000
+	fundingValue := int64(neededA+neededB) * coinValue
 	for _, point := range scan.Unspents {
 		if !point.Coinbase || point.Confirmations < 101 {
 			continue
 		}
-		candidate, err := a.GetIndexerClient().GetTxOutput(fmt.Sprintf("%s:%d", point.TxID, point.Vout))
+		candidate, err := owner.GetIndexerClient().GetTxOutput(fmt.Sprintf("%s:%d", point.TxID, point.Vout))
 		require.NoError(t, err)
-		if candidate == nil || candidate.OutValue.Value <= browserValue+2330 {
+		if candidate == nil || candidate.OutValue.Value <= fundingValue+fee+1330 {
 			continue
 		}
 		// A mature coinbase can be entirely vintage. Check the exact sat
-		// range for browser outputs rather than assuming only its first sat
+		// range for funding outputs rather than assuming only its first sat
 		// has an asset; retain the original rare prefix and source change.
 		_, tail, err := candidate.Cut(330)
 		require.NoError(t, err)
-		browserOutputs, _, err := tail.Cut(browserValue)
+		fundedOutputs, _, err := tail.Cut(fundingValue)
 		require.NoError(t, err)
-		if len(browserOutputs.Assets) != 0 {
+		if len(fundedOutputs.Assets) != 0 {
 			continue
 		}
 		input = candidate
@@ -598,13 +669,13 @@ func prepareSDKPWARegtestRGBBrowserCoinsWithTargets(t *testing.T, a, b *wallet.M
 	sourceScript, err := wallet.GetPkScriptFromAddress(sourceAddress)
 	require.NoError(t, err)
 	require.Equal(t, sourceScript, input.OutValue.PkScript)
-	require.False(t, a.IsLocked(sourceAddress, input.OutPointStr))
+	require.False(t, owner.IsLocked(sourceAddress, input.OutPointStr))
 	tx := wire.NewMsgTx(2)
 	tx.AddTxIn(wire.NewTxIn(input.OutPoint(), nil, nil))
 	// The source output keeps the coinbase's rare first sat, as in the existing
-	// unified preparation helper. All browser outputs are checked as plain.
+	// unified preparation helper. All funding outputs are checked as plain.
 	tx.AddTxOut(wire.NewTxOut(330, sourceScript))
-	remaining := input.OutValue.Value - 330 - 1000
+	remaining := input.OutValue.Value - 330 - fee
 	for _, target := range []struct {
 		Manager *wallet.Manager
 		Count   int
@@ -612,8 +683,8 @@ func prepareSDKPWARegtestRGBBrowserCoinsWithTargets(t *testing.T, a, b *wallet.M
 		script, err := wallet.GetPkScriptFromAddress(target.Manager.GetWallet().GetAddress())
 		require.NoError(t, err)
 		for i := 0; i < target.Count; i++ {
-			tx.AddTxOut(wire.NewTxOut(100000, script))
-			remaining -= 100000
+			tx.AddTxOut(wire.NewTxOut(coinValue, script))
+			remaining -= coinValue
 		}
 	}
 	require.Greater(t, remaining, int64(330))
@@ -621,31 +692,131 @@ func prepareSDKPWARegtestRGBBrowserCoinsWithTargets(t *testing.T, a, b *wallet.M
 	previous := txscript.NewCannedPrevOutputFetcher(sourceScript, input.OutValue.Value)
 	tx, err = wallet.SignTxWithWallet(signer, tx, previous)
 	require.NoError(t, err)
+	if minFeeRate > 0 {
+		require.GreaterOrEqual(t, fee, minFeeRate*wallet.GetTxVirtualSize2(tx),
+			"funding fee must cover the actual signed size")
+	}
 	checkMempool := os.Getenv("SAT20_E2E_LOCAL_REAL") == "1"
 	if checkMempool {
-		existing, err := a.GetIndexerClient().GetExistingUtxos([]string{input.OutPointStr})
+		existing, err := owner.GetIndexerClient().GetExistingUtxos([]string{input.OutPointStr})
 		require.NoError(t, err)
 		require.Equal(t, []string{input.OutPointStr}, existing, "indexer must see the confirmed input before broadcast")
 	}
-	_, err = a.BroadcastTx(tx)
+	_, err = owner.BroadcastTx(tx)
 	require.NoError(t, err, "accept the existing SDK-signed L1 preparation transaction")
 	if checkMempool {
 		txid := tx.TxHash().String()
 		var mempool []string
 		require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
 		require.Contains(t, mempool, txid, "the owned Bitcoin Core must have the unconfirmed transaction")
-		require.Eventually(t, func() bool {
-			existing, err := a.GetIndexerClient().GetExistingUtxos([]string{input.OutPointStr})
-			return err == nil && len(existing) == 0
-		}, 30*time.Second, 200*time.Millisecond, "indexer must observe the spend before mining")
-		require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
-		require.Contains(t, mempool, txid)
-		t.Logf("L1 indexer observed the unconfirmed spend: txid=%s input=%s", txid, input.OutPointStr)
+		if !miningFixture {
+			require.Eventually(t, func() bool {
+				existing, err := owner.GetIndexerClient().GetExistingUtxos([]string{input.OutPointStr})
+				return err == nil && len(existing) == 0
+			}, 30*time.Second, 200*time.Millisecond, "indexer must observe the spend before mining")
+			require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
+			require.Contains(t, mempool, txid)
+			t.Logf("L1 indexer observed the unconfirmed spend: txid=%s input=%s", txid, input.OutPointStr)
+		}
+	}
+	var prevHash string
+	if miningFixture {
+		prevHash = strings.TrimSpace(string(realRegtestBitcoinCLI(t, "getbestblockhash")))
+		require.Len(t, prevHash, 64)
 	}
 	mine(sourceAddress, 1)
+	if miningFixture {
+		requireMinedPlainFixture(t, owner, tx, input, prevHash, neededA+neededB)
+	}
 	require.GreaterOrEqual(t, free(a), targetA)
 	require.GreaterOrEqual(t, free(b), targetB)
-	t.Logf("prepared only missing RGB browser plain outputs via existing L1 account-1 funds: txid=%s A_added=%d B_added=%d fee=1000", tx.TxHash(), max(neededA, 0), max(neededB, 0))
+	t.Logf("prepared only missing plain outputs via existing L1 account-1 funds: txid=%s A_added=%d B_added=%d sats_each=%d fee=%d", tx.TxHash(), neededA, neededB, coinValue, fee)
+	return tx.TxHash().String()
+}
+
+// This only changes the BTC-mining group's initial 7/1 plain-coin split.
+// A standalone invocation starts with the original provisional Indexer gate.
+func miningPlainFixture(t *testing.T, targetA, targetB int, coinValue int64) bool {
+	t.Helper()
+	dir := os.Getenv("SAT20_PWA_MINING_FIXTURE")
+	if dir == "" || t.Name() != "TestSDKPWARealRegtestL1AssetPreparation" ||
+		targetA != 7 || targetB != 1 || coinValue != 100000 {
+		return false
+	}
+	require.Equal(t, "1", os.Getenv("SAT20_E2E_LOCAL_REAL"))
+	for _, key := range []string{"SAT20_REAL_SATOSHINET_ATTACH", "SAT20_REAL_PWA_EXISTING_URL", "SAT20_REAL_SDK_WALLET_DIR"} {
+		require.Empty(t, os.Getenv(key), "mining fixture cannot use attached state: %s", key)
+	}
+	parent := filepath.Dir(dir)
+	require.Equal(t, "/data1/dev-tmp/sat20-tests/scratch", filepath.Dir(parent))
+	require.True(t, strings.HasPrefix(filepath.Base(parent), "sat20-workspace-e2e-"))
+	require.Equal(t, filepath.Join(parent, "btc-mining"), dir)
+	canonical, err := filepath.EvalSymlinks(dir)
+	require.NoError(t, err)
+	require.Equal(t, dir, canonical)
+	require.Equal(t, filepath.Join(dir, "runtime"), os.Getenv("SAT20_REAL_REGTEST_RUNTIME"))
+	require.Equal(t, filepath.Join(dir, "bitcoin"), os.Getenv("SAT20_REAL_BITCOIN_DATADIR"))
+	require.Equal(t, filepath.Join(dir, "wallets.json"), os.Getenv("SAT20_REAL_TEST_WALLETS"))
+	return true
+}
+
+// The signed txid in the newly mined canonical block commits to the exact
+// old input and every planned output. Prove Indexer indexed those outputs at
+// that block, rather than merely reflecting a provisional mempool view.
+func requireMinedPlainFixture(t *testing.T, owner *wallet.Manager, tx *wire.MsgTx,
+	input *indexercommon.TxOutput, prevHash string, added int) {
+	t.Helper()
+	txid := tx.TxHash().String()
+	tip := strings.TrimSpace(string(realRegtestBitcoinCLI(t, "getbestblockhash")))
+	require.Len(t, tip, 64)
+	var block struct {
+		Hash          string   `json:"hash"`
+		Height        int      `json:"height"`
+		Confirmations int      `json:"confirmations"`
+		PreviousHash  string   `json:"previousblockhash"`
+		Transactions  []string `json:"tx"`
+	}
+	require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getblock", tip, "1"), &block))
+	require.Equal(t, tip, block.Hash)
+	require.Equal(t, prevHash, block.PreviousHash)
+	require.Equal(t, 1, block.Confirmations)
+	txIndex := -1
+	for i, id := range block.Transactions {
+		if id == txid {
+			txIndex = i
+			break
+		}
+	}
+	require.Positive(t, txIndex, "the pending split must be in the newly mined Core block")
+	require.Equal(t, block.Height, owner.GetSyncHeightL1())
+	require.Len(t, tx.TxIn, 1)
+	require.Equal(t, *input.OutPoint(), tx.TxIn[0].PreviousOutPoint)
+	raw := bytes.TrimSpace(realRegtestBitcoinCLI(t, "gettxout", input.OutPoint().Hash.String(),
+		strconv.FormatUint(uint64(input.OutPoint().Index), 10), "false"))
+	require.True(t, len(raw) == 0 || bytes.Equal(raw, []byte("null")), "old input must be spent on the confirmed Core chain")
+	indexer := owner.GetIndexerClient()
+	require.Len(t, tx.TxOut, added+2) // rare prefix and source change are not funding outputs.
+	points := make([]string, 0, added+1)
+	points = append(points, input.OutPointStr)
+	for vout := 1; vout <= added; vout++ {
+		point := fmt.Sprintf("%s:%d", txid, vout)
+		points = append(points, point)
+		output, err := indexer.GetTxOutput(point)
+		require.NoError(t, err)
+		require.NotNil(t, output)
+		require.Equal(t, point, output.OutPointStr)
+		height, index, n := indexercommon.FromUtxoId(output.UtxoId)
+		require.Equal(t, block.Height, height, "%s indexed block height", point)
+		require.Equal(t, txIndex, index, "%s indexed transaction position", point)
+		require.Equal(t, vout, n, "%s indexed output index", point)
+		require.Equal(t, tx.TxOut[vout].Value, output.OutValue.Value, "%s value", point)
+		require.Equal(t, tx.TxOut[vout].PkScript, output.OutValue.PkScript, "%s script", point)
+		require.Empty(t, output.Assets, "%s must be a plain Bitcoin output", point)
+	}
+	existing, err := indexer.GetExistingUtxos(points)
+	require.NoError(t, err)
+	require.ElementsMatch(t, points[1:], existing, "synced Indexer must report all funding outputs and not the spent input")
+	t.Logf("BTC mining fixture confirmed: txid=%s block=%s height=%d plain_outputs=%d old_input_spent=true", txid, tip, block.Height, added)
 }
 
 // Prepare only the real unused supply required by the Mint partial/remainder review.

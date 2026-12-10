@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	indexer "github.com/sat20-labs/indexer/common"
 	indexerdb "github.com/sat20-labs/indexer/indexer/db"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -88,6 +93,352 @@ func coreAssertRGBHealth(t *testing.T, label string, view coreRGBView, refresh *
 	require.Equal(t, "idle", view.SyncStatus, "%s RGB refresh did not settle", label)
 	require.Equal(t, "ok", view.ConsistencyStatus,
 		"%s consistency must be healthy after a resolved chain refresh", label)
+}
+
+// Derive expectations from the authenticated handoff and the original failed
+// import, never from the registry state this test will assert. This fixture
+// backs every known scope, including the empty account.
+type coreColdWant struct {
+	scope   string
+	stage   rgb11ColdStartup
+	first   bool
+	pending bool
+	prior   *rgb11L1MonitorCheckpoint
+}
+
+func coreColdPlans(t *testing.T, target *Manager, chain *coreE2EChain,
+	accounts []localRGB11Account, handoff *RecoveredAccountManagementState,
+	source map[string]coreRGBView, accountID, repaired string) map[string]coreColdWant {
+	t.Helper()
+	result := make(map[string]coreColdWant, len(accounts))
+	copies := make(map[string]AccountKVCopy)
+	for _, item := range handoff.Copies {
+		if item.Entry.Provider == rgb11AccountManagedProviderID && !item.Entry.Deleted {
+			_, duplicate := copies[item.Entry.Scope]
+			require.False(t, duplicate)
+			require.True(t, item.Record != nil && item.Record.Key == item.Entry.Key)
+			copies[item.Entry.Scope] = item
+		}
+	}
+	listed := 0
+	for _, entry := range handoff.Index.Entries {
+		if entry.Provider == rgb11AccountManagedProviderID && !entry.Deleted {
+			item, ok := copies[entry.Scope]
+			require.True(t, ok && item.Entry == entry, "signed directory and source copy disagree")
+			listed++
+		}
+	}
+	require.Equal(t, len(accounts), listed)
+	require.Len(t, copies, listed)
+	require.Len(t, source, listed)
+	recovered := 0
+	for ordinal, account := range accounts {
+		scope := target.localAccountScopeForWallet(account.Wallet).ID()
+		key := rgb11StorageScope(account.WalletID, account.AccountIndex)
+		_, duplicate := result[key]
+		require.False(t, duplicate)
+		item, exists := copies[scope]
+		require.True(t, exists)
+		history, exists := source[scope]
+		require.True(t, exists)
+		target.mutex.RLock()
+		row, err := target.readAccountLocal(accountID, item.Entry.Provider, scope)
+		same := err == nil && sameConfirmedAccountRecord(row,
+			&dkvsValue{Key: item.Entry.Key, Value: item.Value, record: item.Record}, target.accountProfile)
+		receipt := target.accountAppliedResults[item.Entry.Key]
+		validReceipt := same && receipt != nil && receipt.entry == item.Entry &&
+			receipt.notice.provider == item.Entry.Provider && receipt.notice.scope == scope &&
+			receipt.notice.outcome == accountSyncApplied && target.accountNoticeCurrentLocked(receipt.notice) &&
+			receipt.rowGeneration == row.Generation && receipt.confirmed == row.Confirmed &&
+			receipt.captured == row.Captured && receipt.recordHash == dkvsindexer.RecordHash(item.Record).String()
+		target.mutex.RUnlock()
+		require.NoError(t, err)
+		require.True(t, same, "scope %d does not match the authenticated handoff baseline", ordinal+1)
+		w := coreColdWant{scope: scope}
+		if scope == repaired {
+			require.True(t, validReceipt, "repaired scope %d lacks its original Applied receipt", ordinal+1)
+			require.NotEmpty(t, history.Outputs, "actual repair must cover original carriers")
+			w.stage = rgb11ColdReady
+			recovered++
+		} else {
+			require.True(t, receipt == nil, "unexpected recent import for unchanged scope %d", ordinal+1)
+			// Inspect only the fixed scope's existing checkpoint, not the chain
+			// or a startup gate. The source's public business projection was
+			// already read before handing the wallet to this target.
+			store := rgb11wallet.NewProjectionStore(target.db, nil)
+			require.NoError(t, store.SetScope(key))
+			reader := &rgb11Manager{Manager: target, projectionStore: store}
+			cp, readErr := reader.loadRGB11L1MonitorCheckpoint()
+			missing := errors.Is(readErr, indexer.ErrKeyNotFound)
+			w.prior = cp
+			require.True(t, missing || readErr == nil && cp != nil, "invalid scope checkpoint")
+			var pending bool
+			for task, summary := range history.Tasks {
+				direction, _, _ := strings.Cut(task, "|")
+				status, _, _ := strings.Cut(summary, "|")
+				switch {
+				case direction == "send" && (status == "broadcast" || status == "pending"),
+					direction == "receive" && (status == "awaiting_broadcast" || status == "pending"):
+					pending = true
+				default:
+					t.Fatalf("scope %d has a non-chain transfer not covered by this recovery fixture", ordinal+1)
+				}
+			}
+			// A masked amount alone is not proof of an active transaction.
+			// Do not call a reserved, immature or frozen amount healthy.
+			require.True(t, pending || len(history.Pending) == 0, "scope %d lacks independent pending evidence", ordinal+1)
+			w.pending = pending
+			w.first = len(history.Outputs) != 0 && missing
+			if w.first || pending {
+				w.stage = rgb11ColdObservePending
+			} else if len(history.Outputs) != 0 {
+				require.True(t, coreDigest(history.Assets) == coreDigest(history.Available))
+				locks, err := target.utxoLockerL1.lockedUtxoSnapshot(true)
+				require.NoError(t, err)
+				for point := range history.Outputs {
+					lock := locks[point]
+					chain.mu.Lock()
+					out := chain.outputs[point]
+					owned := out != nil && lock != nil && lock.Reason == sdkcommon.UtxoLockRGB &&
+						lock.ReservationID == "" && lock.Value == out.OutValue.Value
+					chain.mu.Unlock()
+					require.True(t, owned, "scope %d lacks original owned carrier protection", ordinal+1)
+				}
+			} else {
+				require.Zero(t, len(history.Assets), "empty source scope cannot carry a balance")
+			}
+		}
+		result[key] = w
+	}
+	if repaired != "" {
+		require.Equal(t, 1, recovered)
+	}
+	return result
+}
+
+// Observe only the existing client monitor's indexed-height/hash replies.
+type coreColdTickSource struct {
+	*coreColdL1Indexer
+	height atomic.Int64
+	reads  atomic.Uint64
+	tip    atomic.Pointer[RGB11L1ChainPoint]
+}
+
+func (p *coreColdTickSource) GetSyncHeight() int {
+	h := p.coreColdL1Indexer.GetSyncHeight()
+	p.height.Store(int64(h))
+	p.reads.Add(1)
+	return h
+}
+
+func (p *coreColdTickSource) GetBlockHash(height int) (string, error) {
+	hash, err := p.coreColdL1Indexer.GetBlockHash(height)
+	if err == nil && hash != "" && p.reads.Load() != 0 && int64(height) == p.height.Load() {
+		p.tip.Store(&RGB11L1ChainPoint{Height: int64(height), Hash: hash})
+	}
+	return hash, err
+}
+
+// Drive the same client-only work entry as actionMonitorThread. Its normal
+// scope selection, indexed source, authorization, proof checks and atomic
+// checkpoint publication remain in charge. An unchanged tip is not a block.
+func coreColdScopeTicks(t *testing.T, target *Manager, endpoint *coreColdTickSource,
+	plans map[string]coreColdWant, anchors map[string]*accountSyncNotice) map[string]bool {
+	t.Helper()
+	r := target.rgbManager.scopeStates
+	observed := make(map[string]bool)
+	for key, want := range plans {
+		if want.stage == rgb11ColdObservePending {
+			observed[key] = want.pending
+		}
+	}
+	if len(observed) == 0 {
+		return observed
+	}
+	quiescent := func() {
+		t.Helper()
+		target.actionMonitorLock.Lock()
+		idle := !target.actionMonitorRunning && target.actionMonitorDrain == nil
+		target.actionMonitorLock.Unlock()
+		require.True(t, idle, "fixture cannot attribute a tick while its action monitor owns the target")
+		r.mu.RLock()
+		exclusive := !r.stopping
+		for _, job := range r.reconciliations {
+			if job != nil && job.running {
+				exclusive = false
+			}
+		}
+		r.mu.RUnlock()
+		require.True(t, exclusive, "another scope worker owns the observation window")
+		require.True(t, target.l1IndexerClient.bitcoinMonitorSource() == endpoint)
+	}
+	var original RGB11L1ChainPoint
+	for n := 1; n <= 2; n++ {
+		quiescent()
+		before, oldTip := endpoint.reads.Load(), endpoint.tip.Load()
+		target.monitorL1LocalState(context.Background(), nil)
+		quiescent()
+		seen := endpoint.tip.Load()
+		require.True(t, endpoint.reads.Load() > before && seen != nil && seen != oldTip,
+			"tick %d did not actually observe the original endpoint's indexed frontier", n)
+		if n == 1 {
+			original = *seen
+		} else {
+			require.True(t, *seen == original, "fixture frontier changed between the two observations")
+		}
+		for key, pending := range observed {
+			state := r.load(key)
+			want := plans[key]
+			store := rgb11wallet.NewProjectionStore(target.db, nil)
+			require.NoError(t, store.SetScope(key))
+			reader := &rgb11Manager{Manager: target, projectionStore: store}
+			cp, err := reader.loadRGB11L1MonitorCheckpoint()
+			if pending {
+				// This fixed tip has not settled the source's pending work.
+				// A missing checkpoint must stay missing, and a prior anchor
+				// must not be replaced as if a different scope had settled it.
+				if want.prior == nil {
+					require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+				} else {
+					require.NoError(t, err)
+					require.True(t, cp != nil && coreDigest(cp) == coreDigest(want.prior))
+				}
+			} else {
+				require.NoError(t, err)
+				require.True(t, want.first && cp != nil && cp.Tip == original,
+					"tick %d did not commit this scope's independently observed frontier", n)
+			}
+			require.Zero(t, len(state.ProofFaults))
+			require.Zero(t, len(state.ReservationConflicts))
+			if n == 1 || pending {
+				require.Equal(t, rgb11ColdObservePending, state.coldStartup)
+				require.Equal(t, "syncing", state.ColdCarrierCheck)
+				require.True(t, state.firstAnchor == anchors[key])
+			} else {
+				require.Zero(t, state.coldStartup, "only this scope's recognized checkpoint can release it")
+				require.Empty(t, state.ColdCarrierCheck)
+				require.Equal(t, "idle", state.ReconciliationState)
+				require.True(t, state.firstAnchor == nil)
+			}
+		}
+	}
+	return observed
+}
+
+// The connected fixture normally keeps background workers stopped. Run the
+// real cold carrier check only after the authenticated import has completed.
+func coreCheckColdCarriers(t *testing.T, target *Manager, chain *coreE2EChain,
+	handoff *RecoveredAccountManagementState, source map[string]coreRGBView, accountID, repaired, firstAnchorScope string, verifyLocal func()) map[string]bool {
+	t.Helper()
+	accounts := target.localRGB11Accounts()
+	require.NotEmpty(t, accounts)
+	r := target.rgbManager.scopeStates
+	endpoint := &coreColdTickSource{coreColdL1Indexer: &coreColdL1Indexer{coreE2EL1Indexer: &coreE2EL1Indexer{chain: chain}}}
+	previous, evidence := target.l1IndexerClient.primaryIndexer(), target.rgbManager.evidence
+	target.SetIndexerHttpClient(endpoint)
+	target.rgbManager.evidence = newIndexerBitcoinEvidenceProvider(endpoint)
+	defer func() {
+		// Restore the deterministic fixture only after the workers stop using
+		// this endpoint. Stopping a worker does not satisfy the assertions.
+		r.stopReconciliations()
+		target.rgbManager.evidence = evidence
+		target.SetIndexerHttpClient(previous)
+	}()
+	require.Same(t, endpoint, target.l1IndexerClient.bitcoinMonitorSource())
+	require.True(t, r.resumeReconciliations(), "cold database fixture must start with reconciliation stopped")
+	const job = "cold-carriers"
+	var plans map[string]coreColdWant
+	var mustObserve string
+	anchors := make(map[string]*accountSyncNotice)
+	func() {
+		// Let verified account notices advance startup while holding the
+		// existing worker slot until the local recovery assertions finish.
+		worker, started := r.startReconciliation(job)
+		require.True(t, started, "cold carrier worker must be idle before synchronization")
+		defer r.finishReconciliation(job, worker)
+		plans = coreColdPlans(t, target, chain, accounts, handoff, source, accountID, repaired)
+		if repaired != "" {
+			for key, want := range plans {
+				if want.scope == firstAnchorScope {
+					// Demand the signed, unchanged child scope with real source
+					// carriers and no checkpoint. Never synthesize a missing anchor.
+					require.True(t, want.stage == rgb11ColdObservePending && want.first && !want.pending)
+					mustObserve = key
+				}
+			}
+			require.NotEmpty(t, mustObserve, "repaired reopen did not cover the fixed child/1 scope")
+		}
+		for key := range plans {
+			require.Equal(t, rgb11ColdAwaitAccount, r.load(key).coldStartup)
+		}
+		coreSynchronizeRestoredAccount(t, target)
+		for key, want := range plans {
+			state := r.load(key)
+			require.Equal(t, want.stage, state.coldStartup, "wrong state at account handoff")
+			require.Equal(t, want.first, state.firstAnchor != nil)
+			if want.scope != repaired {
+				store := rgb11wallet.NewProjectionStore(target.db, nil)
+				require.NoError(t, store.SetScope(key))
+				reader := &rgb11Manager{Manager: target, projectionStore: store}
+				checkpoint, err := reader.loadRGB11L1MonitorCheckpoint()
+				if want.prior == nil {
+					require.ErrorIs(t, err, indexer.ErrKeyNotFound, "alignment must not publish the first checkpoint")
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, want.prior, checkpoint, "alignment must not replace an existing checkpoint")
+				}
+			}
+			if want.first {
+				anchor := state.firstAnchor
+				target.mutex.RLock()
+				current := target.accountNoticeCurrentLocked(*anchor)
+				target.mutex.RUnlock()
+				require.True(t, current && anchor.provider == rgb11AccountManagedProviderID &&
+					anchor.scope == want.scope && anchor.outcome == accountSyncAligned)
+			}
+			anchors[key] = state.firstAnchor
+			require.Zero(t, len(state.ProofFaults))
+			require.Zero(t, len(state.ReservationConflicts))
+			require.Equal(t, "idle", state.ReconciliationState)
+			if want.stage == 0 {
+				require.Empty(t, state.ColdCarrierCheck)
+			} else {
+				require.Equal(t, "syncing", state.ColdCarrierCheck)
+			}
+		}
+		verifyLocal()
+		require.Zero(t, endpoint.batches.Load(), "local recovery assertions must precede the carrier batch")
+	}()
+	target.driveRGB11ColdStartup()
+	require.Eventually(t, func() bool {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		worker := r.reconciliations[job]
+		return worker != nil && !worker.running
+	}, 10*time.Second, 20*time.Millisecond, "cold carrier worker did not finish")
+	expectedBatches := 0
+	if repaired != "" {
+		expectedBatches = 1
+	}
+	require.EqualValues(t, expectedBatches, endpoint.batches.Load(), "unexpected cold carrier batch count")
+	for key, want := range plans {
+		state := r.load(key)
+		if want.stage == rgb11ColdObservePending {
+			require.Equal(t, rgb11ColdObservePending, state.coldStartup, "another scope cannot release this hold")
+			require.Equal(t, "syncing", state.ColdCarrierCheck)
+			require.True(t, state.firstAnchor == anchors[key])
+		} else {
+			require.Zero(t, state.coldStartup, "the original eligible scope did not finish")
+			require.Empty(t, state.ColdCarrierCheck)
+		}
+	}
+	observed := coreColdScopeTicks(t, target, endpoint, plans, anchors)
+	if repaired != "" {
+		pending, seen := observed[mustObserve]
+		require.True(t, seen && !pending && r.load(mustObserve).coldStartup == 0,
+			"fixed child/1 must complete both real monitor observations before business resumes")
+	}
+	return observed
 }
 
 // Failure-only observations: do not retry synchronization, validate a different
@@ -230,7 +581,7 @@ func coreLogRGBViewDiff(t *testing.T, source, target coreRGBView) {
 // exact root/child scope is missing, so the full-suite path reuses its existing
 // assets and does not reinitialize or replace the account.
 func corePrepRGBFailureScopes(t *testing.T, source *Manager,
-	cfg coreE2EConfig, chain *coreE2EChain) {
+	cfg coreE2EConfig, chain *coreE2EChain) string {
 	t.Helper()
 	originalWallet, originalAccount := source.GetCurrentWalletId(), source.GetCurrentAccountId()
 	defer func() {
@@ -334,6 +685,8 @@ func corePrepRGBFailureScopes(t *testing.T, source *Manager,
 	}
 	coreWaitPrivateBackup(t, source)
 	coreVerifyPaidRecords(t, source, cfg)
+	// Fixed independent child/1: this fixture just verified its issued UDA.
+	return (AccountManagedDataScope{Network: source.cfg.Chain, WalletFingerprint: childFingerprint, AccountIndex: 1}).ID()
 }
 
 func coreRGBRecoveryFailuresE2E(t *testing.T, source *Manager, cfg coreE2EConfig,
@@ -342,7 +695,7 @@ func coreRGBRecoveryFailuresE2E(t *testing.T, source *Manager, cfg coreE2EConfig
 	// Adopt earlier independent-manager publications before this fixture adds
 	// any real catalog or RGB ownership changes.
 	coreSynchronizeRestoredAccount(t, source)
-	corePrepRGBFailureScopes(t, source, cfg, chain)
+	firstAnchorScope := corePrepRGBFailureScopes(t, source, cfg, chain)
 	load := func(t *testing.T) (*Manager, *RecoveredAccountManagementState) {
 		t.Helper()
 		target := coreNewE2EManager(t, cfg, chain, "")
@@ -380,6 +733,7 @@ func coreRGBRecoveryFailuresE2E(t *testing.T, source *Manager, cfg coreE2EConfig
 		})
 		preparedAt := time.Now()
 		prepareBroadcasts := chain.broadcastCount()
+		sourceViews := make(map[string]coreRGBView)
 		coreSuspendRGBDevice(t, source)
 		for _, entry := range source.GetWalletCatalog() {
 			coreRequire(t, "select source recovery baseline wallet", source.SwitchWallet(entry.ID, coreE2EPassword))
@@ -388,7 +742,12 @@ func coreRGBRecoveryFailuresE2E(t *testing.T, source *Manager, cfg coreE2EConfig
 				refresh, err := source.RefreshRGB11State(context.Background())
 				coreLogRGBRefreshFailure(t, "source recovery baseline", source, chain, refresh, err)
 				coreRequire(t, "refresh source recovery baseline", err)
-				coreAssertRGBHealth(t, "source recovery baseline", coreRGBSemantic(t, source), refresh)
+				v := coreRGBSemantic(t, source)
+				coreAssertRGBHealth(t, "source recovery baseline", v, refresh)
+				scope := source.localAccountScopeForWallet(source.GetWallet()).ID()
+				_, duplicate := sourceViews[scope]
+				require.False(t, duplicate)
+				sourceViews[scope] = v
 			}
 		}
 		// Publish these fresh per-scope facts before loading the fixed remote
@@ -464,13 +823,20 @@ func coreRGBRecoveryFailuresE2E(t *testing.T, source *Manager, cfg coreE2EConfig
 		samples = append(samples, coreE2EDuration("resume_authenticated_import", started))
 		require.NoError(t, err)
 		coreRGBCompleteRecovery(t, target, material.locator.AccountID)
-		coreSynchronizeRestoredAccount(t, target)
-		nonemptyScopes := 0
-		verify := func(cold bool) {
-			started := time.Now()
-			nonemptyScopes = 0
+		verifyLocal := func() {
 			require.Equal(t, coreCanonicalCatalog(source), coreCanonicalCatalog(target))
 			coreAssertMapEqual(t, "local full RGB closure before fresh evidence", coreLocalRGBBundleDigests(t, target), closureBefore)
+		}
+		nonemptyScopes := 0
+		verify := func(cold bool, repaired string, beforeChain func()) {
+			started := time.Now()
+			nonemptyScopes = 0
+			var observed map[string]bool
+			if cold {
+				beforeChain()
+			} else {
+				observed = coreCheckColdCarriers(t, target, chain, state, sourceViews, material.locator.AccountID, repaired, firstAnchorScope, beforeChain)
+			}
 			selectedWallet, selectedAccount := source.GetCurrentWalletId(), source.GetCurrentAccountId()
 			defer func() {
 				_ = source.SwitchWallet(selectedWallet, coreE2EPassword)
@@ -494,9 +860,13 @@ func coreRGBRecoveryFailuresE2E(t *testing.T, source *Manager, cfg coreE2EConfig
 						nonemptyScopes++
 					}
 					if cold {
-						// Saved confirmations and proofs determine the cold local view.
-						require.Equal(t, sourceView.Available, targetView.Available)
-						require.Equal(t, sourceView.Pending, targetView.Pending)
+						// Before any fresh Bitcoin evidence, recovered ownership is
+						// visible but not spendable. Compare the balance split after
+						// both devices have verified the chain in the fresh phase.
+						require.True(t, targetView.Initialized)
+						require.Equal(t, "syncing", targetView.SyncStatus)
+						require.Empty(t, targetView.Available, "cold RGB cannot be spent before verification")
+						require.Equal(t, sourceView.Assets, targetView.Pending)
 						require.Equal(t, sourceView.Assets, targetView.Assets)
 						require.Equal(t, sourceView.Outputs, targetView.Outputs)
 						require.Equal(t, sourceView.Proofs, targetView.Proofs)
@@ -504,6 +874,21 @@ func coreRGBRecoveryFailuresE2E(t *testing.T, source *Manager, cfg coreE2EConfig
 						require.Equal(t, sourceView.Invoices, targetView.Invoices)
 						require.Equal(t, sourceView.Locked, targetView.Locked)
 						continue
+					}
+					// Use the two original public reads above to check the effect of
+					// this scope's normal ticks, before the original explicit Refresh.
+					if pending, monitored := observed[rgb11StorageScope(restoredID, sub.Index)]; monitored {
+						require.True(t, coreDigest(sourceView.Assets) == coreDigest(targetView.Assets))
+						require.True(t, coreDigest(sourceView.Locked) == coreDigest(targetView.Locked))
+						require.True(t, coreDigest(sourceView.Tasks) == coreDigest(targetView.Tasks))
+						require.True(t, coreDigest(sourceView.Invoices) == coreDigest(targetView.Invoices))
+						if pending {
+							require.Zero(t, len(targetView.Available))
+							require.True(t, coreDigest(targetView.Assets) == coreDigest(targetView.Pending))
+						} else {
+							require.True(t, coreDigest(sourceView.Available) == coreDigest(targetView.Available))
+							require.True(t, coreDigest(sourceView.Pending) == coreDigest(targetView.Pending))
+						}
 					}
 					// Compare runtime health only after both managers reconcile the same
 					// selected scope against current chain evidence. This avoids comparing
@@ -526,6 +911,8 @@ func coreRGBRecoveryFailuresE2E(t *testing.T, source *Manager, cfg coreE2EConfig
 					coreLogRGBUnresolved(t, "recovered target", target, targetRefresh)
 					coreAssertRGBHealth(t, "source", sourceView, sourceRefresh)
 					coreAssertRGBHealth(t, "recovered target", targetView, targetRefresh)
+					require.Equal(t, sourceView.Available, targetView.Available)
+					require.Equal(t, sourceView.Pending, targetView.Pending)
 					require.Equal(t, sourceRefresh.Unresolved, targetRefresh.Unresolved,
 						"fresh source and recovered target must agree on unresolved chain evidence")
 					if coreDigest(sourceView) != coreDigest(targetView) {
@@ -582,7 +969,7 @@ func coreRGBRecoveryFailuresE2E(t *testing.T, source *Manager, cfg coreE2EConfig
 			require.Equal(t, broadcasts, chain.broadcastCount())
 			samples = append(samples, coreE2EDuration("complete_closure_verification", started))
 		}
-		verify(false)
+		verify(false, fault.failedScope, verifyLocal)
 		reopen(1)
 		coreRGBCompleteRecovery(t, target, material.locator.AccountID)
 		started = time.Now()
@@ -592,14 +979,14 @@ func coreRGBRecoveryFailuresE2E(t *testing.T, source *Manager, cfg coreE2EConfig
 		require.True(t, target.GetAccountManagementStatus().RecoveryConfigured)
 		require.False(t, target.GetAccountManagementStatus().DKVSWriteAllowed,
 			"cold local data does not establish an online write session")
-		// Check every cold scope before a remote receive could repair it. This
-		// native fixture has no background worker; fresh reconciliation needs
-		// the same real account synchronization as an online wallet entry.
-		verify(true)
-		coreSynchronizeRestoredAccount(t, target)
-		require.True(t, target.GetAccountManagementStatus().DKVSWriteAllowed,
-			"fresh chain reconciliation requires verified account readiness")
-		verify(false)
+		// Check every cold scope before any remote receive or chain check can
+		// repair it. Then synchronize the account explicitly, not via a worker.
+		verify(true, "", verifyLocal)
+		verify(false, "", func() {
+			require.True(t, target.GetAccountManagementStatus().DKVSWriteAllowed,
+				"fresh chain reconciliation requires verified account readiness")
+			verifyLocal()
+		})
 		samples = append(samples, map[string]any{"phase": "scenario_counts", "counts": map[string]int{"broadcast": chain.broadcastCount() - broadcasts}, "workload": map[string]int{"wallets": len(source.GetWalletCatalog()), "rgb_scopes": rgbItems, "nonempty_rgb_scopes": nonemptyScopes, "physical_reopens": 2}})
 	})
 

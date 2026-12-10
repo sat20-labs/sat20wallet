@@ -312,25 +312,88 @@ func TestImportFailureKeepsCatalog(t *testing.T) {
 	old := _chain
 	_chain = "testnet"
 	t.Cleanup(func() { _chain = old })
-	remote := newRGB11MemoryDKVSHTTP()
-	source, _, _ := newImportSource(t, remote)
-	target, provider, _ := newImportGroup(t, remote)
+	const scope = AccountManagedDataGlobalScope
 	injected := errors.New("review provider interruption")
-	provider.importErr = injected
-	require.NoError(t, restoreImportGroup(t, target, source))
-	require.Positive(t, provider.imports)
-	syncImportGroup(t, target, injected)
-	before := importModuleTarget(t, target, provider.id, []byte("A"))
-	require.NoError(t, target.UpdateWalletName(target.GetAccountManagementStatus().RootWalletID, "Edited while independent module restores"))
-	require.ErrorIs(t, target.SyncAccountManagementState(nil), injected)
-	after := importModuleTarget(t, target, provider.id, []byte("A"))
-	require.Equal(t, before.Value, after.Value)
-	require.Equal(t, "Edited while independent module restores", target.GetWalletCatalog()[0].Name)
-	provider.importErr = nil
-	require.NoError(t, restoreImportGroup(t, target, source))
-	assertImportComplete(t, target, provider, []byte("A"))
-	require.NoError(t, target.SyncAccountManagementState(nil))
-	require.Equal(t, "Edited while independent module restores", target.GetWalletCatalog()[0].Name)
+	checkGrant := func(t *testing.T, target *Manager, want bool) {
+		t.Helper()
+		target.mutex.RLock()
+		defer target.mutex.RUnlock()
+		key := target.accountWriteScopeLocked()
+		require.NotEmpty(t, key, "restored account must have a defined write scope")
+		require.Equal(t, want, target.dkvs.scopeReady(key))
+	}
+
+	t.Run("cold-first-sync", func(t *testing.T) {
+		remote := newRGB11MemoryDKVSHTTP()
+		source, _, _ := newImportSource(t, remote)
+		target, provider, _ := newImportGroup(t, remote)
+		provider.importErr = injected
+		require.NoError(t, restoreImportGroup(t, target, source))
+		require.Positive(t, provider.imports)
+		catalog := target.GetWalletCatalog()
+		require.Len(t, catalog, 1)
+		rootID := target.GetAccountManagementStatus().RootWalletID
+		require.Equal(t, rootID, catalog[0].ID)
+		before := importModuleTarget(t, target, provider.id, []byte("A"))
+		imports := provider.imports
+		err := target.SyncAccountManagementState(nil)
+		require.ErrorIs(t, err, injected)
+		require.True(t, accountModuleOnly(err))
+		require.Greater(t, provider.imports, imports)
+		checkGrant(t, target, false)
+		require.Equal(t, ErrDKVSPathNotSynced, target.CheckAccountWrite("wallets", scope))
+		const name = "Cold retry rename"
+		require.Equal(t, ErrDKVSPathNotSynced, target.UpdateWalletName(rootID, name))
+		require.Equal(t, catalog, target.GetWalletCatalog())
+		after := importModuleTarget(t, target, provider.id, []byte("A"))
+		require.Equal(t, before.Value, after.Value)
+
+		// Retry the same account without reimporting or replacing its manager.
+		provider.importErr = nil
+		syncImportGroup(t, target, nil)
+		checkGrant(t, target, true)
+		assertImportComplete(t, target, provider, []byte("A"))
+		require.NoError(t, target.UpdateWalletName(rootID, name))
+		require.Equal(t, name, target.GetWalletCatalog()[0].Name)
+	})
+
+	t.Run("qualified-directory", func(t *testing.T) {
+		remote := newRGB11MemoryDKVSHTTP()
+		source, sourceProvider, _ := newImportSource(t, remote)
+		target, provider, _ := newImportGroup(t, remote)
+		require.NoError(t, restoreImportGroup(t, target, source))
+		syncImportGroup(t, target, nil)
+		checkGrant(t, target, true)
+		assertImportComplete(t, target, provider, []byte("A"))
+
+		provider.importErr = injected
+		imports := provider.imports
+		want := []byte("B")
+		stageManagedImportTestPayload(t, source, sourceProvider, want)
+		require.NoError(t, source.SyncAccountManagementState(nil))
+		syncImportGroup(t, target, injected)
+		require.Greater(t, provider.imports, imports)
+		checkGrant(t, target, true)
+		before := importModuleTarget(t, target, provider.id, want)
+		require.ErrorIs(t, target.CheckAccountWrite(provider.id, scope), ErrAccountManagedDataImportIncomplete)
+		require.Len(t, provider.payloads, 1)
+		require.Equal(t, []byte("A"), provider.payloads[0].Payload)
+
+		// Keep the original rename and restore checks on an authorized device.
+		const name = "Edited while independent module restores"
+		rootID := target.GetAccountManagementStatus().RootWalletID
+		require.NoError(t, target.UpdateWalletName(rootID, name))
+		require.ErrorIs(t, target.SyncAccountManagementState(nil), injected)
+		after := importModuleTarget(t, target, provider.id, want)
+		require.Equal(t, before.Value, after.Value)
+		require.Equal(t, name, target.GetWalletCatalog()[0].Name)
+		provider.importErr = nil
+		require.NoError(t, restoreImportGroup(t, target, source))
+		assertImportComplete(t, target, provider, want)
+		require.NoError(t, target.SyncAccountManagementState(nil))
+		require.NoError(t, target.CheckAccountWrite(provider.id, scope))
+		require.Equal(t, name, target.GetWalletCatalog()[0].Name)
+	})
 }
 
 func TestFinalReviewSwitchWalletStatusFailureIsReported(t *testing.T) {

@@ -214,11 +214,12 @@ test('UI lock keeps the runtime, clears credentials/grants and rejects approvals
   assert.equal(await h.grants.getMatchingDappGrant(grant.origin, scope, 'accounts:read'), null)
   assert.throws(() => h.identity.assertWalletIdentityReady(scope.identityGeneration))
   await assert.rejects(h.approve.showApprove({ action: 'signMessage' }), /must be unlocked/)
-  assert.equal(h.calls.length, 0, 'UI lock must not call SDK lock/release/stop')
+  assert.deepEqual(h.calls, [['clearSettingsUTXORelease']], 'UI lock only clears the Settings release challenge')
   const [error] = await h.store.unlockWallet('wrong-password')
   assert.match(error.message, /password is incorrect/)
   assert.equal(h.state.locked, true)
   assert.equal(h.session.isWalletSessionUnlocked(), false)
+  assert.deepEqual(h.calls, [['clearSettingsUTXORelease'], ['unlockWallet', 'wrong-password']])
 })
 
 test('100 UI lock/unlock cycles only re-authenticate the existing runtime', async () => {
@@ -234,9 +235,10 @@ test('100 UI lock/unlock cycles only re-authenticate the existing runtime', asyn
     assert.equal(h.state.locked, false)
     assert.ok(h.identity.assertWalletIdentityReady() > oldGeneration)
     assert.throws(() => h.identity.assertWalletIdentityReady(oldGeneration), /generation changed/)
+    assert.deepEqual(h.calls.slice(i * 3), [
+      ['clearSettingsUTXORelease'], ['unlockWallet', 'correct-password'], ['getWalletCatalog'],
+    ])
   }
-  assert.equal(h.calls.filter(([name]) => name === 'getWalletCatalog').length, 100)
-  assert.deepEqual(h.calls.map(([name]) => name).filter(name => name !== 'getWalletCatalog'), Array(100).fill('unlockWallet'))
 })
 
 test('locked PWA facades refuse signing, export and channel mutation but allow explicit release', async () => {
@@ -254,9 +256,9 @@ test('locked PWA facades refuse signing, export and channel mutation but allow e
     assert.match(error.message, /must be unlocked/, method)
     assert.equal(result, undefined)
   }
-  assert.equal(h.calls.length, 0)
+  assert.deepEqual(h.calls, [['clearSettingsUTXORelease']])
   assert.equal((await h.wallet.release())[0], undefined)
-  assert.equal(h.calls[0][0], 'release')
+  assert.deepEqual(h.calls, [['clearSettingsUTXORelease'], ['release']])
 })
 
 test('lock rejects a signature result after immediate SDK dispatch', async () => {
@@ -300,7 +302,9 @@ test('cold unlock reconciles SDK identity and already-unlocked errors are not au
   assert.equal((await h.store.unlockWallet('correct-password'))[0], undefined)
   assert.equal(h.state.locked, false)
   h.identity.assertWalletIdentityReady()
-  assert.deepEqual(h.calls.map(([name]) => name), ['unlockWallet', 'getWalletCatalog'])
+  assert.deepEqual(h.calls, [
+    ['clearSettingsUTXORelease'], ['unlockWallet', 'correct-password'], ['getWalletCatalog'],
+  ])
   assert.equal(h.state.address, 'address')
   assert.equal(h.state.pubkey, 'pubkey')
   assert.equal(h.state.walletId, '1')
@@ -602,7 +606,7 @@ test('network reload persists only the target, notifies the old DApp, and preser
       assert.equal(h.state.network, 'testnet', 'the outgoing page retains its old identity')
       assert.equal(h.state.locked, true)
       assert.equal(h.session.isWalletSessionUnlocked(), false)
-      assert.deepEqual(h.calls.map(([name]) => name), ['release'])
+      assert.deepEqual(h.calls, [['clearSettingsUTXORelease'], ['release']])
     }
     assert.deepEqual(writes, [['network', 'mainnet']])
   }

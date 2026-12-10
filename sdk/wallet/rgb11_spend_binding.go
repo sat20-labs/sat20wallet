@@ -351,7 +351,7 @@ func (p *rgb11Manager) reserveRGB11SpendInputs(packet *psbt.Packet, owner string
 }
 
 func (p *rgb11Manager) withBoundRGB11Spend(pending *rgb11wallet.PendingTransfer, sign func() error) error {
-	return p.withRGB11SpendInputGate(pending, sign != nil, func(_ []rgb11BoundSpendInput) error {
+	return p.withRGB11SpendInputGate(pending, sign != nil, nil, func(_ []rgb11BoundSpendInput) error {
 		if sign != nil {
 			return sign()
 		}
@@ -359,37 +359,54 @@ func (p *rgb11Manager) withBoundRGB11Spend(pending *rgb11wallet.PendingTransfer,
 	})
 }
 
-// The callback performs either purely local signing or in-memory publication
-// of a permit. Do not hold either lock across an irreversible backend request.
-func (p *rgb11Manager) withRGB11SpendInputGate(pending *rgb11wallet.PendingTransfer, durable bool, accept func([]rgb11BoundSpendInput) error) error {
-	if pending == nil || pending.ReservationID == "" || p.utxoLockerL1 == nil || p.projectionStore == nil {
-		return ErrRGB11AssetPreservation
-	}
+func rgb11PendingSpendBindings(pending *rgb11wallet.PendingTransfer) (*wire.MsgTx, []rgb11BoundSpendInput, error) {
 	packet, err := psbt.NewFromRawBytes(bytes.NewReader(pending.SignedPSBT), false)
 	if err != nil {
-		return fmt.Errorf("%w: missing or invalid prepared input bindings", ErrRGB11AssetPreservation)
+		return nil, nil, fmt.Errorf("%w: missing or invalid prepared input bindings", ErrRGB11AssetPreservation)
 	}
 	tx, err := decodeRGB11BroadcastTx(pending.SignedTx)
 	if err != nil || !sameRGB11UnsignedTx(tx, packet.UnsignedTx) || tx.TxID() != pending.State.WitnessTxID {
-		return ErrRGB11AssetPreservation
+		return nil, nil, ErrRGB11AssetPreservation
 	}
 	bindings, err := readRGB11SpendBindings(packet)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if len(bindings) != len(pending.State.InputOutPoints) {
-		return ErrRGB11AssetPreservation
+		return nil, nil, ErrRGB11AssetPreservation
 	}
 	for i, input := range bindings {
 		if input.point != pending.State.InputOutPoints[i] {
-			return ErrRGB11AssetPreservation
+			return nil, nil, ErrRGB11AssetPreservation
 		}
+	}
+	return tx, bindings, nil
+}
+
+// The callback performs either purely local signing or in-memory publication
+// of a permit. Do not hold either lock across an irreversible backend request.
+func (p *rgb11Manager) withRGB11SpendInputGate(pending *rgb11wallet.PendingTransfer,
+	durable bool, direct *rgb11DirectDispatch, accept func([]rgb11BoundSpendInput) error) error {
+	if pending == nil || pending.ReservationID == "" || p.utxoLockerL1 == nil || p.projectionStore == nil {
+		return ErrRGB11AssetPreservation
+	}
+	tx, bindings, err := rgb11PendingSpendBindings(pending)
+	if err != nil {
+		return err
 	}
 	release := p.beginRGB11ReservationRead()
 	defer release()
 	if durable {
-		if err := p.checkRGB11DurableDispatch(pending); err != nil {
+		if err := p.checkRGB11Dispatch(pending, direct); err != nil {
 			return err
+		}
+		if direct != nil {
+			if direct.complete {
+				return nil
+			}
+			if err := p.checkRGB11WitnessQuarantine(tx, true); err != nil {
+				return err
+			}
 		}
 	}
 	locker := p.utxoLockerL1
@@ -414,17 +431,17 @@ func (p *rgb11Manager) withRGB11SpendInputGate(pending *rgb11wallet.PendingTrans
 // All scope managers on the active wallet share this Locker. A concurrent local
 // proof commit can complete for unrelated points, but not change a pinned input.
 func (p *rgb11Manager) pinBoundRGB11Spend(pending *rgb11wallet.PendingTransfer) (func(), error) {
-	return p.pinRGB11Spend(pending, false)
+	return p.pinRGB11Spend(pending, false, nil)
 }
 
 func (p *rgb11Manager) pinDurableRGB11Spend(pending *rgb11wallet.PendingTransfer) (func(), error) {
-	return p.pinRGB11Spend(pending, true)
+	return p.pinRGB11Spend(pending, true, nil)
 }
 
-func (p *rgb11Manager) pinRGB11Spend(pending *rgb11wallet.PendingTransfer, durable bool) (func(), error) {
+func (p *rgb11Manager) pinRGB11Spend(pending *rgb11wallet.PendingTransfer, durable bool, direct *rgb11DirectDispatch) (func(), error) {
 	locker := p.utxoLockerL1
 	var pinned []rgb11BoundSpendInput
-	err := p.withRGB11SpendInputGate(pending, durable, func(bindings []rgb11BoundSpendInput) error {
+	err := p.withRGB11SpendInputGate(pending, durable, direct, func(bindings []rgb11BoundSpendInput) error {
 		for _, input := range bindings {
 			if locker.rgbSpendPins[input.point] != "" {
 				return rgb11SpendInFlight(input.point)
@@ -439,7 +456,7 @@ func (p *rgb11Manager) pinRGB11Spend(pending *rgb11wallet.PendingTransfer, durab
 		pinned = bindings
 		return nil
 	})
-	if err != nil {
+	if err != nil || (direct != nil && direct.complete) {
 		return nil, err
 	}
 	return sync.OnceFunc(func() {

@@ -14,6 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// The exact browser root used by the offline RGB ownership checks.
+const sdkPWAOfflineRGBRoot = "TestSDKPWARealRegtestRGBOfflineBalanceBrowser"
+
 // Each browser entry builds the current checkout in a private directory.
 // The PWA's normal integrity loader verifies these bytes; public/ is untouched.
 func buildPWAWalletRuntime(t *testing.T, ctx context.Context, sdk string, posActivation ...int32) (string, string) {
@@ -67,7 +70,13 @@ func buildPWAWalletRuntime(t *testing.T, ctx context.Context, sdk string, posAct
 		}
 		_, exists := replacements[source]
 		require.False(t, exists, "inherited overlay already defines the POS override")
-		content := []byte(fmt.Sprintf("package chaincfg\n\nfunc init() { TestNetParams.POSV2Height = %d; RegressionNetParams.POSV2Height = %d }\n", posActivation[0], posActivation[0]))
+		config := fmt.Sprintf("RegressionNetParams.POSV2Height = %d", posActivation[0])
+		if pwaPOSFromFirst(t) {
+			require.Equal(t, pwaFirstPOSHeight, posActivation[0])
+		} else {
+			config = fmt.Sprintf("TestNetParams.POSV2Height = %d; %s", posActivation[0], config)
+		}
+		content := []byte(fmt.Sprintf("package chaincfg\n\nfunc init() { %s }\n", config))
 		overlaySource := filepath.Join(dir, "zz_sat20_e2e_pos_override.go")
 		require.NoError(t, os.WriteFile(overlaySource, content, 0600))
 		replacements[source] = overlaySource

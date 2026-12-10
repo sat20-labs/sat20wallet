@@ -30,6 +30,7 @@ type rgb11ResolvedRecoveryProjection struct {
 	preserveFaults    bool   // additive publication does not reclassify existing proofs
 	snapshot          *RGB11WalletSnapshot
 	lockReasons       map[string]string
+	carrierValues     map[string]int64 // verified current BTC output values, not recovery data
 	confirmedSpends   map[string]int64
 	forkCommit        *rgb11ForkCommit          // commit the scoped checkpoint with exact client spends
 	spendBlocks       map[string]l1CarrierPoint // only network-derived retirements
@@ -41,6 +42,7 @@ type rgb11ResolvedRecoveryProjection struct {
 	publication       *rgb11CarrierPublication
 	spliceReanchors   map[string]rgbSpliceReanchor
 	directAllocations map[string][32]byte // authenticated Direct receipt, indexed by exact outpoint
+	directValues      map[string]int64    // verified BTC outputs for the first confirmed Direct locks
 	tickerInfos       []*indexer.TickerInfo
 	checkEvidence     func() error
 	faults            []rgb11wallet.ProofFault
@@ -60,6 +62,7 @@ type rgb11RecoveryProofCandidate struct {
 	producerStatus  *rgb11wallet.BitcoinTxStatus
 	currentStatus   string
 	confirmations   int64
+	carrierValue    int64
 	bitcoinSpentAt  l1CarrierPoint // exact BTC input; does not prove an RGB transition
 	prepared        bool
 	outspend        *rgb11wallet.BitcoinOutspend
@@ -883,11 +886,12 @@ func rgb11ConsumerInputKey(consumer rgb11SnapshotConsumerInput) (string, error) 
 
 func (p *rgb11Manager) resolveRGB11RecoveryProjection(ctx context.Context,
 	snapshot *RGB11WalletSnapshot, expandedReceipts ...string) (*rgb11ResolvedRecoveryProjection, error) {
-	return p.resolveRGB11Recovery(ctx, snapshot, expandedReceipts, nil)
+	return p.resolveRGB11Recovery(ctx, snapshot, expandedReceipts, nil, nil)
 }
 
 func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11WalletSnapshot,
-	expandedReceipts []string, faults []rgb11wallet.ProofFault) (_ *rgb11ResolvedRecoveryProjection, retErr error) {
+	expandedReceipts []string, faults []rgb11wallet.ProofFault,
+	historyOnly map[string]bool) (_ *rgb11ResolvedRecoveryProjection, retErr error) {
 	if p == nil || p.rgbManager == nil ||
 		p.rgbManager.projectionStore == nil || snapshot == nil {
 		return nil, ErrRGB11Inconsistent
@@ -1103,7 +1107,11 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		reveals = append(reveals, seal)
 	}
 	validator := rgb11wallet.NewRGB11ValidatorWithReveals(reveals...)
-	consumers, validatedHistories, err := rgb11SnapshotConsignmentConsumers(ctx, validator, evidence, objects)
+	var skipHistory map[string]bool
+	if len(proofs) == 0 && len(outputs) == 0 && len(journals) == 0 && len(expandedReceipts) == 0 && len(faults) == 0 {
+		skipHistory = p.rgb11PureHistoryObjects(snapshot, historyOnly, transfers, receipts, objects)
+	}
+	consumers, validatedHistories, err := rgb11SnapshotConsumersExcept(ctx, validator, evidence, objects, skipHistory)
 	if err != nil {
 		return nil, err
 	}
@@ -1599,6 +1607,11 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 				if err := validateCarrier(proof, output, utxo); err != nil {
 					return nil, err
 				}
+				if status.Confirmed && utxo.Confirmations > 0 {
+					// The same outpoint already matched the raw vout, the
+					// authenticated allocation and the current unspent output.
+					state.carrierValue = utxo.Value
+				}
 				// The carrier producer and RGB assignment witness differ for
 				// graph blind seals. Carrier evidence above proves the Bitcoin
 				// outpoint; only the core-validated witness for this exact Opout
@@ -1822,6 +1835,7 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 
 	updates := make([]rgb11wallet.SnapshotProofUpdate, 0, len(proofs))
 	lockReasons := make(map[string]string, len(proofs))
+	var carrierValues map[string]int64
 	confirmedSpends := make(map[string]int64)
 	spendBlocks := make(map[string]l1CarrierPoint)
 	clientSpends := make(map[string]l1CarrierPoint)
@@ -1882,6 +1896,12 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		current.Confirmations = state.confirmations
 		if !state.activeOperation && rgb11ProofIsAvailable(&current, requirements) {
 			reason = sdkcommon.UtxoLockRGB
+			if state.carrierValue > 0 {
+				if carrierValues == nil {
+					carrierValues = make(map[string]int64)
+				}
+				carrierValues[proof.OutPoint] = state.carrierValue
+			}
 		}
 		if previous := lockReasons[proof.OutPoint]; previous == sdkcommon.UtxoLockRGBPending {
 			continue
@@ -1962,7 +1982,8 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 	}
 
 	return &rgb11ResolvedRecoveryProjection{
-		snapshot: &resolved, lockReasons: lockReasons, confirmedSpends: confirmedSpends, tickerInfos: tickerInfos, publication: publication,
+		snapshot: &resolved, lockReasons: lockReasons, carrierValues: carrierValues,
+		confirmedSpends: confirmedSpends, tickerInfos: tickerInfos, publication: publication,
 		spendBlocks: spendBlocks, clientSpends: clientSpends, spendObservation: l1CarrierPoint{Height: expectedTip.Height, Hash: expectedTip.BlockHash}, recoveryEpoch: epoch,
 		ownSpendCarriers: ownSpendCarriers, spliceReanchors: spliceReanchors, pinSpliceBranch: pinSpliceBranch,
 		checkEvidence: func() error {

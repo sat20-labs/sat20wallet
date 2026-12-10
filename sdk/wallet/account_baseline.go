@@ -16,7 +16,7 @@ type accountBaseline struct {
 	remoteIndex  *dkvsValue
 	catalog      AccountManagedDataCatalog
 	needsRestore bool
-	readyLater   bool
+	earlyReady   bool
 	wrapper      *accountLocalKV
 	finish       func(error)
 }
@@ -24,7 +24,11 @@ type accountBaseline struct {
 // Establish service/identity readiness separately from module snapshot exports.
 // First local backup may follow in the existing worker; cold imports must finish.
 func (p *Manager) prepareAccountBaseline(ctx context.Context) (*accountBaseline, error) {
-	return p.prepareAccountBaselineFromWatch(ctx, nil)
+	base, err := p.prepareAccountBaselineFromWatch(ctx, nil)
+	if err == nil && base.earlyReady {
+		base.finish(nil)
+	}
+	return base, err
 }
 
 func (p *Manager) prepareAccountBaselineFromWatch(ctx context.Context, view *accountWatchView) (base *accountBaseline, result error) {
@@ -219,7 +223,7 @@ func (p *Manager) prepareAccountBaselineFromWatch(ctx context.Context, view *acc
 			return nil, ErrAccountManagedDataImportIncomplete
 		}
 	}
-	readyLater := !wasReady && !(remoteIndex == nil && snapshot.profile.InitialBackupPending)
+	earlyReady := wasReady || (remoteIndex == nil && snapshot.profile.InitialBackupPending)
 	needsRestore, err := p.primeAccountImports(index)
 	if err != nil {
 		return nil, err
@@ -234,10 +238,8 @@ func (p *Manager) prepareAccountBaselineFromWatch(ctx context.Context, view *acc
 		if err := p.ensureAccountModules(catalog, index); err != nil {
 			return nil, err
 		}
-		if !readyLater {
-			finish(nil)
-		}
 	}
 
-	return &accountBaseline{snapshot: snapshot, store: store, index: index, remoteIndex: remoteIndex, catalog: catalog, needsRestore: needsRestore, readyLater: readyLater, wrapper: missingWrapper, finish: finish}, nil
+	return &accountBaseline{snapshot: snapshot, store: store, index: index, remoteIndex: remoteIndex, catalog: catalog,
+		needsRestore: needsRestore, earlyReady: !needsRestore && earlyReady, wrapper: missingWrapper, finish: finish}, nil
 }

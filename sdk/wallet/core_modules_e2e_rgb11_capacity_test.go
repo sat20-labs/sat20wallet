@@ -68,6 +68,7 @@ func coreRGBRecoveryCapacityBoundaryE2E(t *testing.T, cfg coreE2EConfig,
 		coreAssert(t, receiveInvoice != nil && receiveInvoice.RequestID != "" && receiveInvoice.Invoice != "",
 			"receiver scope 1 did not create a durable Standard witness invoice")
 
+		coreSeedProxyAnchor(t, sender, chain)
 		beforeBroadcast := chain.broadcastCount()
 		prepared, err := sender.PrepareRGB11Transfer(context.Background(), RGB11SendRequest{
 			Invoice: receiveInvoice.Invoice, FeeRate: 2, MinConfirmations: 1,
@@ -392,7 +393,7 @@ func coreLogRGB11AccountPackageSize(t *testing.T, label string, manager *Manager
 		rpkRaw += coreRecoveryPackageRawSize(t, payload.Payload)
 		rpkEncoded += len(payload.Payload)
 	}
-	t.Logf("core-e2e: %s RPK_raw=%d RPK_deflate=%d AMD=%d ADE=%d DKB1=%d", label,
+	t.Logf("core-e2e: %s RPK_raw=%d RPK_encoded=%d AMD=%d ADE=%d DKB1=%d", label,
 		rpkRaw, rpkEncoded, size.AMDBytes, size.ADEBytes, size.DKB1Bytes)
 }
 

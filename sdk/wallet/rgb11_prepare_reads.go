@@ -3,8 +3,15 @@ package wallet
 import (
 	"bytes"
 
+	"github.com/sat20-labs/rgb11/consensus"
+	coreconsignment "github.com/sat20-labs/rgb11/consignment"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
+
+type rgb11SpendHistory struct {
+	base       *coreconsignment.Container
+	parentHash string
+}
 
 // rgb11PrepareReads lives only while one RGB transaction is prepared. Broadcast and
 // retry never use the cached preparation facts.
@@ -12,6 +19,7 @@ type rgb11PrepareReads struct {
 	*rgb11CandidateEvidence
 	genesis          *string
 	outputs          map[string]*TxOutput
+	histories        map[consensus.ContractID]rgb11SpendHistory
 	minConfirmations uint8
 	inflation        bool
 }
@@ -39,6 +47,18 @@ func (r *rgb11PrepareReads) GetGenesisHash() (string, error) {
 		r.genesis = &hash
 	}
 	return hash, err
+}
+
+func (p *rgb11Manager) preparedSpendHistory(reads *rgb11PrepareReads, id consensus.ContractID,
+	selected []rgb11SpendAllocation) (*coreconsignment.Container, string, error) {
+	if reads.histories == nil {
+		return p.mergeRGB11SpendHistories(selected)
+	}
+	history, ok := reads.histories[id]
+	if !ok {
+		return nil, "", ErrRGB11Inconsistent
+	}
+	return history.base, history.parentHash, nil
 }
 
 func (p *rgb11Manager) prepareBitcoinEvidence(reads *rgb11PrepareReads) rgb11wallet.BitcoinEvidenceProvider {
