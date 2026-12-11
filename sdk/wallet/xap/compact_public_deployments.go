@@ -3,6 +3,7 @@ package xap
 import (
 	"bytes"
 	"context"
+	"math/big"
 
 	"github.com/sat20-labs/xaplib/asset"
 	"github.com/sat20-labs/xaplib/envelope"
@@ -31,6 +32,9 @@ func (c *IndexClient) CompactPublicDeploymentView(ctx context.Context, q indexap
 			return fail(indexapi.ErrRequest)
 		}
 		refText := indexapi.RefText(ref)
+		if _, duplicate := wanted[refText]; duplicate {
+			return fail(indexapi.ErrRequest)
+		}
 		request.Refs = append(request.Refs, refText)
 		wanted[refText] = ref
 	}
@@ -48,6 +52,9 @@ func (c *IndexClient) CompactPublicDeploymentView(ctx context.Context, q indexap
 		}
 		// CompactSnapshot already checks Naming, canonical registration, the
 		// full AssetKey, issuer chain from the pinned slots, and exact definition.
+		if a.Naming == nil {
+			return fail(indexapi.ErrChanged)
+		}
 		ticker := a.Naming.Ticker
 		meta, ok := v.NativeAssets[ticker]
 		if !ok || meta != v.Assets[ref] {
@@ -58,8 +65,18 @@ func (c *IndexClient) CompactPublicDeploymentView(ctx context.Context, q indexap
 		if err != nil {
 			return fail(err)
 		}
+		if _, duplicate := deployments[ticker]; duplicate {
+			return fail(indexapi.ErrAmbiguousName)
+		}
 		nativeAssets[ticker] = meta
 		deployments[ticker] = deployment
+		delete(wanted, a.Ref)
+	}
+	if len(wanted) != 0 {
+		return fail(indexapi.ErrChanged)
+	}
+	if err := c.current(ctx, snapshot.View); err != nil {
+		return fail(err)
 	}
 	v.NativeAssets, v.NativeDeployments = nativeAssets, deployments
 	return v, snapshot, nil
@@ -77,7 +94,7 @@ func (c *IndexClient) compactPublicDeployment(ctx context.Context, q indexapi.Qu
 		return zero, indexapi.ErrRequest
 	}
 	// The only supported proof-free DEPLOY is fixed BTC regtest Gas, which
-	// uses its native ID and has no legacy issuer witness. Match the indexer's
+	// uses the common hosted Base and has no legacy issuer witness. Match the indexer's
 	// registration read: parse its body only, and attach the legacy witness
 	// only for a proof-bearing compact DEPLOY, which uses the body ID.
 	var b txcore.Body
@@ -109,8 +126,18 @@ func (c *IndexClient) compactPublicDeployment(ctx context.Context, q indexapi.Qu
 		return zero, err
 	}
 	if origin.System || origin.Chain != deployContext.Chain || origin.Block.Height != ref.Height() ||
-		origin.Block.Hash != blockHash || fixedGas && origin.HostTxID != row.TxID {
+		origin.Block.Hash != blockHash {
 		return zero, indexapi.ErrChanged
+	}
+	if fixedGas {
+		h, err := indexapi.ParseTxID(origin.HostTxID)
+		if err != nil {
+			return zero, err
+		}
+		p, err := txcore.CheckBTCGasDeployBase(e, deployContext, h, row.Base, n.Budget)
+		if err != nil || p.String() != row.TxID {
+			return zero, indexapi.ErrChanged
+		}
 	}
 	return txcore.NativeDeployment{HostChain: origin.Chain, HostTxID: origin.HostTxID}, nil
 }
@@ -154,83 +181,43 @@ func (c *IndexClient) compactDeploymentAction(ctx context.Context, q indexapi.Qu
 // in that block, not an offset in the list of accepted XAP actions.
 type BTCPublicDeploymentSnapshot struct {
 	Terms   asset.PublicDeployTerms
+	Issued  *big.Int // populated only by the pinned name query, not a historical DEPLOY read
 	Origin  indexapi.ActionOriginResponse
 	TxIndex uint32
+	IssuerPkScript []byte // authenticated DEPLOY payer, from the pinned name view
 }
 
-// ReadBTCPublicDeployment reads one explicitly public P in a caller-pinned
-// live BTC regtest view. Do not select P by resolving decrypted holdings.
-// This checks accepted index history only, not raw Bitcoin evidence, the
-// current issued amount, issuer authorization or spendability.
-func (c *IndexClient) ReadBTCPublicDeployment(ctx context.Context, q indexapi.Query, p envelope.TxID,
-	n CompactNetwork) (BTCPublicDeploymentSnapshot, error) {
+// ResolvePublicDeployment resolves a public ticker or canonical AssetName
+// through the existing name index, then checks its canonical DEPLOY action
+// in the same pinned view. The returned Terms include the authenticated
+// MintMode; the wallet never guesses it from a receiving address or request.
+// As with ReadBTCPublicDeployment, this is accepted-history observation,
+// not independent native source authentication or a mint authorization.
+func (c *IndexClient) ResolvePublicDeployment(ctx context.Context, q indexapi.NameRequest, n CompactNetwork) (BTCPublicDeploymentSnapshot, error) {
 	var zero BTCPublicDeploymentSnapshot
-	if q.ExpectedView == nil || p == (envelope.TxID{}) {
+	if c == nil || ctx == nil || n.Policy == nil {
 		return zero, indexapi.ErrRequest
 	}
-	q, err := c.beginBTCGas(ctx, q, n)
+	pinned, err := c.beginBTCGas(ctx, q.Query, n)
 	if err != nil {
 		return zero, err
 	}
-	xctx := n.Policy.Instance()
-	origin, err := c.ActionOrigin(ctx, indexapi.ActionOriginRequest{Query: q, TxID: p.String()})
-	if err != nil {
-		return zero, err
-	}
-	if origin.System || origin.Chain != xctx.Chain {
-		return zero, indexapi.ErrUnsupported
-	}
-	block, err := c.ScanBlock(ctx, indexapi.ScanRequest{
-		Query: q, Chain: origin.Chain, Height: origin.Block.Height, BlockHash: origin.Block.Hash, Limit: indexapi.MaxItems,
-	})
-	if err != nil {
-		return zero, err
-	}
-	var row *indexapi.Action
-	for i := range block.Actions {
-		if block.Actions[i].TxID != origin.TxID {
-			continue
-		}
-		if row != nil {
-			return zero, indexapi.ErrChanged
-		}
-		row = &block.Actions[i]
-	}
-	if row == nil {
-		return zero, indexapi.ErrChanged
-	}
-	pos, err := indexapi.DecimalUint(row.Position)
-	if err != nil {
-		return zero, err
-	}
-	height, index, err := sutxo.SplitBirthPosition(pos)
-	if err != nil || height != origin.Block.Height || index == 0 || index == sutxo.SystemTxIndex {
-		return zero, indexapi.ErrRequest
-	}
-	e, err := envelope.Decode(row.Envelope, n.Budget.Bytes)
-	if err != nil {
-		return zero, err
-	}
-	if !txcore.BTCPublicDeployFrame(e) {
-		return zero, indexapi.ErrUnsupported
-	}
-	d, err := txcore.ParseBTCPublicDeploy(e, n.Budget.Bytes)
-	if err != nil {
-		return zero, err
-	}
-	if d.Context() != xctx {
-		return zero, indexapi.ErrInstance
-	}
-	h, err := indexapi.ParseTxID(origin.HostTxID)
-	if err != nil {
-		return zero, err
-	}
-	derived, _, err := d.HostedIDs(xctx, h)
-	if err != nil {
-		return zero, err
-	}
-	if derived != p {
-		return zero, indexapi.ErrChanged
-	}
-	return BTCPublicDeploymentSnapshot{Terms: d.Terms(), Origin: origin, TxIndex: uint32(index)}, nil
+	q.Query = pinned
+	d, issued, issuer, err := c.client.ResolvePublicDeployment(ctx, q, n.Policy.Instance(), n.Budget.Bytes)
+	if err != nil { return zero, err }
+	if err := c.current(ctx, d.Origin.View); err != nil { return zero, err }
+	return BTCPublicDeploymentSnapshot{Terms:d.Terms, Issued:issued, Origin:d.Origin, TxIndex:d.TxIndex, IssuerPkScript:issuer}, nil
+}
+
+// ReadBTCPublicDeployment reads a canonical accepted deployment in a pinned view.
+func (c *IndexClient) ReadBTCPublicDeployment(ctx context.Context, q indexapi.Query, p envelope.TxID,
+ n CompactNetwork) (BTCPublicDeploymentSnapshot, error) {
+ var zero BTCPublicDeploymentSnapshot
+ if q.ExpectedView == nil || p == (envelope.TxID{}) { return zero, indexapi.ErrRequest }
+ q, err := c.beginBTCGas(ctx, q, n)
+ if err != nil { return zero, err }
+ d, err := indexapi.ReadPublicDeployment(ctx, c, q, p, n.Policy.Instance(), n.Budget.Bytes)
+ if err != nil { return zero, err }
+ if err := c.current(ctx, d.Origin.View); err != nil { return zero, err }
+ return BTCPublicDeploymentSnapshot{Terms: d.Terms, Origin: d.Origin, TxIndex: d.TxIndex}, nil
 }

@@ -1,12 +1,13 @@
 package xap
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"github.com/sat20-labs/xaplib/envelope"
 	"strings"
 
+	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
 )
 
@@ -58,9 +59,6 @@ func (c *IndexClient) submissionHost(ctx context.Context, chain uint32) (indexap
 	if e != nil {
 		return indexapi.HostQuery{}, e
 	}
-	if !s.Ready {
-		return indexapi.HostQuery{}, indexapi.ErrNotReady
-	}
 	for _, h := range s.Identity.Hosts {
 		if h.Chain == chain {
 			return indexapi.HostQuery{Instance: c.instance, Chain: chain, Genesis: h.Genesis}, nil
@@ -104,9 +102,24 @@ func (c *IndexClient) RebroadcastSigned(ctx context.Context, chain uint32, signe
 	if e != nil {
 		return indexapi.BroadcastResponse{}, e
 	}
-	q, e := c.submissionHost(ctx, chain)
-	if e != nil {
-		return indexapi.BroadcastResponse{}, e
+	return c.BroadcastRaw(ctx, chain, raw, id)
+}
+
+// BroadcastRaw sends an already signed transaction to the selected host through
+// the wallet's XAP Indexer. hostTxID comes from the local signer and is checked
+// against the submission response even when the transaction has no PreparedAction.
+func (c *IndexClient) BroadcastRaw(ctx context.Context, chain uint32, signed []byte, hostTxID string) (indexapi.BroadcastResponse, error) {
+	if len(signed) == 0 || len(signed) > indexapi.MaxSignedTransactionBytes {
+		return indexapi.BroadcastResponse{}, indexapi.ErrTooLarge
+	}
+	id := strings.TrimPrefix(hostTxID, "0x")
+	if _, err := indexapi.ParseID(id); err != nil {
+		return indexapi.BroadcastResponse{}, err
+	}
+	raw := bytes.Clone(signed)
+	q, err := c.submissionHost(ctx, chain)
+	if err != nil {
+		return indexapi.BroadcastResponse{}, err
 	}
 	return c.broadcastBytes(ctx, q, raw, id)
 }
@@ -126,8 +139,12 @@ func (c *IndexClient) broadcastBytes(ctx context.Context, q indexapi.HostQuery, 
 		// the signed bytes did not reach a node. Always retain the local txid.
 		return unknown, fmt.Errorf("%w: %v", ErrBroadcastUnknown, e)
 	}
-	if response.Validate(q) != nil || response.HostTxID != id {
+	if response.Validate(q) != nil || (response.HostTxID != "" && response.HostTxID != id) {
 		return unknown, ErrBroadcastUnknown
+	}
+	// Nodes may omit a transaction hash from an error response.
+	if response.HostTxID == "" {
+		response.HostTxID = id
 	}
 	return response, nil
 }

@@ -54,10 +54,10 @@ func nativeTD3Mode(t *testing.T) string {
 	t.Helper()
 	mode := os.Getenv(compactTD3Env)
 	switch mode {
-	case "", "older", "fresh", "burn":
+	case "", "older", "fresh", "burn", "local":
 		return mode
 	default:
-		t.Fatal("native T D3 case must explicitly select older, fresh, or burn")
+		t.Fatal("native T D3 case must explicitly select older, fresh, burn, or local")
 		return ""
 	}
 }
@@ -205,41 +205,39 @@ func nativeTD3Full(c *compactLive, mode string, o compactTOriginal, q indexapi.Q
 	r := snwire.OutPoint{Hash: anchor.TxHash(), Index: 0}
 	btc := c.chain(0)
 	fee := new(big.Int)
-	data := []byte{0, 0, 0}
 	out := prev.Assets.Clone()
 	if out[0].Amount.Value.Sign() <= 0 {
 		c.t.Fatal("native T D3 lacks the retained positive BTC destination Gas")
 	}
-	pay := target.out().PkScript
 	payload, err := sncommon.EncodeBTCDescendD3TM(sncommon.BTCDescendD3Target{
-		Destination: uint16(btc), OutPoint: snwire.OutPoint{Hash: snhash.Hash(target.id.Hash), Index: target.id.Index}, PayScript: pay,
+		Destination: uint16(btc), OutPoint: snwire.OutPoint{Hash: snhash.Hash(target.id.Hash), Index: target.id.Index},
 	})
-	compactOK(c.t, err)
-	outer, err := sncommon.NullDataScript(sncommon.CONTENT_TYPE_DESCENDING, payload)
 	compactOK(c.t, err)
 	ctx := snwire.NativeXAPContext{Universe: o.universe, ExecChain: [2]byte{1, 2}}
 	const cap = indexapi.MaxSignedTransactionBytes
-	base, err := snwire.NewDevNativeTBTCBase(ctx, r, snwire.NewTxOut(0, out, outer), data, cap)
-	compactOK(c.t, err)
-	tx, _, err := snwire.ParseNativeXAPTransparentBase(base.BaseBytes(), ctx, snwire.TxVersion, cap)
+	base, err := xapsdk.PrepareNativeDeAnchor(ctx, r, prev, payload, cap)
 	compactOK(c.t, err)
 	before := snscript.NativeXAPPrevout{Output: prev, Assets: map[snwire.AssetName]snscript.NativeXAPRegisteredAsset{
 		prev.Assets[0].Name: {Deployment: snscript.NativeXAPDeployment{Chain: [2]byte{0, 2}, HostTxID: dep.HostTxID}, Precision: gas.Precision},
 	}}
-	key := nativeM2PayKey(c) // the same existing BIP86 subaccount 4 owns this actual T receiver
-	defer key.Zero()
+	owner, err := xapsdk.NewHostWallet(c.root, nativeMRecvSub)
+	compactOK(c.t, err)
 	hashType := snscript.SigHashDefault
 	if mode == "fresh" {
 		hashType = snscript.SigHashAll
 	}
-	sig, err := snscript.SignDevNativeTBTC(base.BaseBytes(), ctx, r, before, hashType, key, cap)
+	full, err := owner.SignNativeXAPTransparent(base, ctx,
+		map[snwire.OutPoint]snscript.NativeXAPPrevout{r: before}, hashType, cap)
 	compactOK(c.t, err)
+	tx, _, err := snwire.ParseNativeXAPTransparentFull(full.FullBytes(), ctx, snwire.TxVersion, cap)
+	compactOK(c.t, err)
+	if len(tx.TxIn) != 1 || len(tx.TxIn[0].Witness) != 1 {
+		c.t.Fatal("native T D3 signer returned an invalid witness vector")
+	}
+	sig := tx.TxIn[0].Witness[0]
 	if hashType == snscript.SigHashDefault && len(sig) != 64 || hashType == snscript.SigHashAll && (len(sig) != 65 || sig[64] != byte(hashType)) {
 		c.t.Fatal("native T D3 signature is not the selected stock P2TR DEFAULT/ALL witness")
 	}
-	tx.TxIn[0].Witness = snwire.TxWitness{sig}
-	full, err := snwire.EncodeNativeXAPTransparentFull(tx, ctx, snwire.TxVersion, cap)
-	compactOK(c.t, err)
 	if full.TxID() != base.TxID() || full.WitnessID() == full.TxID() || !bytes.Equal(full.BaseBytes(), base.BaseBytes()) {
 		c.t.Fatal("native T D3 signature changed the finalized Base or lost its witnessed identity")
 	}
@@ -248,7 +246,7 @@ func nativeTD3Full(c *compactLive, mode string, o compactTOriginal, q indexapi.Q
 	facts, err := chainreader.ReadDevNativeTBTCDescend(full.FullBytes(), ctx, snwire.TxVersion,
 		envelope.OutPoint{Hash: envelope.TxID(full.TxID()), Index: 0}, envelope.TxID(full.WitnessID()), cap)
 	compactOK(c.t, err)
-	if facts.Target != target.id || !bytes.Equal(facts.PayScript, pay) || facts.Destination != uint16(btc) || facts.Value != 0 ||
+	if facts.Target != target.id || facts.Destination != uint16(btc) || facts.Value != 0 ||
 		len(facts.Assets) != 1 || facts.Assets[0].Amount.Value.Cmp(out[0].Amount.Value) != 0 {
 		c.t.Fatal("signed native D3 did not preserve exact BTC outpoint, full lock, and destination amount")
 	}
@@ -297,9 +295,9 @@ func nativeTD3SpendBTC(c *compactLive, target, fund nativeTD3Coin, terms txcore.
 			c.t.Fatal("actual BTC recipient coin must pay the quoted protocol charge and leave positive Gas")
 		}
 		t := txcore.TieredTransfer{Context: terms.Context, Fee: fee, ExtraFee: new(big.Int),
-			Inputs: []envelope.TxIn{{PreviousOutPoint: envelope.NewLongRef(target.id), Sequence: base.TxIn[0].Sequence}},
+			Inputs: []envelope.TxIn{{PreviousOutPoint: target.id, Sequence: base.TxIn[0].Sequence}},
 			Outputs: []txcore.TieredTransferOutput{{Tier: txcore.TierTransparent, SpendChain: c.chain(0),
-				PublicCondition: successor, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: left}}}}}
+				PublicCondition: successor, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: left}}}}}
 		body, err := txcore.EncodeTieredTransfer(t, c.network.Budget.Bytes)
 		compactOK(c.t, err)
 		base, err = xapsdk.BuildRegtestBitcoinTransfer(base, terms.Context, body, []uint32{0}, nil, c.network.Budget.Bytes)
@@ -357,18 +355,33 @@ func nativeTD3SpendBTC(c *compactLive, target, fund nativeTD3Coin, terms txcore.
 		read, err := txcore.ReadBTCTransfer(final, 2, terms.Context, c.network.Budget.Bytes)
 		compactOK(c.t, err)
 		if len(read.Vouts) != 1 || read.Vouts[0] != 0 || len(read.Body.Inputs) != 1 || !bytes.Equal(read.PkScripts[0], successor) ||
-			read.TxID == (envelope.TxID{}) || read.TxID == final.TxHash() || read.Body.Fee.Cmp(result.fee) != 0 {
+			!read.RequiresCanonicalBase() || read.TxID != (envelope.TxID{}) || read.Body.Fee.Cmp(result.fee) != 0 {
 			c.t.Fatal("ordinary BTC re-spend changed the exact XAP predecessor or physical successor route")
 		}
 		before := txcore.BTCMixedTransparentPrevious{Record: txcore.SemiPrevious{ID: target.id, Context: terms.Context,
 			Output: txcore.TieredTransferOutput{Tier: txcore.TierTransparent, SpendChain: c.chain(0), PublicCondition: target.out().PkScript,
-				PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: balance}}}}, PkScript: target.out().PkScript, Physical: true}
+				PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: balance}}}}, PkScript: target.out().PkScript, Physical: true}
 		actual, err := txcore.VerifyBTCLocalTransparentTransfer(terms, []txcore.BTCMixedTransparentPrevious{before}, read.Payload, c.network.Budget)
 		compactOK(c.t, err)
 		if actual.Cmp(result.fee) != 0 {
 			c.t.Fatal("valid pending candidate must check local fee and full conservation")
 		}
-		result.payload, result.virtual = read.Payload, read.TxID
+		gas, ok := terms.NativeAssets["gas"]
+		if !ok {
+			c.t.Fatal("missing authenticated Gas precision")
+		}
+		commonTx, err := txcore.ReconstructBTCTransparentTransaction(final, 2, terms.Context,
+			map[string]uint8{"gas": gas.Precision}, c.network.Budget.Bytes)
+		compactOK(c.t, err)
+		frame, err := commonTx.BuildFrame(nil, c.network.Budget.Bytes, false)
+		compactOK(c.t, err)
+		p, ids, err := read.CanonicalTransparentIDs(terms.Context, final.TxHash(), frame.BaseBytes(), c.network.Budget.Bytes)
+		compactOK(c.t, err)
+		if p == (envelope.TxID{}) || p == final.TxHash() || len(ids) != 1 ||
+			ids[0] != (envelope.OutPoint{Hash: final.TxHash(), Index: 0}) {
+			c.t.Fatal("canonical T successor identity differs from real host route")
+		}
+		result.payload, result.virtual = read.Payload, p
 	}
 	var raw bytes.Buffer
 	compactOK(c.t, final.Serialize(&raw))
@@ -582,21 +595,36 @@ func nativeTD3Open(c *compactLive, socket string) nativeTD3Read {
 
 func nativeTD3Wait(c *compactLive, btc indexapi.Frontier, h int, sn snhash.Hash, check func(indexapi.Query) bool) {
 	c.t.Helper()
+	var ready, passed bool
+	var b, n indexapi.Frontier
+	var bok, nok bool
+	stage := "status"
+	defer func() {
+		if !passed {
+			c.t.Logf("native D3 boundary: stage=%s ready=%t BTC=%v present=%t want=%v SN=%v present=%t want=%d/%s", stage, ready, b, bok, btc, n, nok, h, sn)
+		}
+	}()
 	c.boundaryWait(func() bool {
+		stage = "status"
 		s, err := c.client.Status(c.ctx)
 		compactOK(c.t, err)
-		b, bok := s.LiveView.Tip(c.chain(0))
-		n, nok := s.LiveView.Tip(c.chain(1))
+		ready = s.Ready
+		b, bok = s.LiveView.Tip(c.chain(0))
+		n, nok = s.LiveView.Tip(c.chain(1))
+		stage = "BTC/SN frontier"
 		if !s.Ready || s.Identity.Instance != c.instance || !bok || !nok || b != btc || n.Height != int64(h) || n.Hash != sn.String() {
 			return false
 		}
+		stage = "scoped predicate"
 		q := indexapi.Query{Scope: indexapi.Live, ExpectedView: &s.LiveView}
 		if !check(q) {
 			return false
 		}
+		stage = "view recheck"
 		after, err := c.client.Status(c.ctx)
 		compactOK(c.t, err)
-		return after.Ready && after.LiveView.Equal(s.LiveView)
+		passed = after.Ready && after.LiveView.Equal(s.LiveView)
+		return passed
 	})
 }
 
@@ -625,7 +653,12 @@ func nativeTD3Pool(c *compactLive, page indexapi.CompactBlock, fee *big.Int, gas
 
 func nativeTD3Input(c *compactLive, q indexapi.Query, ids []string, want []bool) bool {
 	c.t.Helper()
-	res, err := c.client.Spent(c.ctx, indexapi.SpentRequest{Query: q, Chain: c.chain(0), IDs: ids})
+	return nativeTD3InputOnChain(c, q, c.chain(0), ids, want)
+}
+
+func nativeTD3InputOnChain(c *compactLive, q indexapi.Query, chain uint32, ids []string, want []bool) bool {
+	c.t.Helper()
+	res, err := c.client.Spent(c.ctx, indexapi.SpentRequest{Query: q, Chain: chain, IDs: ids})
 	if errors.Is(err, indexapi.ErrChanged) || errors.Is(err, indexapi.ErrNotReady) {
 		return false
 	}
@@ -654,8 +687,8 @@ func nativeTD3Origin(c *compactLive, q indexapi.Query, o compactTOriginal, e cha
 		c.t.Fatal("native T roundtrip changed or duplicated the settled Bitcoin original")
 	}
 	nativeTD3Pool(c, p, o.fee, gasRef)
-	return nativeTD3Input(c, q, []string{o.bonded.String(), o.change.String()}, []bool{true, false}) &&
-		nativeFChangePresence(c, q, o.change, true) && nativeFChangePresence(c, q, o.original, false)
+	return nativeTD3Input(c, q, []string{o.bonded.String(), o.change.String(), o.original.String()}, []bool{true, false, false}) &&
+		nativeTSourcePublications(c, q, o, indexapi.TransactionBlock{Height: e.Height, Hash: e.Hash}, p.Actions[0].Base)
 }
 
 func nativeTD3CheckBTC(c *compactLive, q indexapi.Query, genesis, gasRef string, first indexapi.Frontier,
@@ -879,7 +912,8 @@ func nativeTD3Run(c *compactLive, mode string, observe nativeTD3Read, boot, core
 			return false
 		}
 		nativeTD3Pool(c, page, fee, gasRef)
-		return nativeFChangePresence(c, q, want.source, false) && nativeFChangePresence(c, q, want.registration, false) &&
+		return nativeFChangePresence(c, q, want.source, false) && nativeFChangePresence(c, q, want.registration, true) &&
+			nativeTD3InputOnChain(c, q, c.chain(1), []string{want.registration.String()}, []bool{true}) &&
 			nativeTD3Input(c, q, []string{target.id.String(), hostFee.id.String()}, []bool{false, false})
 	})
 
@@ -905,7 +939,7 @@ func nativeTD3Run(c *compactLive, mode string, observe nativeTD3Read, boot, core
 	burn := mode == "burn"
 	spent := nativeTD3SpendBTC(c, target, hostFee, terms, want.gas, burn)
 	actual := spent.tx.TxHash().String()
-	c.etSendBTC(spent.raw, actual)
+	c.etBroadcast(c.chain(0), spent.raw, actual)
 	if burn {
 		var pool []string
 		regtestRPC(c.t, c.btc, "getrawmempool", []any{}, false, &pool)

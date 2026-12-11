@@ -151,7 +151,7 @@ func (c *IndexClient) checkGasTemplate(ctx context.Context, q indexapi.Query, n 
 		if parseErr != nil || mint.Ticker != "gas" {
 			return indexapi.ErrRequest
 		}
-		want, err = c.PrepareBitcoinGasMint(ctx, q, n, &base, mint.Vout)
+		want, err = c.prepareBitcoinGasMint(ctx, q, n, &base, mint.Vout, mint.Nonce)
 	default:
 		return indexapi.ErrRequest
 	}

@@ -160,27 +160,10 @@ func (p *Manager) luckyWallet() (common.Wallet, error) {
 	return owner, nil
 }
 
+// Lucky Mining is temporarily disabled on the XAP development branch while
+// the indexer reward API is being changed. Do not synthesize a reward signer.
 func (p *Manager) btcLuckyRewardAddress(walletPubKey []byte) (string, error) {
-	indexerKey, err := p.l1IndexerClient.primaryIndexer().GetIndexerPubKey()
-	if err != nil {
-		return "", err
-	}
-	core, err := p.GetIndexerClient_SatsNet().IsCoreNode(walletPubKey)
-	if err != nil {
-		return "", err
-	}
-	bootstrap, err := hex.DecodeString(indexer.GetBootstrapPubKey())
-	if err != nil {
-		return "", err
-	}
-	signer, err := btclucky.RewardSigner(walletPubKey, indexerKey, bootstrap, core)
-	if err != nil {
-		return "", err
-	}
-	if _, err := p.configuredSigningPeer(signer); err != nil {
-		return "", err
-	}
-	return GetP2WSHaddress(walletPubKey, signer)
+	return "", errors.New("BTC Lucky Mining is disabled in XAP development")
 }
 
 func (p *Manager) handleBTCLuckyMonitorTick(sendTxInL1 bool) {

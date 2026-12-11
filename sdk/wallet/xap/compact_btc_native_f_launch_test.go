@@ -3,13 +3,16 @@
 package xap_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -28,6 +31,7 @@ import (
 	xapsdk "github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
 	snbtcec "github.com/sat20-labs/satoshinet/btcec"
 	snparams "github.com/sat20-labs/satoshinet/chaincfg"
+	snhash "github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/xap-indexer/config"
 	"github.com/sat20-labs/xaplib/chainindex"
 	"github.com/sat20-labs/xaplib/envelope"
@@ -82,12 +86,12 @@ func compactFBaseEnv() []string {
 
 // A role sees only its own already authorized fixture mnemonic and the one
 // live F issuer scope. Other children never inherit either fixture mnemonic.
-func nativeFSpawn(t *testing.T, root, role, endpoint, l1, pub, words string, binding []byte) *nativeMNode {
+func nativeFSpawn(t *testing.T, root, role, endpoint, l1, pub, words string, binding []byte, reopen bool) *nativeMNode {
 	t.Helper()
 	dir := filepath.Join(root, "satoshinet", role)
 	checkCompactFOwned(t, dir, os.ModeDir, 0700)
 	listen := compactFLocal(t, endpoint, true)
-	cmd := exec.Command(filepath.Join(root, "satoshinet-rpctest"), "--regtest", "--notls", "--nolisten", "--nodnsseed",
+	cmd := exec.Command(filepath.Join(dir, "satoshinet-rpctest"), "--regtest", "--notls", "--nolisten", "--nodnsseed",
 		"--maxpeers=0", "--txindex", "--generate", "--homedir="+filepath.Join(dir, "data"),
 		"--datadir="+filepath.Join(dir, "data"), "--logdir="+filepath.Join(dir, "logs"),
 		"--rpclisten="+listen, "--rpcuser=user", "--rpcpass=pass", "--miningpubkey="+pub,
@@ -116,7 +120,11 @@ func nativeFSpawn(t *testing.T, root, role, endpoint, l1, pub, words string, bin
 			_ = conn.Close()
 		}
 	}()
-	path := filepath.Join(dir, "native-f.log")
+	logName := "native-f.log"
+	if reopen {
+		logName = "native-f-reopen.log"
+	}
+	path := filepath.Join(dir, logName)
 	log, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	compactOK(t, err)
 	defer log.Close()
@@ -126,6 +134,84 @@ func nativeFSpawn(t *testing.T, root, role, endpoint, l1, pub, words string, bin
 	go func() { n.err = cmd.Wait(); close(n.done) }()
 	keep = true
 	return n
+}
+
+// invalidateOwnedNativeF exercises the real administrator RPC. The existing
+// legacy asset indexer deliberately terminates the node after consensus undo.
+// Accept only that exact operator-recovery exit, never a generic RPC error,
+// transport failure, panic or timeout as evidence of successful rollback.
+func invalidateOwnedNativeF(t *testing.T, ctx context.Context, n *nativeMNode, block snhash.Hash, parentHeight int) {
+	t.Helper()
+	if n == nil || n.cmd == nil || block == (snhash.Hash{}) {
+		t.Fatal("missing owned native F rollback node")
+	}
+	compactFLocal(t, n.endpoint, true)
+	raw, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "invalidateblock",
+		"params": []any{block.String()},
+	})
+	compactOK(t, err)
+	work, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(work, http.MethodPost, n.endpoint, bytes.NewReader(raw))
+	compactOK(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	response, requestErr := http.DefaultClient.Do(req)
+	if response != nil {
+		var reply struct { Error *regtestRPCFailure }
+		decodeErr := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&reply)
+		_ = response.Body.Close()
+		if requestErr == nil && decodeErr == nil && reply.Error != nil {
+			t.Fatalf("native F invalidateblock rejected with RPC code %d", reply.Error.Code)
+		}
+	}
+	select {
+	case <-n.done:
+	case <-work.Done():
+		t.Fatal("native F operator rollback did not terminate the owned node")
+	}
+	want := fmt.Sprintf("indexer reorg to height %d is forbidden; stop the node and handle recovery manually", parentHeight)
+	if n.err == nil || n.cmd.ProcessState == nil || n.cmd.ProcessState.ExitCode() != 1 ||
+		!strings.Contains(serviceLog(n.logPath), want) {
+		t.Fatal("native F rollback did not reach the existing operator-recovery boundary")
+	}
+	if n.conn != nil {
+		_ = n.conn.Close()
+	}
+	t.Log("XAP_NATIVE_F_STAGE: operator_rollback_committed")
+}
+
+// Reopen the same datadir, executable, instance and verifier configuration.
+// Do not copy state or erase an index. The actual consensus and asset index
+// startup must recover the persisted parent before any UTXO claim is made.
+func waitReopenedNativeF(t *testing.T, ctx context.Context, n *nativeMNode, genesis string,
+	parent snhash.Hash, height int, bootstrap bool) {
+	t.Helper()
+	work, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	for !strings.Contains(serviceLog(n.logPath), "StartWalletMgr completed") {
+		select {
+		case <-n.done:
+			t.Fatal("owned native F node exited during cold rollback recovery")
+		case <-work.Done():
+			t.Fatal("native F cold rollback recovery deadline")
+		case <-time.After(100*time.Millisecond):
+		}
+	}
+	var actualGenesis, best string
+	var actualHeight, peers int
+	var generating bool
+	var role struct { IsBootstrap bool `json:"isbootstrap"` }
+	regtestRPC(t, n.endpoint, "getblockhash", []any{0}, false, &actualGenesis)
+	regtestRPC(t, n.endpoint, "getbestblockhash", nil, false, &best)
+	regtestRPC(t, n.endpoint, "getblockcount", nil, false, &actualHeight)
+	regtestRPC(t, n.endpoint, "getconnectioncount", nil, false, &peers)
+	regtestRPC(t, n.endpoint, "getgenerate", nil, false, &generating)
+	regtestRPC(t, n.endpoint, "getnodestats", nil, false, &role)
+	if actualGenesis != genesis || best != parent.String() || actualHeight != height ||
+		peers != 0 || generating || role.IsBootstrap != bootstrap {
+		t.Fatal("native F cold recovery did not reopen the exact canonical parent and role")
+	}
 }
 
 // The managed runner supplies the owned real BTC/L1/Geth substrates, two
@@ -179,10 +265,10 @@ func TestCompactBTCNativeFRegtest(t *testing.T) {
 	c.manifest, err = config.ReadCompactManifest(params)
 	compactOK(t, err)
 	f := compactNativeFShape()
-	if len(c.manifest.Profiles) != 1 || len(c.manifest.SemiProfiles) != 0 || len(c.manifest.FullNativeProfiles) != 1 ||
+	if len(c.manifest.Profiles) != 1 || len(c.manifest.SemiProfiles) != 0 || len(c.manifest.FullNativeProfiles) != 2 ||
 		c.manifest.Profiles[0].Shape.Relation() != shape(envelope.Deploy, 0, nil, nil).Relation() ||
 		c.manifest.FullNativeProfiles[0].Shape.Relation() != f.Relation() || c.manifest.FullNativeProfiles[0].FullIndex != 1 {
-		t.Fatal("native F requires one exact Compact and one Creation-only development profile")
+		t.Fatal("native F requires one exact Compact and one Creation and one Move development profile")
 	}
 	cp, fp := c.manifest.Profiles[0], c.manifest.FullNativeProfiles[0]
 	if fp.Relation == "" || filepath.Base(fp.Relation) != fp.Relation {
@@ -202,7 +288,12 @@ func TestCompactBTCNativeFRegtest(t *testing.T) {
 	p, v, err := config.LoadCompactProfile(params, cp, c.manifest.Budget)
 	compactOK(t, err)
 	c.proofs[cp.Shape.Relation()] = compactProof{p: p, v: v}
-	pins, err := config.LoadBTCFullSourcePins(params, fp, c.manifest.Budget)
+	mp := c.manifest.FullNativeProfiles[1]
+	if filepath.Base(mp.Relation) != mp.Relation || mp.Relation == "" {
+		t.Fatal("invalid native F move relation")
+	}
+	checkCompactFOwned(t, filepath.Join(params, mp.Relation+".bin"), 0, 0600)
+	pins, err := config.LoadBTCFullSourceWithMove(params, fp, mp, c.manifest.Budget)
 	compactOK(t, err)
 	if pins.Pin().Name != fp.Relation || pins.Creation(f, 1) == nil {
 		t.Fatal("native F manifest and audited Creation relation differ")
@@ -222,55 +313,86 @@ func TestCompactBTCNativeFRegtest(t *testing.T) {
 	}
 	snGenesis := *snparams.RegressionNetParams.GenesisHash // Independently read back from each node after binding.
 	var cfg strings.Builder
-	fmt.Fprintf(&cfg, "[regtest.bitcoin]\nactivation_height = 109\nrpc_env = \"XAP_NETWORK_BTC_RPC\"\ngenesis = %q\nrpc_network = \"regtest\"\n\n", btcGenesis)
-	fmt.Fprintf(&cfg, "[regtest.satoshinet]\nactivation_height = 32\nrpc_env = \"XAP_NETWORK_SN_RPC\"\ngenesis = %q\nrpc_network = \"regtest\"\n\n", snGenesis.String())
-	fmt.Fprintf(&cfg, "[regtest.ethereum]\nactivation_height = 1\nrpc_env = \"XAP_NETWORK_ETH_RPC\"\ngenesis = %q\nchain_id = \"0x539\"\n", eth0.Hash)
+	fmt.Fprintf(&cfg, "[regtest.bitcoin]\nactivation_height = 0\nrpc_env = \"XAP_NETWORK_BTC_RPC\"\ngenesis = %q\nrpc_network = \"regtest\"\n\n", btcGenesis)
+	fmt.Fprintf(&cfg, "[regtest.satoshinet]\nactivation_height = 0\nrpc_env = \"XAP_NETWORK_SN_RPC\"\ngenesis = %q\nrpc_network = \"regtest\"\n\n", snGenesis.String())
+	fmt.Fprintf(&cfg, "[regtest.ethereum]\nactivation_height = 0\nrpc_env = \"XAP_NETWORK_ETH_RPC\"\ngenesis = %q\nchain_id = \"0x539\"\n", eth0.Hash)
 	safetySave(t, filepath.Join(dir, "compact-networks.toml"), []byte(cfg.String()))
 	phys, err := filepath.EvalSymlinks(dir)
 	compactOK(t, err)
 	private := filepath.Join(phys, "f")
 	compactOK(t, os.Mkdir(private, 0700))
 	socket := filepath.Join(private, "s")
-	env := append(compactFBaseEnv(), "XAP_DEV_ASCEND_SOCKET="+socket,
-		"XAP_NETWORK_BTC_RPC="+c.btc, "XAP_NETWORK_SN_RPC="+c.sn, "XAP_NETWORK_ETH_RPC="+c.eth)
-	c.startCompactSidecar(boundaryService{data: "compact-native-f-data", partial: true, btcPublic: true, ascendSocket: socket},
-		"", []indexapi.Relation{pins.Pin()}, &compactFStart{bootPub, env, compactFReadStatus, compactFHTTP()})
-	status, err := c.client.Status(ctx)
-	compactOK(t, err)
+	coreSocket := filepath.Join(private, "c")
+	coreIndex := &compactLive{t: t, ctx: ctx, dir: dir, btc: c.btc, sn: coreRPC, eth: c.eth,
+		manifest: c.manifest, network: c.network, proofs: c.proofs}
+	startIndex := func(side *compactLive, data, sourceSocket string) indexapi.Status {
+		t.Helper()
+		env := append(compactFBaseEnv(), "XAP_DEV_ASCEND_SOCKET="+sourceSocket,
+			"XAP_NETWORK_BTC_RPC="+side.btc, "XAP_NETWORK_SN_RPC="+side.sn, "XAP_NETWORK_ETH_RPC="+side.eth)
+		side.session = c.session
+		side.startCompactSidecar(boundaryService{data: data, partial: true, btcPublic: true, ascendSocket: sourceSocket},
+			"", append([]indexapi.Relation{pins.Pin()}, pins.MovePins()...), &compactFStart{
+				bootstrap: bootPub, env: env, status: compactFReadStatus, transport: compactFHTTP(),
+			})
+		c.session = side.session
+		checkCompactFOwned(t, sourceSocket, os.ModeSocket, 0600)
+		status, err := side.client.Status(ctx)
+		compactOK(t, err)
+		if status.Ready {
+			t.Fatal("native F Indexer reported ready before its SatoshiNet node was reachable")
+		}
+		for _, view := range []indexapi.View{status.LiveView, status.StableView} {
+			if v, ok := view.Tip(c.chain(1)); !ok || v.Height != -1 || v.Hash != "" {
+				t.Fatal("native F Indexer must bind before its SatoshiNet node starts")
+			}
+		}
+		return status
+	}
+	status := startIndex(c, "compact-native-f-data", socket)
+	coreStatus := startIndex(coreIndex, "compact-native-f-core", coreSocket)
 	bound, slots, policyPin, _, err := status.Identity.Binding()
 	compactOK(t, err)
 	wantPin, err := policy.Fingerprint()
 	compactOK(t, err)
-	if !status.Ready || status.Identity.Instance != c.instance || status.Identity.Universe != indexapi.Hex(u) ||
+	if status.Identity.Instance != c.instance || status.Identity.Universe != indexapi.Hex(u) ||
 		status.Identity.IssuanceChain != c.chain(0) || len(status.Identity.Hosts) != 3 || len(slots) != 3 ||
-		bound != c.network.Budget || policyPin != wantPin || len(status.Identity.Relations) != 2 || !slices.Contains(status.Identity.Relations, pins.Pin()) {
+		bound != c.network.Budget || policyPin != wantPin || len(status.Identity.Relations) != 3 || !slices.Contains(status.Identity.Relations, pins.Pin()) || len(pins.MovePins()) != 1 || !slices.Contains(status.Identity.Relations, pins.MovePins()[0]) {
 		t.Fatal("actual native F issuer identity does not match the pinned private fixture")
 	}
 	for i, h := range status.Identity.Hosts {
 		if h.Network != "regtest" || h.Chain != c.chain(byte(i)) || h.Chain != slots[byte(i)] ||
-			h.Genesis != [...]string{btcGenesis, snGenesis.String(), ethGenesis}[i] || h.StartHeight != [...]uint64{109, 32, 1}[i] {
+			h.Genesis != [...]string{btcGenesis, snGenesis.String(), ethGenesis}[i] || h.StartHeight != 0 {
 			t.Fatal("native F issuer did not retain the actual pinned host identities")
 		}
 	}
-	for _, view := range []indexapi.View{status.LiveView, status.StableView} {
-		if v, ok := view.Tip(c.chain(1)); !ok || v.Height != -1 || v.Hash != "" {
-			t.Fatal("native F issuer must bind before either stock SatoshiNet node starts")
-		}
-	}
-	checkCompactFOwned(t, socket, os.ModeSocket, 0600)
-	binding, err := json.Marshal(struct {
-		Socket          string `json:"socket"`
-		Instance        string `json:"instance"`
-		BitcoinGenesis  string `json:"bitcoin_genesis"`
-		Universe        string `json:"universe"`
-		BootstrapPubKey string `json:"bootstrap_pubkey"`
-	}{socket, status.Identity.Instance, btcGenesis, status.Identity.Universe, bootPub})
+	instanceManifest, err := status.Identity.Manifest()
 	compactOK(t, err)
+	coreManifest, err := coreStatus.Identity.Manifest()
+	compactOK(t, err)
+	if c.endpoint == coreIndex.endpoint || !bytes.Equal(instanceManifest, coreManifest) {
+		t.Fatal("native F nodes require separate Indexers with the same pinned instance")
+	}
+	bind := func(side *compactLive, sourceSocket string) []byte {
+		t.Helper()
+		binding, err := json.Marshal(struct {
+			Socket           string `json:"socket"`
+			Instance         string `json:"instance"`
+			BitcoinGenesis   string `json:"bitcoin_genesis"`
+			Universe         string `json:"universe"`
+			BootstrapPubKey  string `json:"bootstrap_pubkey"`
+			InstanceManifest []byte `json:"instance_manifest"`
+			IndexerEndpoint  string `json:"indexer_endpoint,omitempty"`
+			FullParameters   string `json:"full_parameters,omitempty"`
+		}{sourceSocket, status.Identity.Instance, btcGenesis, status.Identity.Universe, bootPub, instanceManifest, side.endpoint, params})
+		compactOK(t, err)
+		return binding
+	}
+	bootBinding, coreBinding := bind(c, socket), bind(coreIndex, coreSocket)
 	var boot, core *nativeMNode
-	// LIFO cleanup drains both child authorities before stopping their issuer.
+	// LIFO cleanup drains both node authorities before stopping their Indexers.
 	t.Cleanup(func() { nativeMDrain(t, boot, core) })
-	boot = nativeFSpawn(t, dir, "node", c.sn, l1, bootPub, bootWords, binding)
-	core = nativeFSpawn(t, dir, "core", coreRPC, l1, corePub, coreWords, binding)
+	boot = nativeFSpawn(t, dir, "node", c.sn, l1, bootPub, bootWords, bootBinding, false)
+	core = nativeFSpawn(t, dir, "core", coreRPC, l1, corePub, coreWords, coreBinding, false)
 	bootWords, coreWords = "", ""
 	nativeMWaitNode(t, ctx, boot, snGenesis.String(), true)
 	nativeMWaitNode(t, ctx, core, snGenesis.String(), false)
@@ -291,8 +413,19 @@ func TestCompactBTCNativeFRegtest(t *testing.T) {
 	defer clear(seed[:])
 	seedNumber.Add(seedNumber, one).FillBytes(seed[:]) // canonical nonzero field scalar
 	seedNumber.SetInt64(0)
-	result := c.runCompactNativeF(compactNativeFRun{boot: boot, core: core, warm: warm, bootstrap: bootPin,
-		pins: pins, sender: compactHDIn(t, 3, u), receiver: compactHDIn(t, 4, u), seed: seed, feeSat: compactETFeeSat, exportGas: big.NewInt(1000)})
+	rollback := func(block, parent snhash.Hash, height int) (*nativeMNode, *nativeMNode) {
+		invalidateOwnedNativeF(t, ctx, core, block, height)
+		core = nil // this intentional exit has already been checked
+		invalidateOwnedNativeF(t, ctx, boot, block, height)
+		boot = nil
+		boot = nativeFSpawn(t, dir, "node", c.sn, l1, bootPub, get("BOOTSTRAP_MNEMONIC"), bootBinding, true)
+		core = nativeFSpawn(t, dir, "core", coreRPC, l1, corePub, get("CORE_MNEMONIC"), coreBinding, true)
+		waitReopenedNativeF(t, ctx, boot, snGenesis.String(), parent, height, true)
+		waitReopenedNativeF(t, ctx, core, snGenesis.String(), parent, height, false)
+		return boot, core
+	}
+	result := c.runCompactNativeF(compactNativeFRun{boot: boot, core: core, coreIndex: coreIndex, warm: warm, bootstrap: bootPin, rollback: rollback,
+		pins: pins, sender: compactHDIn(t, 3, u), receiver: compactHDIn(t, 4, u), seed: seed, feeSat: compactETFeeSat, exportGas: big.NewInt(40000)})
 	o := result.original
 	report, err = json.MarshalIndent(map[string]any{
 		"instance": o.instance, "bitcoin_host": o.host.String(), "bitcoin_witness": o.witness.String(),
@@ -300,7 +433,10 @@ func TestCompactBTCNativeFRegtest(t *testing.T) {
 		"satoshinet_bridge": result.bridge.String(), "satoshinet_registration": result.r.String() + ":0",
 		"satoshinet_r_block": result.block.String(), "satoshinet_r_plus_1": result.child.String(),
 		"btc_xap_fee": o.fee.String(), "btc_miner_fee_sat": o.feeSat, "btc_physical_change": o.change.String(),
-		"no_btc_effect_at_h_plus_6_without_r_plus_1": true,
+		"btc_source_effect_verified_at_h": true,
+		"ordinary_registration_verified": true,
+		"native_f_spend_proof_verified": result.moveProof, "native_f_node_preflight_verified": true, "native_f_spend_committed": true,
+		"native_f_respend_rollback_cold_reopen_verified": true,
 	}, "", "  ")
 	compactOK(t, err)
 }

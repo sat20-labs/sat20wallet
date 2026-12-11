@@ -2,7 +2,6 @@ package xap_test
 
 import (
 	"bytes"
-	"encoding/hex"
 	"fmt"
 	"math/big"
 	"os"
@@ -13,7 +12,6 @@ import (
 
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
-	walletcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	xapsdk "github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
 	"github.com/sat20-labs/xaplib/asset"
 	"github.com/sat20-labs/xaplib/envelope"
@@ -32,7 +30,7 @@ func checkETFullSelection(t *testing.T) bool {
 		return false
 	}
 	localT, hasLocalT := os.LookupEnv(etLocalTEnv)
-	if v != "1" || !compactETMode() || os.Getenv("XAP_SDK_COMPACT") != "1" || os.Getenv("XAP_SDK_BTC_SN") != "1" ||
+	if v != "1" || !compactETMode() && os.Getenv(ethSNMode) != "1" || os.Getenv("XAP_SDK_COMPACT") != "1" || os.Getenv("XAP_SDK_BTC_SN") != "1" ||
 		(hasLocalT && localT != "0") || os.Getenv(compactNativeMMode) == "1" || compactM2Enabled() ||
 		os.Getenv(compactNativeFMode) == "1" || os.Getenv(compactNativeTMode) == "1" ||
 		os.Getenv("XAP_SDK_BTC_NATIVE_T_D3") != "" || os.Getenv("XAP_DEPLOYMENT") == "1" || os.Getenv("XAP_DEPLOYMENT_BOUNDARY") == "1" ||
@@ -47,7 +45,7 @@ func checkETFullMode(t *testing.T) bool {
 	if !checkETFullSelection(t) {
 		return false
 	}
-	if os.Getenv("XAP_SDK_ET_TOPOLOGY") != "1" {
+	if os.Getenv("XAP_SDK_ET_TOPOLOGY") != "1" && os.Getenv(ethSNMode) != "1" {
 		t.Fatal("local ETH F needs the actual owned live three-host topology")
 	}
 	return true
@@ -73,11 +71,11 @@ func (k etFullLeg) shape() etFullShape {
 	f2 := txcore.TieredFeeRecord{Tier: txcore.TierFullyHidden, SpendChain: etFullChain, Entries: 2}
 	switch k {
 	case etFullMint:
-		return etFullShape{envelope.Mint, []txcore.TieredFeeRecord{t1}, []txcore.TieredFeeRecord{f1, t1}, 19}
+		return etFullShape{envelope.Mint, []txcore.TieredFeeRecord{t1}, []txcore.TieredFeeRecord{f1, t1}, 165}
 	case etFullMix:
-		return etFullShape{envelope.Transfer, []txcore.TieredFeeRecord{f1, t1}, []txcore.TieredFeeRecord{f2}, 25}
+		return etFullShape{envelope.Transfer, []txcore.TieredFeeRecord{f1, t1}, []txcore.TieredFeeRecord{f2}, 160}
 	case etFullMove:
-		return etFullShape{envelope.Transfer, []txcore.TieredFeeRecord{f2}, []txcore.TieredFeeRecord{f2}, 24}
+		return etFullShape{envelope.Transfer, []txcore.TieredFeeRecord{f2}, []txcore.TieredFeeRecord{f2}, 150}
 	default:
 		return etFullShape{}
 	}
@@ -98,7 +96,7 @@ func (c *compactLive) etFullQuote(k etFullLeg, ids []envelope.OutPoint, ref asse
 	}
 	fee, err := c.network.Policy.Fees(ref).QuoteTiered(s.op, etFullChain, c.feeHeight(etFullChain), ids, inputs, s.outputs, new(big.Int))
 	compactOK(c.t, err)
-	if fee.Cmp(big.NewInt(s.fee)) != 0 {
+	if fee.Cmp(c.etFixtureGas(s.fee)) != 0 {
 		c.t.Fatal("unexpected local ETH F quote", k, fee)
 	}
 	return fee
@@ -107,15 +105,21 @@ func (c *compactLive) etFullQuote(k etFullLeg, ids []envelope.OutPoint, ref asse
 // Prover-side pins must come from the explicitly selected local handles, not
 // from Status itself. A legacy, partially configured, or different instance
 // must fail before the helpers fund, sign or submit a full-private action.
-func (c *compactLive) etFullPins(wanted [3]indexapi.Relation) indexapi.Query {
+func (c *compactLive) etFullPins(wanted [txcore.EthereumFullProfileCount]indexapi.Relation) indexapi.Query {
 	c.t.Helper()
 	if !checkETFullMode(c.t) || c.client == nil || c.network.Policy == nil || c.instance == "" ||
 		c.dir != regtestRunDir(c.t) || len(c.proofs) != 1 {
 		c.t.Fatal("missing the owned local ETH F proof and fixture profile")
 	}
-	s, err := c.client.Status(c.ctx)
-	compactOK(c.t, err)
-	if !s.Ready || s.Identity.Instance != c.instance || len(s.Identity.Relations) != len(wanted)+len(c.proofs) {
+	var s indexapi.Status
+	c.boundaryWait(func() bool {
+		var err error
+		s, err = c.client.Status(c.ctx)
+		compactOK(c.t, err)
+		return s.Ready
+	})
+	pins := append(wanted[:], c.nativeMBasketPins()...)
+	if s.Identity.Instance != c.instance || len(s.Identity.Relations) != len(pins)+len(c.proofs) {
 		c.t.Fatal("local ETH F sidecar did not load the exact requested relation set")
 	}
 	// Reuse the same pinned BTC/SatoshiNet/Geth genesis, regtest domains,
@@ -126,7 +130,7 @@ func (c *compactLive) etFullPins(wanted [3]indexapi.Relation) indexapi.Query {
 		c.t.Fatal("local ETH F service is not paired with the actual loaded proof set and Geth history")
 	}
 	seen := make(map[string]bool, len(s.Identity.Relations))
-	for _, pin := range wanted {
+	for _, pin := range pins {
 		fp, err := indexapi.ParseID(pin.Fingerprint)
 		compactOK(c.t, err)
 		if pin.Name == "" || fp == ([32]byte{}) || seen[pin.Name] || !slices.Contains(s.Identity.Relations, pin) {
@@ -162,7 +166,7 @@ func (c *compactLive) etFullGas(q indexapi.Query, id envelope.OutPoint, who ethc
 	compactOK(c.t, err)
 	t, err := txcore.ParseEthereumTransparentTransfer(e, ctx, c.network.Budget.Bytes)
 	compactOK(c.t, err)
-	h, ids, err := t.HostedIDs(p.HostTxID)
+	h, ids, err := t.CanonicalIDs(p.HostTxID, p.Base, c.network.Budget.Bytes)
 	compactOK(c.t, err)
 	body := t.Body()
 	if !p.Current || p.System || p.Chain != etFullChain || p.TxID != id.Hash.String() || p.Output != id.Index || h != id.Hash ||
@@ -230,7 +234,7 @@ func (c *compactLive) etFullBody(k etFullLeg, data []byte, ids []envelope.OutPoi
 		c.t.Fatal("wrong exact full-private Ethereum body or XAP fee", k)
 	}
 	for i, in := range t.Inputs {
-		if id, ok := in.PreviousOutPoint.Long(); !ok || id != ids[i] || in.Sequence != ^uint32(0) {
+		if id := in.PreviousOutPoint; id.Hash == (envelope.TxID{}) || id != ids[i] || in.Sequence != ^uint32(0) {
 			c.t.Fatal("local ETH F lost its ordered original P:n inputs", k)
 		}
 	}
@@ -246,21 +250,21 @@ func (c *compactLive) etFullBody(k etFullLeg, data []byte, ids []envelope.OutPoi
 }
 
 type etFullReceipt struct {
-	leg            etFullLeg
-	host, parent   string
-	block          indexapi.TransactionBlock
-	slot           uint32
-	p              envelope.TxID
-	inputs, outs   []envelope.OutPoint
-	raw, data      []byte
-	fee, nativeFee *big.Int
+	leg             etFullLeg
+	host, parent    string
+	block           indexapi.TransactionBlock
+	slot            uint32
+	p               envelope.TxID
+	inputs, outs    []envelope.OutPoint
+	raw, data, base []byte
+	fee, nativeFee  *big.Int
 }
 
 // This signs only the exact already-produced carrier, with the actual native
 // EOA wallet. There is no proof builder or key loading in the signer; Geth's
 // native receipt and the indexer's XAP acceptance are independent checks.
-func (c *compactLive) postETFull(pins [3]indexapi.Relation, expected indexapi.View, k etFullLeg, who etLocalTActor,
-	data []byte, ids []envelope.OutPoint, ticker string, ref asset.Ref) etFullReceipt {
+func (c *compactLive) postETFull(pins [txcore.EthereumFullProfileCount]indexapi.Relation, expected indexapi.View, k etFullLeg, who etLocalTActor,
+	data []byte, ids []envelope.OutPoint, ticker string, ref asset.Ref, mint ...*etSignedMint) etFullReceipt {
 	c.t.Helper()
 	q := c.etFullPins(pins)
 	if !q.ExpectedView.Equal(expected) || who.wallet == nil || who.addr == (ethcommon.Address{}) {
@@ -276,7 +280,7 @@ func (c *compactLive) postETFull(pins [3]indexapi.Relation, expected indexapi.Vi
 	if k != etFullMove {
 		out := c.etFullGas(q, ids[len(ids)-1], who.addr)
 		left = new(big.Int).Sub(out.PublicAssets[0].Amount, fee)
-		if left.Sign() <= 0 || k == etFullMix && left.Cmp(big.NewInt(etFullMove.shape().fee)) <= 0 {
+		if left.Sign() <= 0 || k == etFullMix && left.Cmp(c.etFixtureGas(etFullMove.shape().fee)) <= 0 {
 			c.t.Fatal("ordinary XAP Gas must leave enough for the onward hidden spend")
 		}
 	}
@@ -294,11 +298,18 @@ func (c *compactLive) postETFull(pins [3]indexapi.Relation, expected indexapi.Vi
 	chainID := big.NewInt(1337)
 	unsigned := ethtypes.NewTx(&ethtypes.DynamicFeeTx{ChainID: chainID, Nonce: ethQuantity(c.t, nonce), Gas: 250000,
 		GasFeeCap: big.NewInt(20e9), GasTipCap: big.NewInt(1e9), To: &who.addr, Value: new(big.Int), Data: bytes.Clone(data)})
-	intent, err := unsigned.MarshalBinary()
-	compactOK(c.t, err)
-	raw, err := who.wallet.SignEthereumTransaction(walletcommon.EthereumSignRequest{UnsignedTransaction: intent, ChainID: chainID,
-		From: who.addr.Hex(), MaxFeeWei: big.NewInt(etLocalTMaxFee)})
-	compactOK(c.t, err)
+	var raw []byte
+	if k == etFullMint {
+		if len(mint) != 1 || mint[0] == nil || mint[0].carrier == nil {
+			c.t.Fatal("F mint must use the shared SDK issuance signer")
+		}
+		raw = mint[0].carrier.Bytes()
+	} else {
+		if len(mint) != 0 {
+			c.t.Fatal("mint signing result on transfer")
+		}
+		raw = c.signETIntent(who.wallet, who.addr, unsigned, big.NewInt(etLocalTMaxFee))
+	}
 	var signed ethtypes.Transaction
 	compactOK(c.t, signed.UnmarshalBinary(raw))
 	signer := ethtypes.NewLondonSigner(chainID)
@@ -313,8 +324,16 @@ func (c *compactLive) postETFull(pins [3]indexapi.Relation, expected indexapi.Vi
 	}
 	host := signed.Hash().Hex()
 	h := strings.TrimPrefix(host, "0x")
-	p, err := msg.HostedTxHash(msg.Context, etFullChain, h)
+	carrier, err := envelope.Decode(data, c.network.Budget.Bytes)
 	compactOK(c.t, err)
+	projection, err := txcore.ParseEthereumLocalFull(carrier, msg.Context, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	base, p, outs, err := projection.CanonicalBase(h, c.network.Slots,
+		map[string]uint8{"gas": c.network.Policy.Precision()}, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	if k == etFullMint && (mint[0].carrier.TxID() != p || !bytes.Equal(mint[0].base, base)) {
+		c.t.Fatal("F mint SDK identity differs from independently reconstructed Base")
+	}
 	if p == (envelope.TxID{}) || p.String() == h {
 		c.t.Fatal("native H cannot stand in for a hosted full-private note")
 	}
@@ -323,28 +342,20 @@ func (c *compactLive) postETFull(pins [3]indexapi.Relation, expected indexapi.Vi
 			c.t.Fatal("local ETH F cannot spend its own native or hosted identity")
 		}
 	}
-	var got string
-	regtestRPC(c.t, c.eth, "eth_sendRawTransaction", []any{"0x" + hex.EncodeToString(raw)}, false, &got)
-	if got != host {
-		c.t.Fatal("Geth did not return the exact signed full-private carrier")
-	}
+	c.etBroadcast(etFullChain, raw, host)
 	block, parent, slot, nativeFee := c.etLocalTNative(host, raw)
 	if block.Height != uint64(tip.Height)+1 || parent != tip.Hash {
 		c.t.Fatal("full-private Ethereum receipt is not on the exact planned parent")
 	}
-	outs := make([]envelope.OutPoint, len(msg.TxOut))
-	for i := range outs {
-		outs[i] = envelope.OutPoint{Hash: p, Index: uint32(i)}
-	}
 	c.waitHeads()
 	return etFullReceipt{leg: k, host: host, parent: parent, block: block, slot: slot, p: p,
-		inputs: slices.Clone(ids), outs: outs, raw: bytes.Clone(raw), data: bytes.Clone(data), fee: fee, nativeFee: nativeFee}
+		inputs: slices.Clone(ids), outs: outs, raw: bytes.Clone(raw), data: bytes.Clone(data), base: bytes.Clone(base), fee: fee, nativeFee: nativeFee}
 }
 
 // Both live and independent fresh replay use the same real canonical native
 // bytes plus current forward/reverse acceptance, debit and system fee reads.
 // A current birth remains visible even after its actual next owner spent it.
-func (c *compactLive) readETFull(pins [3]indexapi.Relation, a etFullReceipt, ref asset.Ref) indexapi.Query {
+func (c *compactLive) readETFull(pins [txcore.EthereumFullProfileCount]indexapi.Relation, a etFullReceipt, ref asset.Ref) indexapi.Query {
 	c.t.Helper()
 	q := c.etFullPins(pins)
 	block, parent, slot, nativeFee := c.etLocalTNative(a.host, a.raw)
@@ -358,7 +369,7 @@ func (c *compactLive) readETFull(pins [3]indexapi.Relation, a etFullReceipt, ref
 	pos, err := sutxo.BirthPosition(a.block.Height, uint64(a.slot))
 	compactOK(c.t, err)
 	if r.HostTxID != h || *r.Block != a.block || r.View == nil || !q.ExpectedView.Equal(*r.View) || act.Index != 0 || act.TxID != a.p.String() ||
-		!bytes.Equal(act.Envelope, a.data) || !slices.Equal(act.Inputs, ins) || !slices.Equal(act.SUTXOIDs, outs) {
+		!bytes.Equal(act.Envelope, a.data) || !bytes.Equal(act.Base, a.base) || !slices.Equal(act.Inputs, ins) || !slices.Equal(act.SUTXOIDs, outs) {
 		c.t.Fatal("wrong accepted local ETH F H/P, exact ordered debit or output vector", a.leg)
 	}
 	o, err := c.client.ActionOrigin(c.ctx, indexapi.ActionOriginRequest{Query: q, TxID: a.p.String()})
@@ -370,7 +381,7 @@ func (c *compactLive) readETFull(pins [3]indexapi.Relation, a etFullReceipt, ref
 		p, err := c.client.NotePublication(c.ctx, indexapi.PublicationRequest{Query: q, SUTXOID: id})
 		compactOK(c.t, err)
 		if !p.Current || p.System || p.SUTXOID != id || p.Output != uint32(i) || p.Chain != etFullChain || p.HostTxID != h || p.Block != a.block ||
-			p.Position != fmt.Sprint(pos) || p.TxID != a.p.String() || !slices.Equal(p.Inputs, ins) || !slices.Equal(p.SUTXOIDs, outs) || !bytes.Equal(p.Envelope, a.data) {
+			p.Position != fmt.Sprint(pos) || p.TxID != a.p.String() || !slices.Equal(p.Inputs, ins) || !slices.Equal(p.SUTXOIDs, outs) || !bytes.Equal(p.Envelope, a.data) || !bytes.Equal(p.Base, a.base) {
 			c.t.Fatal("wrong original current P:n publication for ETH F", a.leg, i)
 		}
 	}

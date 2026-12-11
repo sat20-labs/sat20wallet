@@ -19,6 +19,7 @@ import (
 	snhash "github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	snscript "github.com/sat20-labs/satoshinet/txscript"
 	snwire "github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/amount"
 	"github.com/sat20-labs/xaplib/chainindex"
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
@@ -57,16 +58,28 @@ func nativeM2PayKey(c *compactLive) *btcec.PrivateKey {
 
 func nativeM2Spend(c *compactLive, boot, core *nativeMNode, o compactBTCNativeMOriginal, origin chainindex.Evidence,
 	btcDepth string, registration *snwire.MsgTx, child snhash.Hash, fund nativeM2Fund, set *txcore.SemiVerifiers,
-	report map[string]any) {
+	report map[string]any, slot byte) {
 
 	c.t.Helper()
 	const hostFee = int64(1000)
 	u, sn := o.universe, c.chain(1)
 	ctx := snwire.NativeXAPContext{Universe: u, ExecChain: [2]byte{1, 2}}
 	const maxBytes = indexapi.MaxSignedTransactionBytes
+	// The original source charge belongs to its actual BTC inclusion height.
+	btcRates, err := amount.FeeRatesAt(origin.Chain, origin.Height)
+	compactOK(c.t, err)
+	wantSourceFee := btcRates.NewFee()
+	for i := 0; i < 2; i++ {
+		compactOK(c.t, wantSourceFee.Add(amount.FeeTransparent, true))
+	}
+	compactOK(c.t, wantSourceFee.Add(amount.FeeTransparent, false))
+	compactOK(c.t, wantSourceFee.Add(amount.FeeAssetHidden, false))
+	wantSourceFee.AddSurcharge(btcRates.Cross)
+	wantSource, err := wantSourceFee.Quote(o.terms.Policy.Gas.Precision, 0, new(big.Int))
+	compactOK(c.t, err)
 	if !compactM2Enabled() || registration == nil || child == (snhash.Hash{}) || fund.out == nil ||
 		fund.out.Value <= hostFee || !bytes.Equal(fund.out.PkScript, o.target) || len(registration.TxOut) != 1 ||
-		o.descriptor.EntryCount != 2 || o.fee.Cmp(big.NewInt(10)) != 0 {
+		o.descriptor.EntryCount != 2 || o.fee == nil || o.fee.Cmp(wantSource) != 0 {
 		c.t.Fatal("M2 spend lacks its actual, filled native receipt, ordinary funding or exact original Gas charge")
 	}
 	q := c.etQuery()
@@ -90,7 +103,7 @@ func nativeM2Spend(c *compactLive, boot, core *nativeMNode, o compactBTCNativeMO
 	// the R:0 ordinal. The receipt and exact P:n materials were matched in
 	// nativeMAnchor, and now both origin blocks have been verified to mature.
 	actual, txs := nativeMBTCBlock(c, origin.Genesis, origin.Height, origin.Hash)
-	matched, _ := nativeMAnchor(c, o, actual, txs)
+	matched, _ := nativeMAnchor(c, o, actual, txs, slot)
 	if matched != r.Hash {
 		c.t.Fatal("R is not the actual authorized registration for the original BTC recovery material")
 	}
@@ -110,20 +123,33 @@ func nativeM2Spend(c *compactLive, boot, core *nativeMNode, o compactBTCNativeMO
 			clear(opened[i].Seed[:])
 		}
 	}()
-	if oldID != o.original || len(opened) != 1 || opened[0].Index != oldID.Index || len(opened[0].Assets) != 2 ||
+	// nativeMAnchor above already reconstructed and matched the canonical P
+	// against the actual H and the archived R. This reader only supplies the
+	// original logical recovery ordinal, which must not be treated as P:n.
+	if oldID.Hash != (envelope.TxID{}) || oldID.Index != o.original.Index || len(opened) != 1 || opened[0].Index != oldID.Index || len(opened[0].Assets) != 2 ||
 		opened[0].Assets[0].Name.Ticker != "gas" || opened[0].Assets[1].Name.Ticker == "gas" {
 		c.t.Fatal("M2 spend did not resume the exact two-entry original selected BTC opening")
 	}
 	ro := envelope.OutPoint{Hash: envelope.TxID(r.Hash), Index: r.Index}
 	prev := txcore.SemiPrevious{ID: ro, Context: o.terms.Context, Num: oldID.Index, Output: oldOut}
 	view := o.terms
-	view.Context.Chain, view.Height = sn, nativeMChild
+	view.Context.Chain, view.Height = sn, nativeMSpendBlock
 	fees := nativeMFees{ro: {Tier: txcore.TierAssetHidden, SpendChain: sn, Entries: oldOut.EntryCount}}
 	fee, err := view.Policy.QuoteTiered(envelope.Transfer, sn, view.Height, []envelope.OutPoint{ro}, fees,
 		[]txcore.TieredFeeRecord{{Tier: txcore.TierTransparent, SpendChain: sn, Entries: 2}}, new(big.Int))
 	compactOK(c.t, err)
-	if fee.Cmp(big.NewInt(7)) != 0 {
-		c.t.Fatal("M2-to-T2 must separately charge the expected M input and T output Gas")
+	// This development proof covers the asset input/output projection only.
+	// The separate ordinary sats funding is checked below; the full native
+	// network fee and miner Gas payout remain independent acceptance items.
+	rates, err := amount.FeeRatesAt(sn, view.Height)
+	compactOK(c.t, err)
+	wantFee := rates.NewFee()
+	compactOK(c.t, wantFee.Add(amount.FeeAssetHidden, true))
+	compactOK(c.t, wantFee.Add(amount.FeeTransparent, false))
+	want, err := wantFee.Quote(view.Policy.Gas.Precision, 0, new(big.Int))
+	compactOK(c.t, err)
+	if fee.Cmp(want) != 0 {
+		c.t.Fatalf("M2-to-T2 asset projection Gas charge: got %s want %s", fee, want)
 	}
 	data, err := txcore.EncodeNativeMToTTxData(fee)
 	compactOK(c.t, err)
@@ -149,7 +175,7 @@ func nativeM2Spend(c *compactLive, boot, core *nativeMNode, o compactBTCNativeMO
 	}
 	outs := []*snwire.TxOut{snwire.NewTxOut(0, assets, target), snwire.NewTxOut(fund.out.Value-hostFee, nil, fund.out.PkScript)}
 	ins := []*snwire.TxIn{snwire.NewTxIn(&r, nil, nil), snwire.NewTxIn(&fund.id, nil, nil)}
-	base, err := snwire.NewDevNativeXAPSpendBase(ctx, snwire.TxVersion, ins, outs, data, 0, maxBytes)
+	base, err := snwire.NewNativeXAPTransparentSpendBase(ctx, snwire.TxVersion, ins, outs, data, 0, maxBytes)
 	compactOK(c.t, err)
 	baseRaw := base.BaseBytes()
 	tx, frame, err := snwire.ParseNativeXAPTransparentBase(baseRaw, ctx, snwire.TxVersion, maxBytes)
@@ -158,48 +184,41 @@ func nativeM2Spend(c *compactLive, boot, core *nativeMNode, o compactBTCNativeMO
 		tx.TxIn[1].PreviousOutPoint != fund.id || frame.TxID() != base.TxID() {
 		c.t.Fatal("M2 proof/signer did not get the exact finalized two-input Base")
 	}
-	_, txData, _ := tx.NativeXAPFields()
-	project := txcore.NativeMToTProjection{LockTime: tx.LockTime, TxData: txData,
-		Input: envelope.TxIn{PreviousOutPoint: envelope.NewLongRef(ro), Sequence: tx.TxIn[0].Sequence}}
-	copy(project.PaymentScript[:], tx.TxOut[0].PkScript)
-	for i, a := range tx.TxOut[0].Assets {
-		project.Assets[i] = txcore.NativeMToTAsset{Ticker: a.Name.Ticker, Coefficient: a.Amount.Value, Precision: uint8(a.Amount.Precision)}
-	}
 	relation := compactNativeM2Layout().Relation()
 	prover := set.Lookup(relation)
 	if prover == nil || prover.Relation() != relation || prover.Budget() != c.network.Budget {
 		c.t.Fatal("M2 spend does not have its separately pinned M2-to-T2 relation")
 	}
-	proof, err := prover.ProveNativeMToT(view, prev, project, baseRaw, opened[0])
+	proof, err := prover.ProveNativeSemiToTransparent(view, []*txcore.SemiPrevious{&prev, nil},
+		baseRaw, map[envelope.OutPoint]txcore.SemiOpening{ro: opened[0]})
 	compactOK(c.t, err)
 
-	prevs := map[snwire.OutPoint]*snwire.TxOut{r: anchor, fund.id: fund.out}
-	key := nativeM2PayKey(c)
-	defer key.Zero()
-	stacks := make([]snwire.TxWitness, len(tx.TxIn))
-	for i, kind := range []snscript.SigHashType{snscript.SigHashDefault, snscript.SigHashAll} {
-		sig, err := snscript.SignDevNativeMToTInput(baseRaw, ctx, snwire.TxVersion, r, prevs, i, kind, key, maxBytes)
-		compactOK(c.t, err)
-		if len(sig) != 64+i || i == 1 && sig[64] != byte(kind) {
-			c.t.Fatal("M2 payment authorization is not the existing exact P2TR DEFAULT/ALL signature per input")
-		}
-		stacks[i] = snwire.TxWitness{sig}
+	prevs := map[snwire.OutPoint]snscript.NativeXAPPrevout{
+		r:       {Output: anchor},
+		fund.id: {Output: fund.out},
 	}
-	full, err := snwire.EncodeNativeXAPSemiSpendFull(baseRaw, stacks, proof, ctx, snwire.TxVersion, maxBytes)
+	owner, err := xapsdk.NewHostWallet(c.root, nativeMRecvSub)
+	compactOK(c.t, err)
+	full, err := owner.SignNativeXAPSemi(base, ctx, prevs, snscript.SigHashDefault, proof, maxBytes, slot)
 	compactOK(c.t, err)
 	n, w, ff := full.TxID(), full.WitnessID(), full.FullBytes()
 	if n == w || n != base.TxID() || !bytes.Equal(full.BaseBytes(), baseRaw) || !bytes.Equal(full.ProofBytes(), proof) {
 		c.t.Fatal("M2 FF lost the canonical Base identity or its separate asset proof")
 	}
-	compactOK(c.t, snscript.CheckDevNativeXAPMToTKeyPathSignatures(ff, ctx, snwire.TxVersion, n, w, r, prevs, maxBytes))
+	compactOK(c.t, snscript.CheckNativeSemiSignatures(ff, ctx, snwire.TxVersion, n, w, prevs, maxBytes, slot))
 	if !c.etQuery().ExpectedView.Equal(*q.ExpectedView) {
 		c.t.Fatal("M2 proof and signatures do not belong to the same authenticated parent cut")
 	}
 
-	// One owner-bound explicit ordinary spend. Bootstrap approves/mines
-	// the actual signed Full; Core receives and validates those same bytes.
-	work := append(append(make([]byte, 0, len(o.host)+len(ff)), o.host[:]...), ff...)
-	block, _ := nativeMControl(c.t, c.ctx, boot, 5, nativeMSpendBlock, child, r.Hash, snhash.Hash{}, work)
+	c.t.Log("XAP_NATIVE_M_STAGE: construct")
+	// Admit the actual signed Full through normal RPC and let the scheduled
+	// miner select it from its mempool, without a special proof handoff.
+	var admitted string
+	regtestRPC(c.t,boot.endpoint,"sendrawtransaction",[]any{hex.EncodeToString(ff)},false,&admitted)
+	if admitted!=n.String(){c.t.Fatal("normal native M RPC returned a different TxID")}
+	c.t.Log("XAP_NATIVE_M_STAGE: normal_mempool")
+	block,_:=nativeTControlFrame(c,boot,14,nativeMSpendBlock,child,n,snhash.Hash{},nil)
+	c.t.Log("XAP_NATIVE_M_STAGE: normal_mined")
 	_, mined, raw := nativeMSNBlock(c.t, boot, nativeMSpendBlock, block.String())
 	if mined.Header.PrevBlock != child || len(mined.Transactions) != 2 || !snchain.IsCoinBaseTx(mined.Transactions[0]) {
 		c.t.Fatal("M2 ordinary spend did not occupy its real canonical h35 slot")
@@ -218,12 +237,12 @@ func nativeM2Spend(c *compactLive, boot, core *nativeMNode, o compactBTCNativeMO
 			c.t.Fatal("actual native transparent output changed either exact asset amount or precision")
 		}
 	}
-	// Stabilize the actual indexer cut after its Bootstrap source moves.
-	// Core is still at h34 and will independently prove and connect this
-	// block against that retained parent; no in-flight cut changes under it.
-	pool := readNativeM2Fee(c, boot, o, origin, btcDepth, r, child, block, n, fee)
-	work = append(append(make([]byte, 0, len(o.host)+len(raw)), o.host[:]...), raw...)
-	nativeMControl(c.t, c.ctx, core, 6, nativeMSpendBlock, child, r.Hash, block, work)
+	var result any
+	regtestRPC(c.t,core.endpoint,"submitblock",[]any{hex.EncodeToString(raw)},false,&result)
+	if result!=nil{c.t.Fatalf("Core normal native M block rejected: %v",result)}
+	c.t.Log("XAP_NATIVE_M_STAGE: core_submit")
+	checkNativeM2Accounting(c,boot,o,origin,btcDepth,r,child,block,n)
+	c.t.Log("XAP_NATIVE_M_STAGE: utxo_check")
 	_, _, coreRaw := nativeMSNBlock(c.t, core, nativeMSpendBlock, block.String())
 	if !bytes.Equal(coreRaw, raw) {
 		c.t.Fatal("Core retained a different ordinary native M2 block")
@@ -252,16 +271,17 @@ func nativeM2Spend(c *compactLive, boot, core *nativeMNode, o compactBTCNativeMO
 	report["satoshinet_spend_witness"] = w.String()
 	report["satoshinet_spend_block"] = block.String()
 	report["satoshinet_transparent"] = n.String() + ":0"
-	report["satoshinet_xap_fee"] = fee.String()
-	report["satoshinet_xap_fee_pool"] = pool.SUTXOID
-	report["satoshinet_xap_fee_commitment"] = pool.Commitment
+	report["satoshinet_gas_debit"] = fee.String()
+	report["satoshinet_xap_protocol_fee"] = "0"
+	// Native miner GAS payout is a separate consensus acceptance item.
+	report["satoshinet_miner_gas_payout_verified"] = false
 	report["btc_original_effect_unchanged_at_spend"] = true
 	report["satoshinet_host_fee_sat"] = hostFee
 	report["btc_host_fee_sat"] = o.feeSat
 }
 
-func readNativeM2Fee(c *compactLive, boot *nativeMNode, o compactBTCNativeMOriginal, origin chainindex.Evidence,
-	btcDepth string, r snwire.OutPoint, child, block, n snhash.Hash, fee *big.Int) indexapi.CompactFee {
+func checkNativeM2Accounting(c *compactLive, boot *nativeMNode, o compactBTCNativeMOriginal, origin chainindex.Evidence,
+	btcDepth string, r snwire.OutPoint, child, block, n snhash.Hash) {
 
 	c.t.Helper()
 	reg, prior, _ := nativeMSNBlock(c.t, boot, nativeMRegister, "")
@@ -269,8 +289,6 @@ func readNativeM2Fee(c *compactLive, boot *nativeMNode, o compactBTCNativeMOrigi
 		c.t.Fatal("actual h35 observation does not follow the exact registered R on this branch")
 	}
 	sn := c.chain(1)
-	gasRef := indexapi.RefText(o.terms.Policy.GasRef)
-	var pool indexapi.CompactFee
 	c.boundaryWait(func() bool {
 		status, err := c.client.Status(c.ctx)
 		compactOK(c.t, err)
@@ -280,7 +298,7 @@ func readNativeM2Fee(c *compactLive, boot *nativeMNode, o compactBTCNativeMOrigi
 		}
 		// Reassert the one exact BTC source action, both source debits and
 		// the single original fee. Neither h33 nor h34 produced a charge.
-		if !nativeMSettlement(c, o, origin, gasRef, btcDepth, nativeMSpendBlock, block.String(), reg.String(), child.String(), true) {
+		if !nativeMSettlement(c, o, origin, btcDepth, origin.Height+nativeMBTCDepth, nativeMSpendBlock, block.String(), reg.String(), child.String(), r.Hash) {
 			return false
 		}
 		q := indexapi.Query{Scope: indexapi.Live, ExpectedView: &status.LiveView}
@@ -290,36 +308,45 @@ func readNativeM2Fee(c *compactLive, boot *nativeMNode, o compactBTCNativeMOrigi
 			return false
 		}
 		compactOK(c.t, err)
-		if !page.Done || len(page.Actions) != 0 || page.Fee == nil || page.Fee.Ref != gasRef || page.Fee.Amount != fee.String() {
-			c.t.Fatal("actual h35 native send must settle one independent protocol fee and no virtual asset action")
+		if !page.Done || len(page.Actions) != 0 || page.Fee != nil || page.TotalFee != "0" {
+			c.t.Fatal("native M2 must not create an external envelope or a second protocol fee")
 		}
-		coin, err := xapsdk.RecoverCompactFee(page, c.network)
+		// The Indexer now consumes the same actual R and installs N.
+		// These typed outputs must never acquire virtual aliases.
+		ids := []string{r.String(), n.String() + ":0", block.String() + ":0"}
+		spent, err := c.client.Spent(c.ctx, indexapi.SpentRequest{Query: q, Chain: sn, IDs: ids[:2]})
+		if errors.Is(err, indexapi.ErrChanged) || errors.Is(err, indexapi.ErrNotReady) {
+			return false
+		}
 		compactOK(c.t, err)
-		if coin == nil || coin.ID.String() != block.String()+":0" || len(coin.SUTXO.Assets) != 1 ||
-			coin.SUTXO.Assets[0].Amount.Cmp(fee) != 0 {
-			c.t.Fatal("actual h35 fund-pool commitment does not reconstruct from the exact native protocol Gas")
+		if len(spent.Items) != 2 || spent.Items[0].ID != ids[0] || !spent.Items[0].Spent ||
+			spent.Items[1].ID != ids[1] || spent.Items[1].Spent {
+			c.t.Fatal("Indexer did not atomically consume R and retain the actual N:vout")
 		}
-		// The SatoshiNet UTXO set, not an external replacement asset note,
-		// owns R and N. Only the fee pool system note exists in the indexer.
-		ids := []string{r.String(), n.String() + ":0"}
 		notes, err := c.client.SUTXOs(c.ctx, indexapi.IDsRequest{Query: q, IDs: ids})
 		if errors.Is(err, indexapi.ErrChanged) || errors.Is(err, indexapi.ErrNotReady) {
 			return false
 		}
 		compactOK(c.t, err)
-		if len(notes.Items) != len(ids) || !errors.Is(notes.Items[0].Error, indexapi.ErrNotFound) ||
-			!errors.Is(notes.Items[1].Error, indexapi.ErrNotFound) {
-			c.t.Fatal("the indexer invented an asset alias for native R:0 or N:0")
+		if len(notes.Items) != len(ids) {
+			c.t.Fatal("incomplete native M2 alias check")
+		}
+		for i, item := range notes.Items {
+			want := indexapi.ErrUnsupported // physical tiered output, not a legacy commitment
+			if i == 2 {
+				want = indexapi.ErrNotFound // no synthetic fee-pool output
+			}
+			if item.ID != ids[i] || !errors.Is(item.Error, want) || item.SUTXO != nil {
+				c.t.Fatal("Indexer lost a physical native output or invented a fee alias")
+			}
 		}
 		after, err := c.client.Status(c.ctx)
 		compactOK(c.t, err)
 		if !after.Ready || !after.LiveView.Equal(status.LiveView) {
 			return false
 		}
-		pool = *page.Fee
 		return true
 	})
-	return pool
 }
 
 func checkNativeM2Sats(c *compactLive, node *nativeMNode, id snwire.OutPoint, tip snhash.Hash, want *snwire.TxOut, depth int64) {

@@ -184,17 +184,23 @@ func (p *Manager) XAPSummary(ctx context.Context, address string) (XAPSummary, e
 		return result, err
 	}
 	for _, balance := range snapshot.Balances {
-		items, e := session.client.Assets(ctx, indexapi.IDsRequest{Query: indexapi.Query{ExpectedView: &snapshot.View}, IDs: []string{balance.AssetKey}})
-		if e != nil {
-			result.Sync = xapSyncState(nil, e)
-			return XAPSummary{Assets: []XAPDisplayAsset{}, Sync: result.Sync}, e
+		nameText := balance.Name
+		if balance.Deployment == nil {
+			items, e := session.client.Assets(ctx, indexapi.IDsRequest{Query: indexapi.Query{ExpectedView: &snapshot.View}, IDs: []string{balance.AssetKey}})
+			if e != nil {
+				return XAPSummary{Assets: []XAPDisplayAsset{}, Sync: xapSyncState(nil, e)}, e
+			}
+			item := items.Items[0]
+			if item.Error != nil || item.Asset == nil || item.Asset.Naming == nil {
+				return XAPSummary{Assets: []XAPDisplayAsset{}, Sync: xapSyncState(nil, indexapi.ErrNotReady)}, indexapi.ErrNotReady
+			}
+			if item.Asset.Definition.Precision != balance.Precision {
+				return XAPSummary{}, indexapi.ErrRequest
+			}
+			nameText = item.Asset.Naming.AssetName
 		}
-		item := items.Items[0]
-		if item.Error != nil || item.Asset == nil || item.Asset.Naming == nil {
-			return XAPSummary{Assets: []XAPDisplayAsset{}, Sync: xapSyncState(nil, indexapi.ErrNotReady)}, indexapi.ErrNotReady
-		}
-		name := ParseAssetString(item.Asset.Naming.AssetName)
-		if name == nil || item.Asset.Definition.Precision != balance.Precision {
+		name := ParseAssetString(nameText)
+		if name == nil {
 			return XAPSummary{}, indexapi.ErrRequest
 		}
 		values := make([]string, 4)

@@ -9,6 +9,8 @@ import (
 	"math/big"
 	"reflect"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	ed "github.com/consensys/gnark-crypto/ecc/bn254/twistededwards"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
@@ -28,6 +30,7 @@ type PersonalKeys struct {
 	SpendSecret    [32]byte `json:"-"`
 	ViewSecret     [32]byte `json:"-"`
 	SenderRecovery [32]byte `json:"-"`
+	bitcoinPayment [34]byte
 }
 
 func (PersonalKeys) String() string   { return "<XAP personal secrets>" }
@@ -39,6 +42,22 @@ func (k *PersonalKeys) Clear() {
 	if k != nil {
 		*k = PersonalKeys{}
 	}
+}
+
+// BindBitcoinAccount supplies the real account payment condition for T/M scans.
+func (k *PersonalKeys) BindBitcoinAccount(public *btcec.PublicKey) error {
+	if public == nil {
+		return errors.New("Bitcoin account payment key unavailable")
+	}
+	script, err := txscript.PayToTaprootScript(txscript.ComputeTaprootKeyNoScript(public))
+	if err != nil {
+		return err
+	}
+	if len(script) != len(k.bitcoinPayment) {
+		return errors.New("unexpected Bitcoin account payment script")
+	}
+	copy(k.bitcoinPayment[:], script)
+	return nil
 }
 
 // DerivePersonalKeys uses the wallet's dedicated hardened XAP seed, never an

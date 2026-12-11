@@ -72,7 +72,7 @@ func (c *compactLive) runStableDeepReorg(winner *xapsdk.PreparedAction, won inde
 			}
 		}
 	}
-	bought, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, 2, won.Actions[0], c.network, c.keys[4], false)
+	bought, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, 2, won.Actions[0], c.network, c.keys[4])
 	compactOK(t, err)
 	var x, g xapsdk.CompactCoin
 	for _, n := range bought {

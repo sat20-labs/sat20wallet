@@ -3,6 +3,9 @@ package xap
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"math/big"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -24,7 +27,7 @@ func btcGasNoPrivate(a indexapi.Action, e envelope.Envelope, ctx envelope.Contex
 		return false, nil
 	}
 	mint := txcore.BTCMintFrame(e)
-	deploy := e.Operation == envelope.Deploy && len(e.Authorization) == 0 && len(e.Proofs) == 0
+	deploy := txcore.BTCGasDeployFrame(e)
 	if !mint && !deploy {
 		return false, nil
 	}
@@ -35,11 +38,14 @@ func btcGasNoPrivate(a indexapi.Action, e envelope.Envelope, ctx envelope.Contex
 		return false, indexapi.ErrRequest // not a published, accepted action row
 	}
 	if mint {
-		ticker, _, err := txcore.ParseBTCMint(e)
-		if err != nil || ticker != "gas" {
+		mint, err := txcore.ParseBTCMint(e)
+		if err != nil || mint.Ticker != "gas" || len(a.Base) == 0 {
 			return false, indexapi.ErrRequest
 		}
 		return true, nil
+	}
+	if len(a.Base) == 0 {
+		return false, indexapi.ErrRequest
 	}
 	b, err := txcore.Parse(e.Data, n.Budget)
 	if err != nil || b.Context != ctx || b.Deployment == nil || b.Deployment.Ticker != "gas" ||
@@ -81,10 +87,21 @@ func (c *IndexClient) PrepareBitcoinGasDeploy(ctx context.Context, q indexapi.Qu
 // PrepareBitcoinGasMint builds the common one-recipient form for the local
 // Bitcoin regtest. MINT supplies the ticker; the BTC carrier separately routes
 // the full batch to the selected real vout. The fixed deployment and current
-// state determine the amount; none is transmitted. This is an unsigned draft,
+// state determine the amount written into the carrier and public TxOut.
+// Each new draft has a fresh random nonce. This is an unsigned draft,
 // not a payer authorization or promise of admission at another block height.
 func (c *IndexClient) PrepareBitcoinGasMint(ctx context.Context, q indexapi.Query,
 	n CompactNetwork, base *wire.MsgTx, vout uint32) (*wire.MsgTx, error) {
+	var rawNonce [8]byte
+	if _, err := rand.Read(rawNonce[:]); err != nil {
+		return nil, err
+	}
+	return c.prepareBitcoinGasMint(ctx, q, n, base, vout, binary.LittleEndian.Uint64(rawNonce[:]))
+}
+
+// Rebuilding an approved draft during signing must retain its original nonce.
+func (c *IndexClient) prepareBitcoinGasMint(ctx context.Context, q indexapi.Query,
+	n CompactNetwork, base *wire.MsgTx, vout uint32, nonce uint64) (*wire.MsgTx, error) {
 	if base == nil || uint64(vout) >= uint64(len(base.TxOut)) || base.TxOut[vout] == nil {
 		return nil, indexapi.ErrRequest
 	}
@@ -108,10 +125,25 @@ func (c *IndexClient) PrepareBitcoinGasMint(ctx context.Context, q indexapi.Quer
 	if v.Issuance == nil || v.Issuance.Ref != v.Policy.GasRef {
 		return nil, indexapi.ErrNotReady
 	}
-	if _, _, err := txcore.GasMintBatch(v, "gas"); err != nil {
+	batch, _, err := txcore.GasMintBatch(v, "gas")
+	if err != nil {
 		return nil, err
 	}
-	return BuildBitcoinGasMint(base, vout, n.Budget.Bytes)
+	tx, err := BuildBitcoinGasMint(base, vout, batch, v.Policy.Gas.Precision, nonce, n.Budget.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	// Check that the actual planned output and registered batch form the
+	// same shared Base that will be reconstructed after host authorization.
+	commonTx, err := txcore.ReconstructBTCGasMintTransaction(v.Context, tx.TxOut, uint32(len(base.TxOut)), n.Budget.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	out := commonTx.TxOut[0].Assets[0]
+	if out.Amount.Precision != int(v.Policy.Gas.Precision) || out.Amount.Value.Cmp(batch) != 0 {
+		return nil, indexapi.ErrRequest
+	}
+	return tx, nil
 }
 
 func (c *IndexClient) beginBTCGas(ctx context.Context, q indexapi.Query, n CompactNetwork) (indexapi.Query, error) {
@@ -136,12 +168,13 @@ func (c *IndexClient) beginBTCGas(ctx context.Context, q indexapi.Query, n Compa
 // BuildBitcoinGasMint appends a zero-sat OP_RETURN to an unsigned BTC funding
 // plan the caller has already reviewed, including all BTC amounts and change.
 // vout is the single actual destination for the entire Gas batch. The carrier
-// contains no amount, script, split count, fee, XAP change or second MINT tag.
+// contains the actual canonical issuance amount/precision and nonce, but no
+// duplicate payout script, split count, fee, XAP change or second MINT tag.
 // Other wallets may place the carrier anywhere. Inputs remain unsigned; check
 // current issuance, actual spender, safe funding and approved BTC fees before
 // signing. Use the final host TxHash():vout for output identity.
-func BuildBitcoinGasMint(base *wire.MsgTx, vout uint32, maxBytes int) (*wire.MsgTx, error) {
-	raw, err := txcore.PackBTCMint("gas", vout, maxBytes)
+func BuildBitcoinGasMint(base *wire.MsgTx, vout uint32, batch *big.Int, precision uint8, nonce uint64, maxBytes int) (*wire.MsgTx, error) {
+	raw, err := txcore.PackBTCMint("gas", vout, batch, precision, nonce, maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +183,8 @@ func BuildBitcoinGasMint(base *wire.MsgTx, vout uint32, maxBytes int) (*wire.Msg
 		return nil, err
 	}
 	p, err := txcore.ReadBTCMint(tx.TxOut, uint32(len(base.TxOut)), maxBytes)
-	if err != nil || p.Ticker != "gas" || p.Vout != vout {
+	if err != nil || p.Ticker != "gas" || p.Vout != vout || p.Nonce != nonce ||
+		p.Amount.Precision != int(precision) || p.Amount.Value.Cmp(batch) != 0 {
 		return nil, indexapi.ErrRequest
 	}
 	return tx, nil

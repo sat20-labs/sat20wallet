@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"fmt"
 	"io"
 	"math/big"
 	"sort"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/sutxo"
+	"github.com/sat20-labs/xaplib/txcore"
 )
 
 // AssetManager caches only accepted ciphertext and public locators. Personal
@@ -45,30 +47,35 @@ type SyncProgress struct {
 	Blocks   int               `json:"blocks"`
 }
 type AssetAmount struct {
-	AssetKey   string `json:"asset_key"`
-	SpendChain uint32 `json:"spend_chain"`
-	Ref        string `json:"ref"`
-	Mode       uint8  `json:"mode"`
-	Precision  uint8  `json:"precision"`
-	Amount     string `json:"amount"`
+	AssetKey   string                   `json:"asset_key"`
+	Name       string                   `json:"name,omitempty"`
+	Deployment *txcore.NativeDeployment `json:"deployment,omitempty"`
+	SpendChain uint32                   `json:"spend_chain"`
+	Ref        string                   `json:"ref"`
+	Mode       uint8                    `json:"mode"`
+	Precision  uint8                    `json:"precision"`
+	Amount     string                   `json:"amount"`
 }
 type AssetBalance struct {
-	AssetKey   string `json:"asset_key"`
-	SpendChain uint32 `json:"spend_chain"`
-	Ref        string `json:"ref"`
-	Mode       uint8  `json:"mode"`
-	Precision  uint8  `json:"precision"`
-	Total      string `json:"total"`
-	Immature   string `json:"immature"`
-	Reserved   string `json:"reserved"`
-	Available  string `json:"available"`
+	AssetKey   string                   `json:"asset_key"`
+	Name       string                   `json:"name,omitempty"`
+	Deployment *txcore.NativeDeployment `json:"deployment,omitempty"`
+	SpendChain uint32                   `json:"spend_chain"`
+	Ref        string                   `json:"ref"`
+	Mode       uint8                    `json:"mode"`
+	Precision  uint8                    `json:"precision"`
+	Total      string                   `json:"total"`
+	Immature   string                   `json:"immature"`
+	Reserved   string                   `json:"reserved"`
+	Available  string                   `json:"available"`
 }
 type AssetBasket struct {
-	ID         string        `json:"id"`
-	SpendChain uint32        `json:"spend_chain"`
-	Spendable  bool          `json:"spendable"`
-	Reserved   bool          `json:"reserved"`
-	Assets     []AssetAmount `json:"assets"`
+	ID         string                 `json:"id"`
+	SpendChain uint32                 `json:"spend_chain"`
+	Tier       *txcore.DisclosureTier `json:"tier,omitempty"`
+	Spendable  bool                   `json:"spendable"`
+	Reserved   bool                   `json:"reserved"`
+	Assets     []AssetAmount          `json:"assets"`
 }
 type AssetSnapshot struct {
 	Scope    LockerScope    `json:"scope"`
@@ -86,51 +93,63 @@ func NewAssetManager(c *IndexClient, l *SUTXOLocker, n CompactNetwork) (*AssetMa
 		slots[slot] = chain
 	}
 	n.Slots = slots
-	m := &AssetManager{client: c, locker: l, network: n, key: "xap-cache:" + strings.TrimPrefix(l.key, "xap-lock:")}
-	raw, err := l.store.Load(m.key)
-	if err != nil {
+	m := &AssetManager{client: c, locker: l, network: n}
+	if err := m.loadCache("xap-cache:" + strings.TrimPrefix(l.key, "xap-lock:")); err != nil {
 		return nil, err
+	}
+	return m, nil
+}
+
+func (m *AssetManager) loadCache(key string) error {
+	if m.key == key {
+		return nil
+	}
+	var cache assetCache
+	raw, err := m.locker.store.Load(key)
+	if err != nil {
+		return err
 	}
 	if raw != nil {
 		d := gob.NewDecoder(bytes.NewReader(raw))
-		if err = d.Decode(&m.cache); err != nil {
-			return nil, err
+		if err = d.Decode(&cache); err != nil {
+			return err
 		}
 		var extra any
 		if d.Decode(&extra) != io.EOF {
-			return nil, indexapi.ErrRequest
+			return indexapi.ErrRequest
 		}
-		if m.cache.Instance != c.instance {
-			return nil, indexapi.ErrInstance
+		if cache.Instance != m.client.instance {
+			return indexapi.ErrInstance
 		}
-		epoch, e := indexapi.ParseID(m.cache.ReplayEpoch)
-		if e != nil || epoch == ([32]byte{}) || m.cache.Next == nil {
-			return nil, indexapi.ErrRequest
+		epoch, e := indexapi.ParseID(cache.ReplayEpoch)
+		if e != nil || epoch == ([32]byte{}) || cache.Next == nil {
+			return indexapi.ErrRequest
 		}
-		for _, b := range m.cache.Blocks {
-			next, ok := m.cache.Next[b.Chain]
+		for _, b := range cache.Blocks {
+			next, ok := cache.Next[b.Chain]
 			if !ok || !indexapi.ValidChain(b.Chain) || b.Height >= next {
-				return nil, indexapi.ErrRequest
+				return indexapi.ErrRequest
 			}
 			if _, e = indexapi.ParseID(b.Hash); e != nil {
-				return nil, e
+				return e
 			}
 			for _, a := range b.Actions {
 				if _, e = indexapi.ParseTxID(a.TxID); e != nil {
-					return nil, e
+					return e
 				}
 				pos, e := indexapi.DecimalUint(a.Position)
 				if e != nil || len(a.Envelope) == 0 {
-					return nil, indexapi.ErrRequest
+					return indexapi.ErrRequest
 				}
 				height, tx, e := sutxo.SplitBirthPosition(pos)
 				if e != nil || height != b.Height || tx == sutxo.SystemTxIndex {
-					return nil, indexapi.ErrRequest
+					return indexapi.ErrRequest
 				}
 			}
 		}
 	}
-	return m, nil
+	m.key, m.cache = key, cache
+	return nil
 }
 
 func (m *AssetManager) pinKeys(ctx context.Context, keys *PersonalKeys) (indexapi.Query, indexapi.Status, error) {
@@ -147,7 +166,14 @@ func (m *AssetManager) pinKeys(ctx context.Context, keys *PersonalKeys) (indexap
 	if s.Identity.Universe != m.locker.scope.Universe {
 		return q, s, indexapi.ErrInstance
 	}
-	return q, s, checkNetwork(s, m.network)
+	if err := checkNetwork(s, m.network); err != nil {
+		return q, s, err
+	}
+	prefix := "xap-cache:"
+	if _, ok := q.ExpectedView.Tip(walletBTCChain); ok && keys.bitcoinPayment != ([34]byte{}) {
+		prefix = "xap-cache:btc:"
+	}
+	return q, s, m.loadCache(prefix + strings.TrimPrefix(m.locker.key, "xap-lock:"))
 }
 func copyNext(in map[uint32]uint64) map[uint32]uint64 {
 	out := make(map[uint32]uint64, len(in))
@@ -204,6 +230,15 @@ func (m *AssetManager) Sync(ctx context.Context, keys *PersonalKeys, maxBlocks i
 	if next.Instance != s.Identity.Instance || len(next.Next) != len(s.Identity.Hosts) {
 		return SyncProgress{}, indexapi.ErrInstance
 	}
+	btc, err := newBTCAssetScan(m.client, q, m.network, keys)
+	if err != nil {
+		return SyncProgress{}, err
+	}
+	if btc != nil {
+		if err := btc.loadDeployments(ctx, next.Blocks); err != nil {
+			return SyncProgress{}, err
+		}
+	}
 	count := 0
 	for _, host := range s.Identity.Hosts {
 		height, ok := next.Next[host.Chain]
@@ -231,7 +266,20 @@ func (m *AssetManager) Sync(ctx context.Context, keys *PersonalKeys, maxBlocks i
 				}
 				saved.Hash = page.BlockHash
 				for _, a := range page.Actions {
-					coins, e := m.client.RecoverCompactAction(ctx, q, host.Chain, a, m.network, keys, false)
+					if host.Chain == walletBTCChain && btc != nil {
+						r, err := btc.recover(ctx, a)
+						if err != nil {
+							return SyncProgress{}, fmt.Errorf("recover Bitcoin action at %s: %w", a.Position, err)
+						}
+						if r.handled {
+							if r.deploy || len(r.coins) != 0 {
+								saved.Actions = append(saved.Actions, a)
+							}
+							r.clear()
+							continue
+						}
+					}
+					coins, e := m.client.RecoverCompactAction(ctx, q, host.Chain, a, m.network, keys)
 					if e != nil {
 						return SyncProgress{}, e
 					}
@@ -270,23 +318,50 @@ func (m *AssetManager) Sync(ctx context.Context, keys *PersonalKeys, maxBlocks i
 // recoverCoinsLocked reconstructs witnesses from authenticated cached ciphertext.
 // The caller holds m.mu and has checked cache completeness at q's live view.
 func (m *AssetManager) recoverCoinsLocked(ctx context.Context, q indexapi.Query, keys *PersonalKeys) (map[string]CompactCoin, error) {
+	coins, native, _, err := m.recoverWalletCoins(ctx, q, keys)
+	clearBTCWalletCoins(native)
+	return coins, err
+}
+
+func (m *AssetManager) recoverWalletCoins(ctx context.Context, q indexapi.Query, keys *PersonalKeys) (map[string]CompactCoin, map[string]btcWalletCoin, *btcAssetScan, error) {
 	coins := make(map[string]CompactCoin)
+	native := make(map[string]btcWalletCoin)
+	btc, err := newBTCAssetScan(m.client, q, m.network, keys)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	for _, b := range m.cache.Blocks {
 		for _, a := range b.Actions {
-			recovered, e := m.client.RecoverCompactAction(ctx, q, b.Chain, a, m.network, keys, false)
+			if b.Chain == walletBTCChain && btc != nil {
+				r, err := btc.recover(ctx, a)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("recover Bitcoin action at %s: %w", a.Position, err)
+				}
+				if r.handled {
+					for _, coin := range r.coins {
+						id := coin.id.String()
+						if _, exists := native[id]; exists {
+							return nil, nil, nil, indexapi.ErrRequest
+						}
+						native[id] = coin
+					}
+					continue
+				}
+			}
+			recovered, e := m.client.RecoverCompactAction(ctx, q, b.Chain, a, m.network, keys)
 			if e != nil {
-				return nil, e
+				return nil, nil, nil, e
 			}
 			for _, coin := range recovered {
 				id := coin.ID.String()
 				if _, exists := coins[id]; exists {
-					return nil, indexapi.ErrRequest
+					return nil, nil, nil, indexapi.ErrRequest
 				}
 				coins[id] = coin
 			}
 		}
 	}
-	return coins, nil
+	return coins, native, btc, nil
 }
 
 // Balances reconstructs owned baskets, then checks actual current membership.
@@ -304,10 +379,11 @@ func (m *AssetManager) Balances(ctx context.Context, keys *PersonalKeys) (AssetS
 	if !cacheComplete(m.cache, s) {
 		return AssetSnapshot{}, indexapi.ErrNotReady
 	}
-	coins, err := m.recoverCoinsLocked(ctx, q, keys)
+	coins, native, btc, err := m.recoverWalletCoins(ctx, q, keys)
 	if err != nil {
 		return AssetSnapshot{}, err
 	}
+	defer clearBTCWalletCoins(native)
 	ids := make([]string, 0, len(coins))
 	for id := range coins {
 		ids = append(ids, id)
@@ -366,25 +442,14 @@ func (m *AssetManager) Balances(ctx context.Context, keys *PersonalKeys) (AssetS
 			ref := strconv.FormatUint(uint64(entry.Ref), 10)
 			amount := AssetAmount{AssetKey: key, SpendChain: member.SpendChain, Ref: ref, Mode: uint8(entry.Asset.Mode), Precision: entry.Asset.Precision, Amount: entry.Amount.String()}
 			basket.Assets = append(basket.Assets, amount)
-			group := key + ":" + strconv.FormatUint(uint64(member.SpendChain), 10)
-			total := totals[group]
-			if total == nil {
-				total = &AssetBalance{AssetKey: key, SpendChain: member.SpendChain, Ref: ref, Mode: amount.Mode, Precision: amount.Precision, Total: "0", Immature: "0", Reserved: "0", Available: "0"}
-				totals[group] = total
-			}
-			if total.Ref != ref || total.Mode != amount.Mode || total.Precision != amount.Precision {
-				return AssetSnapshot{}, indexapi.ErrRequest
-			}
-			addAmount(&total.Total, entry.Amount)
-			if !member.Spendable {
-				addAmount(&total.Immature, entry.Amount)
-			} else if reserved[id] {
-				addAmount(&total.Reserved, entry.Amount)
-			} else {
-				addAmount(&total.Available, entry.Amount)
+			if err := addAssetBalance(totals, basket, amount, entry.Amount); err != nil {
+				return AssetSnapshot{}, err
 			}
 		}
 		out.Baskets = append(out.Baskets, basket)
+	}
+	if err := btc.addBalances(ctx, &out, totals, native, reserved); err != nil {
+		return AssetSnapshot{}, err
 	}
 	groups := make([]string, 0, len(totals))
 	for key := range totals {
@@ -398,6 +463,33 @@ func (m *AssetManager) Balances(ctx context.Context, keys *PersonalKeys) (AssetS
 		return AssetSnapshot{}, err
 	}
 	return out, nil
+}
+
+func addAssetBalance(totals map[string]*AssetBalance, basket AssetBasket, item AssetAmount, amount *big.Int) error {
+	chain := strconv.FormatUint(uint64(item.SpendChain), 10)
+	group := item.AssetKey + ":" + chain
+	if item.Deployment != nil {
+		group = strconv.FormatUint(uint64(item.Deployment.HostChain), 10) + ":" + item.Deployment.HostTxID + ":" + chain
+	}
+	total := totals[group]
+	if total == nil {
+		total = &AssetBalance{AssetKey: item.AssetKey, Name: item.Name, Deployment: item.Deployment, SpendChain: item.SpendChain,
+			Ref: item.Ref, Mode: item.Mode, Precision: item.Precision, Total: "0", Immature: "0", Reserved: "0", Available: "0"}
+		totals[group] = total
+	}
+	if total.Ref != item.Ref || total.Mode != item.Mode || total.Precision != item.Precision || total.Name != item.Name {
+		return indexapi.ErrRequest
+	}
+	addAmount(&total.Total, amount)
+	switch {
+	case !basket.Spendable:
+		addAmount(&total.Immature, amount)
+	case basket.Reserved:
+		addAmount(&total.Reserved, amount)
+	default:
+		addAmount(&total.Available, amount)
+	}
+	return nil
 }
 func addAmount(dst *string, amount *big.Int) {
 	n, _ := new(big.Int).SetString(*dst, 10)

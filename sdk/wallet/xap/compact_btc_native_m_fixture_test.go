@@ -57,7 +57,7 @@ type compactBTCNativeMOriginal struct {
 	instance       string
 	snapshot       indexapi.View
 	universe       [32]byte
-	raw, payload   []byte
+	raw, payload, canonicalBase []byte
 	host, witness  envelope.TxID
 	carrier        uint32
 	previous       []envelope.OutPoint
@@ -241,7 +241,7 @@ func (c *compactLive) prepareBTCNativeMOriginal(mint xapsdk.BitcoinFeeInput, ver
 			c.t.Fatal("native M original must spend only its verified current physical T MINT outputs")
 		}
 		fees[id] = txcore.TieredFeeRecord{Tier: txcore.TierTransparent, SpendChain: btc, Entries: 1}
-		ins[i] = envelope.TxIn{PreviousOutPoint: envelope.NewLongRef(id), Sequence: base.TxIn[i].Sequence}
+		ins[i] = envelope.TxIn{PreviousOutPoint: id, Sequence: base.TxIn[i].Sequence}
 		shapeIns[i] = 1
 		mixedIns[i] = txcore.BTCMixedPrevious{ID: id, SpendChain: btc, Tier: txcore.TierTransparent, Physical: true}
 		bound[id] = true
@@ -289,7 +289,7 @@ func (c *compactLive) prepareBTCNativeMOriginal(mint xapsdk.BitcoinFeeInput, ver
 		Inputs:  ins,
 		Outputs: []txcore.TieredTransferOutput{
 			{Tier: txcore.TierTransparent, SpendChain: btc, PublicCondition: fundingScript,
-				PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: changeGas}}},
+				PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: changeGas}}},
 			{Tier: txcore.TierAssetHidden, SpendChain: sn, PaymentCommitment: payment, EncryptionKey: recipient.ViewPublicKey, Group: 0},
 		}, Fee: fee, ExtraFee: new(big.Int),
 	}, shape(envelope.Transfer, 0, shapeIns, []int{1, count}), c.network.Budget, sender.SenderRecovery,
@@ -327,10 +327,32 @@ func (c *compactLive) prepareBTCNativeMOriginal(mint xapsdk.BitcoinFeeInput, ver
 	compactOK(c.t, err)
 	compactOK(c.t, mixed.MatchInputs(mixedIns, bound))
 	local := envelope.OutPoint{Hash: h, Index: 0}
-	original := envelope.OutPoint{Hash: mixed.TxID(), Index: 1}
+	_, slots, _, _, err := identity.Binding()
+	compactOK(c.t, err)
+	gas, ok := view.NativeAssets["gas"]
+	if !ok {
+		c.t.Fatal("native M original lacks authenticated Gas definition")
+	}
+	precisions := map[string]uint8{"gas": gas.Precision}
+	canonicalBase, p, err := mixed.ReconstructSemiBase(nil, slots, precisions, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	offlineBase, offlineP, err := mixed.ReconstructSemiBase(nil, slots, nil, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	if p != offlineP || !bytes.Equal(canonicalBase, offlineBase) {
+		c.t.Fatal("native M source identity depends on registry precision")
+	}
+	if _, _, err := mixed.ReconstructSemiBase(nil, slots, map[string]uint8{"gas": gas.Precision ^ 1}, c.network.Budget.Bytes); err == nil {
+		c.t.Fatal("native M source accepted a conflicting Gas precision")
+	}
+	revealedBase, revealedP, err := mixed.ReconstructSemiBase(targetScript, slots, precisions, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	if p != revealedP || !bytes.Equal(canonicalBase, revealedBase) {
+		c.t.Fatal("native M source identity depends on the later Anchor payment script")
+	}
+	original := envelope.OutPoint{Hash: p, Index: 1}
 	outs := mixed.Outputs()
 	if !host.HasWitness() || h == w || !bytes.Equal(mixed.Payload(), payload) || len(outs) != 2 || !outs[0].Physical ||
-		outs[0].ID != local || !bytes.Equal(outs[0].PkScript, fundingScript) || outs[1].Physical || outs[1].ID != original || len(outs[1].PkScript) != 0 {
+		outs[0].ID != local || !bytes.Equal(outs[0].PkScript, fundingScript) || outs[1].Physical || outs[1].ID != (envelope.OutPoint{}) || mixed.TxID() != (envelope.TxID{}) || len(outs[1].PkScript) != 0 {
 		c.t.Fatal("native M original must have real H:0 change and distinct original P:1")
 	}
 	inner, err := envelope.Decode(mixed.ProofCarrier(), c.network.Budget.Bytes)
@@ -372,7 +394,7 @@ func (c *compactLive) prepareBTCNativeMOriginal(mint xapsdk.BitcoinFeeInput, ver
 	}
 	checkHeldView()
 	return compactBTCNativeMOriginal{instance: c.instance, snapshot: snapshot, universe: universe,
-		raw: raw.Bytes(), payload: payload, host: h, witness: w, carrier: carrier, previous: ids, change: local, original: original,
+		raw: raw.Bytes(), payload: payload, canonicalBase: canonicalBase, host: h, witness: w, carrier: carrier, previous: ids, change: local, original: original,
 		target: targetScript, descriptor: desc, ephemeral: terms.Ephemeral, recovery: terms.Recovery[0], fee: fee, changeGas: changeGas,
 		feeSat: feeSat, terms: view}
 }

@@ -18,6 +18,7 @@ import (
 
 	"github.com/sat20-labs/xap-indexer/config"
 	"github.com/sat20-labs/xaplib/indexapi"
+	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/txcore"
 )
 
@@ -61,7 +62,14 @@ func TestCompactPrepareNativeF(t *testing.T) {
 		relation, bundle, digest, err := txcore.PrepareFullNativeCreationDevelopment(f, 1, m.Budget)
 		compactOK(t, err)
 		safetySave(t, filepath.Join(path, relation+".bin"), bundle)
-		m.FullNativeProfiles = []config.FullNativeProfile{{Relation: relation, Shape: f, FullIndex: 1, Digest: digest}}
+		move := shape(envelope.Transfer, 0, []int{1}, []int{1})
+		mr, mb, md, err := txcore.PrepareFullNativeMoveDevelopment(move, m.Budget)
+		compactOK(t, err)
+		safetySave(t, filepath.Join(path, mr+".bin"), mb)
+		m.FullNativeProfiles = []config.FullNativeProfile{
+			{Relation: relation, Shape: f, FullIndex: 1, Digest: digest},
+			{Relation: mr, Shape: move, Digest: md},
+		}
 	})
 	safetySave(t, filepath.Join(dir, "compact-native-f-session"), []byte(compactFMarker))
 }

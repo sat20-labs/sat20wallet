@@ -42,7 +42,9 @@ import (
 // caller-provided Creation and wallet capabilities. This layer creates no
 // process, control connection, keys, parameter files, or alternative source.
 type compactNativeFRun struct {
+	rollback         func(block, parent snhash.Hash, height int) (*nativeMNode, *nativeMNode)
 	boot, core       *nativeMNode
+	coreIndex        *compactLive
 	warm             snhash.Hash
 	bootstrap        snbtcec.SerializedKey
 	pins             *config.BTCFullSourcePins
@@ -57,6 +59,7 @@ type compactNativeFResult struct {
 	original                compactBTCNativeFOriginal
 	birth, depth            string
 	bridge, block, r, child snhash.Hash
+	moveProof               string
 }
 
 // Identical bounded request shape to the stock fixture transport, but the
@@ -65,7 +68,7 @@ func nativeFControl(t *testing.T, ctx context.Context, n *nativeMNode, op byte, 
 	parent, r, block snhash.Hash, body []byte) (snhash.Hash, []byte) {
 	t.Helper()
 	compactOK(t, ctx.Err())
-	if n == nil || n.conn == nil || op < 1 || op > 4 || len(body) > snwire.MaxBlockPayload {
+	if n == nil || n.conn == nil || (op < 1 || op > 4) && op != 13 && (op < 14 || op > 16) || len(body) > snwire.MaxBlockPayload {
 		t.Fatal("invalid owned native F control request")
 	}
 	var header [105]byte
@@ -87,7 +90,7 @@ func nativeFControl(t *testing.T, ctx context.Context, n *nativeMNode, op byte, 
 	}
 	var reply [77]byte
 	width, magic := 73, "XFA1"
-	if op == 3 {
+	if op == 3 || op == 15 {
 		width, magic = 77, "XFP1"
 	}
 	_, err = io.ReadFull(n.conn, reply[:width])
@@ -100,9 +103,9 @@ func nativeFControl(t *testing.T, ctx context.Context, n *nativeMNode, op byte, 
 		t.Fatalf("native F op %d did not acknowledge exact height %d; see %s", op, height, n.logPath)
 	}
 	var proposal []byte
-	if op == 3 {
+	if op == 3 || op == 15 {
 		size := binary.BigEndian.Uint32(reply[73:77])
-		if size <= 2 || size > 4096+sncommon.MaxPOSApprovalSignatureSize+2 {
+		if size <= 2 || size > snwire.MaxBlockPayload {
 			t.Fatal("native F Core returned an invalid signed proposal frame")
 		}
 		proposal = make([]byte, size)
@@ -147,7 +150,7 @@ func nativeFPlain(c *compactLive, boot, core *nativeMNode, profile *chainreader.
 	return approved
 }
 
-func nativeFAnchor(c *compactLive, o compactBTCNativeFOriginal, e chainindex.Evidence, txs []*btcwire.MsgTx) (snhash.Hash, []byte) {
+func nativeFAnchor(c *compactLive, o compactBTCNativeFOriginal, e chainindex.Evidence, txs []*btcwire.MsgTx, slot byte) (snhash.Hash, []byte) {
 	c.t.Helper()
 	if e.Chain != c.chain(0) || len(txs) != 2 || txs[1].TxHash() != o.host || txs[1].WitnessHash() != o.witness {
 		c.t.Fatal("real Bitcoin H/W is not present at the exact confirmed slot")
@@ -158,7 +161,7 @@ func nativeFAnchor(c *compactLive, o compactBTCNativeFOriginal, e chainindex.Evi
 		c.t.Fatal("confirmed Bitcoin H has different full witness bytes")
 	}
 	budget, ctx := c.network.Budget.Bytes, c.network.Policy.Instance()
-	mixed, err := txcore.ReadBTCMixedTransfer(txs[1], o.carrier, ctx, o.host, budget)
+	mixed, err := txcore.ReadBTCFullCreation(txs[1], o.carrier, ctx, o.host, c.network.Slots, map[string]uint8{"gas": o.gasPrecision}, budget)
 	compactOK(c.t, err)
 	outs := mixed.Outputs()
 	if len(outs) != 2 || !outs[0].Physical || outs[0].ID != o.change || outs[1].Physical || outs[1].ID != o.original ||
@@ -178,8 +181,8 @@ func nativeFAnchor(c *compactLive, o compactBTCNativeFOriginal, e chainindex.Evi
 	compactOK(c.t, err)
 	anchor, err := sncommon.EncodePureXAPAscendScript(append([]byte{0, byte(envelope.Regtest)}, h...))
 	compactOK(c.t, err)
-	frame, err := snwire.EncodeNativeXAPBTCFullBase(snwire.NativeXAPContext{Universe: o.universe, ExecChain: [2]byte{1, 2}},
-		snwire.TxVersion, anchor, snwire.NativeXAPBTCFullOutput{Commitment: o.commitment, Ephemeral: o.ephemeral,
+	frame, err := snwire.EncodeNativeXAPBTCFullLocalBase(snwire.NativeXAPContext{Universe: o.universe, ExecChain: [2]byte{1, 2}},
+		snwire.TxVersion, slot, anchor, snwire.NativeXAPBTCFullOutput{Commitment: o.commitment, Ephemeral: o.ephemeral,
 			Ciphertext: o.recovery.Ciphertext, Tag: o.recovery.Tag}, snchain.MaxBlockBaseSize)
 	compactOK(c.t, err)
 	if frame.TxID() == (snhash.Hash{}) || frame.TxID() != frame.WitnessID() || frame.TxID().String() == o.original.Hash.String() {
@@ -216,7 +219,7 @@ func nativeFReceipt(c *compactLive, node *nativeMNode, o compactBTCNativeFOrigin
 		x.OriginBlockHash != e.Hash || x.OriginParentHash != e.ParentHash || uint64(x.OriginHeight) != e.Height ||
 		x.OriginTxIndex != 1 || x.OriginCarrierIndex != o.carrier || x.XAPTxID != o.original.Hash.String() || x.XAPVout != o.original.Index ||
 		x.DestinationChain != uint16(sncommon.DevXAPSNChain) || x.RegistrationTxID != r.String() || x.RegistrationWTxID != r.String() ||
-		x.RegistrationVout != 0 || x.RegistrationBlockHash != block.String() || x.RegistrationParentHash != parent.String() ||
+		x.RegistrationVout == nil || *x.RegistrationVout != 0 || x.RegistrationBlockHash != block.String() || x.RegistrationParentHash != parent.String() ||
 		x.RegistrationHeight != nativeMRegister || x.RegistrationTxIndex != 1 || x.ConfirmationBlockHash != confirm ||
 		len(x.SourceSpends) != 1 || x.SourceSpends[0].TxID != o.previous.Hash.String() || x.SourceSpends[0].Vout != o.previous.Index ||
 		uint64(x.SourceTipHeight) != e.Height || x.SourceTipHash != e.Hash || epochErr != nil || epoch == ([32]byte{}) {
@@ -268,31 +271,36 @@ func nativeFChangePresence(c *compactLive, q indexapi.Query, id envelope.OutPoin
 	return true
 }
 
-// Read the same pinned actual block/action/fee/spend view; a height alone
-// cannot prove either the no-effect hold or the single accepted correction.
-func nativeFSettlement(c *compactLive, o compactBTCNativeFOriginal, e chainindex.Evidence, gasRef, btcHash string,
-	btcHeight uint64, r, block, child snhash.Hash, settled bool) bool {
+// Compare the accepted Bitcoin debit and both publications at every cut.
+func nativeFSettlement(c *compactLive, o compactBTCNativeFOriginal, e chainindex.Evidence, btcHash string,
+	btcHeight uint64, r, block, child snhash.Hash) bool {
 	c.t.Helper()
 	status, err := c.client.Status(c.ctx)
 	compactOK(c.t, err)
-	snHeight, snHash := int64(nativeMRegister), block.String()
+	snHeight, snHash := int64(nativeMBridge), ""
+	if block != (snhash.Hash{}) {
+		snHeight, snHash = nativeMRegister, block.String()
+	}
 	if child != (snhash.Hash{}) {
 		snHeight, snHash = nativeMChild, child.String()
 	}
 	btc, btcOK := status.LiveView.Tip(c.chain(0))
 	sn, snOK := status.LiveView.Tip(c.chain(1))
 	if !status.Ready || status.Identity.Instance != o.instance || !btcOK || !snOK || btc.Height != int64(btcHeight) ||
-		btc.Hash != btcHash || sn.Height != snHeight || sn.Hash != snHash {
+		btc.Hash != btcHash || sn.Height != snHeight || snHash != "" && sn.Hash != snHash {
 		return false
 	}
 	stableBTC, _ := status.StableView.Tip(c.chain(0))
 	if btcHeight == e.Height+nativeMBTCDepth && stableBTC.Height < int64(e.Height) {
-		return false // the H+6 hold must reach a real retained BTC row
+		return false
 	}
 	q := indexapi.Query{Scope: indexapi.Live, ExpectedView: &status.LiveView}
+	retry := func(err error) bool {
+		return errors.Is(err, indexapi.ErrChanged) || errors.Is(err, indexapi.ErrNotReady)
+	}
 	page := func(chain uint32, height uint64, hash string) (indexapi.CompactBlock, bool) {
 		out, err := c.client.CompactBlock(c.ctx, indexapi.ScanRequest{Query: q, Chain: chain, Height: height, BlockHash: hash, Limit: indexapi.MaxItems})
-		if errors.Is(err, indexapi.ErrChanged) || errors.Is(err, indexapi.ErrNotReady) {
+		if retry(err) {
 			return out, false
 		}
 		compactOK(c.t, err)
@@ -314,48 +322,67 @@ func nativeFSettlement(c *compactLive, o compactBTCNativeFOriginal, e chainindex
 		if !ok {
 			return false
 		}
-		if len(snPage.Actions) != 0 || snPage.Fee != nil {
-			c.t.Fatal("native F registration/successor created a legacy action or an SN fee")
+		if len(snPage.Actions) != 0 || snPage.Fee != nil || snPage.TotalFee != "0" {
+			c.t.Fatal("native F registration or successor charged a second protocol fee")
 		}
 	}
 	spent, err := c.client.Spent(c.ctx, indexapi.SpentRequest{Query: q, Chain: e.Chain, IDs: []string{o.previous.String()}})
-	if errors.Is(err, indexapi.ErrChanged) || errors.Is(err, indexapi.ErrNotReady) {
+	if retry(err) {
 		return false
 	}
 	compactOK(c.t, err)
-	if len(spent.Items) != 1 || spent.Items[0].ID != o.previous.String() {
-		c.t.Fatal("incomplete actual bonded prevout debit view")
-	}
-	empty := len(btcPage.Actions) == 0 && btcPage.Fee == nil && !spent.Items[0].Spent && !spent.Items[0].StableSpent
-	if !settled {
-		if !empty {
-			c.t.Fatal("F source settled before authentic H+6 and the actual approved R+1")
-		}
-		return nativeFChangePresence(c, q, o.change, false)
-	}
-	if empty {
-		return false // the positive correction can publish after observing the actual child
+	if len(spent.Items) != 1 || spent.Items[0].ID != o.previous.String() || !spent.Items[0].Spent ||
+		stableBTC.Height >= int64(e.Height) && !spent.Items[0].StableSpent {
+		c.t.Fatal("F original did not debit the exact bonded BTC prevout at H")
 	}
 	pos, err := sutxo.BirthPosition(e.Height, 1)
 	compactOK(c.t, err)
 	if len(btcPage.Actions) != 1 || btcPage.Actions[0].TxID != o.original.Hash.String() || btcPage.Actions[0].Position != fmt.Sprint(pos) ||
-		!bytes.Equal(btcPage.Actions[0].Envelope, o.payload) || btcPage.Fee == nil || btcPage.Fee.Amount != o.fee.String() ||
-		btcPage.Fee.Ref != gasRef || btcPage.Fee.OriginHeight != e.Height || btcPage.Fee.OriginHash != e.Hash || !spent.Items[0].Spent {
-		c.t.Fatal("F correction did not atomically settle exact original H, one BTC XAP fee and its one real bond")
+		!bytes.Equal(btcPage.Actions[0].Envelope, o.payload) || !bytes.Equal(btcPage.Actions[0].Base, o.canonicalBase) ||
+		btcPage.Fee != nil || btcPage.TotalFee != o.fee.String() {
+		c.t.Fatalf("F original at H: actions=%d fee=%s want=%s", len(btcPage.Actions), btcPage.TotalFee, o.fee)
 	}
-	if !spent.Items[0].StableSpent {
-		return false // require the actual durable debit, not just the live view
+	ids := []string{o.change.String(), o.original.String()}
+	for i, id := range ids {
+		publication, err := c.client.NotePublication(c.ctx, indexapi.PublicationRequest{Query: q, SUTXOID: id})
+		if retry(err) {
+			return false
+		}
+		compactOK(c.t, err)
+		if !publication.Current || publication.TxID != o.original.Hash.String() || publication.HostTxID != o.host.String() ||
+			publication.Output != uint32(i) || publication.Block.Height != e.Height || publication.Block.Hash != e.Hash ||
+			!bytes.Equal(publication.Base, o.canonicalBase) || !slices.Equal(publication.SUTXOIDs, ids) {
+			c.t.Fatalf("F publication differs from the original at H for %s", id)
+		}
 	}
-	if !nativeFChangePresence(c, q, o.change, true) {
+	if !nativeFChangePresence(c, q, o.change, true) || !nativeFChangePresence(c, q, o.original, true) {
 		return false
 	}
-	notes, err := c.client.SUTXOs(c.ctx, indexapi.IDsRequest{Query: q, IDs: []string{o.original.String(), r.String() + ":0"}})
-	if errors.Is(err, indexapi.ErrChanged) || errors.Is(err, indexapi.ErrNotReady) {
+	origin, err := c.client.ActionOrigin(c.ctx, indexapi.ActionOriginRequest{Query: q, TxID: r.String()})
+	if retry(err) {
+		return false
+	}
+	if block == (snhash.Hash{}) {
+		if !errors.Is(err, indexapi.ErrNotFound) {
+			c.t.Fatalf("F registration appeared before actual R: %v", err)
+		}
+		return true
+	}
+	compactOK(c.t, err)
+	if origin.Chain != c.chain(1) || origin.HostTxID != r.String() || origin.Block.Height != nativeMRegister || origin.Block.Hash != block.String() {
+		c.t.Fatal("F registration differs from the actual canonical R block")
+	}
+	rID := envelope.OutPoint{Hash: envelope.TxID(r)}
+	if !nativeFChangePresence(c, q, rID, true) {
+		return false
+	}
+	nativeSpent, err := c.client.Spent(c.ctx, indexapi.SpentRequest{Query: q, Chain: c.chain(1), IDs: []string{rID.String()}})
+	if retry(err) {
 		return false
 	}
 	compactOK(c.t, err)
-	if len(notes.Items) != 2 || !errors.Is(notes.Items[0].Error, indexapi.ErrNotFound) || !errors.Is(notes.Items[1].Error, indexapi.ErrNotFound) {
-		c.t.Fatal("the original P:1 and native R:0 are not legacy indexer notes")
+	if len(nativeSpent.Items) != 1 || nativeSpent.Items[0].ID != rID.String() || nativeSpent.Items[0].Spent || nativeSpent.Items[0].StableSpent {
+		c.t.Fatal("the actual F registration output must remain unspent until the real native move")
 	}
 	return true
 }
@@ -364,7 +391,8 @@ func nativeFSettlement(c *compactLive, o compactBTCNativeFOriginal, e chainindex
 // and h31 warm-up before making this call. This file installs no test entry
 // point, no key provisioning and no separate process-launch framework.
 func (c *compactLive) runCompactNativeF(run compactNativeFRun) compactNativeFResult {
-	c.t.Helper()
+	// Keep this orchestration frame in Go's failure location. Marking
+	// every stage as a helper hid the actual failing call in runner logs.
 	defer clear(run.seed[:])
 	if os.Getenv("XAP_SDK_COMPACT") != "1" || os.Getenv(compactNativeFMode) != "1" || os.Getenv(compactNativeMMode) == "1" || compactETMode() ||
 		os.Getenv("XAP_DEPLOYMENT") == "1" || os.Getenv("XAP_GAS_MULTIBATCH") == "1" || os.Getenv("XAP_PSXT") == "1" || c.dir != regtestRunDir(c.t) ||
@@ -385,11 +413,11 @@ func (c *compactLive) runCompactNativeF(run compactNativeFRun) compactNativeFRes
 	universe, err := envelope.NetworkUniverse(envelope.Regtest)
 	compactOK(c.t, err)
 	pin := run.pins.Pin()
-	if !status.Ready || status.Identity.Instance != c.instance || status.Identity.Universe != indexapi.Hex(universe) ||
+	if status.Identity.Instance != c.instance || status.Identity.Universe != indexapi.Hex(universe) ||
 		c.network.Policy.Instance().Universe != universe || len(status.Identity.Hosts) != 3 ||
 		c.ethID.ChainID != "0x539" || pin.Name == "" || run.pins.Budget() != c.network.Budget ||
-		len(c.manifest.Profiles) != 1 || len(c.manifest.SemiProfiles) != 0 || len(c.manifest.FullNativeProfiles) != 1 ||
-		len(status.Identity.Relations) != 2 || !slices.Contains(status.Identity.Relations, pin) {
+		len(c.manifest.Profiles) != 1 || len(c.manifest.SemiProfiles) != 0 || len(c.manifest.FullNativeProfiles) != 2 ||
+		len(status.Identity.Relations) != 3 || !slices.Contains(status.Identity.Relations, pin) {
 		c.t.Fatal("native F handoff needs the actual running isolated Creation-pinned Instance")
 	}
 	shape, manifest := compactNativeFShape(), c.manifest.FullNativeProfiles[0]
@@ -397,32 +425,63 @@ func (c *compactLive) runCompactNativeF(run compactNativeFRun) compactNativeFRes
 		run.sender.Universe != universe || run.receiver.Universe != universe || run.sender == run.receiver {
 		c.t.Fatal("native F handoff needs its exact original Creation shape and wallet universe")
 	}
-	if sn, ok := status.LiveView.Tip(c.chain(1)); !ok || sn.Height != -1 || sn.Hash != "" {
-		c.t.Fatal("native F sidecar already passed its fresh stock bridge")
-	}
 	_, _, warmBoot := nativeMSNBlock(c.t, run.boot, nativeMWarmHeight, run.warm.String())
 	_, _, warmCore := nativeMSNBlock(c.t, run.core, nativeMWarmHeight, run.warm.String())
 	if !bytes.Equal(warmBoot, warmCore) {
 		c.t.Fatal("native F nodes do not share the actual h31 agreed bytes")
+	}
+	for _, view := range []indexapi.View{status.LiveView, status.StableView} {
+		sn, ok := view.Tip(c.chain(1))
+		if !ok || sn.Height < -1 || sn.Height > nativeMWarmHeight {
+			c.t.Fatalf("native F sidecar exceeded the verified SatoshiNet warm-up prefix: %+v", sn)
+		}
+		var canonical string
+		if sn.Height >= 0 {
+			regtestRPC(c.t, run.boot.endpoint, "getblockhash", []any{sn.Height}, false, &canonical)
+		}
+		if sn.Hash != canonical || view.Scope == indexapi.Live && status.Ready && sn.Height != nativeMWarmHeight {
+			c.t.Fatalf("native F sidecar reports a noncanonical or prematurely ready warm-up prefix: %+v", sn)
+		}
 	}
 	var btcGenesis string
 	regtestRPC(c.t, c.btc, "getblockhash", []any{0}, false, &btcGenesis)
 	if btcGenesis != btcparams.RegressionNetParams.GenesisHash.String() {
 		c.t.Fatal("native F requires its actual stock Bitcoin regtest genesis")
 	}
-	profile, err := chainreader.NewSatoshiNetNativeFProfile(chainreader.HostConfig{Chain: c.chain(1), Network: "regtest",
-		Genesis: snparams.RegressionNetParams.GenesisHash.String(), ActivationHeight: nativeMBridge}, nativeMBridge, snwire.TxVersion, run.bootstrap, universe)
+	_, slots, _, _, err := status.Identity.Binding()
+	compactOK(c.t, err)
+	snSlot, found := nativeReceivingSlot(slots, c.chain(1))
+	if !found {
+		c.t.Fatal("native F manifest has no receiving ChainSlot")
+	}
+	profile, err := chainreader.NewSatoshiNetNativeFSlottedProfile(chainreader.HostConfig{Chain: c.chain(1), Network: "regtest",
+		Genesis: snparams.RegressionNetParams.GenesisHash.String(), ActivationHeight: 0}, nativeMBridge, snwire.TxVersion, run.bootstrap, universe, status.Identity)
 	compactOK(c.t, err)
 	bridge := nativeFPlain(c, run.boot, run.core, profile, nativeMBridge, run.warm, snhash.Hash{})
 	c.waitHeads()
+	c.t.Log("native F: fixed GAS deployment/mint")
 	mint, gasRef := nativeMFixedGas(c)
+	c.t.Log("native F: construct and prove BTC original")
 	o := c.prepareBTCNativeFOriginal(mint, run.pins, run.sender, run.receiver, run.seed, run.feeSat, run.exportGas)
-	c.etSendBTC(o.raw, o.host.String())
+	c.t.Log("native F: broadcast BTC original")
+	c.etBroadcast(c.chain(0), o.raw, o.host.String())
 	hash := c.mineBTC(o.host.String())
 	c.waitHeads()
 	origin, txs := nativeMBTCBlock(c, btcGenesis, c.tip(0), hash)
-	r, rawR := nativeFAnchor(c, o, origin, txs)
-	block, _ := nativeFControl(c.t, c.ctx, run.boot, 1, nativeMRegister, bridge, r, snhash.Hash{}, rawR)
+	c.t.Log("native F: construct Anchor from authenticated BTC original")
+	r, rawR := nativeFAnchor(c, o, origin, txs, snSlot)
+	anchorFrame, err := xapsdk.BitcoinFullSNRegistration(c.network.Policy.Instance(), txs[1], o.carrier,
+		map[string]uint8{"gas": o.gasPrecision}, c.network)
+	compactOK(c.t, err)
+	if anchorFrame.TxID() != r || !bytes.Equal(anchorFrame.FullBytes(), rawR) {
+		c.t.Fatal("wallet registration differs from the retained canonical BTC source")
+	}
+	c.boundaryWait(func() bool {
+		return nativeFSettlement(c, o, origin, hash, origin.Height, r, snhash.Hash{}, snhash.Hash{})
+	})
+	c.etBroadcast(c.chain(1), anchorFrame.FullBytes(), anchorFrame.TxID().String())
+	c.checkRegistrationInPool(run.boot, r)
+	block, _ := nativeFControl(c.t, c.ctx, run.boot, 14, nativeMRegister, bridge, r, snhash.Hash{}, nil)
 	regID, err := indexapi.ParseTxID(r.String())
 	compactOK(c.t, err)
 	want := []chainreader.SatoshiNetBTCMObservation{{TxIndex: 1, Host: o.host, Registration: regID}}
@@ -433,15 +492,20 @@ func (c *compactLive) runCompactNativeF(run compactNativeFRun) compactNativeFRes
 	anchor := registered.Transactions[1]
 	if len(anchor.TxOut) != 1 || anchor.TxOut[0] == nil || anchor.TxOut[0].Value != 0 || len(anchor.TxOut[0].Assets) != 0 ||
 		anchor.TxOut[0].SAssets == nil || anchor.TxOut[0].SAssets.Mode != snwire.PrivacyModeFull ||
-		!bytes.Equal(anchor.TxOut[0].PkScript, []byte{0}) {
+		anchor.TxOut[0].SAssets.SpendChain != uint32(snSlot) || anchor.TxOut[0].SAssets.Commitment != ([32]byte{}) {
 		c.t.Fatal("the actual R:0 is not the zero-sat addressless F output")
+	}
+	commitment, err := snwire.ExtractNativeXAPFullLock(anchor.TxOut[0].PkScript)
+	compactOK(c.t, err)
+	if commitment != o.commitment {
+		c.t.Fatal("canonical F commitment lock differs from the authenticated original")
 	}
 	var wireR bytes.Buffer
 	compactOK(c.t, anchor.Serialize(&wireR))
 	if !bytes.Equal(wireR.Bytes(), rawR) {
 		c.t.Fatal("actual canonical R lost the exact full F bytes")
 	}
-	nativeFControl(c.t, c.ctx, run.core, 2, nativeMRegister, bridge, r, block, rawB)
+	c.submitRegistrationBlock(run.core, rawB)
 	_, coreB := nativeFReadBlock(c.t, run.core, profile, nativeMRegister, bridge, block, want)
 	if !bytes.Equal(coreB, rawB) {
 		c.t.Fatal("Core did not independently store the same approved full F B")
@@ -453,7 +517,7 @@ func (c *compactLive) runCompactNativeF(run compactNativeFRun) compactNativeFRes
 		c.t.Fatal("registering F unexpectedly advanced the actual Bitcoin head")
 	}
 	c.boundaryWait(func() bool {
-		return nativeFSettlement(c, o, origin, gasRef, hash, origin.Height, r, block, snhash.Hash{}, false)
+		return nativeFSettlement(c, o, origin, hash, origin.Height, r, block, snhash.Hash{})
 	})
 	depth := c.etGenerateBTC(nativeMBTCDepth, c.mining)
 	if len(depth) != nativeMBTCDepth {
@@ -471,14 +535,16 @@ func (c *compactLive) runCompactNativeF(run compactNativeFRun) compactNativeFRes
 		nativeFReceipt(c, node, o, origin, r, block, bridge, snhash.Hash{})
 	}
 	c.boundaryWait(func() bool {
-		return nativeFSettlement(c, o, origin, gasRef, btcParent, origin.Height+nativeMBTCDepth, r, block, snhash.Hash{}, false)
+		return nativeFSettlement(c, o, origin, btcParent, origin.Height+nativeMBTCDepth, r, block, snhash.Hash{})
 	})
 	child := nativeFPlain(c, run.boot, run.core, profile, nativeMChild, block, r)
 	for _, node := range []*nativeMNode{run.boot, run.core} {
 		nativeFReceipt(c, node, o, origin, r, block, bridge, child)
 	}
 	c.boundaryWait(func() bool {
-		return nativeFSettlement(c, o, origin, gasRef, btcParent, origin.Height+nativeMBTCDepth, r, block, child, true)
+		return nativeFSettlement(c, o, origin, btcParent, origin.Height+nativeMBTCDepth, r, block, child)
 	})
-	return compactNativeFResult{original: o, birth: hash, depth: btcParent, bridge: bridge, block: block, r: r, child: child}
+	c.t.Log("native F: verify mature native spend proof")
+	move := c.checkNativeFSpendProof(run, o, anchor.TxOut[0], snSlot, gasRef, r, block, child, btcGenesis)
+	return compactNativeFResult{original: o, birth: hash, depth: btcParent, bridge: bridge, block: block, r: r, child: child, moveProof: move}
 }

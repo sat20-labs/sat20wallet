@@ -18,7 +18,7 @@ import (
 	"github.com/sat20-labs/xaplib/txcore"
 )
 
-// signRegtestBitcoinPaidMintTransfer is a development-only handoff for the
+// SignRegtestBitcoinPaidMintTransfer is a development-only handoff for the
 // controlled local T fixture. Only the two real outputs of its one accepted
 // MINT are spent, in business-then-Gas order, by the same authorized wallet A.
 // The whole business batch goes to the separately approved regtest address B;
@@ -27,7 +27,7 @@ import (
 // and exact unsigned approval. This does not prove those permissions, reserve
 // coins, select fees, submit, or assert acceptance. Do not mutate arguments
 // during the call. Failure returns no signed bytes.
-func (c *IndexClient) signRegtestBitcoinPaidMintTransfer(ctx context.Context, q indexapi.Query, n CompactNetwork,
+func (c *IndexClient) SignRegtestBitcoinPaidMintTransfer(ctx context.Context, q indexapi.Query, n CompactNetwork,
 	wallet *HostWallet, recipientAddress string, base *wire.MsgTx, approvedUnsigned, body []byte, vouts [2]uint32,
 	mintedID, changeID envelope.OutPoint, originalMint, originalDeploy []byte, hostFeeSat int64) ([]byte, envelope.TxID, error) {
 	fail := func(err error) ([]byte, envelope.TxID, error) { return nil, envelope.TxID{}, err }
@@ -118,9 +118,9 @@ func (c *IndexClient) signRegtestBitcoinPaidMintTransfer(ctx context.Context, q 
 		return fail(indexapi.ErrUnsupported)
 	}
 	for i, p := range before.Previous {
-		id, long := transfer.Inputs[i].PreviousOutPoint.Long()
+		id := transfer.Inputs[i].PreviousOutPoint
 		out := transfer.Outputs[i]
-		if !long || id != ids[i] || p.Record.ID != id || !p.Physical || !bytes.Equal(p.PkScript, sender) ||
+		if id.Hash == (envelope.TxID{}) || id != ids[i] || p.Record.ID != id || !p.Physical || !bytes.Equal(p.PkScript, sender) ||
 			out.Tier != txcore.TierTransparent || out.SpendChain != btc || !bytes.Equal(out.PublicCondition, locks[i]) ||
 			len(out.PublicAssets) != 1 || len(p.Record.Output.PublicAssets) != 1 {
 			return fail(indexapi.ErrUnsupported)
@@ -135,6 +135,20 @@ func (c *IndexClient) signRegtestBitcoinPaidMintTransfer(ctx context.Context, q 
 	// Verify the selected real deployment and the exact Gas remainder from
 	// this actual raw carrier; no legacy AssetKey, private proof or fee guess.
 	if _, err := txcore.VerifyBTCLocalTransparentTransfer(before.TermsView, before.Previous, payload, n.Budget); err != nil {
+		return fail(err)
+	}
+	// Reconstruct the complete common T output vector from the reviewed
+	// native transaction and the authenticated historical deployments.
+	reviewed, err := txcore.ReconstructBTCTransparentTransaction(want, carrier, xctx, before.Precisions, n.Budget.Bytes)
+	if err != nil {
+		return fail(err)
+	}
+	reviewedFrame, err := reviewed.BuildFrame(nil, n.Budget.Bytes, false)
+	if err != nil {
+		return fail(err)
+	}
+	reviewedP, err := reviewed.HostedTxHash(xctx, btc, want.TxHash().String(), n.Budget.Bytes)
+	if err != nil {
 		return fail(err)
 	}
 	fund, err := readBTCFees([]BitcoinFeeInput{{PreviousTransaction: originalMint, OutputIndex: mintedID.Index},
@@ -170,7 +184,26 @@ func (c *IndexClient) signRegtestBitcoinPaidMintTransfer(ctx context.Context, q 
 	}
 	if !after.Snapshot.Equal(before.Snapshot) || after.TermsView.Policy.GasRef != before.TermsView.Policy.GasRef ||
 		!maps.Equal(after.TermsView.NativeDeployments, before.TermsView.NativeDeployments) ||
+		!maps.Equal(after.Precisions, before.Precisions) ||
 		!reflect.DeepEqual(after.Previous, before.Previous) || !reflect.DeepEqual(after.HostFacts, before.HostFacts) {
+		return fail(indexapi.ErrChanged)
+	}
+	// The actual signed native transaction and reauthenticated precision
+	// must yield exactly the Base and P reviewed before signing. Returning
+	// the native H below does not substitute H for the XAP action identity.
+	actual, err := txcore.ReconstructBTCTransparentTransaction(final, carrier, xctx, after.Precisions, n.Budget.Bytes)
+	if err != nil {
+		return fail(err)
+	}
+	actualFrame, err := actual.BuildFrame(nil, n.Budget.Bytes, false)
+	if err != nil {
+		return fail(err)
+	}
+	actualP, err := actual.HostedTxHash(xctx, btc, wantH.String(), n.Budget.Bytes)
+	if err != nil {
+		return fail(err)
+	}
+	if actualP != reviewedP || !bytes.Equal(actualFrame.BaseBytes(), reviewedFrame.BaseBytes()) {
 		return fail(indexapi.ErrChanged)
 	}
 	var signed bytes.Buffer

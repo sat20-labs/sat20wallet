@@ -142,23 +142,19 @@ func (c *IndexClient) ReadRegtestBitcoinPublicDeployInputs(ctx context.Context, 
 	if batch == nil || batch.Sign() <= 0 {
 		return zero, indexapi.ErrNotReady
 	}
-	spent, err := c.Spent(ctx, indexapi.SpentRequest{Query: pinned, Chain: btc, IDs: ids})
-	if err != nil {
+	if err := c.checkInputAvailability(ctx, indexapi.SpentRequest{Query: pinned, Chain: btc, IDs: ids}); err != nil {
 		return zero, err
 	}
 	previous := make([]txcore.SemiPrevious, len(ids))
 	confirmations := make([]uint64, len(funding))
 	for i, text := range ids {
-		if spent.Items[i].Spent {
-			return zero, ErrPersonalSpent
-		}
 		pub, err := c.NotePublication(ctx, indexapi.PublicationRequest{Query: pinned, SUTXOID: text})
 		if err != nil {
 			return zero, err
 		}
 		j := vin[i]
 		id := fund.points[j]
-		if !pub.Current || pub.System || pub.Chain != btc || pub.HostTxID != id.Hash.String() || pub.TxID != pub.HostTxID || pub.HostTxID == deploy.HostTxID || pub.Output != 0 {
+		if !pub.Current || pub.System || pub.Chain != btc || pub.HostTxID != id.Hash.String() || pub.TxID == pub.HostTxID || pub.HostTxID == deploy.HostTxID || pub.Output != 0 {
 			return zero, indexapi.ErrUnsupported
 		}
 		pos, err := indexapi.DecimalUint(pub.Position)
@@ -178,18 +174,36 @@ func (c *IndexClient) ReadRegtestBitcoinPublicDeployInputs(ctx context.Context, 
 		}
 		parent := fund.txs[j]
 		matches := 0
+		var carrier uint32
 		for vout := range parent.TxOut {
 			mint, err := txcore.ReadBTCMint(parent.TxOut, uint32(vout), n.Budget.Bytes)
 			if err == nil && mint.Ticker == "gas" && mint.Vout == id.Index && bytes.Equal(mint.Payload, pub.Envelope) && bytes.Equal(mint.PkScript, fund.outs[j].PkScript) {
 				matches++
+				carrier = uint32(vout)
 			}
 		}
 		if matches != 1 {
 			return zero, indexapi.ErrRequest
 		}
+		mintTx, err := txcore.ReconstructBTCGasMintTransaction(view.Context, parent.TxOut, carrier, n.Budget.Bytes)
+		if err != nil {
+			return zero, err
+		}
+		amount := mintTx.TxOut[0].Assets[0].Amount
+		if amount.Precision != int(view.Policy.Gas.Precision) || amount.Value.Cmp(batch) != 0 {
+			return zero, indexapi.ErrChanged
+		}
+		frame, err := mintTx.BuildFrame(nil, n.Budget.Bytes, false)
+		if err != nil || !bytes.Equal(frame.BaseBytes(), pub.Base) {
+			return zero, indexapi.ErrChanged
+		}
+		p, err := mintTx.HostedTxHash(view.Context, btc, pub.HostTxID, n.Budget.Bytes)
+		if err != nil || p.String() != pub.TxID {
+			return zero, indexapi.ErrChanged
+		}
 		previous[i] = txcore.SemiPrevious{ID: id, Context: view.Context, Num: pub.Output, Output: txcore.TieredTransferOutput{
 			Tier: txcore.TierTransparent, SpendChain: btc, PublicCondition: bytes.Clone(fund.outs[j].PkScript),
-			PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: new(big.Int).Set(batch)}},
+			PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: new(big.Int).Set(batch), Precision: uint8(amount.Precision)}},
 		}}
 		confirmations[j] = uint64(head.Height) - pub.Block.Height + 1 // the publication is on this current pinned chain
 		// Only send bytes committed by H, not native witnesses or any private wallet material.

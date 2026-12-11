@@ -710,8 +710,30 @@ func (c *compactLive) checkTransferPreparation(manager *xapsdk.AssetManager, cli
 	if c.feeForAction(prepared).String() != plan.GasFee.Amount {
 		c.t.Fatal("transfer preparation changed the reviewed Gas fee")
 	}
-	coins, err := client.RecoverPreparedAction(c.ctx, prepared, c.network, c.keys[sub], true)
-	compactOK(c.t, err)
+	// Open each known recipient's own output independently. The sender
+	// cannot reconstruct other recipients from the published ciphertext.
+	byID := make(map[envelope.OutPoint]xapsdk.CompactCoin)
+	for _, key := range c.keys {
+		if key == nil {
+			continue
+		}
+		got, err := client.RecoverPreparedAction(c.ctx, prepared, c.network, key)
+		compactOK(c.t, err)
+		for _, coin := range got {
+			if _, exists := byID[coin.ID]; exists {
+				c.t.Fatal("prepared output recovered by multiple distinct recipients")
+			}
+			byID[coin.ID] = coin
+		}
+	}
+	var coins []xapsdk.CompactCoin
+	for _, id := range prepared.SUTXOIDs() {
+		coin, ok := byID[id]
+		if !ok {
+			c.t.Fatal("prepared output not recovered by its recipient", id)
+		}
+		coins = append(coins, coin)
+	}
 	if len(coins) != len(plan.Outputs) {
 		c.t.Fatal("transfer preparation lost a payment or whole-basket change")
 	}
@@ -1043,7 +1065,7 @@ func (c *compactLive) runCore() {
 			t.Fatal("mint not on exact maturity boundary", page.Height, mpage.Height)
 		}
 		c.business[slot], c.secondary[slot], c.gasCoins[0] = coins[0], coins[1], coins[2]
-		received, e := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, 2, mpage.Actions[0], c.network, c.keys[4], false)
+		received, e := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, 2, mpage.Actions[0], c.network, c.keys[4])
 		compactOK(t, e)
 		if len(received) != 1 || c.amount(received[0], ref).Int64() != 400000 {
 			t.Fatal("recipient recovery mismatch")
@@ -1173,7 +1195,7 @@ func (c *compactLive) runCore() {
 		page, e := c.client.CompactBlock(c.ctx, indexapi.ScanRequest{Chain: pub.Chain, Height: pub.Height, BlockHash: pub.Hash, Limit: 100})
 		compactOK(t, e)
 		for _, a := range page.Actions {
-			got, e := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, pub.Chain, a, c.network, cold, false)
+			got, e := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, pub.Chain, a, c.network, cold)
 			compactOK(t, e)
 			for _, n := range got {
 				if n.ID == current.ID {
@@ -1280,7 +1302,7 @@ func (c *compactLive) runBasketFlow() {
 	divide := c.prepare(xapsdk.CompactRequest{Chain: c.chain(slot), Inputs: []xapsdk.CompactSpend{c.spend(basket[0], 4)}, Outputs: []txcore.OutputWitness{c.out(slot, 3, c.entry(ref, big.NewInt(200000)), c.entry(c.gasRef, big.NewInt(100))), c.out(slot, 4, c.entry(ref, big.NewInt(200000)), c.entry(c.gasRef, new(big.Int).Sub(c.amount(basket[0], c.gasRef), new(big.Int).Add(big.NewInt(100), fee))))}, Sender: c.keys[4].SenderRecovery})
 	page, parts := c.post(slot, divide)
 	for _, sub := range []uint32{3, 4} {
-		got, e := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), page.Actions[0], c.network, c.keys[sub], false)
+		got, e := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), page.Actions[0], c.network, c.keys[sub])
 		compactOK(t, e)
 		if len(got) != 1 || len(got[0].SUTXO.Assets) != 2 {
 			t.Fatal("basket recipient lost entries")

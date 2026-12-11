@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math/big"
@@ -62,7 +63,9 @@ type compactLive struct {
 	network              xapsdk.CompactNetwork
 	proofs               map[string]compactProof
 	ethFull              *config.EthereumLocalFullProofs // only the paired local ETH F fixture
-	ethSemi              *etSemiCase                     // only the tagged paired local ETH M fixture
+	nativeMBasket        *txcore.SemiVerifier
+	nativeMToT           *txcore.SemiVerifier
+	ethSemi              *etSemiCase // only the tagged paired local ETH M fixture
 	client               *xapsdk.IndexClient
 	instance, endpoint   string
 	nativeT              bool // explicitly selected owned two-host test profile
@@ -159,9 +162,12 @@ func (c *compactLive) waitHeads() {
 	}
 	deadline := time.Now().Add(90 * time.Second)
 	var previous *indexapi.View
+	var last indexapi.Status
+	var lastErr error
 	steady := 0
 	for time.Now().Before(deadline) {
 		status, e := c.client.Status(c.ctx)
+		last, lastErr = status, e
 		ready := e == nil && status.Ready
 		if ready {
 			for chain, height := range want {
@@ -190,11 +196,26 @@ func (c *compactLive) waitHeads() {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	c.t.Fatalf("CompactTx service did not catch up to actual node heads; log=%s", serviceLog(filepath.Join(c.dir, fmt.Sprintf("compact-service-%d.log", c.session))))
+	c.t.Fatalf("CompactTx service did not catch up: want=%v last_ready=%t last_view=%+v status_error=%v; log=%s",
+		want, last.Ready, last.LiveView.Chains, lastErr, serviceLog(filepath.Join(c.dir, fmt.Sprintf("compact-service-%d.log", c.session))))
 }
 func (c *compactLive) start() { c.startWith(boundaryService{}) }
 func (c *compactLive) startWith(o boundaryService) {
 	c.startWithProfile(o, "")
+}
+
+func (c *compactLive) nativeMBasketPins() []indexapi.Relation {
+	c.t.Helper()
+	if c.nativeMBasket == nil {
+		return nil
+	}
+	var pins []indexapi.Relation
+	for _, v := range []*txcore.SemiVerifier{c.nativeMBasket, c.nativeMToT} {
+		fp, err := v.Fingerprint()
+		compactOK(c.t, err)
+		pins = append(pins, indexapi.Relation{Name: v.Relation(), Fingerprint: indexapi.Hex(fp)})
+	}
+	return pins
 }
 
 func (c *compactLive) startWithProfile(o boundaryService, nativeMBootstrap string, nativeMRelations ...indexapi.Relation) {
@@ -204,27 +225,32 @@ func (c *compactLive) startWithProfile(o boundaryService, nativeMBootstrap strin
 // The tagged fixtures supply their explicit, scope-specific launch authority.
 // The ordinary and M entrypoints cannot select F or T by environment alone.
 type compactPrivateStart struct {
-	bootstrap string
-	env       []string
-	status    func(context.Context, string) (indexapi.Status, error)
-	transport http.RoundTripper
+	bootstrap  string
+	env        []string
+	status     func(context.Context, string) (indexapi.Status, error)
+	transport  http.RoundTripper
+	btcETHFull bool
 }
 
 type compactFStart = compactPrivateStart
 type compactTStart compactPrivateStart
 
 const (
-	etSemiEnv      = "XAP_SDK_ET_LOCAL_M"
-	etSemiLiveData = "compact-et-semi-live"
-	etSemiColdData = "compact-et-semi-cold"
+	etSemiEnv       = "XAP_SDK_ET_LOCAL_M"
+	etSemiLiveData  = "compact-et-semi-live"
+	etSemiColdData  = "compact-et-semi-cold"
+	etExactColdData = "compact-et-semi-exact-cold"
 )
 
-// Only the tagged named fixture may supply the two loaded verified pins and
+// Only the tagged named fixture may supply the loaded verified pins and
 // scenario. Ordinary builds need no provisional M prover or key type.
 type etSemiCase struct {
 	pins []indexapi.Relation
 	run  func(*compactLive, string, string, asset.Ref) func(*compactLive) map[string]any
 }
+
+var nativeMultiD3 = flag.Bool("xap.sn-multi-d3", false, "Run the owned three-tier native departure fixture")
+var btcBasketExportCase = flag.Bool("xap.btc-basket-export", false, "Run the live three-chain BTC basket export")
 
 func checkETSemiSelection(t *testing.T) bool {
 	t.Helper()
@@ -234,8 +260,8 @@ func checkETSemiSelection(t *testing.T) bool {
 	}
 	localT, hasT := os.LookupEnv(etLocalTEnv)
 	full, hasF := os.LookupEnv(etFullEnv)
-	if v != "1" || !compactETMode() || os.Getenv("XAP_SDK_COMPACT") != "1" || os.Getenv("XAP_SDK_BTC_SN") != "1" ||
-		hasT && localT != "0" || hasF && full != "0" || os.Getenv(compactNativeMMode) == "1" || compactM2Enabled() ||
+	if v != "1" || !compactETMode() && os.Getenv(ethSNMode) != "1" || os.Getenv("XAP_SDK_COMPACT") != "1" || os.Getenv("XAP_SDK_BTC_SN") != "1" ||
+		hasT && localT != "0" || hasF && full != "0" && !*nativeMultiD3 && !*btcBasketExportCase || os.Getenv(compactNativeMMode) == "1" || compactM2Enabled() ||
 		os.Getenv(compactNativeFMode) == "1" || os.Getenv(compactNativeTMode) == "1" || os.Getenv(compactNativeTETHD3Mode) == "1" ||
 		os.Getenv("XAP_SDK_BTC_NATIVE_T_D3") != "" || os.Getenv("XAP_DEPLOYMENT") == "1" || os.Getenv("XAP_DEPLOYMENT_BOUNDARY") == "1" ||
 		os.Getenv("XAP_GAS_MULTIBATCH") == "1" || os.Getenv("XAP_PSXT") == "1" {
@@ -249,7 +275,7 @@ func checkETSemiLive(t *testing.T) bool {
 	if !checkETSemiSelection(t) {
 		return false
 	}
-	if os.Getenv("XAP_SDK_ET_TOPOLOGY") != "1" {
+	if os.Getenv("XAP_SDK_ET_TOPOLOGY") != "1" && os.Getenv(ethSNMode) != "1" {
 		t.Fatal("local ETH M requires the actual owned E-T live topology")
 	}
 	return true
@@ -260,7 +286,13 @@ const (
 	etD3Data                = "compact-native-t-eth-d3-data"
 	ethSNMode               = "XAP_SDK_ETH_SN_NATIVE_T"
 	ethSNLiveData           = "compact-native-eth-sn-t-data"
+	ethSNCoreData           = "compact-native-eth-sn-t-core"
 	ethSNColdData           = "compact-native-eth-sn-t-cold"
+	btcForkColdData         = ethSNColdData + "-fork"
+	ethMixedColdData        = "compact-eth-mixed-reorg-cold"
+	btcD3RejectColdData     = "compact-btc-d3-reject-cold"
+	btcMixedColdData        = "compact-btc-mixed-cold"
+	ethBTCFColdData         = "compact-native-eth-btc-f-cold"
 )
 
 func (c *compactLive) startCompactSidecar(o boundaryService, nativeMBootstrap string, pins []indexapi.Relation, f *compactFStart) {
@@ -279,9 +311,18 @@ func (c *compactLive) startETHSNSidecar(o boundaryService, x *compactPrivateStar
 	c.startScopedSidecar(o, "", nil, x, false, false, false, true)
 }
 
+func (c *compactLive) startBTCETHFullSidecar(o boundaryService, x *compactPrivateStart) {
+	if x == nil {
+		c.t.Fatal("BTC→ETH F requires its owned source profile")
+	}
+	x.btcETHFull = true
+	c.startScopedSidecar(o, "", nil, x, false, false, false, false)
+}
+
 func (c *compactLive) startScopedSidecar(o boundaryService, nativeMBootstrap string, pins []indexapi.Relation, f *compactPrivateStart, transparent, d3, ethD3, ethSN bool) {
 	c.t.Helper()
 	nativeM := nativeMBootstrap != ""
+	btcETHFull := f != nil && f.btcETHFull
 	m2 := nativeM && compactM2Enabled()
 	localET := checkETLocalTMode(c.t)
 	localFull := c.ethFull != nil
@@ -290,20 +331,26 @@ func (c *compactLive) startScopedSidecar(o boundaryService, nativeMBootstrap str
 		c.t.Fatal("local ETH F requires the paired fixture's loaded proofs")
 	}
 	if checkETSemiLive(c.t) != localSemi {
-		c.t.Fatal("local ETH M requires its paired named fixture and two actual loaded proof handles")
+		c.t.Fatal("local ETH M requires its paired named fixture and actual loaded proof handles")
 	}
-	if localSemi {
+	if checkBTCETHFullSelect(c.t) != btcETHFull {
+		c.t.Fatal("BTC→ETH F requires its paired named fixture and exact two loaded proof handles")
+	}
+	if localSemi && !ethSN {
+		live := o.data == etSemiLiveData && o.ascendSocket != ""
+		cold := (o.data == etSemiColdData || o.data == etExactColdData) && o.ascendSocket == ""
 		if localET || localFull || !o.btcPublic || o.partial || o.btc != "" || nativeM || f != nil || transparent || d3 || ethD3 || len(pins) != 0 ||
-			(o.data != etSemiLiveData || o.ascendSocket == "") && (o.data != etSemiColdData || o.ascendSocket != "") ||
-			c.ethSemi.run == nil || len(c.ethSemi.pins) != 2 || c.ethSemi.pins[0].Name >= c.ethSemi.pins[1].Name {
-			c.t.Fatal("local ETH M requires its exact two pinned relations and named live or empty replay sidecar")
+			(!live && !cold) ||
+			c.ethSemi.run == nil || len(c.ethSemi.pins) != txcore.EthereumSemiLocalProofCount ||
+			c.ethSemi.pins[0].Name >= c.ethSemi.pins[1].Name || c.ethSemi.pins[1].Name >= c.ethSemi.pins[2].Name {
+			c.t.Fatal("local ETH M requires its fixed pinned relations and a named sidecar")
 		}
 		if _, err := os.Lstat(filepath.Join(c.dir, o.data)); !os.IsNotExist(err) {
 			c.t.Fatal("local ETH M must start each sidecar with a fresh owned workspace")
 		}
 		pins = c.ethSemi.pins
 	}
-	if localFull {
+	if localFull && !ethSN {
 		if localET || !o.btcPublic || o.partial || o.btc != "" || nativeM || f != nil || transparent || d3 || len(pins) != 0 ||
 			(o.data != etFullLiveData || o.ascendSocket == "") && (o.data != etFullColdData || o.ascendSocket != "") {
 			c.t.Fatal("local ETH F requires its named live or fresh replay sidecar")
@@ -330,11 +377,23 @@ func (c *compactLive) startScopedSidecar(o boundaryService, nativeMBootstrap str
 	if set && paired != "0" && paired != "1" || ethSN != (paired == "1") {
 		c.t.Fatal("ETH→SN requires its exact named sidecar with no ordinary fallback")
 	}
-	if ethSN && (transparent || d3 || ethD3 || tMode || nativeM || localET || localFull || localSemi || c.nativeT || f == nil ||
+	transparentReplay := !localFull && !localSemi &&
+		(o.data == ethMixedColdData || o.data == btcD3RejectColdData || o.data == btcMixedColdData)
+	forkReplay := o.data == btcForkColdData
+	if ethSN && (transparent || d3 || ethD3 || tMode || nativeM || localET || c.nativeT || btcETHFull || f == nil ||
 		!o.partial || !o.btcPublic || o.btc != "" || o.ascendSocket == "" || len(pins) != 0 ||
-		(o.data != ethSNLiveData && o.data != ethSNColdData) || c.eth == "" || len(c.network.Slots) != 3 ||
+		(o.data != ethSNLiveData && o.data != ethSNCoreData && o.data != ethSNColdData &&
+			!forkReplay && !transparentReplay && !(localFull && o.data == ethBTCFColdData)) ||
+		c.eth == "" || len(c.network.Slots) != 3 ||
 		c.chain(0) != 2 || c.chain(1) != 258 || c.chain(2) != 514 || f.bootstrap == "" || len(f.env) == 0 || f.status == nil || f.transport == nil) {
-		c.t.Fatal("ETH→SN requires the exclusive paired three-host profile, owned private source, and exact live or empty replay")
+		c.t.Fatal("ETH→SN requires the paired three-host profile and a named node-owned or cold sidecar")
+	}
+	if ethSN && localFull {
+		want := etFullProofPins(c.t, c.ethFull)
+		pins = append(want[:], c.nativeMBasketPins()...)
+	}
+	if ethSN && localSemi {
+		pins = append(pins, c.ethSemi.pins...)
 	}
 	if ethD3 && (!transparent || d3 || tMode || o.data != etD3Data ||
 		c.eth == "" || len(c.network.Slots) != 3 || c.chain(0) != 2 || c.chain(1) != 258 || c.chain(2) != 514) {
@@ -347,8 +406,13 @@ func (c *compactLive) startScopedSidecar(o boundaryService, nativeMBootstrap str
 	if d3 && !transparent {
 		c.t.Fatal("native T D3 requires the explicit native T public fixture")
 	}
-	if !transparent && !ethSN && f != nil && (nativeM || os.Getenv(compactNativeFMode) != "1" || !o.partial || !o.btcPublic || o.ascendSocket == "" ||
-		len(pins) != 1 || f.bootstrap == "" || len(f.env) == 0 || f.status == nil || f.transport == nil) {
+	if btcETHFull && (transparent || ethSN || nativeM || os.Getenv(btcETHFullMode) != "1" || !o.partial || !o.btcPublic ||
+		o.ascendSocket == "" || len(pins) != 2 || f.bootstrap == "" || len(f.env) == 0 || f.status == nil || f.transport == nil ||
+		o.data != btcETHFullLive || c.eth == "" || len(c.network.Slots) != 3 || c.chain(0) != 2 || c.chain(1) != 258 || c.chain(2) != 514) {
+		c.t.Fatal("BTC→ETH F indexer requires its exact named three-host source and loaded proof pins")
+	}
+	if !transparent && !ethSN && !btcETHFull && f != nil && (nativeM || os.Getenv(compactNativeFMode) != "1" || !o.partial || !o.btcPublic || o.ascendSocket == "" ||
+		len(pins) != 2 || f.bootstrap == "" || len(f.env) == 0 || f.status == nil || f.transport == nil) {
 		c.t.Fatal("native F indexer requires its separate listener-first test profile")
 	}
 	if o.data == "" {
@@ -357,14 +421,24 @@ func (c *compactLive) startScopedSidecar(o boundaryService, nativeMBootstrap str
 	if o.batch == "" {
 		o.batch = "256"
 	}
+	if o.listen == "" {
+		o.listen = "127.0.0.1:0"
+	}
 	c.session++
 	logPath := filepath.Join(c.dir, fmt.Sprintf("compact-service-%d.log", c.session))
 	log, e := os.OpenFile(logPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	compactOK(c.t, e)
 	universe := c.network.Policy.Instance().Universe
-	args := []string{"-trusted-regtest", "-config", filepath.Join(c.dir, "compact-networks.toml"), "-data", filepath.Join(c.dir, o.data), "-universe", indexapi.Hex(universe), "-compact-params", filepath.Join(c.dir, "compact-params"), "-listen", "127.0.0.1:0", "-poll", "100ms", "-batch", o.batch}
+	args := []string{"-trusted-regtest", "-config", filepath.Join(c.dir, "compact-networks.toml"), "-data", filepath.Join(c.dir, o.data), "-universe", indexapi.Hex(universe), "-compact-params", filepath.Join(c.dir, "compact-params"), "-listen", o.listen, "-poll", "100ms", "-batch", o.batch}
 	if o.btcPublic {
 		args = append(args, "-btc-public-regtest")
+	}
+	if compactETMode() && os.Getenv("XAP_SDK_ET_TOPOLOGY") == "1" && o.btcPublic {
+		bootstrap := os.Getenv("XAP_SDK_ET_BOOTSTRAP_PUBKEY")
+		if len(bootstrap) != 66 {
+			c.t.Fatal("E-T fixture requires its independently pinned Bootstrap key")
+		}
+		args = append(args, "--sn-et-regtest-bootstrap-pubkey="+bootstrap)
 	}
 	if localET {
 		args = append(args, "-eth-local-transparent-regtest")
@@ -388,8 +462,10 @@ func (c *compactLive) startScopedSidecar(o boundaryService, nativeMBootstrap str
 		}
 	} else if ethSN {
 		args = append(args, "--native-eth-t-regtest", "--sn-native-eth-t-bootstrap-pubkey="+f.bootstrap)
+	} else if btcETHFull {
+		args = append(args, "--btc-eth-full-combined-regtest", "--sn-btc-eth-full-bootstrap-pubkey="+f.bootstrap)
 	} else if f != nil {
-		args = append(args, "-btc-native-f-regtest", "-sn-native-f-bootstrap-pubkey="+f.bootstrap)
+		args = append(args, "-btc-native-f-regtest", "-btc-native-f-slotted-regtest", "-sn-native-f-bootstrap-pubkey="+f.bootstrap)
 	}
 	cmd := exec.Command(filepath.Join(c.dir, "xap-indexer"), args...)
 	if f != nil {
@@ -496,6 +572,51 @@ func (c *compactLive) startScopedSidecar(o boundaryService, nativeMBootstrap str
 	if status.Identity.Universe != indexapi.Hex(universe) {
 		c.t.Fatal("service universe mismatch")
 	}
+	// The private BTC fixture pins its two mint and two spend relations.
+	if compactETPrivateBTCMints() {
+		legacy := len(c.manifest.SemiProfiles) == 1 &&
+			c.manifest.SemiProfiles[0].Layout.Relation() == etBTCSemiSpendLayout().Relation() &&
+			c.manifest.BTCFullMintSpendPin != ([32]byte{})
+		basket := *btcBasketCase && len(c.manifest.BasketProfiles) == len(btcBasketLayouts())
+		if len(c.manifest.MintProfiles) != 2 || !legacy && !basket {
+			c.t.Fatal("private BTC fixture is missing its exact offline mint and spend profiles")
+		}
+		semiSet, err := config.LoadSemiProfiles(filepath.Join(c.dir, "compact-params"), c.manifest.SemiProfiles, c.manifest.Budget)
+		compactOK(c.t, err)
+		for _, pin := range semiSet.Pins() {
+			pins = append(pins, indexapi.Relation{Name: pin.Relation, Fingerprint: indexapi.Hex(pin.Fingerprint)})
+		}
+		seen := make(map[txcore.DisclosureTier]bool)
+		for _, profile := range c.manifest.MintProfiles {
+			if seen[profile.Tier] || profile.GasInputs != 1 || !profile.HasChange {
+				c.t.Fatal("unexpected private BTC mint proof profile")
+			}
+			seen[profile.Tier] = true
+			semi, full, err := config.LoadMintProfile(filepath.Join(c.dir, "compact-params"), profile, c.manifest.Budget)
+			compactOK(c.t, err)
+			var fp [32]byte
+			switch profile.Tier {
+			case txcore.TierAssetHidden:
+				fp, err = semi.Fingerprint()
+			case txcore.TierFullyHidden:
+				fp, err = full.Fingerprint()
+			default:
+				c.t.Fatal("unexpected private BTC mint mode")
+			}
+			compactOK(c.t, err)
+			pins = append(pins, indexapi.Relation{Name: profile.Relation, Fingerprint: indexapi.Hex(fp)})
+		}
+		if legacy {
+			proof, err := config.LoadBTCFullMintSpend(filepath.Join(c.dir, "compact-params"), c.manifest.BTCFullMintSpendPin, c.manifest.Budget)
+			compactOK(c.t, err)
+			fp, err := proof.Fingerprint()
+			compactOK(c.t, err)
+			pins = append(pins, indexapi.Relation{Name: txcore.BTCFullMintSpendRelation, Fingerprint: indexapi.Hex(fp)})
+		}
+	} else if len(c.manifest.MintProfiles) != 0 || c.manifest.BTCFullMintSpendPin != ([32]byte{}) {
+		c.t.Fatal("private BTC issuance parameters outside its selected case")
+	}
+	pins = append(pins, c.btcBasketPins()...)
 	wantRelations := len(c.proofs) + len(pins)
 	for _, pin := range pins {
 		found := false
@@ -543,6 +664,19 @@ func (c *compactLive) startScopedSidecar(o boundaryService, nativeMBootstrap str
 		c.waitHeads()
 	}
 }
+
+func (c *compactLive) btcBasketPins() []indexapi.Relation {
+	c.t.Helper()
+	var pins []indexapi.Relation
+	for _, profile := range c.manifest.BasketProfiles {
+		proof, err := config.LoadBasketProfile(filepath.Join(c.dir, "compact-params"), profile, c.manifest.Budget)
+		compactOK(c.t, err)
+		fp, err := proof.Fingerprint()
+		compactOK(c.t, err)
+		pins = append(pins, indexapi.Relation{Name: proof.Relation(), Fingerprint: indexapi.Hex(fp)})
+	}
+	return pins
+}
 func (c *compactLive) tickSN() {
 	c.t.Helper()
 	raw, _ := c.submitSNFundingTick()
@@ -555,12 +689,16 @@ func (c *compactLive) tickSN() {
 	c.fundIndex[1] = 0
 }
 func (c *compactLive) submitSNFundingTick() ([]byte, string) {
+	return c.submitSNFundingChild(c.funding[1], c.fundIndex[1])
+}
+
+func (c *compactLive) submitSNFundingChild(rawParent []byte, index uint32) ([]byte, string) {
 	c.t.Helper()
 	var prev snwire.MsgTx
-	compactOK(c.t, prev.Deserialize(bytes.NewReader(c.funding[1])))
-	out := prev.TxOut[c.fundIndex[1]]
+	compactOK(c.t, prev.Deserialize(bytes.NewReader(rawParent)))
+	out := prev.TxOut[index]
 	tx := snwire.NewMsgTx(snwire.TxVersion)
-	point := snwire.OutPoint{Hash: prev.TxHash(), Index: c.fundIndex[1]}
+	point := snwire.OutPoint{Hash: prev.TxHash(), Index: index}
 	tx.AddTxIn(snwire.NewTxIn(&point, nil, nil))
 	tx.AddTxOut(snwire.NewTxOut(out.Value-1000, nil, bytes.Clone(out.PkScript)))
 	packet, e := snpsbt.NewFromUnsignedTx(tx)
@@ -581,7 +719,7 @@ func (c *compactLive) submitSNFundingTick() ([]byte, string) {
 	}
 	return raw.Bytes(), id
 }
-func (c *compactLive) tickETH() {
+func (c *compactLive) tickETH() ethereumReceipt {
 	c.t.Helper()
 	var nonce string
 	regtestRPC(c.t, c.eth, "eth_getTransactionCount", []any{c.ethAddress, "pending"}, false, &nonce)
@@ -592,9 +730,14 @@ func (c *compactLive) tickETH() {
 	compactOK(c.t, e)
 	raw, e = c.ethWallet.SignEthereumTransaction(walletcommon.EthereumSignRequest{UnsignedTransaction: raw, ChainID: id, From: c.ethAddress, MaxFeeWei: big.NewInt(420000000000000)})
 	compactOK(c.t, e)
+	var signed ethtypes.Transaction
+	compactOK(c.t, signed.UnmarshalBinary(raw))
 	var hash string
 	regtestRPC(c.t, c.eth, "eth_sendRawTransaction", []any{"0x" + hex.EncodeToString(raw)}, false, &hash)
-	c.ethReceipt(hash)
+	if !strings.EqualFold(hash, signed.Hash().Hex()) {
+		c.t.Fatalf("ETH tick returned a different transaction: got %s want %s", hash, signed.Hash())
+	}
+	return c.ethReceipt(hash)
 }
 func (c *compactLive) ethReceipt(hash string) ethereumReceipt {
 	c.t.Helper()
@@ -606,11 +749,22 @@ func (c *compactLive) ethReceipt(hash string) ethereumReceipt {
 			if r.Status != "0x1" {
 				c.t.Fatal("host ETH transaction reverted", r)
 			}
-			return *r
+			if !strings.EqualFold(r.TransactionHash, hash) || r.BlockHash == "" || r.BlockNumber == "" {
+				c.t.Fatalf("ETH receipt does not identify the submitted transaction: %s %+v", hash, r)
+			}
+			// A receipt can become visible before the node publishes its head.
+			// Wait for the actual canonical containing block, not just a receipt.
+			var head, containing *struct{ Hash, Number string }
+			regtestRPC(c.t, c.eth, "eth_getBlockByNumber", []any{"latest", false}, false, &head)
+			regtestRPC(c.t, c.eth, "eth_getBlockByNumber", []any{r.BlockNumber, false}, false, &containing)
+			if head != nil && containing != nil && containing.Hash == r.BlockHash &&
+				containing.Number == r.BlockNumber && ethQuantity(c.t, head.Number) >= ethQuantity(c.t, r.BlockNumber) {
+				return *r
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	c.t.Fatal("Ethereum receipt unavailable")
+	c.t.Fatalf("canonical Ethereum receipt unavailable for %s", hash)
 	return ethereumReceipt{}
 }
 func (c *compactLive) advance(slot byte, target uint64) {
@@ -743,15 +897,16 @@ func (c *compactLive) post(slot byte, p *xapsdk.PreparedAction) (indexapi.Compac
 		c.t.Fatal("actual hosted payload/accepted action mismatch")
 	}
 	got := map[envelope.OutPoint]xapsdk.CompactCoin{}
-	for _, sub := range []uint32{0, 3, 4, 5, 6} {
+	for sub := range c.keys {
 		if c.keys[sub] == nil {
 			continue
 		}
-		coins, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), page.Actions[0], c.network, c.keys[sub], true)
-		if err != nil {
-			continue
-		}
+		coins, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), page.Actions[0], c.network, c.keys[sub])
+		compactOK(c.t, err)
 		for _, coin := range coins {
+			if _, exists := got[coin.ID]; exists {
+				c.t.Fatal("output recovered by multiple distinct recipients", coin.ID)
+			}
 			got[coin.ID] = coin
 		}
 	}
@@ -827,7 +982,7 @@ func (c *compactLive) prepareOrderedPackagePair(slot byte) (*xapsdk.PreparedActi
 		Inputs:  []xapsdk.CompactSpend{c.spend(gas, 3)},
 		Outputs: []txcore.OutputWitness{c.one(c.gasRef, new(big.Int).Sub(c.amount(gas, c.gasRef), fee), slot, 3)},
 	})
-	coins, err := c.client.RecoverPreparedAction(c.ctx, parent, c.network, c.keys[3], true)
+	coins, err := c.client.RecoverPreparedAction(c.ctx, parent, c.network, c.keys[3])
 	compactOK(c.t, err)
 	if len(coins) != 1 {
 		c.t.Fatal("ordered package parent output recovery", len(coins))
@@ -944,7 +1099,7 @@ func (c *compactLive) checkOrderedPackageAction(slot byte, p *xapsdk.PreparedAct
 	if !page.Done || hosted == nil {
 		c.t.Fatal("ordered package action missing from actual host block", slot, id)
 	}
-	coins, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), *hosted, c.network, c.keys[3], true)
+	coins, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), *hosted, c.network, c.keys[3])
 	compactOK(c.t, err)
 	if len(coins) != 1 {
 		c.t.Fatal("ordered package child output recovery", slot, len(coins))
@@ -1059,7 +1214,7 @@ func (c *compactLive) runOrderedPackageChecks() {
 
 func (c *compactLive) checkLockedParentPackageChild(parent *xapsdk.PreparedAction, businessRef asset.Ref) {
 	c.t.Helper()
-	coins, err := c.client.RecoverPreparedAction(c.ctx, parent, c.network, c.keys[3], false)
+	coins, err := c.client.RecoverPreparedAction(c.ctx, parent, c.network, c.keys[3])
 	compactOK(c.t, err)
 	var business, gas *xapsdk.CompactCoin
 	for i := range coins {
@@ -1127,6 +1282,9 @@ func (c *compactLive) spend(coin xapsdk.CompactCoin, sub uint32) xapsdk.CompactS
 	return xapsdk.CompactSpend{Coin: coin, Keys: c.keys[sub]}
 }
 func TestCompactThreeChainRegtest(t *testing.T) {
+	if mode, set := os.LookupEnv(btcETHFullMode); set && mode != "0" {
+		t.Fatal("use the separately named BTC→ETH F fixture; no legacy three-chain fallback")
+	}
 	if mode, set := os.LookupEnv(ethSNMode); set && mode != "0" {
 		t.Fatal("use the separately named ETH→SN fixture; no legacy three-chain fallback")
 	}
@@ -1277,12 +1435,12 @@ func testCompactNamedET(t *testing.T, full *config.EthereumLocalFullProofs, semi
 	c.ethReceipt(ethFunding)
 	var cfg strings.Builder
 	for _, slot := range []byte{0, 1, 2} {
-		name, env, u, start := "bitcoin", "XAP_NETWORK_BTC_RPC", c.btc, uint64(109)
+		name, env, u := "bitcoin", "XAP_NETWORK_BTC_RPC", c.btc
 		if slot == 1 {
-			name, env, u, start = "satoshinet", "XAP_NETWORK_SN_RPC", c.sn, 20
+			name, env, u = "satoshinet", "XAP_NETWORK_SN_RPC", c.sn
 		}
 		if slot == 2 {
-			name, env, start = "ethereum", "XAP_NETWORK_ETH_RPC", 1
+			name, env = "ethereum", "XAP_NETWORK_ETH_RPC"
 		}
 		genesis := ""
 		if slot == 2 {
@@ -1290,7 +1448,7 @@ func testCompactNamedET(t *testing.T, full *config.EthereumLocalFullProofs, semi
 		} else {
 			regtestRPC(t, u, "getblockhash", []any{0}, false, &genesis)
 		}
-		fmt.Fprintf(&cfg, "[regtest.%s]\nactivation_height = %d\nrpc_env = %q\ngenesis = %q\n", name, start, env, genesis)
+		fmt.Fprintf(&cfg, "[regtest.%s]\nactivation_height = 0\nrpc_env = %q\ngenesis = %q\n", name, env, genesis)
 		if slot == 2 {
 			fmt.Fprintf(&cfg, "chain_id = %q\n\n", c.ethID.ChainID)
 		} else {
@@ -1298,6 +1456,14 @@ func testCompactNamedET(t *testing.T, full *config.EthereumLocalFullProofs, semi
 		}
 	}
 	safetySave(t, filepath.Join(dir, "compact-networks.toml"), []byte(cfg.String()))
+	if *btcWalletRestore {
+		c.runBTCWalletRestore()
+		return
+	}
+	if *btcBasketCase {
+		c.runBTCBasket()
+		return
+	}
 	if compactETMode() {
 		c.runCompactET()
 		return

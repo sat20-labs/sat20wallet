@@ -1,0 +1,91 @@
+//go:build xapnative
+
+package xap
+
+import (
+	ethcommon "github.com/ethereum/go-ethereum/common"
+	snscript "github.com/sat20-labs/satoshinet/txscript"
+	snwire "github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/envelope"
+	"github.com/sat20-labs/xaplib/indexapi"
+	"github.com/sat20-labs/xaplib/txcore"
+	xwire "github.com/sat20-labs/xaplib/wire"
+)
+
+// BuildNativeFundedF proves the exact approved body and signs its transparent
+// prevout with the ordinary wallet backend, which rechecks the registered lock.
+func (w *HostWallet) BuildNativeFundedF(v txcore.View, slots map[byte]uint32, proof *txcore.NativeFConversion,
+	source txcore.NativeFSource, previous map[snwire.OutPoint]snscript.NativeXAPPrevout, plan txcore.TieredTransfer,
+	opening txcore.FullNativeOpening, owner *PersonalKeys, pay txcore.DevNativeFRecipient) (*snwire.NativeXAPSemiSpendFull, error) {
+	defer clear(pay.Seed[:])
+	if w == nil || nilWallet(w.backend) || w.backend.GetWalletId() != w.id || w.backend.GetSubAccount() != w.id.SubAccountId ||
+		proof == nil || owner == nil || owner.Universe != v.Context.Universe || len(previous) != 2 || pay.SpendChain != v.Context.Chain {
+		return nil, indexapi.ErrRequest
+	}
+	budget := proof.Budget()
+	limit := min(budget.Bytes, indexapi.MaxSignedTransactionBytes)
+	body, err := txcore.EncodeFullNativeOutput(v, plan, limit, pay.Recipient, pay.Seed, owner.SenderRecovery, pay.Assets)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := txcore.NativeFundedFBase(v, body, slots, budget)
+	if err != nil {
+		return nil, err
+	}
+	chain, err := envelope.EncodeChainTag(v.Context.Chain)
+	if err != nil {
+		return nil, err
+	}
+	ctx := snwire.NativeXAPContext{Universe: v.Context.Universe, ExecChain: chain}
+	slot, err := xwire.ResolveChainSlot(slots, v.Context.Chain)
+	if err != nil {
+		return nil, err
+	}
+	_, base, err := snwire.ParseNativeXAPSpendBase(raw, ctx, snwire.TxVersion, limit)
+	if err != nil {
+		return nil, err
+	}
+	in, err := snscript.PrepNativeFConvertInputs(raw, ctx, previous, source, slot, limit)
+	if err != nil {
+		return nil, err
+	}
+	witness, err := proof.ProveFundedF(v, in, body, opening, owner.SpendSecret, pay.Recipient, owner.SenderRecovery)
+	if err != nil {
+		return nil, err
+	}
+	return signNativeFConvert(w, v, slots, proof, source, previous, base, ctx, slot, limit, plan.Fee, witness)
+}
+
+// BuildETHFundedF constructs calldata for the ordinary Ethereum payment wallet.
+// The returned bytes still require the host wallet's signed self-publication.
+func (w *HostWallet) BuildETHFundedF(v txcore.View, proof *txcore.NativeFConversion, source txcore.FullNativePrevious,
+	public txcore.FullNativePublicInput, plan txcore.TieredTransfer, opening txcore.FullNativeOpening,
+	owner *PersonalKeys, pay txcore.DevNativeFRecipient) ([]byte, error) {
+	defer clear(pay.Seed[:])
+	if w == nil || proof == nil || owner == nil || owner.Universe != v.Context.Universe || pay.SpendChain != v.Context.Chain {
+		return nil, indexapi.ErrRequest
+	}
+	address, err := w.EthereumAddress()
+	if err != nil {
+		return nil, err
+	}
+	locked, err := txcore.DecodeEthereumEOACondition(v.Context.Chain, public.Output)
+	if err != nil || ethcommon.HexToAddress(address) != ethcommon.Address(locked) {
+		return nil, indexapi.ErrRequest
+	}
+	budget := proof.Budget()
+	body, err := txcore.EncodeFullNativeOutput(v, plan, budget.Bytes, pay.Recipient, pay.Seed, owner.SenderRecovery, pay.Assets)
+	if err != nil {
+		return nil, err
+	}
+	in, err := txcore.HostedFundedFInputs(v, source, []txcore.FullNativePublicInput{public}, body, budget)
+	if err != nil {
+		return nil, err
+	}
+	witness, err := proof.ProveFundedF(v, in, body, opening, owner.SpendSecret, pay.Recipient, owner.SenderRecovery)
+	if err != nil {
+		return nil, err
+	}
+	e := envelope.Envelope{Operation: envelope.Transfer, Data: body, Authorization: witness.AuthTag[:], Proofs: witness.Proof[:]}
+	return envelope.Encode(e, budget.Bytes)
+}

@@ -121,7 +121,7 @@ func planTransfer(snapshot AssetSnapshot, status indexapi.Status, network Compac
 	metadata := make(map[string]AssetAmount)
 	refs := make(map[string]asset.Ref)
 	for _, a := range snapshot.Balances {
-		if a.SpendChain != r.Chain {
+		if a.SpendChain != r.Chain || a.Deployment != nil {
 			continue
 		}
 		n, e := indexapi.DecimalUint(a.Ref)
@@ -187,6 +187,9 @@ func planTransfer(snapshot AssetSnapshot, status indexapi.Status, network Compac
 	totals := make(map[string]*big.Int)
 	selected := make(map[string]bool)
 	add := func(b AssetBasket) error {
+		if b.Tier != nil {
+			return indexapi.ErrUnsupported
+		}
 		if b.SpendChain != r.Chain || selected[b.ID] {
 			return indexapi.ErrRequest
 		}
@@ -258,7 +261,7 @@ func planTransfer(snapshot AssetSnapshot, status indexapi.Status, network Compac
 		bestAmount := new(big.Int)
 		for i := range snapshot.Baskets {
 			b := &snapshot.Baskets[i]
-			if b.SpendChain != r.Chain || !b.Spendable || b.Reserved || selected[b.ID] {
+			if b.Tier != nil || b.SpendChain != r.Chain || !b.Spendable || b.Reserved || selected[b.ID] {
 				continue
 			}
 			for _, a := range b.Assets {
@@ -293,7 +296,7 @@ func finishTransferPlan(snapshot AssetSnapshot, status indexapi.Status, network 
 	if !ok || tip.Height < 0 || uint64(tip.Height) >= uint64(^uint32(0)) {
 		return zero, indexapi.ErrNotReady
 	}
-	feeHeight := uint64(tip.Height)+1
+	feeHeight := uint64(tip.Height) + 1
 	if len(inputs) == 0 || totals[gasKey] == nil {
 		return zero, ErrPersonalFunds
 	}

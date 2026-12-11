@@ -1,0 +1,51 @@
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+
+	"github.com/sat20-labs/satoshinet/chaincfg"
+	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xap-indexer/chainreader"
+	"github.com/sat20-labs/xaplib/chainindex"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		panic("expected owned scenario")
+	}
+	root, err := filepath.EvalSymlinks(os.Args[1])
+	if err != nil || filepath.Dir(root) != "/private/tmp" {
+		panic("unexpected scenario path")
+	}
+	params := chaincfg.RegressionNetParams
+	prev := params.GenesisHash.String()
+	for height := 1; height <= 20; height++ {
+		path := filepath.Join(root, "satoshinet", "blocks", strconv.Itoa(height)+".bin")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			fmt.Printf("height %d: %v\n", height, err)
+			continue
+		}
+		var block wire.MsgBlock
+		rd := bytes.NewReader(raw)
+		if err := block.Deserialize(rd); err != nil || rd.Len() != 0 {
+			fmt.Printf("height %d decode=%v trailing=%d\n", height, err, rd.Len())
+			continue
+		}
+		parent := make([]byte, 32)
+		for i := range parent { parent[i] = raw[35-i] }
+		fmt.Printf("height %d hash %s parent %s raw_parent %s previous %s\n", height, block.BlockHash(), block.Header.PrevBlock, hex.EncodeToString(parent), prev)
+		prev = block.BlockHash().String()
+		e := chainindex.Evidence{Chain: 258, Genesis: params.GenesisHash.String(), Height: uint64(height),
+			Hash: block.BlockHash().String(), ParentHash: hex.EncodeToString(parent),
+			Encoding: "satoshinet-wire", Block: raw}
+		_, err = chainreader.VerifyHostEvidence(e)
+		fmt.Printf("height %d transactions %d coinbase_witness_items %d verify=%v\n",
+			height, len(block.Transactions), len(block.Transactions[0].TxIn[0].Witness), err)
+	}
+}

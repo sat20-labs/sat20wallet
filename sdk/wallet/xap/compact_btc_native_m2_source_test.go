@@ -2,6 +2,7 @@ package xap_test
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"slices"
 
@@ -26,20 +27,28 @@ type nativeM2Mint struct {
 	ids                [2]envelope.OutPoint
 }
 
-func (c *compactLive) issueNativeM2(gasMint xapsdk.BitcoinFeeInput) nativeM2Mint {
+func (c *compactLive) issueBTCPaidT(gasMint xapsdk.BitcoinFeeInput, ticker string) nativeM2Mint {
+	return c.issueBTCPaidBatch(gasMint, ticker, 12_345, 3)
+}
+
+func (c *compactLive) issueBTCPaidBatch(gasMint xapsdk.BitcoinFeeInput, ticker string, batch int64, precision uint8) nativeM2Mint {
 	c.t.Helper()
-	if !compactM2Enabled() {
-		c.t.Fatal("M2 issuance requires the explicit isolated fixture")
-	}
 	btc := c.chain(0)
-	const batch = 12_345
-	terms := asset.PublicDeployTerms{Ticker: "proofm2asset", Precision: 3,
+	terms := asset.PublicDeployTerms{Ticker: ticker, Precision: precision,
 		Supply: big.NewInt(batch), MintAmount: big.NewInt(batch), MintChain: btc}
 	base, parent, gasID := c.etFundedBase(gasMint)
 	fund := []xapsdk.BitcoinFeeInput{gasMint}
 	gasIDs := []envelope.OutPoint{gasID}
-	facts, err := c.client.ReadRegtestBitcoinPublicDeployInputs(c.ctx, c.etQuery(), c.network, base, fund, gasIDs, c.signer)
-	compactOK(c.t, err)
+	var facts xapsdk.BitcoinPublicDeployInputFacts
+	c.boundaryWait(func() bool {
+		var err error
+		facts, err = c.client.ReadRegtestBitcoinPublicDeployInputs(c.ctx, c.etQuery(), c.network, base, fund, gasIDs, c.signer)
+		if errors.Is(err, indexapi.ErrChanged) || errors.Is(err, indexapi.ErrNotReady) {
+			return false
+		}
+		compactOK(c.t, err)
+		return true
+	})
 	if len(facts.Previous) != 1 {
 		c.t.Fatal("M2 DEPLOY has no exact fixed Gas funding")
 	}
@@ -52,7 +61,7 @@ func (c *compactLive) issueNativeM2(gasMint xapsdk.BitcoinFeeInput) nativeM2Mint
 		c.t.Fatal("M2 DEPLOY must return positive Gas change")
 	}
 	change := txcore.TieredTransferOutput{Tier: txcore.TierTransparent, SpendChain: btc, PublicCondition: gas.Output.PublicCondition,
-		PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: left}}}
+		PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: left}}}
 	changeVout := uint32(0)
 	unsigned, err := xapsdk.BuildRegtestBitcoinPublicDeploy(base, terms, facts.TermsView, c.network.Budget,
 		facts.Previous, &change, &changeVout, c.signer, fund, facts.Snapshot, facts.HostFacts, compactETFeeSat)
@@ -88,17 +97,64 @@ func (c *compactLive) issueNativeM2(gasMint xapsdk.BitcoinFeeInput) nativeM2Mint
 	mintChange := uint32(1)
 	route := txcore.BTCPaidMintRouting{MintVout: 0, ChangeVout: &mintChange}
 	gasIDs = []envelope.OutPoint{changeID}
-	draft, err := xapsdk.BuildRegtestBitcoinPaidMint(base, before.TermsView.Context, terms.Ticker, gasIDs, route, c.network.Budget.Bytes)
+	amounts, err := txcore.PlanBTCPaidMintAmounts(before.TermsView, deploy.Terms, gasIDs, before.Previous, route, c.network.Budget)
+	compactOK(c.t, err)
+	draft, err := xapsdk.BuildRegtestBitcoinPaidMint(base, before.TermsView.Context, terms.Ticker, gasIDs, route, amounts, c.network.Budget.Bytes)
 	compactOK(c.t, err)
 	payout, err := txcore.CheckBTCPublicPaidMintTerms(before.TermsView, deploy, terms.Ticker, gasIDs, before.Previous,
 		draft, uint32(len(draft.TxOut)-1), route, c.network.Budget)
 	compactOK(c.t, err)
-	if payout.Fee.Sign() <= 0 || payout.Batch.Cmp(terms.MintAmount) != 0 || len(payout.Baskets) != 2 ||
-		payout.Baskets[0].Vout != 0 || payout.Baskets[1].Vout != 1 {
+	if payout.Fee.Sign() <= 0 || payout.Batch.Cmp(terms.MintAmount) != 0 || payout.Transaction == nil || len(payout.Vouts) != 2 || len(payout.Transaction.TxOut) != 2 ||
+		payout.Vouts[0] != 0 || payout.Vouts[1] != 1 ||
+		payout.Transaction.TxOut[0] == nil || payout.Transaction.TxOut[1] == nil ||
+		len(payout.Transaction.TxOut[0].Assets) != 1 || len(payout.Transaction.TxOut[1].Assets) != 1 ||
+		payout.Transaction.TxOut[0].Value != draft.TxOut[0].Value || payout.Transaction.TxOut[1].Value != draft.TxOut[1].Value ||
+		payout.Transaction.TxOut[0].Assets[0].Amount.Precision != int(terms.Precision) ||
+		payout.Transaction.TxOut[1].Assets[0].Amount.Precision != int(before.TermsView.Policy.Gas.Precision) {
 		c.t.Fatal("M2 MINT must pay ordinary protocol Gas and split the exact fixed batch from Gas change")
 	}
-	signed = c.signETFunder(draft, parent, changeID)
+	// Exercise the actual common SDK constructor and signing path, rather than
+	// signing a manually built T carrier as a substitute for MintMode dispatch.
+	var expectedUnsigned bytes.Buffer
+	compactOK(c.t, draft.SerializeNoWitness(&expectedUnsigned))
+	mintDraft, err := c.client.PrepareRegtestBitcoinMint(c.ctx, q, c.network, c.signer, base,
+		deployP, changeID, deployRaw, nil, []uint64{1, 2}, txcore.Recipient{}, [32]byte{}, [32]byte{},
+		nil, nil, new(big.Int), compactETFeeSat)
+	compactOK(c.t, err)
+	if mintDraft == nil || !bytes.Equal(mintDraft.UnsignedBytes(), expectedUnsigned.Bytes()) {
+		c.t.Fatal("common MINT constructor did not select the authenticated T layout")
+	}
+	signedRaw, signedH, err := c.client.SignRegtestBitcoinMint(c.ctx, q, c.network, c.signer,
+		mintDraft, mintDraft.UnsignedBytes(), [32]byte{})
+	compactOK(c.t, err)
+	signed = btcwire.NewMsgTx(btcwire.TxVersion)
+	signedReader := bytes.NewReader(signedRaw)
+	compactOK(c.t, signed.Deserialize(signedReader))
+	if signedReader.Len() != 0 || signed.TxHash() != signedH {
+		c.t.Fatal("common MINT signer returned inconsistent host identity")
+	}
+	// The reconstructed complete common body already has one deterministic
+	// hosted identity for the actual signed host. Every accepted receipt must
+	// commit the complete common Base, not the former carrier projection.
+	canonicalP, err := payout.Transaction.HostedTxHash(before.TermsView.Context, btc, signed.TxHash().String(), c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	if canonicalP == (envelope.TxID{}) || canonicalP == signed.TxHash() {
+		c.t.Fatal("complete hosted MINT must have a distinct nonzero canonical identity")
+	}
+	out := payout.Transaction.TxOut[0]
+	out.Value++
+	changedP, err := payout.Transaction.HostedTxHash(before.TermsView.Context, btc, signed.TxHash().String(), c.network.Budget.Bytes)
+	out.Value--
+	compactOK(c.t, err)
+	if changedP == canonicalP {
+		c.t.Fatal("hosted MINT identity did not commit the actual payout Value")
+	}
+	mintFrame, err := payout.Transaction.BuildFrame(nil, c.network.Budget.Bytes, false)
+	compactOK(c.t, err)
 	mintRaw, mintHash, accepted := c.mineNativeM2Tx(signed, before.Snapshot)
+	if accepted.Actions[0].TxID != canonicalP.String() || !bytes.Equal(accepted.Actions[0].Base, mintFrame.BaseBytes()) {
+		c.t.Fatal("actual BTC MINT receipt did not bind reconstructed canonical P and Base")
+	}
 	ids := [2]envelope.OutPoint{{Hash: signed.TxHash(), Index: 0}, {Hash: signed.TxHash(), Index: 1}}
 	if !slices.Equal(accepted.Actions[0].SUTXOIDs, []string{ids[0].String(), ids[1].String()}) || accepted.Block.Hash != mintHash {
 		c.t.Fatal("actual M2 MINT did not create the two exact confirmed physical outputs")
@@ -116,7 +172,7 @@ func (c *compactLive) mineNativeM2Tx(tx *btcwire.MsgTx, pin indexapi.View) ([]by
 		c.t.Fatal("the authenticated BTC issuance view changed during signing")
 	}
 	host := tx.TxHash().String()
-	c.etSendBTC(raw.Bytes(), host)
+	c.etBroadcast(c.chain(0), raw.Bytes(), host)
 	block := c.mineBTC(host)
 	c.waitHeads()
 	accepted := c.etAccepted(c.chain(0), host)

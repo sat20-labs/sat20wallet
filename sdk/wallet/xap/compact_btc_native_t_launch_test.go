@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 	satwallet "github.com/sat20-labs/sat20wallet/sdk/wallet"
 	xapsdk "github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
 	snparams "github.com/sat20-labs/satoshinet/chaincfg"
+	snhash "github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/xap-indexer/config"
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/gas"
@@ -54,18 +56,23 @@ func TestCompactPrepareNativeT(t *testing.T) {
 	dir := requireCompactT(t)
 	prepareCompactRegtest(t, func(m *config.CompactParameters, _ string) {
 		delete(m.Slots, 2)
+		if mode := nativeTD3Mode(t); mode == "" || mode == "local" {
+			// The local native-T case provisions three real Gas MINT outputs
+			// after the initial deployment for its independent BTC fixtures.
+			m.Gas.Registration.Definition.Supply = new(big.Int).Mul(m.Gas.Registration.Definition.MintAmount, big.NewInt(4))
+		}
 	})
 	safetySave(t, filepath.Join(dir, "compact-native-t-session"), []byte(compactTMarker))
 }
 
 // Only this local role receives its fixture credentials and one capacitated
 // inherited end. Ordinary warm-up tools strip the SATOSHINET_ namespace.
-func nativeTSpawn(t *testing.T, root, role, endpoint, l1, pub, words string, binding []byte) *nativeMNode {
+func nativeTSpawn(t *testing.T, root, role, endpoint, l1, pub, words string, binding []byte, reopen bool) *nativeMNode {
 	t.Helper()
 	dir := filepath.Join(root, "satoshinet", role)
 	checkCompactFOwned(t, dir, os.ModeDir, 0700)
 	listen := compactFLocal(t, endpoint, true)
-	cmd := exec.Command(filepath.Join(root, "satoshinet-rpctest"), "--regtest", "--notls", "--nolisten", "--nodnsseed",
+	cmd := exec.Command(filepath.Join(dir, "satoshinet-rpctest"), "--regtest", "--notls", "--nolisten", "--nodnsseed",
 		"--maxpeers=0", "--txindex", "--generate", "--homedir="+filepath.Join(dir, "data"),
 		"--datadir="+filepath.Join(dir, "data"), "--logdir="+filepath.Join(dir, "logs"),
 		"--rpclisten="+listen, "--rpcuser=user", "--rpcpass=pass", "--miningpubkey="+pub,
@@ -93,7 +100,11 @@ func nativeTSpawn(t *testing.T, root, role, endpoint, l1, pub, words string, bin
 			_ = conn.Close()
 		}
 	}()
-	path := filepath.Join(dir, "native-t.log")
+	logName := "native-t.log"
+	if reopen {
+		logName = "native-t-reopen.log"
+	}
+	path := filepath.Join(dir, logName)
 	log, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	compactOK(t, err)
 	defer log.Close()
@@ -106,6 +117,10 @@ func nativeTSpawn(t *testing.T, root, role, endpoint, l1, pub, words string, bin
 }
 
 func TestCompactBTCNativeTRegtest(t *testing.T) {
+	runNativeTFixture(t, false)
+}
+
+func runNativeTFixture(t *testing.T, settle bool) {
 	dir := requireCompactT(t)
 	d3 := nativeTD3Mode(t)
 	marker := filepath.Join(dir, "compact-native-t-session")
@@ -122,7 +137,11 @@ func TestCompactBTCNativeTRegtest(t *testing.T) {
 	var report []byte
 	t.Cleanup(func() {
 		if !t.Failed() && len(report) != 0 {
-			safetySave(t, filepath.Join(dir, "compact-native-t-report.json"), report)
+			name := "compact-native-t-report.json"
+			if settle {
+				name = "compact-btc-t-settle-report.json"
+			}
+			safetySave(t, filepath.Join(dir, name), report)
 		}
 	})
 	get := func(name string) string { return os.Getenv(compactTLaunchEnv + name) }
@@ -174,8 +193,8 @@ func TestCompactBTCNativeTRegtest(t *testing.T) {
 	}
 	snGenesis := *snparams.RegressionNetParams.GenesisHash // Each node responds with this genesis below.
 	var cfg strings.Builder
-	fmt.Fprintf(&cfg, "[regtest.bitcoin]\nactivation_height = 109\nrpc_env = \"XAP_NETWORK_BTC_RPC\"\ngenesis = %q\nrpc_network = \"regtest\"\n\n", btcGenesis)
-	fmt.Fprintf(&cfg, "[regtest.satoshinet]\nactivation_height = 32\nrpc_env = \"XAP_NETWORK_SN_RPC\"\ngenesis = %q\nrpc_network = \"regtest\"\n", snGenesis.String())
+	fmt.Fprintf(&cfg, "[regtest.bitcoin]\nactivation_height = 0\nrpc_env = \"XAP_NETWORK_BTC_RPC\"\ngenesis = %q\nrpc_network = \"regtest\"\n\n", btcGenesis)
+	fmt.Fprintf(&cfg, "[regtest.satoshinet]\nactivation_height = 0\nrpc_env = \"XAP_NETWORK_SN_RPC\"\ngenesis = %q\nrpc_network = \"regtest\"\n", snGenesis.String())
 	safetySave(t, filepath.Join(dir, "compact-networks.toml"), []byte(cfg.String()))
 	phys, err := filepath.EvalSymlinks(dir)
 	compactOK(t, err)
@@ -184,21 +203,21 @@ func TestCompactBTCNativeTRegtest(t *testing.T) {
 	socket := filepath.Join(private, "s")
 	env := append(compactFBaseEnv(), "XAP_DEV_ASCEND_SOCKET="+socket, "XAP_NETWORK_BTC_RPC="+c.btc, "XAP_NETWORK_SN_RPC="+c.sn)
 	c.startCompactTSidecar(boundaryService{data: "compact-native-t-data", partial: true, btcPublic: true, ascendSocket: socket},
-		&compactTStart{bootPub, env, compactFReadStatus, compactFHTTP()}, d3 != "")
+		&compactTStart{bootstrap: bootPub, env: env, status: compactFReadStatus, transport: compactFHTTP()}, d3 != "")
 	status, err := c.client.Status(ctx)
 	compactOK(t, err)
 	bound, slots, policyPin, _, err := status.Identity.Binding()
 	compactOK(t, err)
 	wantPolicy, err := policy.Fingerprint()
 	compactOK(t, err)
-	if !status.Ready || status.Identity.Instance != c.instance || status.Identity.Universe != indexapi.Hex(u) ||
+	if status.Ready || status.Identity.Instance != c.instance || status.Identity.Universe != indexapi.Hex(u) ||
 		status.Identity.IssuanceChain != c.chain(0) || len(status.Identity.Hosts) != 2 || len(slots) != 2 ||
 		bound != c.network.Budget || policyPin != wantPolicy || len(status.Identity.Relations) != 1 {
 		t.Fatal("actual T issuer identity does not match the pinned two-host fixture")
 	}
 	for i, host := range status.Identity.Hosts {
 		if host.Network != "regtest" || host.Chain != c.chain(byte(i)) || host.Chain != slots[byte(i)] ||
-			host.Genesis != [2]string{btcGenesis, snGenesis.String()}[i] || host.StartHeight != [2]uint64{109, 32}[i] {
+			host.Genesis != [2]string{btcGenesis, snGenesis.String()}[i] || host.StartHeight != 0 {
 			t.Fatal("native T issuer host identity differs before binding")
 		}
 	}
@@ -214,18 +233,48 @@ func TestCompactBTCNativeTRegtest(t *testing.T) {
 		// before either SatoshiNet node starts. No legacy status substitute.
 		observeD3 = nativeTD3Open(c, socket)
 	}
-	binding, err := json.Marshal(struct {
-		Socket          string `json:"socket"`
-		Instance        string `json:"instance"`
-		BitcoinGenesis  string `json:"bitcoin_genesis"`
-		Universe        string `json:"universe"`
-		BootstrapPubKey string `json:"bootstrap_pubkey"`
-	}{socket, status.Identity.Instance, btcGenesis, status.Identity.Universe, bootPub})
-	compactOK(t, err)
+	endpoint := ""
+	if d3 == "" || d3 == "local" {
+		endpoint = c.endpoint
+	}
+	bind := func(socket, endpoint string) []byte {
+		binding, err := json.Marshal(struct {
+			Socket          string `json:"socket"`
+			Instance        string `json:"instance"`
+			BitcoinGenesis  string `json:"bitcoin_genesis"`
+			Universe        string `json:"universe"`
+			BootstrapPubKey string `json:"bootstrap_pubkey"`
+			IndexerEndpoint string `json:"indexer_endpoint,omitempty"`
+		}{socket, status.Identity.Instance, btcGenesis, status.Identity.Universe, bootPub, endpoint})
+		compactOK(t, err)
+		return binding
+	}
+	binding := bind(socket, endpoint)
+	coreBinding := binding
+	var peer *compactLive
+	if endpoint != "" {
+		// Each validator must query its own exact parent when Bootstrap has
+		// mined a block that Core has yet to validate through submitblock.
+		side := *c
+		side.sn = coreRPC
+		coreSocket := filepath.Join(private, "k")
+		env := append(compactFBaseEnv(), "XAP_DEV_ASCEND_SOCKET="+coreSocket,
+			"XAP_NETWORK_BTC_RPC="+side.btc, "XAP_NETWORK_SN_RPC="+side.sn)
+		side.startCompactTSidecar(boundaryService{data: "compact-native-t-core", partial: true, btcPublic: true, ascendSocket: coreSocket},
+			&compactTStart{bootstrap: bootPub, env: env, status: compactFReadStatus, transport: compactFHTTP()}, d3 != "")
+		coreStatus, err := side.client.Status(ctx)
+		compactOK(t, err)
+		if coreStatus.Ready || coreStatus.Identity.Instance != status.Identity.Instance || side.instance != c.instance {
+			t.Fatal("the Core Indexer did not start with the same pinned fixture identity")
+		}
+		checkCompactFOwned(t, coreSocket, os.ModeSocket, 0600)
+		coreBinding = bind(coreSocket, side.endpoint)
+		peer = &side
+	}
 	var boot, core *nativeMNode
 	t.Cleanup(func() { nativeMDrain(t, boot, core) }) // Drain both FD owners before the issuer.
-	boot = nativeTSpawn(t, dir, "node", c.sn, l1, bootPub, bootWords, binding)
-	core = nativeTSpawn(t, dir, "core", coreRPC, l1, corePub, coreWords, binding)
+	boot = nativeTSpawn(t, dir, "node", c.sn, l1, bootPub, bootWords, binding, false)
+	core = nativeTSpawn(t, dir, "core", coreRPC, l1, corePub, coreWords, coreBinding, false)
 	bootWords, coreWords = "", ""
 	nativeMWaitNode(t, ctx, boot, snGenesis.String(), true)
 	nativeMWaitNode(t, ctx, core, snGenesis.String(), false)
@@ -237,7 +286,42 @@ func TestCompactBTCNativeTRegtest(t *testing.T) {
 	c.signer, err = xapsdk.NewHostWallet(c.root, 3)
 	compactOK(t, err)
 	regtestRPC(t, c.btc, "getnewaddress", []any{}, true, &c.mining)
-	feeReport := c.runCompactNativeT(boot, core, warm, bootPin, btcGenesis, u, d3, observeD3)
+	if settle {
+		serial := peer.session
+		cold := func(label string) *compactLive {
+			side := *c
+			side.session = serial
+			data := "btc-settle-" + label
+			if _, err := os.Lstat(filepath.Join(dir, data)); !os.IsNotExist(err) {
+				t.Fatal("BTC settlement replay requires a new empty index directory", data)
+			}
+			socket := filepath.Join(private, label)
+			env := append(compactFBaseEnv(), "XAP_DEV_ASCEND_SOCKET="+socket, "XAP_NETWORK_BTC_RPC="+c.btc, "XAP_NETWORK_SN_RPC="+c.sn)
+			side.startCompactTSidecar(boundaryService{data: data, partial: true, btcPublic: true, ascendSocket: socket},
+				&compactTStart{bootstrap: bootPub, env: env, status: compactFReadStatus, transport: compactFHTTP()}, false)
+			serial = side.session
+			side.waitHeads()
+			if side.instance != c.instance || side.etQuery().ExpectedView.ReplayEpoch == c.etQuery().ExpectedView.ReplayEpoch {
+				t.Fatal("BTC settlement replay did not start an independent Indexer for the same instance")
+			}
+			return &side
+		}
+		report, err = json.MarshalIndent(c.runBTCSettle(peer, cold), "", "  ")
+		compactOK(t, err)
+		return
+	}
+	rollback := func(block, parent snhash.Hash, height int) (*nativeMNode, *nativeMNode) {
+		invalidateOwnedNativeF(t, ctx, core, block, height)
+		core = nil
+		invalidateOwnedNativeF(t, ctx, boot, block, height)
+		boot = nil
+		boot = nativeTSpawn(t, dir, "node", c.sn, l1, bootPub, get("BOOTSTRAP_MNEMONIC"), binding, true)
+		core = nativeTSpawn(t, dir, "core", coreRPC, l1, corePub, get("CORE_MNEMONIC"), coreBinding, true)
+		waitReopenedNativeF(t, ctx, boot, snGenesis.String(), parent, height, true)
+		waitReopenedNativeF(t, ctx, core, snGenesis.String(), parent, height, false)
+		return boot, core
+	}
+	feeReport := c.runCompactNativeT(boot, core, warm, bootPin, btcGenesis, u, d3, observeD3, rollback, peer)
 	report, err = json.MarshalIndent(feeReport, "", "  ")
 	compactOK(t, err)
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/txcore"
+	"github.com/sat20-labs/indexer/common"
 )
 
 // BuildRegtestBitcoinPaidMint appends one XAP carrier to a reviewed, unsigned
@@ -22,13 +23,13 @@ import (
 // policy. It neither signs nor submits and does not derive a final H or P.
 // No input arguments may be mutated during the call.
 func BuildRegtestBitcoinPaidMint(base *wire.MsgTx, ctx envelope.Context, ticker string,
-	gasInputs []envelope.OutPoint, routing txcore.BTCPaidMintRouting, maxBytes int) (*wire.MsgTx, error) {
+	gasInputs []envelope.OutPoint, routing txcore.BTCPaidMintRouting, amounts []common.Decimal, maxBytes int) (*wire.MsgTx, error) {
 	const regtest = uint32(envelope.Bitcoin)<<8 | uint32(envelope.Regtest)
 	if base == nil || ctx.Chain != regtest || ctx.Universe == ([32]byte{}) ||
 		maxBytes <= 0 || maxBytes > indexapi.MaxBytes {
 		return nil, indexapi.ErrRequest
 	}
-	raw, err := txcore.PackBTCPaidMint(ctx, ticker, gasInputs, routing, maxBytes)
+	raw, err := txcore.PackBTCPaidMint(ctx, ticker, gasInputs, routing, amounts, maxBytes)
 	if err != nil {
 		return nil, err
 	}

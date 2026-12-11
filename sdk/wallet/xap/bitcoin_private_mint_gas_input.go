@@ -16,9 +16,11 @@ type btcPrivateMintGasSource struct {
 	funding BitcoinFeeInput // the selected producer's actual H:vout, not the Gas DEPLOY
 }
 
-// fullNativeInput joins the selected local T or M mint change and its native
+// fullNativeInput joins a checked DEPLOY or mint Gas change and its native
 // prevout for local unsigned preparation. Construct the source only from a
 // successful accepted-change reader and that same producer's original bytes.
+// DEPLOY change is ordinal 0, mint change is ordinal 1; the ordinal alone
+// never authenticates a Gas predecessor.
 // This cross-check is not a new source lookup, native signature check, or a
 // way to turn arbitrary Compact data into a proof input.
 func (s btcPrivateMintGasSource) fullNativeInput(expected indexapi.View, n CompactNetwork) (txcore.FullNativePublicInput, error) {
@@ -48,7 +50,7 @@ func (s btcPrivateMintGasSource) fullNativeInput(expected indexapi.View, n Compa
 	}
 	prev := s.facts.Previous[0]
 	o := prev.Output
-	if prev.ID.Hash == (envelope.TxID{}) || prev.ID.Hash == gasH || prev.Num != 1 || prev.Context != v.Context ||
+	if prev.ID.Hash == (envelope.TxID{}) || prev.ID.Hash == gasH || prev.Num > 1 || prev.Context != v.Context ||
 		o.Tier != txcore.TierTransparent || o.SpendChain != btc || !txscript.IsPayToTaproot(o.PublicCondition) ||
 		o.Commitment != ([32]byte{}) || o.PaymentCommitment != ([32]byte{}) || o.EncryptionKey != ([32]byte{}) ||
 		o.Group != 0 || o.EntryCount != 0 || len(o.PublicAssets) != 1 || o.PublicAssets[0].Ticker != "gas" {
@@ -76,7 +78,7 @@ func (s btcPrivateMintGasSource) fullNativeInput(expected indexapi.View, n Compa
 		return zero, indexapi.ErrChanged
 	}
 	o.PublicCondition = bytes.Clone(o.PublicCondition)
-	o.PublicAssets = []txcore.TieredPublicAsset{{Ticker: "gas", Amount: new(big.Int).Set(q)}}
+	o.PublicAssets = []txcore.TieredPublicAsset{{Ticker: "gas", Amount: new(big.Int).Set(q), Precision: v.Policy.Gas.Precision}}
 	return txcore.FullNativePublicInput{ID: prev.ID, Context: prev.Context, Output: o,
 		Deployments: []txcore.NativeDeployment{gasDeploy}}, nil
 }

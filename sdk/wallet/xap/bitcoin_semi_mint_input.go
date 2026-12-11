@@ -89,7 +89,7 @@ func (c *IndexClient) PrepareRegtestBitcoinSemiMintInput(ctx context.Context, q 
 	if err != nil || slot == 0 || slot >= sutxo.SystemTxIndex {
 		return fail(indexapi.ErrRequest)
 	}
-	base, out, err := bindAcceptedBTCSemiMintInput(xctx, mintID, id, fund.txs[0], record.Envelope, n.Budget.Bytes)
+	base, out, err := bindAcceptedBTCSemiMintInput(xctx, mintID, id, fund.txs[0], record.Envelope, record.Base, n.Slots, map[string]uint8{"gas": n.Policy.Precision()}, n.Budget.Bytes)
 	if err != nil {
 		return fail(err)
 	}
@@ -104,12 +104,8 @@ func (c *IndexClient) PrepareRegtestBitcoinSemiMintInput(ctx context.Context, q 
 	dep := txcore.BTCPublicMintDeployment{Host: txcore.NativeDeployment{HostChain: deployment.Origin.Chain,
 		HostTxID: deployment.Origin.HostTxID}, Terms: deployment.Terms, Height: deployment.Origin.Block.Height}
 
-	spent, err := c.Spent(ctx, indexapi.SpentRequest{Query: q, Chain: btc, IDs: []string{id.String()}})
-	if err != nil {
+	if err := c.checkInputAvailability(ctx, indexapi.SpentRequest{Query: q, Chain: btc, IDs: []string{id.String()}}); err != nil {
 		return fail(err)
-	}
-	if spent.Items[0].Spent {
-		return fail(ErrPersonalSpent)
 	}
 	// An XAP-unspent output may already have been spent in Bitcoin by a
 	// rejected directive. Reuse the same instance's existing native check.
@@ -160,7 +156,7 @@ func (c *IndexClient) PrepareRegtestBitcoinSemiMintInput(ctx context.Context, q 
 // This binding is not a host inclusion or witness verifier. It only proves
 // that the outputs and exact accepted carrier are committed by the same H.
 func bindAcceptedBTCSemiMintInput(ctx envelope.Context, p envelope.TxID, id envelope.OutPoint,
-	host *wire.MsgTx, raw []byte, maxBytes int) ([]byte, txcore.TieredTransferOutput, error) {
+	host *wire.MsgTx, raw, acceptedBase []byte, slots map[byte]uint32, precisions map[string]uint8, maxBytes int) ([]byte, txcore.TieredTransferOutput, error) {
 	var zero txcore.TieredTransferOutput
 	if host == nil || host.TxHash() != id.Hash {
 		return nil, zero, indexapi.ErrChanged
@@ -171,10 +167,6 @@ func bindAcceptedBTCSemiMintInput(ctx envelope.Context, p envelope.TxID, id enve
 	}
 	if mint.Tier() != txcore.TierAssetHidden {
 		return nil, zero, indexapi.ErrUnsupported
-	}
-	derived, outs, err := mint.HostedIDs(ctx, id.Hash)
-	if err != nil || derived != p || len(outs) == 0 || outs[0].ID != id || !outs[0].Physical {
-		return nil, zero, indexapi.ErrChanged
 	}
 	var carrier uint32
 	found := false
@@ -189,6 +181,10 @@ func bindAcceptedBTCSemiMintInput(ctx envelope.Context, p envelope.TxID, id enve
 		carrier, found = uint32(i), true
 	}
 	if !found {
+		return nil, zero, indexapi.ErrChanged
+	}
+	canonical, derived, outs, err := mint.CanonicalBase(host, carrier, id.Hash, slots, precisions, maxBytes)
+	if err != nil || !bytes.Equal(canonical, acceptedBase) || derived != p || len(outs) == 0 || outs[0].ID != id || !outs[0].Physical {
 		return nil, zero, indexapi.ErrChanged
 	}
 	base := mint.BodyBytes()

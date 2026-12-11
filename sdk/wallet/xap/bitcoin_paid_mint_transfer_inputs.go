@@ -3,6 +3,7 @@ package xap
 import (
 	"bytes"
 	"context"
+	"maps"
 	"math/big"
 	"slices"
 
@@ -25,6 +26,7 @@ type BitcoinPaidMintTransferInputFacts struct {
 	TermsView txcore.View
 	Previous  []txcore.BTCMixedTransparentPrevious
 	HostFacts indexapi.FeeResponse
+	Precisions map[string]uint8 // authenticated deployment precision, not inferred from output amounts
 }
 
 // ReadRegtestBitcoinPaidMintTransferInputs is for the isolated first ordinary
@@ -91,14 +93,8 @@ func (c *IndexClient) ReadRegtestBitcoinPaidMintTransferInputs(ctx context.Conte
 
 	// Only the two new outputs are being selected to spend. Neither the old
 	// DEPLOY raw bytes nor the MINT witness are sent to the fee endpoint.
-	spent, err := c.Spent(ctx, indexapi.SpentRequest{Query: pinned, Chain: btc, IDs: idsText})
-	if err != nil {
+	if err := c.checkInputAvailability(ctx, indexapi.SpentRequest{Query: pinned, Chain: btc, IDs: idsText}); err != nil {
 		return zero, err
-	}
-	for _, item := range spent.Items {
-		if item.Spent {
-			return zero, ErrPersonalSpent
-		}
 	}
 	var native bytes.Buffer
 	if err := birth.host.SerializeNoWitness(&native); err != nil {
@@ -124,13 +120,14 @@ func (c *IndexClient) ReadRegtestBitcoinPaidMintTransferInputs(ctx context.Conte
 	if err := c.current(ctx, snapshot); err != nil {
 		return zero, err
 	}
-	return BitcoinPaidMintTransferInputFacts{Snapshot: snapshot, TermsView: birth.view, Previous: birth.previous, HostFacts: facts}, nil
+	return BitcoinPaidMintTransferInputFacts{Snapshot: snapshot, TermsView: birth.view, Previous: birth.previous, HostFacts: facts, Precisions: maps.Clone(birth.precisions)}, nil
 }
 
 type btcFirstPaidMintSplitBirth struct {
 	deployID envelope.TxID
 	host     *wire.MsgTx
 	view     txcore.View
+	precisions map[string]uint8
 	previous []txcore.BTCMixedTransparentPrevious
 }
 
@@ -152,7 +149,7 @@ func (c *IndexClient) readRegtestFirstPaidMintSplitBirth(ctx context.Context, pi
 	if err != nil || !bytes.Equal(raw, mintPub.Envelope) {
 		return zero, indexapi.ErrChanged
 	}
-	mintP, outputs, err := mint.HostedIDs(xctx, mintedID.Hash)
+	mintP, outputs, err := mint.CanonicalIDs(xctx, mintedID.Hash, mintPub.Base, n.Budget.Bytes)
 	gasInputs := mint.GasInputs()
 	if err != nil || mintP.String() != mintPub.TxID || !slices.Equal(outputs, ids[:]) || len(gasInputs) != 1 ||
 		len(mintHost.TxIn) != 1 || len(mintPub.Inputs) != 1 || gasInputs[0].String() != mintPub.Inputs[0] {
@@ -175,7 +172,7 @@ func (c *IndexClient) readRegtestFirstPaidMintSplitBirth(ctx context.Context, pi
 	if err != nil || !bytes.Equal(raw, deployPub.Envelope) {
 		return zero, indexapi.ErrChanged
 	}
-	deployP, payout, err := deploy.HostedIDs(xctx, deployGasID.Hash)
+	deployP, payout, err := deploy.CanonicalIDs(xctx, deployGasID.Hash, deployPub.Base, n.Budget.Bytes)
 	change := deploy.Change()
 	terms := deploy.Terms()
 	if err != nil || deployP.String() != deployPub.TxID || payout == nil || *payout != deployGasID || change == nil ||
@@ -213,6 +210,20 @@ func (c *IndexClient) readRegtestFirstPaidMintSplitBirth(ctx context.Context, pi
 		return zero, indexapi.ErrInstance
 	}
 
+	// Reconstruct the full DEPLOY Base from its own host, then compare
+	// its precision with the independently authenticated Gas definition.
+	deployTx, err := deploy.ReconstructTransaction(n.Budget.Bytes)
+	if err != nil {
+		return zero, err
+	}
+	if len(deployTx.TxOut) != 1 || len(deployTx.TxOut[0].Assets) != 1 || deployTx.TxOut[0].Assets[0].Amount.Precision != int(view.Policy.Gas.Precision) {
+		return zero, indexapi.ErrChanged
+	}
+	deployFrame, err := deployTx.BuildFrame(nil, n.Budget.Bytes, false)
+	if err != nil || !bytes.Equal(deployFrame.BaseBytes(), deployPub.Base) {
+		return zero, indexapi.ErrChanged
+	}
+
 	// The exact accepted MINT consumed this change, proving it was a valid,
 	// unspent predecessor then. The registry-only view has no current spend
 	// facts; project it at the original MINT height instead of clearing a
@@ -221,22 +232,41 @@ func (c *IndexClient) readRegtestFirstPaidMintSplitBirth(ctx context.Context, pi
 	historical.Height = mintPub.Block.Height
 	deployment := txcore.BTCPublicMintDeployment{Host: txcore.NativeDeployment{HostChain: btc, HostTxID: deployPub.HostTxID},
 		Terms: terms, Issued: new(big.Int), Height: deployPub.Block.Height}
+	if terms.SelfMint {
+		// This reader has the exact accepted mint and its DEPLOY change.
+		// Bind issuer identity to that same pinned definition and actual last vin.
+		chain := uint32(btc)
+		accepted, err := c.ResolvePublicDeployment(ctx, indexapi.NameRequest{Query: pinned, Name: terms.Ticker, TickerOnly: true, Chain: &chain}, n)
+		if err != nil {
+			return zero, err
+		}
+		if accepted.Origin.TxID != deployPub.TxID || accepted.Origin.HostTxID != deployPub.HostTxID ||
+			len(mintHost.TxIn) == 0 || mintHost.TxIn[len(mintHost.TxIn)-1].PreviousOutPoint != deployGasID ||
+			!txscript.IsPayToTaproot(accepted.IssuerPkScript) || !bytes.Equal(accepted.IssuerPkScript, change.PublicCondition) {
+			return zero, indexapi.ErrChanged
+		}
+		deployment.SelfMintAuthorized = true
+	}
 	prior := []txcore.SemiPrevious{{ID: deployGasID, Context: xctx, Num: 0, Output: *change}}
 	minted, err := txcore.CheckBTCPublicPaidMintTerms(historical, deployment, mint.Ticker(), gasInputs, prior,
 		mintHost, mintCarrier, mint.Routing(), n.Budget)
 	if err != nil {
 		return zero, err
 	}
-	if minted.Deployment != deployment.Host || len(minted.Baskets) != len(ids) || minted.Fee == nil || minted.Fee.Sign() <= 0 {
+	if minted.Deployment != deployment.Host || minted.Transaction == nil || len(minted.Vouts) != len(ids) || len(minted.Transaction.TxOut) != len(ids) || minted.Fee == nil || minted.Fee.Sign() <= 0 {
+		return zero, indexapi.ErrChanged
+	}
+	mintFrame, err := minted.Transaction.BuildFrame(nil, n.Budget.Bytes, false)
+	if err != nil || !bytes.Equal(mintFrame.BaseBytes(), mintPub.Base) {
 		return zero, indexapi.ErrChanged
 	}
 	previous := make([]txcore.BTCMixedTransparentPrevious, len(ids))
 	tickers := [2]string{terms.Ticker, "gas"}
 	for i, id := range ids {
-		basket := minted.Baskets[i]
-		desc := basket.Descriptor
+		desc := minted.OutputDescriptor(i)
+		canonical := minted.Transaction.TxOut[i]
 		out := mintHost.TxOut[id.Index] // exact route and bounds checked by ReadBTCPaidMint
-		if basket.Vout != id.Index || desc.Tier != txcore.TierTransparent || desc.SpendChain != btc ||
+		if minted.Vouts[i] != id.Index || canonical.Value != out.Value || desc.Tier != txcore.TierTransparent || desc.SpendChain != btc ||
 			len(desc.PublicAssets) != 1 || desc.PublicAssets[0].Ticker != tickers[i] || out.Value <= 0 ||
 			!txscript.IsPayToTaproot(out.PkScript) || !bytes.Equal(desc.PublicCondition, out.PkScript) {
 			return zero, indexapi.ErrChanged
@@ -244,8 +274,13 @@ func (c *IndexClient) readRegtestFirstPaidMintSplitBirth(ctx context.Context, pi
 		previous[i] = txcore.BTCMixedTransparentPrevious{Record: txcore.SemiPrevious{ID: id, Context: xctx, Num: uint32(i), Output: desc},
 			PkScript: bytes.Clone(out.PkScript), Physical: true}
 	}
+	// The historical accepted deployment supplies both identity and precision.
+	// Return the complete registry to the common transfer verifier as well as
+	// the carrier reconstruction; no caller must supplement it from a draft.
 	view.NativeDeployments[terms.Ticker] = deployment.Host
-	return btcFirstPaidMintSplitBirth{deployID: deployP, host: mintHost, view: view, previous: previous}, nil
+	view.NativeAssets[terms.Ticker] = txcore.Asset{Precision: terms.Precision}
+	return btcFirstPaidMintSplitBirth{deployID: deployP, host: mintHost, view: view,
+		precisions: map[string]uint8{"gas": view.Policy.Gas.Precision, terms.Ticker: terms.Precision}, previous: previous}, nil
 }
 
 // readRegtestBitcoinFirstPaidMintGasChange reads only the actual Gas change
@@ -322,12 +357,8 @@ func (c *IndexClient) readRegtestBitcoinFirstPaidMintGasChange(ctx context.Conte
 	if !bytes.Equal(change.PkScript, script) {
 		return zero, indexapi.ErrRequest
 	}
-	spent, err := c.Spent(ctx, indexapi.SpentRequest{Query: pinned, Chain: btc, IDs: []string{changeText}})
-	if err != nil {
+	if err := c.checkInputAvailability(ctx, indexapi.SpentRequest{Query: pinned, Chain: btc, IDs: []string{changeText}}); err != nil {
 		return zero, err
-	}
-	if spent.Items[0].Spent {
-		return zero, ErrPersonalSpent
 	}
 	var native bytes.Buffer
 	if err := birth.host.SerializeNoWitness(&native); err != nil {
@@ -396,7 +427,7 @@ func (c *IndexClient) checkRegtestFirstPaidMintPrefix(ctx context.Context, pinne
 				if row.TxID != pub.TxID && pos != positions[i] {
 					continue
 				}
-				if seen[i] || row.TxID != pub.TxID || pos != positions[i] || !bytes.Equal(row.Envelope, pub.Envelope) {
+				if seen[i] || row.TxID != pub.TxID || pos != positions[i] || !bytes.Equal(row.Envelope, pub.Envelope) || !bytes.Equal(row.Base, pub.Base) {
 					return 0, indexapi.ErrChanged
 				}
 				seen[i] = true

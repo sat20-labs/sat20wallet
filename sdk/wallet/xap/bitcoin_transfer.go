@@ -2,6 +2,7 @@ package xap
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"slices"
 
@@ -9,11 +10,107 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	sncommon "github.com/sat20-labs/satoshinet/indexer/common"
+	snwire "github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/chainindex"
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/txcore"
 )
+
+// BitcoinETHRegistration constructs the SatoshiNet registration from the
+// output of VerifyTransparentSource. The current combined D3 carrier names
+// one Ethereum recipient and creates no intermediate SatoshiNet balance.
+func BitcoinETHRegistration(source txcore.BTCMixedTransparentSource) (*snwire.MsgTx, error) {
+	if source.Context.Chain != uint32(sncommon.DevXAPBTCChain) || source.HostTxID == (envelope.TxID{}) {
+		return nil, indexapi.ErrUnsupported
+	}
+	var target []byte
+	for _, route := range source.Outputs {
+		out := route.Descriptor
+		if route.Physical && out.SpendChain == source.Context.Chain {
+			continue
+		}
+		if target != nil || route.Physical || out.SpendChain != uint32(sncommon.DevXAPETHChain) {
+			return nil, indexapi.ErrUnsupported
+		}
+		if _, err := txcore.DecodeEthereumEOACondition(out.SpendChain, out); err != nil {
+			return nil, err
+		}
+		target = out.PublicCondition
+	}
+	if target == nil {
+		return nil, indexapi.ErrRequest
+	}
+	return btcETHRegistrationTx(source.Context.Chain, source.HostTxID, target)
+}
+
+// BitcoinSemiETHRegistration prepares the same single combined registration
+// for the M and GAS outputs of the already signed original BTC transaction.
+func BitcoinSemiETHRegistration(ctx envelope.Context, signed *wire.MsgTx, carrier uint32, maxBytes int) (*snwire.MsgTx, error) {
+	if ctx.Chain != uint32(sncommon.DevXAPBTCChain) || signed == nil {
+		return nil, indexapi.ErrRequest
+	}
+	h := signed.TxHash()
+	b, err := txcore.ReadBTCMixedTransfer(signed, carrier, ctx, h, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	recipient, ok := b.SemiETHRecipient()
+	if !ok {
+		return nil, indexapi.ErrUnsupported
+	}
+	lock, err := txcore.EncodeEthereumEOACondition(uint32(sncommon.DevXAPETHChain), recipient)
+	if err != nil {
+		return nil, err
+	}
+	return btcETHRegistrationTx(ctx.Chain, h, lock)
+}
+
+// BitcoinFullETHRegistration names the original signed BTC F move. R is
+// stock metadata and carries no second copy of its private output.
+func BitcoinFullETHRegistration(ctx envelope.Context, signed *wire.MsgTx, carrier uint32,
+	slots map[byte]uint32, maxBytes int) (*snwire.MsgTx, error) {
+	if ctx.Chain != uint32(sncommon.DevXAPBTCChain) || signed == nil {
+		return nil, indexapi.ErrRequest
+	}
+	h := signed.TxHash()
+	b, err := txcore.ReadBTCFullMove(signed, carrier, ctx, h, signed.WitnessHash(), slots, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	out, ok := b.FullMoveOutput()
+	if !ok || out.Descriptor.SpendChain != uint32(sncommon.DevXAPETHChain) {
+		return nil, indexapi.ErrUnsupported
+	}
+	return btcETHRegistrationTx(ctx.Chain, h, nil)
+}
+
+func btcETHRegistrationTx(source uint32, h envelope.TxID, target []byte) (*snwire.MsgTx, error) {
+	slices.Reverse(h[:]) // ASCEND uses the Bitcoin hash in display order.
+	return combinedAnchor(source, uint32(sncommon.DevXAPETHChain), h, target)
+}
+
+func combinedAnchor(source, destination uint32, host [32]byte, target []byte) (*snwire.MsgTx, error) {
+	tag, err := envelope.EncodeChainTag(source)
+	if err != nil {
+		return nil, err
+	}
+	ascend, err := sncommon.EncodePureXAPAscendScript(append(tag[:], host[:]...))
+	if err != nil {
+		return nil, err
+	}
+	d3, err := sncommon.DescendD3Script(sncommon.DescendD3Payload{Destination: uint16(destination), Kind: sncommon.DescendD3XAP, PayScript: target})
+	if err != nil {
+		return nil, err
+	}
+	tx := snwire.NewMsgTx(snwire.TxVersion)
+	in := snwire.NewTxIn(&snwire.OutPoint{Index: snwire.AnchorTxOutIndex}, ascend, nil)
+	in.Sequence = snwire.AnchorTxOutIndex
+	tx.AddTxIn(in)
+	tx.AddTxOut(snwire.NewTxOut(0, nil, d3))
+	return tx, nil
+}
 
 // BuildRegtestBitcoinTransfer adds one carrier to a reviewed, unsigned native
 // funding plan. Body is the canonical XAP non-witness transaction. Vouts are
@@ -141,8 +238,8 @@ func BuildRegtestBitcoinMixedTransparentTransfer(base *wire.MsgTx, ctx envelope.
 		native[id] = true
 	}
 	for _, in := range layout.Body.Inputs {
-		id, long := in.PreviousOutPoint.Long()
-		if !long || !native[id] {
+		id := in.PreviousOutPoint
+		if id.Hash == (envelope.TxID{}) || !native[id] {
 			return nil, indexapi.ErrRequest
 		}
 		delete(native, id)
@@ -155,6 +252,64 @@ func BuildRegtestBitcoinMixedTransparentTransfer(base *wire.MsgTx, ctx envelope.
 		return nil, errors.New("Bitcoin mixed transfer does not match the reviewed native fee")
 	}
 	return tx, nil
+}
+
+// SignBitcoinGasExport signs a reviewed transparent payment from mature BTC
+// GAS mint outputs. The wallet checks the actual Bitcoin funding, XAP fee,
+// change and recipients against one pinned index view before releasing H.
+func (c *IndexClient) SignBitcoinGasExport(ctx context.Context, q indexapi.Query, network CompactNetwork,
+	w *HostWallet, base *wire.MsgTx, body txcore.TieredTransfer, routes []uint64, inputs []BitcoinFeeInput,
+	feeSat int64) (*wire.MsgTx, txcore.BTCMixedTransparentSource, error) {
+	var zero txcore.BTCMixedTransparentSource
+	if ctx == nil || len(body.Inputs) == 0 || len(body.Inputs) != len(inputs) || len(inputs) > indexapi.MaxItems {
+		return nil, zero, indexapi.ErrRequest
+	}
+	ids := make([]envelope.OutPoint, len(inputs))
+	for i, in := range body.Inputs {
+		ids[i] = in.PreviousOutPoint
+	}
+	facts, err := c.ReadRegtestBitcoinPublicDeployInputs(ctx, q, network, base, inputs, ids, w)
+	if err != nil {
+		return nil, zero, err
+	}
+	return c.signBitcoinExport(ctx, network, w, base, body, routes, inputs, feeSat, facts.TermsView, facts.Previous, facts.Snapshot)
+}
+
+func (c *IndexClient) signBitcoinExport(ctx context.Context, network CompactNetwork, w *HostWallet,
+	base *wire.MsgTx, body txcore.TieredTransfer, routes []uint64, inputs []BitcoinFeeInput, feeSat int64,
+	view txcore.View, previous []txcore.SemiPrevious, snapshot indexapi.View) (*wire.MsgTx, txcore.BTCMixedTransparentSource, error) {
+	var zero txcore.BTCMixedTransparentSource
+	draft, err := BuildRegtestBitcoinMixedTransparentTransfer(base, view.Context, body, routes,
+		view.Enabled, w, inputs, feeSat, network.Budget.Bytes)
+	if err != nil {
+		return nil, zero, err
+	}
+	prev := make([]txcore.BTCMixedTransparentPrevious, len(previous))
+	bonded := make(map[envelope.OutPoint]bool, len(previous))
+	for i, record := range previous {
+		prev[i] = txcore.BTCMixedTransparentPrevious{Record: record, Physical: true, PkScript: record.Output.PublicCondition}
+		bonded[record.ID] = true
+	}
+	fund, err := readBTCFees(inputs, prev[0].PkScript)
+	if err != nil {
+		return nil, zero, err
+	}
+	signed, err := signBTCExact(ctx, w, draft, fund)
+	if err != nil {
+		return nil, zero, err
+	}
+	mixed, err := txcore.ReadBTCMixedTransfer(signed, uint32(len(base.TxOut)), view.Context, signed.TxHash(), network.Budget.Bytes)
+	if err != nil {
+		return nil, zero, err
+	}
+	terms, err := mixed.VerifyTransparentSource(view, prev, bonded, network.Budget)
+	if err != nil {
+		return nil, zero, err
+	}
+	if err = c.current(ctx, snapshot); err != nil {
+		return nil, zero, err
+	}
+	return signed, terms, nil
 }
 
 func appendBitcoinTransferCarrier(base *wire.MsgTx, raw []byte, maxBytes int) (*wire.MsgTx, uint32, envelope.Envelope, error) {

@@ -33,7 +33,7 @@ type compactBTCNativeFOriginal struct {
 	instance              string
 	snapshot              indexapi.View
 	universe              [32]byte
-	raw, payload          []byte
+	raw, payload, canonicalBase []byte
 	host, witness         envelope.TxID
 	carrier               uint32
 	previous, change      envelope.OutPoint
@@ -42,6 +42,7 @@ type compactBTCNativeFOriginal struct {
 	recovery              txcore.TieredRecovery
 	fee, changeGas        *big.Int
 	feeSat                int64
+	gasPrecision          uint8
 }
 
 // The fixed first F fixture has BTC change at real vout 0 and the selected
@@ -59,9 +60,7 @@ func packCompactBTCFOrigin(ctx envelope.Context, proven []byte, budget int) ([]b
 	if e.Operation != envelope.Transfer || len(e.Authorization) != 0 || len(e.Proofs) == 0 {
 		return nil, indexapi.ErrRequest
 	}
-	routed := e
-	routed.Data = append(bytes.Clone(e.Data), 1, 0)
-	raw, err := envelope.Encode(routed, budget)
+	raw, err := txcore.PackBTCMixedFullCreation(ctx, sn, proven, []uint64{1, 0}, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +91,7 @@ func packCompactBTCFOrigin(ctx envelope.Context, proven []byte, budget int) ([]b
 // wallet capabilities. This helper neither provisions keys nor submits H.
 func (c *compactLive) prepareBTCNativeFOriginal(mint xapsdk.BitcoinFeeInput, pins *config.BTCFullSourcePins,
 	sender, receiver *xapsdk.PersonalKeys, seed [32]byte, feeSat int64, exportGas *big.Int) compactBTCNativeFOriginal {
-	c.t.Helper()
+	// Keep this stage's source location in the owned regtest log.
 	defer clear(seed[:])
 	const btc = uint32(envelope.Bitcoin)<<8 | uint32(envelope.Regtest)
 	const sn = uint32(envelope.SatoshiNet)<<8 | uint32(envelope.Regtest)
@@ -112,7 +111,7 @@ func (c *compactLive) prepareBTCNativeFOriginal(mint xapsdk.BitcoinFeeInput, pin
 	btcCtx := envelope.Context{Chain: btc, Universe: universe}
 	if c.network.Policy.Instance() != btcCtx || c.manifest.Gas.Context != btcCtx || c.manifest.Budget != c.network.Budget ||
 		c.chain(0) != btc || c.chain(1) != sn || c.chain(2) != eth || sender.Universe != universe || receiver.Universe != universe ||
-		len(c.manifest.Profiles) != 1 || len(c.manifest.SemiProfiles) != 0 || len(c.manifest.FullNativeProfiles) != 1 {
+		len(c.manifest.Profiles) != 1 || len(c.manifest.SemiProfiles) != 0 || len(c.manifest.FullNativeProfiles) != 2 {
 		c.t.Fatal("native F original network or Creation-only manifest differs")
 	}
 	shape, pin := compactNativeFShape(), pins.Pin()
@@ -131,7 +130,7 @@ func (c *compactLive) prepareBTCNativeFOriginal(mint xapsdk.BitcoinFeeInput, pin
 	compactOK(c.t, err)
 	identity := status.Identity
 	if !status.Ready || identity.Instance != c.instance || identity.Universe != indexapi.Hex(universe) || identity.IssuanceChain != btc ||
-		len(identity.Hosts) != 3 || len(identity.Relations) != len(c.manifest.Profiles)+1 || !slices.Contains(identity.Relations, pin) {
+		len(identity.Hosts) != 3 || len(identity.Relations) != len(c.manifest.Profiles)+2 || !slices.Contains(identity.Relations, pin) {
 		c.t.Fatal("native F proof is not pinned by the actual live source")
 	}
 	genesis := [...]string{btcparams.RegressionNetParams.GenesisHash.String(), snparams.RegressionNetParams.GenesisHash.String(), strings.TrimPrefix(c.ethID.Genesis, "0x")}
@@ -208,9 +207,9 @@ func (c *compactLive) prepareBTCNativeFOriginal(mint xapsdk.BitcoinFeeInput, pin
 	exportGas.FillBytes(field.Amount[:])
 	proven, err := proof.Build(view, []txcore.FullNativePublicInput{{ID: id, Context: prev.Context, Output: prev.Output,
 		Deployments: []txcore.NativeDeployment{deploy}}}, txcore.TieredTransfer{Context: btcCtx,
-		Inputs: []envelope.TxIn{{PreviousOutPoint: envelope.NewLongRef(id), Sequence: base.TxIn[0].Sequence}},
+		Inputs: []envelope.TxIn{{PreviousOutPoint: id, Sequence: base.TxIn[0].Sequence}},
 		Outputs: []txcore.TieredTransferOutput{
-			{Tier: txcore.TierTransparent, SpendChain: btc, PublicCondition: lock, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: changeGas}}},
+			{Tier: txcore.TierTransparent, SpendChain: btc, PublicCondition: lock, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: changeGas}}},
 			{Tier: txcore.TierFullyHidden, SpendChain: sn, Group: 0},
 		}, Fee: fee, ExtraFee: new(big.Int)}, to, seed, sender.SenderRecovery, []txcore.FullNativeFields{field})
 	compactOK(c.t, err)
@@ -230,7 +229,7 @@ func (c *compactLive) prepareBTCNativeFOriginal(mint xapsdk.BitcoinFeeInput, pin
 	checkCut()
 	host := c.signETFunder(base, &parent, id) // full witness covers every actual output; the helper executes the BTC script
 	h, w := host.TxHash(), host.WitnessHash()
-	mixed, err := txcore.ReadBTCMixedTransfer(host, carrier, btcCtx, h, budget)
+	mixed, err := txcore.ReadBTCFullCreation(host, carrier, btcCtx, h, c.network.Slots, map[string]uint8{"gas": view.Policy.Gas.Precision}, budget)
 	compactOK(c.t, err)
 	compactOK(c.t, mixed.MatchInputs([]txcore.BTCMixedPrevious{{ID: id, SpendChain: btc, Tier: txcore.TierTransparent, Physical: true}},
 		map[envelope.OutPoint]bool{id: true}))
@@ -271,8 +270,8 @@ func (c *compactLive) prepareBTCNativeFOriginal(mint xapsdk.BitcoinFeeInput, pin
 	}
 	checkCut()
 	return compactBTCNativeFOriginal{instance: c.instance, snapshot: facts.Snapshot, universe: universe,
-		raw: raw.Bytes(), payload: payload, host: h, witness: w, carrier: carrier, previous: id, change: change, original: original,
+		raw: raw.Bytes(), payload: payload, canonicalBase: mixed.Base(), host: h, witness: w, carrier: carrier, previous: id, change: change, original: original,
 		commitment: terms.Outputs[1].Commitment, ephemeral: terms.Ephemeral,
 		recovery: txcore.TieredRecovery{Ciphertext: bytes.Clone(terms.Recovery[0].Ciphertext), Tag: terms.Recovery[0].Tag},
-		fee:      fee, changeGas: changeGas, feeSat: feeSat}
+		fee:      fee, changeGas: changeGas, feeSat: feeSat, gasPrecision: view.Policy.Gas.Precision}
 }

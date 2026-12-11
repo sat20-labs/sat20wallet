@@ -73,15 +73,15 @@ func BuildRegtestBitcoinPublicDeploy(base *wire.MsgTx, terms asset.PublicDeployT
 	if err != nil {
 		return nil, err
 	}
-	tx, carrier, outer, err := appendBitcoinTransferCarrier(base, raw, budget.Bytes)
+	tx, carrier, _, err := appendBitcoinTransferCarrier(base, raw, budget.Bytes)
 	if err != nil {
 		return nil, err
 	}
-	d, err := txcore.ParseBTCPublicDeploy(outer, budget.Bytes)
+	d, readRaw, err := txcore.ReadBTCPublicDeploy(tx, carrier, view.Context, tx.TxHash(), budget.Bytes)
 	if err != nil {
 		return nil, err
 	}
-	if d.Context() != view.Context || !slices.Equal(d.GasInputs(), gasIDs) {
+	if !bytes.Equal(readRaw, raw) || d.Context() != view.Context || !slices.Equal(d.GasInputs(), gasIDs) {
 		return nil, indexapi.ErrRequest
 	}
 	native := make(map[envelope.OutPoint]int, len(fund.points))
@@ -124,7 +124,7 @@ func BuildRegtestBitcoinPublicDeploy(base *wire.MsgTx, terms asset.PublicDeployT
 	} else if changeVout != nil {
 		return nil, indexapi.ErrRequest
 	}
-	if _, err := txcore.CheckBTCPublicDeployTerms(view, d, previous, budget); err != nil {
+	if _, _, err := txcore.CheckBTCPublicDeployTransaction(view, d, previous, budget); err != nil {
 		return nil, err
 	}
 	return tx, nil

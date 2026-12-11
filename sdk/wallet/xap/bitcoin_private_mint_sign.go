@@ -12,17 +12,18 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
+	"github.com/sat20-labs/xaplib/txcore"
 )
 
-// signRegtestBitcoinPrivateMint signs only the development flow's complete
+// signRegtestBitcoinMintDraft signs only the development flow's complete
 // independently approved unsigned transaction, including the carrier. The
 // caller must have approval for the pinned unlocked account and exact bytes,
 // the previously authenticated change source, and the paired Base and proof
 // from the local exact constructor. Neither the unsigned bytes nor the native
 // signature establish proof validity or admission. Do not mutate inputs during
 // the call. This does not reserve funding, submit, or return any W or XAP P.
-func (c *IndexClient) signRegtestBitcoinPrivateMint(ctx context.Context, q indexapi.Query, n CompactNetwork,
-	wallet *HostWallet, plan btcPrivateMintReview, source btcPrivateMintGasSource,
+func (c *IndexClient) signRegtestBitcoinMintDraft(ctx context.Context, q indexapi.Query, n CompactNetwork,
+	wallet *HostWallet, plan btcMintReview, source btcPrivateMintGasSource,
 	approvedUnsigned, completedBase, proof []byte, sender [32]byte) ([]byte, envelope.TxID, error) {
 	defer clear(sender[:])
 	fail := func(err error) ([]byte, envelope.TxID, error) { return nil, envelope.TxID{}, err }
@@ -72,7 +73,18 @@ func (c *IndexClient) signRegtestBitcoinPrivateMint(ctx context.Context, q index
 	}
 	// The binder rebuilds the carrier and exact native fee from this funding,
 	// and ends by checking issuance, spend status and the entire pinned view.
-	rebuilt, err := c.bindRegtestBitcoinPrivateMintUnsigned(ctx, q, n, plan, source, &account, completedBase, proof, sender)
+	var rebuilt []byte
+	switch plan.tier {
+	case txcore.TierTransparent:
+		if len(completedBase) != 0 || len(proof) != 0 {
+			return fail(indexapi.ErrRequest)
+		}
+		rebuilt, err = c.bindRegtestBitcoinTransparentMintUnsigned(ctx, q, n, plan, source, &account)
+	case txcore.TierAssetHidden, txcore.TierFullyHidden:
+		rebuilt, err = c.bindRegtestBitcoinPrivateMintUnsigned(ctx, q, n, plan, source, &account, completedBase, proof, sender)
+	default:
+		return fail(indexapi.ErrUnsupported)
+	}
 	if err != nil {
 		return fail(err)
 	}
@@ -114,12 +126,8 @@ func (c *IndexClient) signRegtestBitcoinPrivateMint(ctx context.Context, q index
 		return fail(indexapi.ErrChanged)
 	}
 	id := fund.points[0]
-	spent, err := c.Spent(ctx, indexapi.SpentRequest{Query: q, Chain: before.Chain, IDs: []string{id.String()}})
-	if err != nil {
+	if err := c.checkInputAvailability(ctx, indexapi.SpentRequest{Query: q, Chain: before.Chain, IDs: []string{id.String()}}); err != nil {
 		return fail(err)
-	}
-	if spent.Items[0].Spent {
-		return fail(ErrPersonalSpent)
 	}
 	native, err := c.QueryFeeFacts(ctx, indexapi.FeeRequest{HostQuery: before.HostQuery, Inputs: []indexapi.FeeInput{
 		{PreviousTransaction: source.funding.PreviousTransaction, OutputIndex: source.funding.OutputIndex},
@@ -137,4 +145,20 @@ func (c *IndexClient) signRegtestBitcoinPrivateMint(ctx context.Context, q index
 		return fail(indexapi.ErrInstance)
 	}
 	return raw.Bytes(), wantH, nil
+}
+
+
+// SignRegtestBitcoinMint signs an independently approved exact draft
+// using the existing pinned issuance and funding rechecks. No seed or sender
+// secret is stored in the draft; the caller supplies the local sender key.
+// A successful native signature does not establish XAP acceptance.
+func (c *IndexClient) SignRegtestBitcoinMint(ctx context.Context, q indexapi.Query, n CompactNetwork,
+	wallet *HostWallet, draft *RegtestBitcoinMintDraft, approvedUnsigned []byte, sender [32]byte) ([]byte, envelope.TxID, error) {
+	defer clear(sender[:])
+	if draft == nil || q.ExpectedView == nil || !draft.source.facts.Snapshot.Equal(*q.ExpectedView) ||
+		!bytes.Equal(draft.unsigned, approvedUnsigned) || draft.plan.tier != draft.plan.deployment.Terms.MintOutputTier() {
+		return nil, envelope.TxID{}, indexapi.ErrRequest
+	}
+	return c.signRegtestBitcoinMintDraft(ctx, q, n, wallet, draft.plan, draft.source,
+		approvedUnsigned, draft.completedBase, draft.proof, sender)
 }

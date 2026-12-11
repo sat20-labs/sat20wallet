@@ -3,7 +3,6 @@ package xap_test
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,10 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	ethcommon "github.com/ethereum/go-ethereum/common"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	xapsdk "github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
-	snpsbt "github.com/sat20-labs/satoshinet/btcutil/psbt"
-	sntxscript "github.com/sat20-labs/satoshinet/txscript"
-	snwire "github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/asset"
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
@@ -139,12 +137,16 @@ func (c *compactLive) runDeploymentRules() {
 	c.deploymentInvalid()
 	cases := 0
 	var lastRef asset.Ref
+	var lastSlot byte
 	var lastPage indexapi.CompactBlock
 	var lastCoin xapsdk.CompactCoin
 	for _, mode := range []asset.Mode{asset.Transparent, asset.Shielded} {
 		for _, self := range []bool{false, true} {
 			for _, unlimited := range []bool{false, true} {
-				for _, slot := range []byte{0, 1, 2} {
+				for _, slot := range []byte{0, 2} {
+					if self && slot != 0 {
+						continue
+					}
 					for _, window := range []bool{false, true} {
 						c.mature(c.gasCoins[0])
 						c.mature(c.gasCoins[slot])
@@ -172,9 +174,10 @@ func (c *compactLive) runDeploymentRules() {
 							c.advance(0, dp.Height+6)
 						}
 						r := c.deploymentMint(ref, d, slot, c.gasCoins[slot])
-						if slot != 0 && cases < 6 {
-							wrong := byte((int(slot) + 1) % 3)
-							c.deploymentReject(c.deploymentMint(ref, d, wrong, c.gasCoins[wrong]), "wrong mint chain")
+						if slot == 2 && cases < 6 {
+							for _, wrong := range []byte{0, 1} {
+								c.deploymentReject(c.deploymentMint(ref, d, wrong, c.gasCoins[wrong]), "wrong mint chain")
+							}
 						}
 						if window {
 							c.deploymentReject(r, "outside mint height window")
@@ -205,7 +208,7 @@ func (c *compactLive) runDeploymentRules() {
 								c.t.Fatal("transparent/private output disclosure mismatch")
 							}
 						}
-						received, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), mp.Actions[0], c.network, c.keys[4], false)
+						received, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), mp.Actions[0], c.network, c.keys[4])
 						compactOK(c.t, err)
 						if len(received) != 1 || c.amount(received[0], ref).Cmp(big.NewInt(500)) != 0 {
 							c.t.Fatal("arbitrary recipient recovery failed")
@@ -230,7 +233,7 @@ func (c *compactLive) runDeploymentRules() {
 						if window {
 							c.deploymentReject(c.deploymentMint(ref, d, slot, c.gasCoins[slot]), "outside mint height window")
 						}
-						lastRef, lastPage, lastCoin = ref, mp, coins[1]
+						lastRef, lastSlot, lastPage, lastCoin = ref, slot, mp, coins[1]
 						cases++
 						c.t.Logf("DEPLOYMENT_MATRIX case=%d mode=%d self=%t unlimited=%t mint_chain=%d window=%t", cases, mode, self, unlimited, c.chain(slot), window)
 					}
@@ -246,7 +249,7 @@ func (c *compactLive) runDeploymentRules() {
 	c.stop()
 	c.start()
 	c.deploymentIssued(lastRef, big.NewInt(1000))
-	received, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(2), lastPage.Actions[0], c.network, c.keys[4], false)
+	received, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(lastSlot), lastPage.Actions[0], c.network, c.keys[4])
 	compactOK(c.t, err)
 	if len(received) != 1 || received[0].ID != lastCoin.ID {
 		c.t.Fatal("cold restart changed mint recipient recovery")
@@ -255,7 +258,7 @@ func (c *compactLive) runDeploymentRules() {
 	raw, err := json.MarshalIndent(report, "", "  ")
 	compactOK(c.t, err)
 	safetySave(c.t, filepath.Join(c.dir, "compact-threechain-report.json"), raw)
-	c.t.Log("DEPLOYMENT_COMBINATIONS_PASS: fixed amount, 48 combinations, exact windows, source maturity, arbitrary recipients, concurrency, naming reorg and cold recovery")
+	c.t.Logf("DEPLOYMENT_COMBINATIONS_PASS: fixed amount, %d allowed combinations, exact windows, source maturity, arbitrary recipients, concurrency, naming reorg and cold recovery", cases)
 }
 
 func (c *compactLive) deploymentInvalid() {
@@ -289,6 +292,23 @@ func (c *compactLive) deploymentInvalid() {
 	reg.Definition.MintWindow = true
 	reg.Definition.MintStart, reg.Definition.MintEnd = 10, 9
 	c.deploymentReject(request(reg), "inverted mint window")
+	for _, self := range []bool{false, true} {
+		reg = base.Clone()
+		reg.Definition.MintChain = c.chain(1)
+		reg.Definition.SelfMint = self
+		if self {
+			reg.Definition.Authority = reg.IssuerRoot
+		}
+		c.deploymentReject(request(reg), "mint chain must be Bitcoin or Ethereum")
+	}
+	reg = base.Clone()
+	reg.Definition.MintChain = c.chain(2)
+	reg.Definition.SelfMint = true
+	reg.Definition.Authority = reg.IssuerRoot
+	c.deploymentReject(request(reg), "SelfMint requires Bitcoin mint chain")
+	reg = base.Clone()
+	reg.Definition.MintChain = uint32(envelope.Ethereum)<<8 | uint32(envelope.Mainnet)
+	c.deploymentReject(request(reg), "unsupported mint chain")
 	for _, chain := range []uint32{258, 514} {
 		r := request(base.Clone())
 		r.Chain = chain
@@ -301,21 +321,35 @@ func (c *compactLive) deploymentInvalid() {
 	c.t.Logf("DEPLOYMENT_INVALID_PASS: %d reserved symbols plus gas, syntax, integral cap, positive batch, issuer and window validation", len(asset.ReservedTickers()))
 }
 
+// Give each independent candidate its actual fee and a spendable change unit.
+func (c *compactLive) fundBTCCandidates(count int, candidateFee *big.Int) []xapsdk.CompactCoin {
+	c.t.Helper()
+	funding := new(big.Int).Add(candidateFee, big.NewInt(1))
+	funds := make([]xapsdk.CompactCoin, 0, count)
+	for len(funds) < count {
+		coin := c.gasCoins[0]
+		c.mature(coin)
+		splitFee := c.fee(0, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
+		rest := new(big.Int).Sub(c.amount(coin, c.gasRef), funding)
+		rest.Sub(rest, splitFee)
+		if rest.Sign() <= 0 {
+			c.t.Fatal("insufficient BTC GAS for independent candidates")
+		}
+		_, next := c.post(0, c.prepare(xapsdk.CompactRequest{Chain: c.chain(0), Inputs: []xapsdk.CompactSpend{c.spend(coin, 3)},
+			Outputs: []txcore.OutputWitness{c.one(c.gasRef, funding, 0, 3), c.one(c.gasRef, rest, 0, 3)}}))
+		funds = append(funds, next[0])
+		c.gasCoins[0] = next[1]
+	}
+	return funds
+}
+
 func (c *compactLive) deploymentConcurrency() {
 	c.t.Helper()
 	d := asset.Definition{Mode: asset.Shielded, MintAmount: big.NewInt(1000), Supply: big.NewInt(2000)}
 	ref, dp := c.deployDefinition("mintorder", d)
 	c.advance(0, dp.Height+5)
-	var funds []xapsdk.CompactCoin
-	for i := 0; i < 3; i++ {
-		gc := c.gasCoins[0]
-		fee := c.fee(0, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
-		p := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)},
-			Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(1000), 0, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), new(big.Int).Add(big.NewInt(1000), fee)), 0, 3)}})
-		_, coins := c.post(0, p)
-		funds = append(funds, coins[0])
-		c.gasCoins[0] = coins[1]
-	}
+	mintFee := c.fee(0, envelope.Mint, []int{1}, []int{1, 1, 1}, 0, 0)
+	funds := c.fundBTCCandidates(3, mintFee)
 	var prepared []*xapsdk.PreparedAction
 	for _, coin := range funds {
 		prepared = append(prepared, c.prepare(c.deploymentMint(ref, d, 0, coin)))
@@ -406,47 +440,71 @@ func (c *compactLive) deploymentActivation() {
 	c.t.Log("DEPLOYMENT_ACTIVATION_PASS: pre-activation reserved-name asset remains queryable and mintable after fixed height 200")
 }
 
-func (c *compactLive) deploymentRawSN(payload []byte) string {
+func (c *compactLive) deploymentRawETH(payload []byte) string {
 	c.t.Helper()
-	var prev snwire.MsgTx
-	compactOK(c.t, prev.Deserialize(bytes.NewReader(c.funding[1])))
-	out := prev.TxOut[c.fundIndex[1]]
-	carrier, err := sntxscript.NewScriptBuilder().AddOp(sntxscript.OP_RETURN).AddFullData(payload).Script()
+	var nonce string
+	regtestRPC(c.t, c.eth, "eth_getTransactionCount", []any{c.ethAddress, "pending"}, false, &nonce)
+	to := ethcommon.HexToAddress(c.ethAddress)
+	tx := ethtypes.NewTx(&ethtypes.DynamicFeeTx{ChainID: big.NewInt(1337), Nonce: ethQuantity(c.t, nonce),
+		Gas: 250000, GasFeeCap: big.NewInt(20e9), GasTipCap: big.NewInt(1e9), To: &to, Value: new(big.Int), Data: payload})
+	raw := c.signETIntent(c.ethWallet, to, tx, big.NewInt(etLocalTMaxFee))
+	var signed ethtypes.Transaction
+	compactOK(c.t, signed.UnmarshalBinary(raw))
+	host := signed.Hash().Hex()
+	c.etBroadcast(c.chain(2), raw, host)
+	c.etLocalTNative(host, raw)
+	return strings.TrimPrefix(host, "0x")
+}
+
+func (c *compactLive) deploymentSignedETH(host string, payload []byte) []byte {
+	c.t.Helper()
+	hash := "0x" + host
+	var original json.RawMessage
+	regtestRPC(c.t, c.eth, "eth_getTransactionByHash", []any{hash}, false, &original)
+	var tx ethtypes.Transaction
+	compactOK(c.t, tx.UnmarshalJSON(original))
+	chain := big.NewInt(1337)
+	sender, err := ethtypes.Sender(ethtypes.NewLondonSigner(chain), &tx)
 	compactOK(c.t, err)
-	tx := snwire.NewMsgTx(snwire.TxVersion)
-	point := snwire.OutPoint{Hash: prev.TxHash(), Index: c.fundIndex[1]}
-	tx.AddTxIn(snwire.NewTxIn(&point, nil, nil))
-	tx.AddTxOut(snwire.NewTxOut(0, nil, carrier))
-	tx.AddTxOut(snwire.NewTxOut(out.Value-1000, nil, bytes.Clone(out.PkScript)))
-	packet, err := snpsbt.NewFromUnsignedTx(tx)
-	compactOK(c.t, err)
-	packet.Inputs[0].WitnessUtxo, packet.Inputs[0].NonWitnessUtxo = out, &prev
-	signed, err := c.signer.SignSatoshiNetPSBT(packet)
-	compactOK(c.t, err)
-	compactOK(c.t, snpsbt.MaybeFinalizeAll(signed))
-	final, err := snpsbt.Extract(signed)
-	compactOK(c.t, err)
-	var raw bytes.Buffer
-	compactOK(c.t, final.Serialize(&raw))
-	var id string
-	regtestRPC(c.t, c.sn, "sendrawtransaction", []any{hex.EncodeToString(raw.Bytes()), false}, false, &id)
-	var blocks []string
-	regtestRPC(c.t, c.sn, "generate", []any{1}, false, &blocks)
-	if len(blocks) != 1 || id != final.TxHash().String() {
-		c.t.Fatal("raw SN proof carrier was not mined")
+	if tx.Type() != ethtypes.DynamicFeeTxType || tx.ChainId().Cmp(chain) != 0 || tx.Hash().Hex() != hash ||
+		sender != ethcommon.HexToAddress(c.ethAddress) || tx.To() == nil || *tx.To() != sender || !bytes.Equal(tx.Data(), payload) {
+		c.t.Fatal("canonical ETH carrier changed its signature, chain or exact XAP payload")
 	}
-	c.funding[1], c.fundIndex[1] = raw.Bytes(), 1
-	c.waitHeads()
-	return id
+	raw, err := tx.MarshalBinary()
+	compactOK(c.t, err)
+	c.etLocalTNative(hash, raw)
+	return raw
 }
 
 func (c *compactLive) deploymentSourceRules() {
 	c.t.Helper()
-	d := asset.Definition{Mode: asset.Shielded, MintAmount: big.NewInt(1000), Supply: big.NewInt(2000), MintChain: c.chain(1)}
+	const slot byte = 2
+	eth := c.chain(slot)
+	// Reserve the second recipient's fee input before DEPLOY. It must stay
+	// spendable even when this particular BTC deployment loses maturity.
+	gc := c.gasCoins[slot]
+	c.mature(gc)
+	fee := c.fee(slot, envelope.Transfer, []int{1, 1}, []int{1, 1}, 0, 0)
+	reserve := new(big.Int).Mul(fee, big.NewInt(2))
+	splitFee := c.fee(slot, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
+	change := new(big.Int).Sub(c.amount(gc, c.gasRef), new(big.Int).Add(reserve, splitFee))
+	_, split := c.post(slot, c.prepare(xapsdk.CompactRequest{Chain: eth, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)},
+		Outputs: []txcore.OutputWitness{c.one(c.gasRef, reserve, slot, 4), c.one(c.gasRef, change, slot, 3)}}))
+	c.gasCoins[slot] = split[1]
+	d := asset.Definition{Mode: asset.Shielded, MintAmount: big.NewInt(1000), Supply: big.NewInt(2000), MintChain: eth}
 	ref, dp := c.deployDefinition("sourceanchor", d)
+	deployHost := c.publications[len(c.publications)-1].HostTxID
+	checkDeployHost := func(hash string) {
+		var original struct{ Tx []string }
+		regtestRPC(c.t, c.btc, "getblock", []any{hash, 1}, false, &original)
+		if hash != dp.BlockHash || int(ref.TxIndex()) >= len(original.Tx) || original.Tx[ref.TxIndex()] != deployHost {
+			c.t.Fatal("BTC deployment moved from its original canonical block and transaction slot", hash, deployHost)
+		}
+	}
+	checkDeployHost(dp.BlockHash)
 	c.advance(0, dp.Height+5)
-	oldGas := c.gasCoins[1]
-	r := c.deploymentMint(ref, d, 1, oldGas)
+	oldGas := c.gasCoins[slot]
+	r := c.deploymentMint(ref, d, slot, oldGas)
 	proof := c.proofs[shape(envelope.Mint, 0, []int{1}, []int{1, 1, 1}).Relation()]
 	if p, err := c.client.PrepareCompact(c.ctx, r, c.network, proof.p, proof.v); p != nil || !errors.Is(err, indexapi.ErrNotReady) {
 		c.t.Fatal("cross-chain mint did not await source h+D", err)
@@ -455,15 +513,25 @@ func (c *compactLive) deploymentSourceRules() {
 	var anchor string
 	regtestRPC(c.t, c.btc, "getblockhash", []any{dp.Height + 6}, false, &anchor)
 	mint := c.prepare(r)
-	mintPage, coins := c.post(1, mint)
-	if mintPage.Fee != nil || mintPage.TotalFee != "0" {
-		c.t.Fatal("SatoshiNet mint must not create an XAP protocol pool fee")
+	mintPage, coins := c.post(slot, mint)
+	mintFee := c.feeForActionAt(mint, mintPage.Height)
+	if mintPage.Fee != nil || mintPage.TotalFee != mintFee.String() {
+		c.t.Fatal("ETH mint did not credit its exact protocol fee")
 	}
 	mintHost := c.publications[len(c.publications)-1].HostTxID
+	mintEnv, err := mint.Envelope()
+	compactOK(c.t, err)
+	mintPayload, err := envelope.Encode(mintEnv, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	mintBody, err := txcore.Parse(mintEnv.Data, c.network.Budget)
+	compactOK(c.t, err)
+	if mintBody.Mint == nil || mintBody.Mint.Ref != ref {
+		c.t.Fatal("signed ETH MINT does not refer to the actual BTC deployment slot")
+	}
+	mintRaw := c.deploymentSignedETH(mintHost, mintPayload)
 	c.deploymentSpendable(coins[0], false)
-	fee := c.fee(1, envelope.Transfer, []int{1, 1}, []int{1, 1}, 0, 0)
-	outputs := []txcore.OutputWitness{c.one(ref, big.NewInt(500), 1, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(coins[2], c.gasRef), fee), 1, 3)}
-	q := indexapi.CompactRequest{Chain: c.chain(1), Refs: []string{indexapi.RefText(c.gasRef), indexapi.RefText(ref)}, Inputs: []string{indexapi.Hex(coins[0].ID), indexapi.Hex(coins[2].ID)}}
+	outputs := []txcore.OutputWitness{c.one(ref, big.NewInt(500), slot, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(coins[2], c.gasRef), fee), slot, 3)}
+	q := indexapi.CompactRequest{Chain: eth, Refs: []string{indexapi.RefText(c.gasRef), indexapi.RefText(ref)}, Inputs: []string{indexapi.Hex(coins[0].ID), indexapi.Hex(coins[2].ID)}}
 	v, _, err := c.client.CompactSnapshot(c.ctx, q, c.network)
 	compactOK(c.t, err)
 	sp := c.proofs[shape(envelope.Transfer, 0, []int{1, 1}, []int{1, 1}).Relation()]
@@ -476,15 +544,14 @@ func (c *compactLive) deploymentSourceRules() {
 	compactOK(c.t, err)
 	raw, err := envelope.Encode(env, c.network.Budget.Bytes)
 	compactOK(c.t, err)
-	host := c.deploymentRawSN(raw)
+	host := c.deploymentRawETH(raw)
+	spendRaw := c.deploymentSignedETH(host, raw)
 	waiting := func() {
-		page := c.psxtReceipt(1, host, "rejected")
-		status, err := c.client.TransactionStatus(c.ctx, c.chain(1), host)
-		compactOK(c.t, err)
-		if len(status.Actions) != 1 || status.Actions[0].Reason != "awaiting_maturity" || len(page.Actions) != 0 || page.Fee != nil || page.TotalFee != "0" {
-			c.t.Fatal("unmature full proof obtained effects/fees or wrong waiting cause", status, page)
+		page := c.boundaryPage(slot, host, "pending", "awaiting_maturity")
+		if len(page.Actions) != 0 || page.Fee != nil || page.TotalFee != "0" {
+			c.t.Fatal("unmature full proof obtained effects or fees", page)
 		}
-		c.assertSpent(c.chain(1), result.SpentSUTXOIDs, false)
+		c.assertSpent(eth, result.SpentSUTXOIDs, false)
 		for _, out := range result.Outputs {
 			c.absentFee(indexapi.Hex(out.ID))
 		}
@@ -496,48 +563,170 @@ func (c *compactLive) deploymentSourceRules() {
 	c.start()
 	waiting()
 	c.advance(0, dp.Height+12)
-	accepted := c.psxtReceipt(1, host, "accepted")
-	if len(accepted.Actions) != 1 || accepted.Actions[0].TxID != indexapi.Hex(result.TxID) || accepted.Fee != nil || accepted.TotalFee != "0" {
+	accepted := c.psxtReceipt(slot, host, "accepted")
+	if len(accepted.Actions) != 1 || accepted.Actions[0].TxID != indexapi.Hex(result.TxID) || accepted.Fee != nil || accepted.TotalFee != fee.String() {
 		c.t.Fatal("source h+2D did not reconsider complete waiting proof", accepted)
 	}
-	c.assertSpent(c.chain(1), result.SpentSUTXOIDs, true)
-	// Replacing blocks strictly after h+D must retain this authenticated mint
-	// and its now-mature descendant. Then replace the anchor itself.
+	c.assertSpent(eth, result.SpentSUTXOIDs, true)
+	checkReplay := func() {
+		for _, want := range []struct {
+			host, block, p, fee string
+		}{
+			{mintHost, mintPage.BlockHash, indexapi.Hex(mint.TxID()), mintFee.String()},
+			{host, accepted.BlockHash, indexapi.Hex(result.TxID), fee.String()},
+		} {
+			page := c.psxtReceipt(slot, want.host, "accepted")
+			if page.BlockHash != want.block || len(page.Actions) != 1 || page.Actions[0].TxID != want.p ||
+				page.Fee != nil || page.TotalFee != want.fee {
+				c.t.Fatal("source replay changed the original ETH inclusion, action or fee", want, page)
+			}
+		}
+		if !bytes.Equal(mintRaw, c.deploymentSignedETH(mintHost, mintPayload)) ||
+			!bytes.Equal(spendRaw, c.deploymentSignedETH(host, raw)) {
+			c.t.Fatal("BTC reorg changed the original signed ETH bytes")
+		}
+		c.deploymentIssued(ref, big.NewInt(1000))
+		c.assertSpent(eth, mint.InputIDs(), true)
+		c.assertSpent(eth, result.SpentSUTXOIDs, true)
+	}
+	// Replacing blocks after h+D preserves both accepted actions.
 	var tail string
 	regtestRPC(c.t, c.btc, "getblockhash", []any{dp.Height + 12}, false, &tail)
 	var ignored any
 	regtestRPC(c.t, c.btc, "invalidateblock", []any{tail}, false, &ignored)
 	c.reorgEmptyBTC(dp.Height + 13)
-	c.waitHeads()
-	c.psxtReceipt(1, mintHost, "accepted")
-	c.psxtReceipt(1, host, "accepted")
-	c.deploymentIssued(ref, big.NewInt(1000))
+	checkReplay()
+	c.requireStable(c.chain(0), dp.Height+6)
+	c.deploymentSpendable(coins[1], true)
+	probe := xapsdk.CompactRequest{Chain: eth, Inputs: []xapsdk.CompactSpend{c.spend(coins[1], 4), c.spend(split[0], 4)},
+		Outputs:  []txcore.OutputWitness{c.one(ref, c.amount(coins[1], ref), slot, 4), c.one(c.gasRef, new(big.Int).Sub(reserve, fee), slot, 4)},
+		ExtraFee: new(big.Int), Sender: c.keys[4].SenderRecovery}
+	_ = c.prepare(probe)
+	// A short canonical tip cannot authenticate the old stable maturity cut.
 	regtestRPC(c.t, c.btc, "invalidateblock", []any{anchor}, false, &ignored)
+	var deployBlock string
+	regtestRPC(c.t, c.btc, "getblockhash", []any{dp.Height}, false, &deployBlock)
+	if c.tip(0) != dp.Height+5 {
+		c.t.Fatal("replacing h+D did not retreat below maturity")
+	}
+	checkDeployHost(deployBlock)
+	var shortHash string
+	regtestRPC(c.t, c.btc, "getbestblockhash", nil, false, &shortHash)
+	coinQuery := indexapi.IDsRequest{IDs: []string{indexapi.Hex(coins[1].ID)}}
+	checkWallet := func() (bool, bool) {
+		status, err := c.client.Status(c.ctx)
+		compactOK(c.t, err)
+		query := indexapi.Query{}
+		if status.Ready {
+			query.ExpectedView = &status.LiveView
+		}
+		coinQuery.Query, probe.Query = query, query
+		rows, readErr := c.client.SUTXOs(c.ctx, coinQuery)
+		prepared, prepareErr := c.client.PrepareCompact(c.ctx, probe, c.network, sp.p, sp.v)
+		spendable := len(rows.Items) == 1 && rows.Items[0].SUTXO != nil && rows.Items[0].SUTXO.Spendable
+		tip, _ := status.LiveView.Tip(c.chain(0))
+		c.t.Logf("BTC retreat node=%d/%s indexer=%d/%s ready=%t output=%s spendable=%t read_err=%v prepared=%t prepare_err=%v",
+			dp.Height+5, shortHash, tip.Height, tip.Hash, status.Ready, coinQuery.IDs[0], spendable, readErr, prepared != nil, prepareErr)
+		if !status.Ready {
+			return true, errors.Is(readErr, indexapi.ErrNotReady) && prepared == nil && errors.Is(prepareErr, indexapi.ErrNotReady)
+		}
+		blocked := readErr == nil && len(rows.Items) == 1 && rows.Items[0].SUTXO != nil && !spendable &&
+			prepared == nil && (errors.Is(prepareErr, xapsdk.ErrPersonalImmature) || errors.Is(prepareErr, indexapi.ErrNotReady))
+		return tip.Height == int64(dp.Height+5) && tip.Hash == shortHash, blocked
+	}
+	observed := false
+	defer func() {
+		if !observed && c.t.Failed() {
+			checkWallet()
+		}
+	}()
+	c.boundaryWait(func() bool {
+		status, err := c.client.Status(c.ctx)
+		tip, _ := status.LiveView.Tip(c.chain(0))
+		return err == nil && (!status.Ready || tip.Height == int64(dp.Height+5) && tip.Hash == shortHash)
+	})
+	observed = true
+	if current, blocked := checkWallet(); !current || !blocked {
+		c.t.Fatal("wallet could not confirm that the second recipient's mint output was frozen on the shorter canonical BTC prefix")
+	}
+	var finalHash string
+	regtestRPC(c.t, c.btc, "getbestblockhash", nil, false, &finalHash)
+	if finalHash != shortHash {
+		c.t.Fatal("canonical BTC head changed during the wallet maturity check")
+	}
 	c.reorgEmptyBTC(dp.Height + 14)
 	c.waitHeads()
 	var replacement string
 	regtestRPC(c.t, c.btc, "getblockhash", []any{dp.Height + 6}, false, &replacement)
-	if replacement == anchor {
-		c.t.Fatal("deep source test did not replace h+D hash")
+	if replacement == anchor || c.tip(0) != dp.Height+14 {
+		c.t.Fatal("source test did not reconfirm h+D on a replacement branch")
+	}
+	regtestRPC(c.t, c.btc, "getblockhash", []any{dp.Height}, false, &deployBlock)
+	checkDeployHost(deployBlock)
+	checkReplay()
+
+	// A separate fork removes the actual BTC DEPLOY carrier from its slot.
+	var parent string
+	regtestRPC(c.t, c.btc, "getblockhash", []any{dp.Height - 1}, false, &parent)
+	regtestRPC(c.t, c.btc, "invalidateblock", []any{dp.BlockHash}, false, &ignored)
+	if c.tip(0) != dp.Height-1 {
+		c.t.Fatal("deployment rollback did not detach the actual deployment block")
+	}
+	c.reorgEmptyBTC(dp.Height + 15)
+	c.waitHeads()
+	regtestRPC(c.t, c.btc, "getblockhash", []any{dp.Height}, false, &deployBlock)
+	var newBlock struct {
+		PreviousBlockHash string
+		Tx                []string
+	}
+	regtestRPC(c.t, c.btc, "getblock", []any{deployBlock, 1}, false, &newBlock)
+	if deployBlock == dp.BlockHash || newBlock.PreviousBlockHash != parent || len(newBlock.Tx) != 1 {
+		c.t.Fatal("replacement deployment block did not exclude the original host slot")
 	}
 	checkRollback := func() {
-		c.absentFee(mintPage.BlockHash + ":0")
-		c.absentFee(accepted.BlockHash + ":0")
-		c.deploymentIssued(ref, new(big.Int))
-		c.psxtReceipt(1, mintHost, "rejected")
-		c.psxtReceipt(1, host, "rejected")
+		if _, err := c.client.AssetView(c.ctx, indexapi.Query{}, c.assets[ref].Key); !errors.Is(err, indexapi.ErrNotFound) {
+			c.t.Fatal("orphaned BTC deployment remains registered", err)
+		}
+		btcPage, err := c.client.CompactBlock(c.ctx, indexapi.ScanRequest{Chain: c.chain(0), Height: dp.Height, BlockHash: deployBlock, Limit: 100})
+		compactOK(c.t, err)
+		if !btcPage.Done || len(btcPage.Actions) != 0 || btcPage.Fee != nil || btcPage.TotalFee != "0" {
+			c.t.Fatal("replacement BTC block retained the detached deployment fee", btcPage)
+		}
+		mintAfter := c.boundaryPage(slot, mintHost, "rejected", "invalid_source")
+		spendAfter := c.boundaryPage(slot, host, "pending", "awaiting_source")
+		if mintAfter.BlockHash != mintPage.BlockHash || spendAfter.BlockHash != accepted.BlockHash {
+			c.t.Fatal("BTC rollback moved the original ETH carrier positions")
+		}
+		for _, page := range []indexapi.CompactBlock{mintAfter, spendAfter} {
+			if len(page.Actions) != 0 || page.Fee != nil || page.TotalFee != "0" {
+				c.t.Fatal("detached BTC deployment retained ETH effects or fees", page)
+			}
+		}
 		c.psxtAbsent(mint)
 		for _, out := range result.Outputs {
 			c.absentFee(indexapi.Hex(out.ID))
 		}
-		c.assertSpent(c.chain(1), []envelope.OutPoint{oldGas.ID}, false)
+		c.assertSpent(eth, []envelope.OutPoint{oldGas.ID}, false)
 	}
 	checkRollback()
 	c.stop()
 	c.start()
 	checkRollback()
-	c.gasCoins[1] = oldGas
-	c.t.Log("DEPLOYMENT_SOURCE_RULES_PASS: full premature consumer held without effects/fees, cold wait, h+2D reconsideration, shallow anchor survival and deep anchor rollback of mint plus descendants")
+	// Restore the original deployment branch before the following cases use
+	// the wallet's real native change and accepted GAS outputs.
+	regtestRPC(c.t, c.btc, "invalidateblock", []any{deployBlock}, false, &ignored)
+	regtestRPC(c.t, c.btc, "reconsiderblock", []any{dp.BlockHash}, false, &ignored)
+	c.waitHeads()
+	regtestRPC(c.t, c.btc, "getblockhash", []any{dp.Height}, false, &deployBlock)
+	checkDeployHost(deployBlock)
+	checkReplay()
+	recovered, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, eth, accepted.Actions[0], c.network, c.keys[3])
+	compactOK(c.t, err)
+	if len(recovered) != 2 || len(result.Outputs) != 2 || recovered[1].ID != result.Outputs[1].ID {
+		c.t.Fatal("restored source did not recover the exact ETH GAS successor", recovered)
+	}
+	c.gasCoins[slot] = recovered[1]
+	c.t.Log("DEPLOYMENT_SOURCE_RULES_PASS: cold maturity wait, same ETH original and fees under replacement h+D, detached BTC deployment removes mint and descendant effects")
 }
 
 func (c *compactLive) runGasBatches() {

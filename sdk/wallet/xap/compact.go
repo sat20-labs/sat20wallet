@@ -13,6 +13,7 @@ import (
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/sutxo"
 	"github.com/sat20-labs/xaplib/txcore"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 type CompactNetwork struct {
@@ -349,28 +350,31 @@ func (c *IndexClient) CompactBlock(ctx context.Context, q indexapi.ScanRequest) 
 		if _, e = indexapi.ParseTxID(a.TxID); e != nil {
 			return r, e
 		}
+		if e = a.BTCSettlement.Validate(r.Chain, a.Envelope, indexapi.MaxBytes); e != nil {
+			return r, e
+		}
 	}
 	return r, nil
 }
 
 // Recovery reads accepted bytes plus authenticated original input records. It
 // deliberately allows spent originals: cold recovery is not spending admission.
-func (c *IndexClient) RecoverCompactAction(ctx context.Context, q indexapi.Query, chain uint32, a indexapi.Action, n CompactNetwork, keys *PersonalKeys, outgoing bool) ([]CompactCoin, error) {
-	return c.recoverCompactAction(ctx, q, chain, a, n, keys, outgoing, nil, true)
+func (c *IndexClient) RecoverCompactAction(ctx context.Context, q indexapi.Query, chain uint32, a indexapi.Action, n CompactNetwork, keys *PersonalKeys) ([]CompactCoin, error) {
+	return c.recoverCompactAction(ctx, q, chain, a, n, keys, nil, true)
 }
 
 // RecoverPreparedAction opens locally verified ciphertext without claiming the
 // outputs are on-chain or available outside this explicitly supplied package.
-func (c *IndexClient) RecoverPreparedAction(ctx context.Context, p *PreparedAction, n CompactNetwork, keys *PersonalKeys, outgoing bool) ([]CompactCoin, error) {
+func (c *IndexClient) RecoverPreparedAction(ctx context.Context, p *PreparedAction, n CompactNetwork, keys *PersonalKeys) ([]CompactCoin, error) {
 	if p == nil {
 		return nil, indexapi.ErrRequest
 	}
 	q := indexapi.Query{Scope: indexapi.Live, ExpectedView: &p.view}
 	a := indexapi.Action{TxID: indexapi.Hex(p.txID), Envelope: p.Bytes()}
-	return c.recoverCompactAction(ctx, q, p.context.Chain, a, n, keys, outgoing, p.parents, false)
+	return c.recoverCompactAction(ctx, q, p.context.Chain, a, n, keys, p.parents, false)
 }
 
-func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query, chain uint32, a indexapi.Action, n CompactNetwork, keys *PersonalKeys, outgoing bool, parents []*PreparedAction, historical bool) ([]CompactCoin, error) {
+func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query, chain uint32, a indexapi.Action, n CompactNetwork, keys *PersonalKeys, parents []*PreparedAction, historical bool) ([]CompactCoin, error) {
 	if keys == nil || n.Policy == nil || keys.Universe != n.Policy.Instance().Universe {
 		return nil, indexapi.ErrInstance
 	}
@@ -389,7 +393,68 @@ func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query
 	if xctx.Chain == btcRegtest && txcore.BTCPublicDeployFrame(env) {
 		return nil, c.checkScannedBTCPublicDeploy(ctx, q, a, env, xctx, n)
 	}
+	if xctx.Chain == btcRegtest && txcore.BTCPaidMintFrame(env) {
+		private, err := txcore.BTCPrivateMintFrame(env, n.Budget.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		if private {
+			// Native M/F openings are not legacy CompactCoin witnesses.
+			// Do not hide them from an account scan or reinterpret their
+			// immutable public deployment as a legacy AssetRef. The raw
+			// block recovery API handles their actual host identity.
+			return nil, indexapi.ErrUnsupported
+		}
+		mint, err := txcore.ParseBTCPaidMint(env, n.Budget.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		return nil, c.checkScannedBTCPhysicalAction(ctx, q, a, xctx, n, func(h envelope.TxID) (envelope.TxID, error) {
+			p, _, err := mint.CanonicalIDs(xctx, h, a.Base, n.Budget.Bytes)
+			return p, err
+		})
+	}
+	if xctx.Chain == btcRegtest {
+		full, err := txcore.BTCFullMintSpendFrame(env, n.Budget.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		if full {
+			// The F predecessor is consumed, but all successors are
+			// physical public BTC outputs. Verify the accepted action
+			// identity before omitting it from the private recovery scan.
+			layout, err := txcore.ParseBTCFullMintSpendLayout(env, xctx, n.Budget.Bytes)
+			if err != nil {
+				return nil, err
+			}
+			return nil, c.checkScannedBTCPhysicalAction(ctx, q, a, xctx, n, func(h envelope.TxID) (envelope.TxID, error) {
+				p, _, err := layout.CanonicalLocalTransparentIDs(xctx, h, a.Base, n.Budget.Bytes)
+				return p, err
+			})
+		}
+	}
+	// For the current inbound M profile, every BTC-local output is
+	// transparent. Check the accepted shared identity rather than decoding
+	// the compact carrier as a legacy private coin. The receiving chain
+	// recovers its actual Anchor output independently.
+	if historical && xctx.Chain == btcRegtest {
+		if layout, err := txcore.ParseBTCMixedTransfer(env, n.Budget.Bytes); err == nil && layout.RequiresSemiCreationBase() {
+			return nil, c.checkScannedBTCPhysicalAction(ctx, q, a, xctx, n, func(h envelope.TxID) (envelope.TxID, error) {
+				p, _, err := layout.CheckSemiCreationBase(xctx, h, a.Base, n.Budget.Bytes)
+				return p, err
+			})
+		}
+	}
 	if native, err := btcGasNoPrivate(a, env, xctx, n); err != nil || native {
+		if err == nil && native {
+			err = c.checkScannedBTCPhysicalAction(ctx, q, a, xctx, n, func(h envelope.TxID) (envelope.TxID, error) {
+				if txcore.BTCGasDeployFrame(env) {
+					return txcore.CheckBTCGasDeployBase(env, xctx, h, a.Base, n.Budget)
+				}
+				_, p, _, err := txcore.CheckBTCGasMintBase(env, xctx, h, a.Base, n.Budget.Bytes)
+				return p, err
+			})
+		}
 		return nil, err
 	}
 	var bodies []txcore.Body
@@ -454,14 +519,8 @@ func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query
 	if e != nil {
 		return nil, e
 	}
-	slot, found := byte(0), false
-	for s, c := range n.Slots {
-		if c == chain {
-			slot = s
-			found = true
-		}
-	}
-	if !found {
+	slot, err := xwire.ResolveChainSlot(n.Slots, chain)
+	if err != nil {
 		return nil, indexapi.ErrRequest
 	}
 	for attempt := 0; attempt <= n.Budget.Bytes/32; attempt++ {
@@ -485,26 +544,12 @@ func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query
 		offset := uint32(0)
 		for _, b := range bs {
 			var coins []txcore.Coin
-			if outgoing {
-				coins, err = txcore.RecoverSent(v, b, keys.SenderRecovery)
-				if err != nil && errors.As(err, &missing) {
+			for g := range b.Groups {
+				got, e := txcore.OpenGroup(v, b, g, keys.ViewSecret, recipient)
+				if e == nil {
+					coins = append(coins, got...)
+				} else if errors.As(e, &missing) {
 					break
-				}
-				if err != nil {
-					if len(bs) == 1 {
-						return nil, err
-					}
-					offset += uint32(len(b.Outputs))
-					continue
-				}
-			} else {
-				for g := range b.Groups {
-					got, e := txcore.OpenGroup(v, b, g, keys.ViewSecret, recipient)
-					if e == nil {
-						coins = append(coins, got...)
-					} else if errors.As(e, &missing) {
-						break
-					}
 				}
 			}
 			if missing != nil {
@@ -521,9 +566,6 @@ func (c *IndexClient) recoverCompactAction(ctx context.Context, q indexapi.Query
 			}
 			refs[missing.Ref] = true
 			continue
-		}
-		if outgoing && len(result) == 0 {
-			return nil, errors.New("no outgoing recovery group")
 		}
 		if err = c.current(ctx, *q.ExpectedView); err != nil {
 			return nil, err
@@ -547,6 +589,20 @@ func (c *IndexClient) checkScannedBTCPublicDeploy(ctx context.Context, q indexap
 	}
 	if d.Context() != xctx {
 		return indexapi.ErrInstance
+	}
+	return c.checkScannedBTCPhysicalAction(ctx, q, a, xctx, n, func(h envelope.TxID) (envelope.TxID, error) {
+		p, _, err := d.CanonicalIDs(xctx, h, a.Base, n.Budget.Bytes)
+		return p, err
+	})
+}
+
+// Verify the exact accepted action and its shared Base at the pinned view.
+// This is a scan filter for all-public successors, not native spend authority
+// or a substitute for the transparent balance and host-ownership APIs.
+func (c *IndexClient) checkScannedBTCPhysicalAction(ctx context.Context, q indexapi.Query, a indexapi.Action,
+	xctx envelope.Context, n CompactNetwork, identity func(envelope.TxID) (envelope.TxID, error)) error {
+	if q.ExpectedView == nil || identity == nil {
+		return indexapi.ErrRequest
 	}
 	p, err := indexapi.ParseTxID(a.TxID)
 	if err != nil || p == (envelope.TxID{}) {
@@ -575,7 +631,7 @@ func (c *IndexClient) checkScannedBTCPublicDeploy(ctx context.Context, q indexap
 	if err != nil {
 		return err
 	}
-	expected, _, err := d.HostedIDs(xctx, h)
+	expected, err := identity(h)
 	if err != nil {
 		return err
 	}
@@ -592,7 +648,7 @@ func (c *IndexClient) checkScannedBTCPublicDeploy(ctx context.Context, q indexap
 	}
 	for _, row := range block.Actions {
 		if row.Position == a.Position {
-			if row.TxID == a.TxID && bytes.Equal(row.Envelope, a.Envelope) {
+			if row.TxID == a.TxID && bytes.Equal(row.Envelope, a.Envelope) && bytes.Equal(row.Base, a.Base) {
 				return nil
 			}
 			break

@@ -135,18 +135,10 @@ func (c *compactLive) checkNameConsensus() {
 	c.t.Helper()
 	// Separate real inputs make ticker admission, not double-spend detection,
 	// the only reason the second fully valid issuer cannot deploy.
-	gc := c.gasCoins[0]
-	c.mature(gc)
-	splitFee := c.fee(0, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
-	split := c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(gc, 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(200000), 0, 3), c.one(c.gasRef, new(big.Int).Sub(c.amount(gc, c.gasRef), new(big.Int).Add(big.NewInt(200000), splitFee)), 0, 3)}})
-	_, coins := c.post(0, split)
-	c.gasCoins[0] = coins[1]
-	splitFee = c.fee(0, envelope.Transfer, []int{1}, []int{1, 1}, 0, 0)
-	split = c.prepare(xapsdk.CompactRequest{Chain: 2, Inputs: []xapsdk.CompactSpend{c.spend(coins[0], 3)}, Outputs: []txcore.OutputWitness{c.one(c.gasRef, big.NewInt(100000), 0, 3), c.one(c.gasRef, new(big.Int).Sub(big.NewInt(100000), splitFee), 0, 3)}})
-	_, funds := c.post(0, split)
+	fee := c.fee(0, envelope.Deploy, []int{1}, []int{1}, 0, 0)
+	funds := c.fundBTCCandidates(2, fee)
 	c.mature(funds[0])
 	c.mature(funds[1])
-	fee := c.fee(0, envelope.Deploy, []int{1}, []int{1}, 0, 0)
 	addresses := make(map[uint32]string)
 	prepare := func(sub uint32, nonce byte, coin xapsdk.CompactCoin) *xapsdk.PreparedAction {
 		reg := c.manifest.Gas.Registration.Clone()

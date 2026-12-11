@@ -18,7 +18,7 @@ import (
 // second seed nor changes the caller's current selection. Do not reuse this
 // object beyond the caller's unlocked/authorized account lifecycle.
 type HostWallet struct {
-	backend         common.Wallet
+	backend         common.BaseWallet
 	id              common.WalletId
 	address         string
 	publicKey       []byte
@@ -26,7 +26,7 @@ type HostWallet struct {
 	ethereumError   error
 }
 
-func nilWallet(w common.Wallet) bool {
+func nilWallet(w common.BaseWallet) bool {
 	if w == nil {
 		return true
 	}

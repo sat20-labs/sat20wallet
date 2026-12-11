@@ -5,9 +5,7 @@ package xap_test
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"math/big"
 	"path/filepath"
 	"slices"
@@ -18,8 +16,8 @@ import (
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 	assetcommon "github.com/sat20-labs/indexer/common"
-	walletcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	satwallet "github.com/sat20-labs/sat20wallet/sdk/wallet"
+	xapsdk "github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
 	snchain "github.com/sat20-labs/satoshinet/blockchain"
 	snbtcec "github.com/sat20-labs/satoshinet/btcec"
 	snparams "github.com/sat20-labs/satoshinet/chaincfg"
@@ -78,8 +76,19 @@ type etD3Control func(*compactLive, *nativeMNode, byte, int, snhash.Hash, snhash
 
 func etD3GasView(c *compactLive, q indexapi.Query, chain uint32, ref asset.Ref, precision uint8) txcore.View {
 	c.t.Helper()
-	v, reply, err := c.client.CompactPublicDeploymentView(c.ctx, q, chain, []asset.Ref{ref}, c.network)
+	v, err := etD3GasViewAt(c, q, chain, ref, precision)
 	compactOK(c.t, err)
+	return v
+}
+
+// Polling callers can retry the entire held-view predicate on a transient
+// query failure. Strict callers still use etD3GasView.
+func etD3GasViewAt(c *compactLive, q indexapi.Query, chain uint32, ref asset.Ref, precision uint8) (txcore.View, error) {
+	c.t.Helper()
+	v, reply, err := c.client.CompactPublicDeploymentView(c.ctx, q, chain, []asset.Ref{ref}, c.network)
+	if err != nil {
+		return txcore.View{}, err
+	}
 	d, dep := v.NativeDeployments["gas"]
 	a, exists := v.NativeAssets["gas"]
 	if q.ExpectedView == nil || !reply.View.Equal(*q.ExpectedView) || v.Context.Chain != chain ||
@@ -87,12 +96,11 @@ func etD3GasView(c *compactLive, q indexapi.Query, chain uint32, ref asset.Ref, 
 		a.Key != c.network.Policy.AssetKey() || a.Precision != precision {
 		c.t.Fatal("ETH D3 did not obtain the actual registered BTC Gas deployment at this view")
 	}
-	return v
+	return v, nil
 }
 
-// Existing dev Base/sign helpers are structural: one real R:0, one zero-sat
-// Gas OP_RETURN, and the canonical existing fee bytes. They do not select a
-// destination. Check the exact ETH D3 script before signing and again in FF.
+// Check the exact ETH destination before wallet signing and again in the
+// Full accepted by the SatoshiNet reader.
 func etD3Full(c *compactLive, in etD3Arrival, p *chainreader.SatoshiNetNativeTProfile, q indexapi.Query,
 	addr ethcommon.Address, ref asset.Ref) (*snwire.NativeXAPFrame, etD3Want, *big.Int) {
 	c.t.Helper()
@@ -110,16 +118,14 @@ func etD3Full(c *compactLive, in etD3Arrival, p *chainreader.SatoshiNetNativeTPr
 	registration := snwire.OutPoint{Hash: r, Index: 0}
 	id := envelope.OutPoint{Hash: envelope.TxID(r), Index: 0}
 	fee := new(big.Int)
-	data := []byte{0, 0, 0}
 	condition, err := txcore.EncodeEthereumEOACondition(etD3Chain, [20]byte(addr))
 	compactOK(c.t, err)
-	outer, err := sncommon.DescendD3Script(sncommon.DescendD3Payload{
+	route, err := sncommon.EncodeDescendD3(sncommon.DescendD3Payload{
 		Destination: sncommon.DevXAPETHChain, Kind: sncommon.DescendD3XAP, PayScript: condition})
 	compactOK(c.t, err)
-	assets := prev.Assets.Clone()
 	ctx := snwire.NativeXAPContext{Universe: o.universe, ExecChain: [2]byte{1, 2}}
 	budget := min(indexapi.MaxSignedTransactionBytes, c.network.Budget.Bytes)
-	base, err := snwire.NewDevNativeTBTCBase(ctx, registration, snwire.NewTxOut(0, assets, outer), data, budget)
+	base, err := xapsdk.PrepareNativeDeAnchor(ctx, registration, prev, route, budget)
 	compactOK(c.t, err)
 	tx, _, err := snwire.ParseNativeXAPTransparentBase(base.BaseBytes(), ctx, snwire.TxVersion, budget)
 	compactOK(c.t, err)
@@ -135,24 +141,25 @@ func etD3Full(c *compactLive, in etD3Arrival, p *chainreader.SatoshiNetNativeTPr
 	before := snscript.NativeXAPPrevout{Output: prev, Assets: map[snwire.AssetName]snscript.NativeXAPRegisteredAsset{
 		name: {Deployment: snscript.NativeXAPDeployment{Chain: [2]byte{0, 2}, HostTxID: deploy.HostTxID}, Precision: o.precision},
 	}}
-	key := nativeM2PayKey(c) // Same actual BIP86 subaccount 4 that controls the admitted R:0.
-	defer key.Zero()
-	sig, err := snscript.SignDevNativeTBTC(base.BaseBytes(), ctx, registration, before, snscript.SigHashDefault, key, budget)
+	owner, err := xapsdk.NewHostWallet(c.root, nativeMRecvSub)
 	compactOK(c.t, err)
-	tx.TxIn[0].Witness = snwire.TxWitness{sig}
-	full, err := snwire.EncodeNativeXAPTransparentFull(tx, ctx, snwire.TxVersion, budget)
+	prevouts := map[snwire.OutPoint]snscript.NativeXAPPrevout{registration: before}
+	full, err := owner.SignNativeXAPTransparent(base, ctx, prevouts, snscript.SigHashDefault, budget)
 	compactOK(c.t, err)
 	compactOK(c.t, snscript.CheckNativeXAPTransparentKeyPathSignatures(full.FullBytes(), ctx, snwire.TxVersion, full.TxID(), full.WitnessID(),
-		map[snwire.OutPoint]snscript.NativeXAPPrevout{registration: before}, budget))
+		prevouts, budget))
+	signed, _, err := snwire.ParseNativeXAPTransparentFull(full.FullBytes(), ctx, snwire.TxVersion, budget)
+	compactOK(c.t, err)
 	obs, candidate, err := p.ReadTETHD3Candidate(full.FullBytes())
 	compactOK(c.t, err)
-	amount := assets[0].Amount.Value
-	if len(sig) != 64 || full.TxID() != base.TxID() || !bytes.Equal(full.BaseBytes(), base.BaseBytes()) ||
+	amount := o.exportGas
+	if len(signed.TxIn[0].Witness) != 1 || len(signed.TxIn[0].Witness[0]) != 64 ||
+		full.TxID() != base.TxID() || !bytes.Equal(full.BaseBytes(), base.BaseBytes()) ||
 		full.WitnessID() == full.TxID() || obs.Registration != id || obs.ID != envelope.TxID(full.TxID()) ||
 		obs.WitnessID != envelope.TxID(full.WitnessID()) || candidate.Source != (envelope.OutPoint{Hash: obs.ID, Index: 0}) ||
 		candidate.Destination != etD3Chain || candidate.EOA != [20]byte(addr) || candidate.Value != 0 ||
 		!bytes.Equal(candidate.PayScript, condition) || len(candidate.Assets) != 1 || candidate.Assets[0].Name != name ||
-		candidate.Assets[0].Amount.Value.Cmp(amount) != 0 || amount.Cmp(o.exportGas) != 0 ||
+		candidate.Assets[0].Amount.Value.Cmp(amount) != 0 ||
 		prev.Assets[0].Amount.Value.Cmp(o.exportGas) != 0 || !c.etQuery().ExpectedView.Equal(*q.ExpectedView) {
 		c.t.Fatal("ETH D3 finalized witness must preserve R, ETH-only lock, exact Gas, and the same effective view")
 	}
@@ -210,18 +217,21 @@ func etD3Actor(c *compactLive, sub uint32) etLocalTActor {
 
 func etD3Head(c *compactLive, slot byte) indexapi.Frontier {
 	c.t.Helper()
-	h := c.tip(slot)
+	var h uint64
 	var hash string
 	if slot == 0 {
+		h = c.tip(slot)
 		regtestRPC(c.t, c.btc, "getblockhash", []any{h}, false, &hash)
-	} else {
-		var b struct{ Hash, Number string }
-		n := fmt.Sprintf("0x%x", h)
-		regtestRPC(c.t, c.eth, "eth_getBlockByNumber", []any{n, false}, false, &b)
-		if b.Number != n || !strings.HasPrefix(b.Hash, "0x") {
-			c.t.Fatal("Geth ETH D3 fixture did not report the actual block at the pinned height")
+	} else if slot == 2 {
+		var b *struct{ Hash, Number string }
+		regtestRPC(c.t, c.eth, "eth_getBlockByNumber", []any{"latest", false}, false, &b)
+		if b == nil || !strings.HasPrefix(b.Hash, "0x") {
+			c.t.Fatal("Geth ETH D3 fixture did not report its actual latest block")
 		}
+		h = ethQuantity(c.t, b.Number)
 		hash = strings.TrimPrefix(b.Hash, "0x")
+	} else {
+		c.t.Fatalf("unsupported D3 fixture source slot: %d", slot)
 	}
 	if !chainindex.ValidHash(hash) {
 		c.t.Fatal("invalid actual fixture frontier")
@@ -234,14 +244,29 @@ func etD3Wait(c *compactLive, btc, eth indexapi.Frontier, h uint64, sn snhash.Ha
 	c.t.Helper()
 	// Existing exact BTC/SN live fence, plus the actual EIP host, all in one View.
 	// Unlike BTC-bound D3 there is no BTC target or saved BTC check cut.
+	var tip indexapi.Frontier
+	var ok, passed bool
+	stage := "BTC/SN frontier"
+	defer func() {
+		if !passed {
+			c.t.Logf("ETH D3 boundary: stage=%s ETH=%v present=%t want=%v", stage, tip, ok, eth)
+		}
+	}()
 	nativeTD3Wait(c, btc, int(h), sn, func(q indexapi.Query) bool {
-		tip, ok := q.ExpectedView.Tip(etD3Chain)
-		if !ok || tip != eth || !check(q) {
+		stage = "ETH frontier"
+		tip, ok = q.ExpectedView.Tip(etD3Chain)
+		if !ok || tip != eth {
 			return false
 		}
+		stage = "ETH scoped predicate"
+		if !check(q) {
+			return false
+		}
+		stage = "view recheck"
 		held = q
 		return true
 	})
+	passed = true
 	return held
 }
 
@@ -251,21 +276,37 @@ func etD3Wait(c *compactLive, btc, eth indexapi.Frontier, h uint64, sn snhash.Ha
 func etD3First(c *compactLive, q indexapi.Query, v txcore.View, claim etD3Want,
 	a, b etLocalTActor) etLocalTAction {
 	c.t.Helper()
+	basket := []txcore.TieredPublicAsset{{Ticker: "gas", Precision: claim.precision, Amount: claim.amount}}
+	action := etD3Pay(c, q, v, claim, a, b, basket)
+	if action.fee.Cmp(d3GasUnits(15, claim.precision)) != 0 {
+		c.t.Fatal("single-GAS ETH departure must pay the actual 15 GAS tariff")
+	}
+	return action
+}
+
+func etD3Pay(c *compactLive, q indexapi.Query, v txcore.View, claim etD3Want,
+	a, b etLocalTActor, assets []txcore.TieredPublicAsset) etLocalTAction {
+	c.t.Helper()
 	ctx := v.Context
 	if v.NativeDeployments["gas"] != claim.gas || ctx.Chain != etD3Chain || a.addr == b.addr || claim.child == (snhash.Hash{}) ||
 		!bytes.Equal(claim.condition, append([]byte{1}, a.addr[:]...)) {
 		c.t.Fatal("ETH D3 unlock must spend the actual mature N:0 to the genuine receiving EOA")
 	}
 	ids := []envelope.OutPoint{claim.id}
-	record := txcore.TieredFeeRecord{Tier: txcore.TierTransparent, SpendChain: ctx.Chain, Entries: 1}
+	record := txcore.TieredFeeRecord{Tier: txcore.TierTransparent, SpendChain: ctx.Chain, Entries: len(assets)}
 	fee, err := v.Policy.QuoteTiered(envelope.Transfer, ctx.Chain, v.Height, ids, etLocalTFeeInputs{claim.id: record},
 		[]txcore.TieredFeeRecord{record}, new(big.Int))
 	compactOK(c.t, err)
-	basket := []txcore.TieredPublicAsset{{Ticker: "gas", Amount: new(big.Int).Sub(claim.amount, fee)}}
+	basket := slices.Clone(assets)
+	if len(basket) == 0 || basket[0].Ticker != "gas" || basket[0].Precision != claim.precision ||
+		basket[0].Amount.Cmp(claim.amount) != 0 {
+		c.t.Fatal("ETH departure basket differs from the authenticated GAS leg")
+	}
+	basket[0].Amount = new(big.Int).Sub(basket[0].Amount, fee)
 	lock, err := txcore.EncodeEthereumEOACondition(ctx.Chain, [20]byte(b.addr))
 	compactOK(c.t, err)
 	body, err := txcore.EncodeTieredTransfer(txcore.TieredTransfer{Context: ctx, Fee: fee, ExtraFee: new(big.Int),
-		Inputs:  []envelope.TxIn{{PreviousOutPoint: envelope.NewLongRef(claim.id), Sequence: ^uint32(0)}},
+		Inputs:  []envelope.TxIn{{PreviousOutPoint: claim.id, Sequence: ^uint32(0)}},
 		Outputs: []txcore.TieredTransferOutput{{Tier: txcore.TierTransparent, SpendChain: ctx.Chain, PublicCondition: lock, PublicAssets: basket}}}, c.network.Budget.Bytes)
 	compactOK(c.t, err)
 	frame := envelope.Envelope{Operation: envelope.Transfer, Data: body}
@@ -273,8 +314,8 @@ func etD3First(c *compactLive, q indexapi.Query, v txcore.View, claim etD3Want,
 	compactOK(c.t, err)
 	parsed, err := txcore.ParseEthereumTransparentTransfer(frame, ctx, c.network.Budget.Bytes)
 	compactOK(c.t, err)
-	if fee.Cmp(d3GasUnits(15, claim.precision)) != 0 || basket[0].Amount.Cmp(d3GasUnits(985, claim.precision)) != 0 || !slices.Equal(parsed.Inputs(), ids) {
-		c.t.Fatal("ETH first spend must quote its own 15 GAS from the exact original N:0")
+	if fee.Sign() <= 0 || basket[0].Amount.Sign() <= 0 || !slices.Equal(parsed.Inputs(), ids) {
+		c.t.Fatal("ETH first spend must pay the local GAS tariff from the confirmed departure")
 	}
 	var nonce, balance, code string
 	regtestRPC(c.t, c.eth, "eth_getTransactionCount", []any{a.addr.Hex(), "pending"}, false, &nonce)
@@ -286,11 +327,7 @@ func etD3First(c *compactLive, q indexapi.Query, v txcore.View, claim etD3Want,
 	chainID := big.NewInt(1337)
 	intent := ethtypes.NewTx(&ethtypes.DynamicFeeTx{ChainID: chainID, Nonce: ethQuantity(c.t, nonce), Gas: 250000,
 		GasFeeCap: big.NewInt(20e9), GasTipCap: big.NewInt(1e9), To: &a.addr, Value: new(big.Int), Data: data})
-	unsigned, err := intent.MarshalBinary()
-	compactOK(c.t, err)
-	raw, err := a.wallet.SignEthereumTransaction(walletcommon.EthereumSignRequest{UnsignedTransaction: unsigned, ChainID: chainID,
-		From: a.addr.Hex(), MaxFeeWei: big.NewInt(etLocalTMaxFee)})
-	compactOK(c.t, err)
+	raw := c.signETIntent(a.wallet, a.addr, intent, big.NewInt(etLocalTMaxFee))
 	var signed ethtypes.Transaction
 	compactOK(c.t, signed.UnmarshalBinary(raw))
 	signer := ethtypes.NewLondonSigner(chainID)
@@ -300,15 +337,22 @@ func etD3First(c *compactLive, q indexapi.Query, v txcore.View, claim etD3Want,
 	compactOK(c.t, err)
 	if from != a.addr || signed.To() == nil || *signed.To() != a.addr || signed.Type() != ethtypes.DynamicFeeTxType ||
 		signed.ChainId().Cmp(chainID) != 0 || signed.Value().Sign() != 0 || signer.Hash(&signed) != signer.Hash(intent) ||
-		!bytes.Equal(signed.Data(), data) || !bytes.Equal(canonical, raw) || !c.etQuery().ExpectedView.Equal(*q.ExpectedView) {
+		!bytes.Equal(signed.Data(), data) || !bytes.Equal(canonical, raw) {
 		c.t.Fatal("native EIP-1559 signature does not cover the pinned N:0 and its complete transfer calldata")
 	}
-	var host string
-	regtestRPC(c.t, c.eth, "eth_sendRawTransaction", []any{"0x" + hex.EncodeToString(raw)}, false, &host)
-	if host != signed.Hash().Hex() {
-		c.t.Fatal("Geth replaced the exact signed D3 recipient transaction")
+	checkWalletHeads(c, q.ExpectedView, c.etQuery().ExpectedView)
+	host := signed.Hash().Hex()
+	c.etBroadcast(ctx.Chain, raw, host)
+	precisions := make(map[string]uint8, len(assets))
+	for _, asset := range assets {
+		precisions[asset.Ticker] = asset.Precision
 	}
-	p, outs, err := parsed.HostedIDs(strings.TrimPrefix(host, "0x"))
+	baseTx, err := parsed.ReconstructTransaction(precisions, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	baseFrame, err := baseTx.BuildFrame(nil, c.network.Budget.Bytes, false)
+	compactOK(c.t, err)
+	base := baseFrame.BaseBytes()
+	p, outs, err := parsed.CanonicalIDs(strings.TrimPrefix(host, "0x"), base, c.network.Budget.Bytes)
 	compactOK(c.t, err)
 	if len(outs) != 1 || outs[0].Index != 0 || outs[0].Hash != p || outs[0] == claim.id || p.String() == strings.TrimPrefix(host, "0x") {
 		c.t.Fatal("ETH D3 first spend must publish a distinct dense Ethereum-local P:0")
@@ -319,7 +363,7 @@ func etD3First(c *compactLive, q indexapi.Query, v txcore.View, claim etD3Want,
 		c.t.Fatal("ETH D3 first spend did not land in the actual next canonical Ethereum block")
 	}
 	return etLocalTAction{label: "eth_d3_first", host: host, parent: parent, block: point, slot: slot, p: p, inputs: ids,
-		out: etLocalTNote{id: outs[0], owner: b.addr, basket: basket}, from: from, raw: raw, data: data, fee: fee, nativeFee: nativeFee}
+		out: etLocalTNote{id: outs[0], owner: b.addr, basket: basket}, from: from, raw: raw, data: data, base: base, fee: fee, nativeFee: nativeFee}
 }
 
 // Independent exact host replay: verify the signature/calldata, receipt root,
@@ -338,10 +382,10 @@ func etD3VerifyETH(c *compactLive, src *ethraw.RawIndex, a etLocalTAction, v txc
 	h, err := src.VerifyRegtestTransparentTransferSender(c.ctx, e, at, v.Context, host, c.network.Budget.Bytes)
 	compactOK(c.t, err)
 	v.Height = e.Height
-	terms, err := h.PreflightTerms(v, []txcore.SemiPrevious{previous}, c.network.Budget)
+	terms, err := h.PreflightTerms(v, []txcore.SemiPrevious{previous}, map[string]uint8{"gas": v.Policy.Gas.Precision}, c.network.Budget)
 	compactOK(c.t, err)
 	if terms.HostTxID != host || terms.TxID != a.p || terms.Position != at || terms.Sender != a.from ||
-		!slices.Equal(terms.Inputs, a.inputs) || !bytes.Equal(terms.Calldata, a.data) || terms.Fee.Cmp(a.fee) != 0 || len(terms.Outputs) != 1 {
+		!slices.Equal(terms.Inputs, a.inputs) || !bytes.Equal(terms.Calldata, a.data) || !bytes.Equal(terms.Base, a.base) || terms.Fee.Cmp(a.fee) != 0 || len(terms.Outputs) != 1 {
 		c.t.Fatal("authenticated EOA, ordered N/P reference, signed calldata or XAP fee does not match the actual host")
 	}
 	out := terms.Outputs[0]
@@ -414,12 +458,12 @@ func etD3Run(c *compactLive, in etD3Arrival, control etD3Control, observe etD3Ob
 	}
 	for i, h := range s.Identity.Hosts {
 		if h.Chain != c.chain(byte(i)) || h.Network != "regtest" || h.Genesis != [3]string{in.btc.Genesis, snGenesis, ethGenesis}[i] ||
-			h.StartHeight != [3]uint64{109, nativeMBridge, 1}[i] {
+			h.StartHeight != 0 {
 			c.t.Fatal("ETH D3 source host identity or activation changed")
 		}
 	}
 	p, err := chainreader.NewSatoshiNetNativeTETHD3Profile(chainreader.HostConfig{Chain: c.chain(1), Network: "regtest",
-		Genesis: snGenesis, ActivationHeight: nativeMBridge}, nativeMBridge, snwire.TxVersion, in.bootstrap, o.universe, ethGenesis)
+		Genesis: snGenesis, ActivationHeight: 0}, nativeMBridge, snwire.TxVersion, in.bootstrap, o.universe, ethGenesis)
 	compactOK(c.t, err)
 	reader, err := ethraw.NewReader(c.eth, chainID, genesis.Hash, s.Identity.Hosts[2].StartHeight)
 	compactOK(c.t, err)
@@ -483,7 +527,8 @@ func etD3Run(c *compactLive, in etD3Arrival, control etD3Control, observe etD3Ob
 				c.t.Fatal("ordinary h36 only matures D3; it does not debit or charge the source again")
 			}
 		}
-		return origin(q) && nativeFChangePresence(c, q, want.reg, false) && observe(c, q, want)
+		return origin(q) && nativeFChangePresence(c, q, want.reg, true) &&
+			nativeTD3InputOnChain(c, q, c.chain(1), []string{want.reg.String()}, []bool{true}) && observe(c, q, want)
 	}
 	etD3Wait(c, btc, eth, etD3At, want.block, settled) // explicitly not selectable without the real child
 	want.child = nativeTPlain(c, in.boot, in.core, in.arrival, int(etD3Next), want.block, full.TxID())
@@ -495,7 +540,7 @@ func etD3Run(c *compactLive, in etD3Arrival, control etD3Control, observe etD3Ob
 	first := etD3First(c, q, v, want, a, b)
 	prev := txcore.SemiPrevious{ID: want.id, Context: envelope.Context{Universe: o.universe, Chain: c.chain(1)}, Num: 0,
 		Output: txcore.TieredTransferOutput{Tier: txcore.TierTransparent, SpendChain: etD3Chain,
-			PublicCondition: want.condition, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: want.amount}}}}
+			PublicCondition: want.condition, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: want.amount}}}}
 	local := etD3VerifyETH(c, src, first, v, prev)
 	c.readETLocalT(first, ref)
 	want.first = &first
@@ -503,11 +548,7 @@ func etD3Run(c *compactLive, in etD3Arrival, control etD3Control, observe etD3Ob
 	q = etD3Wait(c, btc, firstTip, etD3Next, want.child, settled)
 	c.etLocalTSpent(q, []envelope.OutPoint{first.out.id}, []bool{false})
 	v = etD3GasView(c, q, etD3Chain, ref, want.precision)
-	localFee := d3GasUnits(15, want.precision)
-	if !localFee.IsInt64() {
-		c.t.Fatal("regtest local fee does not fit fixture expectation")
-	}
-	second := c.postETLocalT("eth_d3_local_forward", b, a.addr, []etLocalTNote{first.out}, ref, localFee.Int64())
+	second := c.postETLocalT("eth_d3_local_forward", b, a.addr, []etLocalTNote{first.out}, ref, 15)
 	if second.parent != first.block.Hash || second.block.Height != first.block.Height+1 || second.p == first.p || second.out.id == want.id ||
 		v.NativeDeployments["gas"] != want.gas || len(second.out.basket) != 1 || second.out.basket[0].Amount.Cmp(d3GasUnits(970, want.precision)) != 0 {
 		c.t.Fatal("actual first ETH-local P:0 must be spent by B and conserve 1000 GAS less two independent 15-GAS fees")

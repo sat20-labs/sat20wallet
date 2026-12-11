@@ -119,7 +119,7 @@ func (c *IndexClient) ReadRegtestBitcoinPaidMintDeployGas(ctx context.Context, q
 		}
 		row = &block.Actions[i]
 	}
-	if row == nil || row.Position != pub.Position || !bytes.Equal(row.Envelope, pub.Envelope) {
+	if row == nil || row.Position != pub.Position || !bytes.Equal(row.Envelope, pub.Envelope) || !bytes.Equal(row.Base, pub.Base) {
 		return zero, indexapi.ErrChanged
 	}
 
@@ -143,9 +143,9 @@ func (c *IndexClient) ReadRegtestBitcoinPaidMintDeployGas(ctx context.Context, q
 	if err != nil || !bytes.Equal(raw, row.Envelope) {
 		return zero, indexapi.ErrRequest
 	}
-	derived, payout, err := deploy.HostedIDs(xctx, id.Hash)
+	payout, err := deploy.PhysicalChange(xctx, id.Hash)
 	change := deploy.Change() // exact positive Gas basket committed by DEPLOY, not a mint batch
-	if err != nil || derived != p || payout == nil || *payout != id || change == nil || !bytes.Equal(change.PublicCondition, fund.outs[0].PkScript) {
+	if err != nil || payout == nil || *payout != id || change == nil || !bytes.Equal(change.PublicCondition, fund.outs[0].PkScript) {
 		return zero, indexapi.ErrRequest
 	}
 
@@ -172,12 +172,26 @@ func (c *IndexClient) ReadRegtestBitcoinPaidMintDeployGas(ctx context.Context, q
 		return zero, indexapi.ErrInstance
 	}
 
-	spent, err := c.Spent(ctx, indexapi.SpentRequest{Query: pinned, Chain: btc, IDs: []string{id.String()}})
+	// The original host determines Base independently; the accepted Gas
+	// definition is a validity check, not an identity input.
+	tx, err := deploy.ReconstructTransaction(n.Budget.Bytes)
 	if err != nil {
 		return zero, err
 	}
-	if spent.Items[0].Spent {
-		return zero, ErrPersonalSpent
+	if len(tx.TxOut) != 1 || len(tx.TxOut[0].Assets) != 1 || tx.TxOut[0].Assets[0].Amount.Precision != int(view.Policy.Gas.Precision) {
+		return zero, indexapi.ErrChanged
+	}
+	frame, err := tx.BuildFrame(nil, n.Budget.Bytes, false)
+	if err != nil || !bytes.Equal(frame.BaseBytes(), pub.Base) {
+		return zero, indexapi.ErrChanged
+	}
+	derived, _, err := deploy.CanonicalIDs(xctx, id.Hash, pub.Base, n.Budget.Bytes)
+	if err != nil || derived != p {
+		return zero, indexapi.ErrChanged
+	}
+
+	if err := c.checkInputAvailability(ctx, indexapi.SpentRequest{Query: pinned, Chain: btc, IDs: []string{id.String()}}); err != nil {
+		return zero, err
 	}
 	// Only disclose public bytes committed by H, not the original witness.
 	var noWitness bytes.Buffer

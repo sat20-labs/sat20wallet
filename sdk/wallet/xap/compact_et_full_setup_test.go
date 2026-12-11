@@ -42,7 +42,53 @@ func etFullParamsDir(t *testing.T) string {
 	return filepath.Join(dir, "compact-params")
 }
 
-func etFullBaseManifest(t *testing.T, path string) config.CompactParameters {
+func ethSNSemiLayouts() []txcore.SemiLayout {
+	return []txcore.SemiLayout{txcore.NativeSemiSplitLayout(), txcore.NativeTToMLayout(),
+		txcore.BTCMixedSemiExportLayout(true), txcore.BTCMixedSemiExportLayout(false)}
+}
+
+func ethSNSemiProfilesOK(profiles []config.SemiProfile) bool {
+	want := ethSNSemiLayouts()
+	if len(profiles) != len(want) {
+		return false
+	}
+	for i, p := range profiles {
+		if p.Layout.Relation() != want[i].Relation() {
+			return false
+		}
+	}
+	return true
+}
+
+func ethSNFullSemiProfilesOK(profiles []config.SemiProfile) bool {
+	return len(profiles) == 2 && txcore.IsNativeBasketSemiSet(profiles[0].Layout.Relation(), profiles[1].Layout.Relation())
+}
+
+func ethSNLayouts(semi, full bool) []txcore.SemiLayout {
+	var layouts []txcore.SemiLayout
+	if semi {
+		layouts = ethSNSemiLayouts()
+	}
+	if full {
+		layouts = append(layouts, txcore.NativeTToMBasketLayout(), txcore.NativeMToTBasketLayout())
+	}
+	return layouts
+}
+
+func ethSNJointProfilesOK(profiles []config.SemiProfile) bool {
+	want := ethSNLayouts(true, true)
+	if len(profiles) != len(want) {
+		return false
+	}
+	for i, profile := range profiles {
+		if profile.Layout.Relation() != want[i].Relation() {
+			return false
+		}
+	}
+	return true
+}
+
+func etPrivateBaseManifest(t *testing.T, path string, split bool) config.CompactParameters {
 	t.Helper()
 	checkETFullOwned(t, path, os.ModeDir, 0700)
 	checkETFullOwned(t, filepath.Join(path, "compact.gob"), 0, 0600)
@@ -50,10 +96,24 @@ func etFullBaseManifest(t *testing.T, path string) config.CompactParameters {
 	compactOK(t, err)
 	u, err := envelope.NetworkUniverse(envelope.Regtest)
 	compactOK(t, err)
+	wantSemi := 0
+	fullSN := os.Getenv(ethSNMode) == "1" && checkETFullMode(t)
+	if split {
+		wantSemi = len(ethSNSemiLayouts())
+	} else if fullSN {
+		wantSemi = 2
+	}
+	validSemi := (!split || ethSNSemiProfilesOK(m.SemiProfiles)) &&
+		(split || !fullSN || ethSNFullSemiProfilesOK(m.SemiProfiles))
+	if *nativeMultiD3 || *btcBasketExportCase {
+		wantSemi = len(ethSNLayouts(true, true))
+		validSemi = ethSNJointProfilesOK(m.SemiProfiles)
+	}
 	if m.Gas.Context != (envelope.Context{Universe: u, Chain: 2}) || m.Budget != liveBudget || len(m.Slots) != 3 ||
 		m.Slots[0] != 2 || m.Slots[1] != 258 || m.Slots[2] != etFullChain || len(m.Profiles) != 1 ||
-		len(m.SemiProfiles) != 0 || len(m.FullNativeProfiles) != 0 || m.Profiles[0].Shape.Relation() != shape(envelope.Deploy, 0, nil, nil).Relation() {
-		t.Fatal("local ETH F needs the existing single-profile stock E-T Compact setup")
+		len(m.SemiProfiles) != wantSemi || len(m.FullNativeProfiles) != 0 || m.Profiles[0].Shape.Relation() != shape(envelope.Deploy, 0, nil, nil).Relation() ||
+		!validSemi {
+		t.Fatal("private ETH proof setup does not match the expected three-host manifest")
 	}
 	return m
 }
@@ -65,8 +125,8 @@ type etFullProfileJSON struct {
 }
 
 type etFullDeclarationJSON struct {
-	Version  uint32               `json:"version"`
-	Profiles [3]etFullProfileJSON `json:"profiles"`
+	Version  uint32                                             `json:"version"`
+	Profiles [txcore.EthereumFullProfileCount]etFullProfileJSON `json:"profiles"`
 }
 
 // TestCompactPrepareETFull is called only by the explicit owned runner, before
@@ -87,7 +147,12 @@ func TestCompactPrepareETFull(t *testing.T) {
 	// Use the same three-host Compact and SatoshiNet funding setup as E-T.
 	// A nonnil isolated callback would intentionally suppress that funding.
 	prepareCompactRegtest(t, nil)
-	m := etFullBaseManifest(t, path)
+	prepareETFullParameters(t, path)
+}
+
+func prepareETFullParameters(t *testing.T, path string) {
+	t.Helper()
+	m := etPrivateBaseManifest(t, path, false)
 	decl := etFullDeclarationJSON{Version: 1}
 	for i, option := range txcore.EthereumLocalFullProofOptions() {
 		name, bundle, digest, fp, err := txcore.PrepareEthereumLocalFullDev(option.Kind, m.Budget)
@@ -113,7 +178,7 @@ func loadETFullFixture(t *testing.T) *config.EthereumLocalFullProofs {
 		t.Fatal("local ETH F proof loading is exclusive to the named live fixture")
 	}
 	path := etFullParamsDir(t)
-	m := etFullBaseManifest(t, path)
+	m := etPrivateBaseManifest(t, path, false)
 	checkETFullOwned(t, filepath.Join(path, config.EthereumLocalFullManifestName), 0, 0600)
 	for _, option := range txcore.EthereumLocalFullProofOptions() {
 		checkETFullOwned(t, filepath.Join(path, option.Relation+".bin"), 0, 0600)

@@ -216,8 +216,8 @@ func (l *SUTXOLocker) reconcileLocked(ctx context.Context, c *IndexClient, expec
 			return nil, e
 		}
 		for _, item := range response.Items {
-			// SUTXOs already validates that an item error is exactly NotFound.
-			// A missing historical input blocks its basket, not unrelated assets.
+			// NotFound and Unsupported both lack a usable legacy record.
+			// Block the affected basket until its actual input can be resolved.
 			if item.Error != nil {
 				continue
 			}

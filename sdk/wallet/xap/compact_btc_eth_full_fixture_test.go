@@ -4,6 +4,7 @@ package xap_test
 
 import (
 	"bytes"
+	"maps"
 	"math/big"
 	"slices"
 	"strconv"
@@ -14,9 +15,11 @@ import (
 	btcwire "github.com/btcsuite/btcd/wire"
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
+	walletcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	xapsdk "github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
 	snparams "github.com/sat20-labs/satoshinet/chaincfg"
 	ethraw "github.com/sat20-labs/xap-indexer/indexer/ethereum"
+	xamount "github.com/sat20-labs/xaplib/amount"
 	"github.com/sat20-labs/xaplib/asset"
 	"github.com/sat20-labs/xaplib/chainindex"
 	"github.com/sat20-labs/xaplib/envelope"
@@ -28,7 +31,7 @@ const (
 	btcETHFOriginChain = uint32(envelope.Bitcoin)<<8 | uint32(envelope.Regtest)
 	btcETHFSpendChain  = uint32(envelope.Ethereum)<<8 | uint32(envelope.Regtest)
 	btcETHFCarrier     = 1 // actual H:1, not the coincidentally numbered virtual P:1
-	btcETHFExportGas   = 1000
+	btcETHFExportGas   = 1000 // whole GAS, scaled at the authenticated precision
 	btcETHFProofBytes  = 32 + 64 + 32 // existing compressed Groth16 proof wire
 	btcETHFGroupBytes  = 4 * 32       // one group owner, seed and two packed F1 asset fields
 )
@@ -85,7 +88,7 @@ func (p btcETHFProofs) check(c *compactLive, q indexapi.Query) {
 	}
 	genesis := [3]string{btcparams.RegressionNetParams.GenesisHash.String(), snparams.RegressionNetParams.GenesisHash.String(), strings.TrimPrefix(c.ethID.Genesis, "0x")}
 	for i, h := range id.Hosts {
-		if h.Chain != c.chain(byte(i)) || slots[byte(i)] != h.Chain || h.Network != "regtest" || h.Genesis != genesis[i] || h.StartHeight != [3]uint64{109, 32, 1}[i] {
+		if h.Chain != c.chain(byte(i)) || slots[byte(i)] != h.Chain || h.Network != "regtest" || h.Genesis != genesis[i] || h.StartHeight != 0 {
 			c.t.Fatal("BTC→ETH F service changed the actual three-host identities")
 		}
 	}
@@ -101,7 +104,7 @@ type btcETHFSourceDraft struct {
 	gas                    txcore.NativeDeployment
 	host, witness          envelope.TxID
 	change, original       envelope.OutPoint
-	raw, routed, proofBody []byte
+	raw, routed, proofBody, canonicalBase []byte
 	commitment             [32]byte
 	fee, changeGas         *big.Int
 	feeSat                 int64
@@ -117,8 +120,11 @@ func packBTCETHFSource(ctx envelope.Context, inner []byte, budget int) ([]byte, 
 	if err != nil || e.Operation != envelope.Transfer || len(e.Authorization) != 0 || len(e.Proofs) != btcETHFProofBytes {
 		return nil, indexapi.ErrRequest
 	}
-	e.Data = append(bytes.Clone(e.Data), 1, 0)
-	raw, err := envelope.Encode(e, budget)
+	raw, err := txcore.PackBTCMixedFullCreation(ctx, btcETHFSpendChain, inner, []uint64{1, 0}, budget)
+	if err != nil {
+		return nil, err
+	}
+	e, err = envelope.Decode(raw, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -212,10 +218,19 @@ func (c *compactLive) prepareBTCETHFSource(q indexapi.Query, p btcETHFProofs, mi
 		{Tier: txcore.TierFullyHidden, SpendChain: btcETHFSpendChain, Entries: 1},
 	}, new(big.Int))
 	compactOK(c.t, err)
-	amount := big.NewInt(btcETHFExportGas)
+	rates, err := xamount.FeeRatesAt(btcETHFOriginChain, v.Height)
+	compactOK(c.t, err)
+	wantFee := rates.NewFee()
+	compactOK(c.t, wantFee.Add(xamount.FeeTransparent, true))
+	compactOK(c.t, wantFee.Add(xamount.FeeTransparent, false))
+	compactOK(c.t, wantFee.Add(xamount.FeeFullyHidden, false))
+	wantFee.AddSurcharge(rates.Cross)
+	expectedFee, err := wantFee.Quote(v.Policy.Gas.Precision, 0, new(big.Int))
+	compactOK(c.t, err)
+	amount := d3GasUnits(btcETHFExportGas, v.Policy.Gas.Precision)
 	change := new(big.Int).Sub(prev.Output.PublicAssets[0].Amount, fee)
-	if fee.Cmp(big.NewInt(15)) != 0 || change.Sub(change, amount).Sign() <= 0 {
-		c.t.Fatal("BTC T1→(T1,F1) requires its quoted 15 XAP Gas plus positive independent change")
+	if fee.Cmp(expectedFee) != 0 || change.Sub(change, amount).Sign() <= 0 {
+		c.t.Fatal("BTC T1→(T1,F1) requires its height-specific XAP fee plus positive independent change")
 	}
 	to, err := xapsdk.CompactRecipient(receiver)
 	compactOK(c.t, err)
@@ -226,10 +241,10 @@ func (c *compactLive) prepareBTCETHFSource(q indexapi.Query, p btcETHFProofs, mi
 	prior := txcore.BTCMixedFullCreationPrevious{BTCMixedTransparentPrevious: txcore.BTCMixedTransparentPrevious{
 		Record: prev, PkScript: bytes.Clone(prevout.PkScript), Physical: true}, Deployments: []txcore.NativeDeployment{gas}}
 	body := txcore.TieredTransfer{Context: v.Context,
-		Inputs: []envelope.TxIn{{PreviousOutPoint: envelope.NewLongRef(id), Sequence: base.TxIn[0].Sequence}},
+		Inputs: []envelope.TxIn{{PreviousOutPoint: id, Sequence: base.TxIn[0].Sequence}},
 		Outputs: []txcore.TieredTransferOutput{
 			{Tier: txcore.TierTransparent, SpendChain: btcETHFOriginChain, PublicCondition: bytes.Clone(prevout.PkScript),
-				PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: change}}},
+				PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: change}}},
 			{Tier: txcore.TierFullyHidden, SpendChain: btcETHFSpendChain, Group: 0},
 		}, Fee: fee, ExtraFee: new(big.Int)}
 	proofBody, err := p.creation.Build(v, []txcore.FullNativePublicInput{{ID: id, Context: v.Context, Output: prev.Output, Deployments: prior.Deployments}},
@@ -256,7 +271,7 @@ func (c *compactLive) prepareBTCETHFSource(q indexapi.Query, p btcETHFProofs, mi
 	p.check(c, q)
 	tx := c.signETFunder(base, parent, id)
 	h, w := tx.TxHash(), tx.WitnessHash()
-	m, err := txcore.ReadBTCMixedTransfer(tx, btcETHFCarrier, v.Context, h, budget)
+	m, err := txcore.ReadBTCFullCreation(tx, btcETHFCarrier, v.Context, h, c.network.Slots, map[string]uint8{"gas": v.Policy.Gas.Precision}, budget)
 	compactOK(c.t, err)
 	compactOK(c.t, m.MatchInputs([]txcore.BTCMixedPrevious{{ID: id, SpendChain: btcETHFOriginChain, Tier: txcore.TierTransparent, Physical: true}},
 		map[envelope.OutPoint]bool{id: true}))
@@ -280,7 +295,7 @@ func (c *compactLive) prepareBTCETHFSource(q indexapi.Query, p btcETHFProofs, mi
 	}
 	p.check(c, q)
 	return btcETHFSourceDraft{before: facts.Snapshot, terms: v, previous: prior, ref: v.Policy.GasRef, gas: gas, host: h, witness: w,
-		change: changeID, original: pID, raw: raw.Bytes(), routed: payload, proofBody: proofBody, commitment: decoded.Outputs[1].Commitment,
+		change: changeID, original: pID, raw: raw.Bytes(), routed: payload, proofBody: proofBody, canonicalBase: m.Base(), commitment: decoded.Outputs[1].Commitment,
 		fee: fee, changeGas: change, feeSat: compactETFeeSat}
 }
 
@@ -311,12 +326,12 @@ func (c *compactLive) readBTCETHFSource(d btcETHFSourceDraft, p btcETHFProofs, h
 		c.t.Fatal("canonical Bitcoin witness bytes differ from the signed original")
 	}
 	at := chainindex.CarrierQuery{Height: height, BlockHash: hash, TxIndex: 1, CarrierIndex: btcETHFCarrier}
-	observed, err := txcore.ReadRegtestBTCETHFullOrigin(txs, at, d.terms.Context, d.host, d.witness, p.budget.Bytes)
+	observed, err := txcore.ReadRegtestBTCETHFullOrigin(txs, at, d.terms.Context, d.host, d.witness, c.network.Slots, d.terms.Policy.Gas.Precision, p.budget.Bytes)
 	compactOK(c.t, err)
 	inner := observed.ProofCarrier()
 	where, h, w := observed.Original()
 	if where != at || h != d.host || w != d.witness || !slices.Equal(observed.Inputs(), []envelope.OutPoint{d.previous.Record.ID}) ||
-		!bytes.Equal(observed.Payload(), d.routed) || !bytes.Equal(inner, d.proofBody) {
+		!bytes.Equal(observed.Payload(), d.routed) || !bytes.Equal(inner, d.proofBody) || !bytes.Equal(observed.Base(), d.canonicalBase) {
 		c.t.Fatal("authenticated BTC input, actual carrier or inner proof projection changed")
 	}
 	v := d.terms
@@ -336,14 +351,10 @@ type btcETHFMoveDraft struct {
 	fee      *big.Int
 }
 
-// Only a paired effective observer may supply acceptedMaturePrevious. On
-// the same q it must positively authenticate canonical R and its child,
-// BTC H+6 and accepted unspent ETH P:1, then derive the predecessor from the
-// exact authenticated BTC H/W and inner carrier. FullNativePrevious is only
-// the resulting projection, not an acceptance token. Spent=false can also
-// mean the ID never existed. No effective reader is wired here: leave this
-// primitive uncalled until that observer is available. An early-host case
-// can then retain a proof built at that valid cut across a real H+6 retreat.
+// The caller supplies acceptedMaturePrevious only after same-view transaction
+// status, publication, registration, child, BTC H+6, and unspent checks. This
+// helper rebinds that projection to the independently read H/W and held view;
+// FullNativePrevious is not itself an acceptance or maturity token.
 func (c *compactLive) prepareBTCETHFMove(q indexapi.Query, p btcETHFProofs, src btcETHFSourceRead,
 	acceptedMaturePrevious txcore.FullNativePrevious, owner, receiver *xapsdk.PersonalKeys, seed [32]byte) btcETHFMoveDraft {
 	c.t.Helper()
@@ -361,7 +372,7 @@ func (c *compactLive) prepareBTCETHFMove(q indexapi.Query, p btcETHFProofs, src 
 	if !ok || cut.Height < int64(src.at.Height)+6 || src.at.BlockHash != src.block.Hash || src.at.Height != src.block.Height ||
 		mature.Height < int64(src.at.Height) || mature.Height == int64(src.at.Height) && mature.Hash != src.at.BlockHash ||
 		previous.ID != d.original || previous.ID.Index != 1 || previous.Birth != d.terms.Context || previous.Birth.Chain != btcETHFOriginChain ||
-		previous.HostTxID != d.host.String() || len(src.inner) == 0 || !bytes.Equal(previous.Carrier, src.inner) ||
+		previous.HostTxID != d.host.String() || len(src.inner) == 0 || !bytes.Equal(previous.Carrier, d.routed) || !bytes.Equal(previous.Base, d.canonicalBase) || !maps.Equal(previous.Slots, c.network.Slots) ||
 		owner == nil || receiver == nil || owner == receiver || seed == ([32]byte{}) {
 		c.t.Fatal("ETH F1→F1 input does not match the caller-authenticated accepted and mature P:1 on the held view")
 	}
@@ -376,7 +387,7 @@ func (c *compactLive) prepareBTCETHFMove(q indexapi.Query, p btcETHFProofs, src 
 	v := etD3GasView(c, q, btcETHFSpendChain, d.ref, 2)
 	// The old F commitment is opened in its BTC birth domain; only the move
 	// executes in ETH. An ordinary native publisher is not either capability.
-	opening := btcETHFOpen(c, btc, previous.Carrier, owner, receiver, 1, d.gas, big.NewInt(btcETHFExportGas))
+	opening := btcETHFOpen(c, btc, src.inner, owner, receiver, 1, d.gas, d3GasUnits(btcETHFExportGas, btc.Policy.Gas.Precision))
 	defer clear(opening.Seed[:])
 	to, err := xapsdk.CompactRecipient(receiver)
 	compactOK(c.t, err)
@@ -384,9 +395,16 @@ func (c *compactLive) prepareBTCETHFMove(q indexapi.Query, p btcETHFProofs, src 
 	one := txcore.TieredFeeRecord{Tier: txcore.TierFullyHidden, SpendChain: btcETHFSpendChain, Entries: 1}
 	fee, err := v.Policy.QuoteTiered(envelope.Transfer, btcETHFSpendChain, v.Height, ids, etLocalTFeeInputs{previous.ID: one}, []txcore.TieredFeeRecord{one}, new(big.Int))
 	compactOK(c.t, err)
+	rates, err := xamount.FeeRatesAt(btcETHFSpendChain, v.Height)
+	compactOK(c.t, err)
+	wantFee := rates.NewFee()
+	compactOK(c.t, wantFee.Add(xamount.FeeFullyHidden, true))
+	compactOK(c.t, wantFee.Add(xamount.FeeFullyHidden, false))
+	expectedFee, err := wantFee.Quote(v.Policy.Gas.Precision, 0, new(big.Int))
+	compactOK(c.t, err)
 	want := new(big.Int).Sub(opening.Assets[0].Amount, fee)
-	if fee.Cmp(big.NewInt(22)) != 0 || want.Sign() <= 0 {
-		c.t.Fatal("ETH F1→F1 must separately quote 22 XAP Gas and retain one positive hidden basket entry")
+	if fee.Cmp(expectedFee) != 0 || want.Sign() <= 0 {
+		c.t.Fatal("ETH F1→F1 must separately quote its height-specific XAP fee and retain one positive hidden basket entry")
 	}
 	t := txcore.TieredTransfer{Context: v.Context, Inputs: etFullRefs(ids), Fee: fee, ExtraFee: new(big.Int),
 		Outputs: []txcore.TieredTransferOutput{{Tier: txcore.TierFullyHidden, SpendChain: btcETHFSpendChain, Group: 0}}}
@@ -401,6 +419,8 @@ func (c *compactLive) prepareBTCETHFMove(q indexapi.Query, p btcETHFProofs, src 
 	}
 	p.check(c, q)
 	previous.Carrier = bytes.Clone(previous.Carrier)
+	previous.Base = bytes.Clone(previous.Base)
+	previous.Slots = maps.Clone(previous.Slots)
 	return btcETHFMoveDraft{previous: previous, terms: v, data: data, fee: fee}
 }
 
@@ -422,9 +442,9 @@ func (c *compactLive) postBTCETHFMove(q indexapi.Query, p btcETHFProofs, d btcET
 		len(t.Inputs) != 1 || len(t.Outputs) != 1 || len(t.Recovery) != 1 || len(t.Recovery[0].Ciphertext) != btcETHFGroupBytes {
 		c.t.Fatal("ETH host must carry the fixed original F1→F1 geometry, not a legacy proof or another transfer")
 	}
-	id, long := t.Inputs[0].PreviousOutPoint.Long()
+	id := t.Inputs[0].PreviousOutPoint
 	o := t.Outputs[0]
-	if !long || id != d.previous.ID || t.Inputs[0].Sequence != ^uint32(0) || o.Tier != txcore.TierFullyHidden ||
+	if id.Hash == (envelope.TxID{}) || id != d.previous.ID || t.Inputs[0].Sequence != ^uint32(0) || o.Tier != txcore.TierFullyHidden ||
 		o.SpendChain != btcETHFSpendChain || o.Group != 0 || len(o.PublicCondition) != 0 || len(o.PublicAssets) != 0 {
 		c.t.Fatal("ETH publication changed the signed long input, hidden recipient or spend domain")
 	}
@@ -439,7 +459,12 @@ func (c *compactLive) postBTCETHFMove(q indexapi.Query, p btcETHFProofs, d btcET
 	}
 	u := ethtypes.NewTx(&ethtypes.DynamicFeeTx{ChainID: big.NewInt(1337), Nonce: ethQuantity(c.t, nonce), Gas: 250000,
 		GasFeeCap: big.NewInt(20e9), GasTipCap: big.NewInt(1e9), To: &payer, Value: new(big.Int), Data: bytes.Clone(d.data)})
-	return ethSNPost(c, q, u, payer)
+	intent, err := u.MarshalBinary()
+	compactOK(c.t, err)
+	raw, err := c.ethWallet.SignEthereumTransaction(walletcommon.EthereumSignRequest{UnsignedTransaction: intent,
+		ChainID: big.NewInt(1337), From: payer.Hex(), MaxFeeWei: big.NewInt(etLocalTMaxFee)})
+	compactOK(c.t, err)
+	return ethSNPublish(c, q, u, payer, raw)
 }
 
 func readBTCETHFMoveHost(c *compactLive, raw *ethraw.RawIndex, d btcETHFMoveDraft, h ethSNHost) *ethraw.FullNativeTransferHost {
@@ -468,7 +493,7 @@ func verifyBTCETHFMoveHost(c *compactLive, p btcETHFProofs, d btcETHFMoveDraft, 
 	}
 	v := d.terms
 	v.Height = h.block.Height
-	checked, err := observed.VerifyMove(v, d.previous, p.move)
+	checked, err := observed.VerifyMove(v, d.previous, p.move, c.network.Slots)
 	compactOK(c.t, err)
 	at := chainindex.CarrierQuery{Height: h.block.Height, BlockHash: h.block.Hash, TxIndex: h.slot, CarrierIndex: 0}
 	if checked.RequiresRegistration || checked.HostTxID != h.hash || checked.Position != at || !bytes.Equal(checked.Calldata, h.input) ||
@@ -476,6 +501,15 @@ func verifyBTCETHFMoveHost(c *compactLive, p btcETHFProofs, d btcETHFMoveDraft, 
 		checked.Outputs[0] != (envelope.OutPoint{Hash: checked.TxID, Index: 0}) || checked.TxID == (envelope.TxID{}) ||
 		checked.TxID.String() == h.hash || checked.TxID == d.previous.ID.Hash || checked.Fee.Cmp(d.fee) != 0 {
 		c.t.Fatal("verified original ETH host changed its actual position, one F output, or XAP fee")
+	}
+	e, err := envelope.Decode(h.input, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	projection, err := txcore.ParseEthereumLocalFull(e, v.Context, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	base, id, ids, err := projection.CanonicalBase(h.hash, c.network.Slots, nil, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	if len(checked.Base) == 0 || !bytes.Equal(checked.Base, base) || id != checked.TxID || !slices.Equal(ids, checked.Outputs) {
+		c.t.Fatal("verified ETH F1 successor did not use the canonical shared Base")
 	}
 	return checked
 }

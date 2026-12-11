@@ -25,6 +25,7 @@ import (
 // Only test-owned process arguments differ; original start() retains its defaults.
 type boundaryService struct {
 	data, btc, batch, ascendSocket string
+	listen                         string
 	partial, btcPublic             bool
 }
 
@@ -44,18 +45,19 @@ func (c *compactLive) boundaryWait(check func() bool) {
 	c.t.Fatal("boundary observation deadline")
 }
 
-func (c *compactLive) boundaryPage(host, state, reason string) indexapi.CompactBlock {
+func (c *compactLive) boundaryPage(slot byte, host, state, reason string) indexapi.CompactBlock {
 	c.t.Helper()
+	chain := c.chain(slot)
 	var page indexapi.CompactBlock
 	c.boundaryWait(func() bool {
-		r, err := c.client.TransactionStatus(c.ctx, c.chain(1), host)
+		r, err := c.client.TransactionStatus(c.ctx, chain, host)
 		if err != nil || r.Block == nil || r.XAPState != state {
 			return false
 		}
 		if reason != "" && (len(r.Actions) != 1 || r.Actions[0].Reason != reason) {
 			return false
 		}
-		page, err = c.client.CompactBlock(c.ctx, indexapi.ScanRequest{Chain: c.chain(1), Height: r.Block.Height, BlockHash: r.Block.Hash, Limit: 100})
+		page, err = c.client.CompactBlock(c.ctx, indexapi.ScanRequest{Chain: chain, Height: r.Block.Height, BlockHash: r.Block.Hash, Limit: 100})
 		return err == nil && page.Done
 	})
 	return page
@@ -107,7 +109,7 @@ func (c *compactLive) boundaryOpenMint() {
 	c.deploymentIssued(ref, big.NewInt(1000))
 	c.psxtAbsent(b)
 	c.assertSpent(2, a.InputIDs(), true)
-	recovered, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, 2, page.Actions[0], c.network, c.keys[4], false)
+	recovered, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, 2, page.Actions[0], c.network, c.keys[4])
 	compactOK(c.t, err)
 	if len(recovered) != 2 {
 		c.t.Fatal("nonissuer mint recovery", len(recovered))
@@ -115,7 +117,7 @@ func (c *compactLive) boundaryOpenMint() {
 	// A recovery caller cannot move an accepted action to a different fee epoch.
 	wrongHeight := page.Actions[0]
 	wrongHeight.Position = "0"
-	if _, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, 2, wrongHeight, c.network, c.keys[4], false); !errors.Is(err, indexapi.ErrChanged) {
+	if _, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, 2, wrongHeight, c.network, c.keys[4]); !errors.Is(err, indexapi.ErrChanged) {
 		c.t.Fatal("recovery accepted an incorrect original inclusion height", err)
 	}
 	found := false
@@ -196,6 +198,8 @@ func (c *compactLive) boundaryProxy(block string) (*httptest.Server, *atomic.Int
 }
 
 func (c *compactLive) boundarySources() {
+	const slot byte = 2
+	eth := c.chain(slot)
 	// Place an empty host block before deployment and keep the previous GAS
 	// issuance/input far below the gate. B replays this exact real history.
 	c.advance(0, c.tip(0)+12)
@@ -209,14 +213,15 @@ func (c *compactLive) boundarySources() {
 	if len(empty.Tx) != 1 {
 		c.t.Fatal("unknown-ref fixture block not empty")
 	}
-	d := asset.Definition{Mode: asset.Shielded, MintAmount: big.NewInt(1000), Supply: new(big.Int), MintChain: c.chain(1)}
+	d := asset.Definition{Mode: asset.Shielded, MintAmount: big.NewInt(1000), Supply: new(big.Int), MintChain: eth}
 	ref, dp := c.deployDefinition("boundarysource", d)
 	c.advance(0, dp.Height+6)
 	var anchor string
 	regtestRPC(c.t, c.btc, "getblockhash", []any{dp.Height + 6}, false, &anchor)
-	oldGas := c.gasCoins[1]
-	mint := c.prepare(c.deploymentMint(ref, d, 1, oldGas))
-	_, minted := c.post(1, mint)
+	oldGas := c.gasCoins[slot]
+	mint := c.prepare(c.deploymentMint(ref, d, slot, oldGas))
+	mintPage, minted := c.post(slot, mint)
+	mintFee := c.feeForActionAt(mint, mintPage.Height)
 	host := c.publications[len(c.publications)-1].HostTxID
 	c.stop()
 	var ignored any
@@ -229,7 +234,7 @@ func (c *compactLive) boundarySources() {
 	c.startWith(options)
 	snHead, ethHead := c.tip(1), c.tip(2)
 	// batch=1 is intentional here: BTC advances deterministically to the gate,
-	// then its failed read lets SN advance. No sleep/race chooses the prefix.
+	// then its failed read lets ETH advance. No sleep/race chooses the prefix.
 	c.boundaryWait(func() bool {
 		status, err := c.client.Status(c.ctx)
 		if err != nil {
@@ -241,12 +246,12 @@ func (c *compactLive) boundarySources() {
 		return ok && tip.Height == int64(dp.Height)-1 && snOK && sn.Height == int64(snHead) && ethOK && eth.Height == int64(ethHead)
 	})
 	wait := func() {
-		page := c.boundaryPage(host, "rejected", "awaiting_source")
-		if len(page.Actions) != 0 || page.Fee != nil {
+		page := c.boundaryPage(slot, host, "pending", "awaiting_source")
+		if len(page.Actions) != 0 || page.Fee != nil || page.TotalFee != "0" {
 			c.t.Fatal("missing source got effects or fees")
 		}
 		c.psxtAbsent(mint)
-		c.assertSpent(c.chain(1), mint.InputIDs(), false)
+		c.assertSpent(eth, mint.InputIDs(), false)
 		items, err := c.client.SUTXOs(c.ctx, indexapi.IDsRequest{IDs: []string{indexapi.Hex(oldGas.ID)}})
 		compactOK(c.t, err)
 		if len(items.Items) != 1 || items.Items[0].SUTXO == nil || !items.Items[0].SUTXO.Spendable {
@@ -263,7 +268,7 @@ func (c *compactLive) boundarySources() {
 	count := hits.Load()
 	mode.Store(1)
 	c.boundaryWait(func() bool { return hits.Load() > count })
-	// Public SN outcome remains queryable while only B's BTC transport is down.
+	// Public ETH outcome remains queryable while only B's BTC transport is down.
 	wait()
 	mode.Store(2)
 	c.boundaryWait(func() bool {
@@ -288,12 +293,13 @@ func (c *compactLive) boundarySources() {
 	if restored != anchor {
 		c.t.Fatal("source proof anchor was replaced rather than restored")
 	}
-	page := c.boundaryPage(host, "accepted", "")
-	if len(page.Actions) != 1 || page.Fee != nil || page.TotalFee != "0" {
-		c.t.Fatal("restored source did not accept exactly one mint")
+	page := c.boundaryPage(slot, host, "accepted", "")
+	if len(page.Actions) != 1 || page.Actions[0].TxID != indexapi.Hex(mint.TxID()) ||
+		page.BlockHash != mintPage.BlockHash || page.Fee != nil || page.TotalFee != mintFee.String() {
+		c.t.Fatal("restored source did not accept the original ETH mint and fee")
 	}
 	c.deploymentIssued(ref, big.NewInt(1000))
-	c.assertSpent(c.chain(1), mint.InputIDs(), true)
+	c.assertSpent(eth, mint.InputIDs(), true)
 	c.advance(0, dp.Height+12)
 	c.deploymentSpendable(minted[2], true)
 	// Source-priority rejection of hostile bytes, not a claim of valid proof
@@ -305,18 +311,18 @@ func (c *compactLive) boundarySources() {
 	body, err := txcore.Parse(env.Data, c.network.Budget)
 	compactOK(c.t, err)
 	body.Mint.Ref = unknown
-	body.Inputs[0].ID = envelope.NewLongRef(minted[2].ID)
+	body.Inputs[0].ID = minted[2].ID
 	env.Data, err = body.Encode(shape(envelope.Mint, 0, []int{1}, []int{1, 1, 1}), c.network.Budget)
 	compactOK(c.t, err)
 	raw, err := envelope.Encode(env, c.network.Budget.Bytes)
 	compactOK(c.t, err)
-	badHost := c.deploymentRawSN(raw)
+	badHost := c.deploymentRawETH(raw)
 	checkAbsent := func() {
-		bad := c.boundaryPage(badHost, "rejected", "invalid_source")
-		if len(bad.Actions) != 0 || bad.Fee != nil {
+		bad := c.boundaryPage(slot, badHost, "rejected", "invalid_source")
+		if len(bad.Actions) != 0 || bad.Fee != nil || bad.TotalFee != "0" {
 			c.t.Fatal("complete absent source obtained effects")
 		}
-		c.assertSpent(c.chain(1), []envelope.OutPoint{minted[2].ID}, false)
+		c.assertSpent(eth, []envelope.OutPoint{minted[2].ID}, false)
 		for i := range body.Outputs {
 			c.absentFee(indexapi.Hex(envelope.OutPoint{Hash: env.TxHash(), Index: uint32(i)}))
 		}
@@ -325,7 +331,11 @@ func (c *compactLive) boundarySources() {
 	c.deploymentIssued(ref, big.NewInt(1000))
 	c.stop()
 	c.startWith(options)
-	c.boundaryPage(host, "accepted", "")
+	page = c.boundaryPage(slot, host, "accepted", "")
+	if len(page.Actions) != 1 || page.Actions[0].TxID != indexapi.Hex(mint.TxID()) ||
+		page.BlockHash != mintPage.BlockHash || page.Fee != nil || page.TotalFee != mintFee.String() {
+		c.t.Fatal("cold replay changed accepted ETH mint or fee")
+	}
 	checkAbsent()
 	c.deploymentIssued(ref, big.NewInt(1000))
 	c.t.Log("DEPLOYMENT_BOUNDARY_SOURCE_PASS: isolated missing AssetRef, BTC RPC unavailable, healthy h+D-1, same-hash restoration, complete absent source and cold recovery")

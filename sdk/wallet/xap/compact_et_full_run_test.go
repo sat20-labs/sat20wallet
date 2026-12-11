@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"io"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -30,14 +31,14 @@ import (
 const (
 	etFullLiveData    = "compact-ef-live"
 	etFullColdData    = "compact-ef-cold"
-	etFullStartHeight = 1
+	etFullStartHeight = 0
 )
 
 // Accept only the typed holder returned by the separately pinned offline
 // loader. A declaration, or the server's advertised pins, cannot supply it.
-func etFullProofPins(t *testing.T, p *config.EthereumLocalFullProofs) [3]indexapi.Relation {
+func etFullProofPins(t *testing.T, p *config.EthereumLocalFullProofs) [txcore.EthereumFullProfileCount]indexapi.Relation {
 	t.Helper()
-	var out [3]indexapi.Relation
+	var out [txcore.EthereumFullProfileCount]indexapi.Relation
 	pins := p.Pins()
 	if len(pins) != len(out) || !p.Mint().MatchesLayout(1, true, p.Budget()) || !p.FundedMove().MatchesBudget(p.Budget()) || p.Move() == nil {
 		t.Fatal("local ETH F requires the complete loaded and pinned proof set")
@@ -94,7 +95,8 @@ func (c *compactLive) etFullDeploy(q indexapi.Query, host string, terms asset.Pu
 	compactOK(c.t, err)
 	if q.ExpectedView == nil || r.View == nil || !r.View.Equal(*q.ExpectedView) || d.Origin.Chain != btc || d.Origin.HostTxID != host ||
 		d.Origin.Block != *r.Block || d.Origin.TxID != id.String() || !reflect.DeepEqual(d.Terms, terms) ||
-		terms.SelfMint || terms.MintChain != etFullChain || terms.MintAmount.Cmp(big.NewInt(125)) != 0 || terms.Supply.Cmp(big.NewInt(250)) != 0 {
+		terms.SelfMint || terms.MintChain != etFullChain || terms.MintMode != txcore.TierFullyHidden ||
+		terms.MintAmount.Cmp(big.NewInt(125)) != 0 || terms.Supply.Cmp(terms.MintAmount) != 0 {
 		c.t.Fatal("local ETH F did not read the original permissionless BTC deployment and its fixed issuance")
 	}
 	for _, branch := range q.ExpectedView.Chains {
@@ -167,7 +169,11 @@ func (c *compactLive) etFullIssued(q indexapi.Query, d xapsdk.BTCPublicDeploymen
 				compactOK(c.t, err)
 				ticker = m.Ticker()
 			}
-			if ticker != d.Terms.Ticker {
+			want := d.Terms.Ticker
+			if count == 0 {
+				want = etFixtureTransparentTicker
+			}
+			if ticker != want || d.Terms.Ticker == etFixtureTransparentTicker {
 				c.t.Fatal("accepted local ETH mint used a different business deployment")
 			}
 			count++
@@ -176,10 +182,18 @@ func (c *compactLive) etFullIssued(q indexapi.Query, d xapsdk.BTCPublicDeploymen
 	if count != len(actions) {
 		c.t.Fatal("missing actual local ETH mint from canonical history")
 	}
-	return new(big.Int).Mul(d.Terms.MintAmount, big.NewInt(int64(count)))
+	// The first actual T MINT belongs to a distinct public deployment.
+	issued := new(big.Int).Mul(d.Terms.MintAmount, big.NewInt(int64(count-1)))
+	btc := c.chain(0)
+	actual, err := c.client.ResolvePublicDeployment(c.ctx, indexapi.NameRequest{Query: q, Name: d.Terms.Ticker, TickerOnly: true, Chain: &btc}, c.network)
+	compactOK(c.t, err)
+	if actual.Origin.TxID != d.Origin.TxID || actual.Issued == nil || actual.Issued.Cmp(issued) != 0 {
+		c.t.Fatal("accepted F issuance count differs from the independently scanned canonical history")
+	}
+	return issued
 }
 
-func (c *compactLive) etFullPaidGas(r indexapi.TransactionResponse, ticker string, payer ethcommon.Address) (etLocalTNote, envelope.OutPoint) {
+func (c *compactLive) etFullPaidGas(r indexapi.TransactionResponse, ticker string, payer ethcommon.Address, wantGas *big.Int) (etLocalTNote, envelope.OutPoint) {
 	c.t.Helper()
 	if r.Chain != etFullChain || r.XAPState != "accepted" || r.Block == nil || len(r.Actions) != 1 {
 		c.t.Fatal("local ETH F requires the actual first E-T paid mint")
@@ -188,12 +202,12 @@ func (c *compactLive) etFullPaidGas(r indexapi.TransactionResponse, ticker strin
 	m, err := txcore.ParseEthereumPaidMint(a.Envelope, etFullChain, c.network.Budget.Bytes)
 	compactOK(c.t, err)
 	ctx := envelope.Context{Universe: c.network.Policy.Instance().Universe, Chain: etFullChain}
-	h, err := m.HostedTxHash(ctx, r.HostTxID)
+	h, err := m.CanonicalID(ctx, r.HostTxID, a.Base, c.network.Budget.Bytes)
 	compactOK(c.t, err)
 	business, gas := envelope.OutPoint{Hash: h, Index: 0}, envelope.OutPoint{Hash: h, Index: 1}
 	if m.Ticker != ticker || h.String() != a.TxID || !slices.Equal(a.SUTXOIDs, etLocalTIDs([]envelope.OutPoint{business, gas})) ||
 		m.Change == nil || len(m.Change.PublicAssets) != 1 || m.Change.PublicAssets[0].Ticker != "gas" ||
-		m.Change.PublicAssets[0].Amount.Cmp(big.NewInt(90)) != 0 {
+		m.Change.PublicAssets[0].Amount.Cmp(wantGas) != 0 {
 		c.t.Fatal("the first actual paid mint lost its original XAP Gas change")
 	}
 	owner, err := txcore.DecodeEthereumEOACondition(etFullChain, *m.Change)
@@ -233,7 +247,7 @@ func etFullSeed(t *testing.T) [32]byte {
 func etFullRefs(ids []envelope.OutPoint) []envelope.TxIn {
 	ins := make([]envelope.TxIn, len(ids))
 	for i, id := range ids {
-		ins[i] = envelope.TxIn{PreviousOutPoint: envelope.NewLongRef(id), Sequence: ^uint32(0)}
+		ins[i] = envelope.TxIn{PreviousOutPoint: id, Sequence: ^uint32(0)}
 	}
 	return ins
 }
@@ -253,15 +267,15 @@ func (c *compactLive) etFullPrevious(q indexapi.Query, a etFullReceipt) txcore.F
 	p, err := c.client.NotePublication(c.ctx, indexapi.PublicationRequest{Query: q, SUTXOID: a.outs[0].String()})
 	compactOK(c.t, err)
 	if !p.Current || p.System || p.Chain != etFullChain || p.Output != 0 || p.TxID != a.p.String() || p.HostTxID != strings.TrimPrefix(a.host, "0x") ||
-		p.Block != a.block || !bytes.Equal(p.Envelope, a.data) || !slices.Equal(p.SUTXOIDs, etLocalTIDs(a.outs)) || !slices.Equal(p.Inputs, etLocalTIDs(a.inputs)) {
+		p.Block != a.block || !bytes.Equal(p.Envelope, a.data) || !bytes.Equal(p.Base, a.base) || !slices.Equal(p.SUTXOIDs, etLocalTIDs(a.outs)) || !slices.Equal(p.Inputs, etLocalTIDs(a.inputs)) {
 		c.t.Fatal("local ETH F proof and recovery need the exact originally accepted host and calldata")
 	}
 	return txcore.FullNativePrevious{ID: a.outs[0], Birth: envelope.Context{Universe: c.network.Policy.Instance().Universe, Chain: etFullChain},
-		HostTxID: p.HostTxID, Carrier: bytes.Clone(p.Envelope)}
+		HostTxID: p.HostTxID, Carrier: bytes.Clone(p.Envelope), Base: bytes.Clone(p.Base), Slots: maps.Clone(c.network.Slots)}
 }
 
 func (c *compactLive) openETFullMint(q indexapi.Query, a etFullReceipt, v txcore.View, d txcore.EthereumPublicMintDeployment,
-	sender, receiver *xapsdk.PersonalKeys, payer ethcommon.Address) (txcore.FullNativeOpening, etLocalTNote) {
+	sender, receiver *xapsdk.PersonalKeys, payer ethcommon.Address, wantGas *big.Int) (txcore.FullNativeOpening, etLocalTNote) {
 	c.t.Helper()
 	p := c.etFullPrevious(q, a)
 	m, err := txcore.ParseEthereumFullMint(p.Carrier, v.Context, c.network.Budget.Bytes)
@@ -286,7 +300,7 @@ func (c *compactLive) openETFullMint(q indexapi.Query, a etFullReceipt, v txcore
 	}
 	outs := m.Outputs()
 	if len(outs) != 2 || len(a.outs) != 2 || len(outs[1].PublicAssets) != 1 || outs[1].PublicAssets[0].Ticker != "gas" ||
-		outs[1].PublicAssets[0].Amount.Cmp(big.NewInt(67)) != 0 {
+		outs[1].PublicAssets[0].Amount.Cmp(wantGas) != 0 {
 		c.t.Fatal("full-private MINT lacks its separate exact ordinary Gas return")
 	}
 	owner, err := txcore.DecodeEthereumEOACondition(etFullChain, outs[1])
@@ -308,7 +322,13 @@ type etFullTrace struct {
 	payer            ethcommon.Address
 }
 
-func (c *compactLive) runETFull(first indexapi.TransactionResponse, terms asset.PublicDeployTerms, deployment string, ref asset.Ref) *etFullTrace {
+const (
+	etFullLocalGas = 525
+	etFullPayFee   = 15
+)
+
+func (c *compactLive) fundETFull(first indexapi.TransactionResponse, terms asset.PublicDeployTerms, deployment string, ref asset.Ref,
+	fundedGas *big.Int) *etFullTrace {
 	c.t.Helper()
 	pins := etFullProofPins(c.t, c.ethFull)
 	q := c.etFullPins(pins)
@@ -331,12 +351,14 @@ func (c *compactLive) runETFull(first indexapi.TransactionResponse, terms asset.
 			}
 		}
 	}
-	paidGas, business := c.etFullPaidGas(first, terms.Ticker, a.addr)
+	wantChange := new(big.Int).Add(fundedGas, c.etFixtureGas(etFullPayFee+etFullMix.shape().fee))
+	wantPaidGas := new(big.Int).Add(wantChange, c.etFixtureGas(etFullPayFee+etFullMint.shape().fee))
+	paidGas, business := c.etFullPaidGas(first, etFixtureTransparentTicker, a.addr, wantPaidGas)
 	trace.ordinaryBusiness = business
 	// Native account fee funding is independent of the existing XAP Gas.
 	c.fundETLocalT(b.addr)
 	c.fundETLocalT(next.addr)
-	trace.t[0] = c.postETLocalT("eth_f_payer_gas", a, a.addr, []etLocalTNote{paidGas}, ref, 4)
+	trace.t[0] = c.postETLocalT("eth_f_payer_gas", a, a.addr, []etLocalTNote{paidGas}, ref, etFullPayFee)
 	q = c.readETLocalT(trace.t[0], ref)
 	v := c.etFullView(q, source, ref)
 	d := txcore.EthereumPublicMintDeployment{Host: v.NativeDeployments[terms.Ticker], Terms: source.Terms,
@@ -345,24 +367,24 @@ func (c *compactLive) runETFull(first indexapi.TransactionResponse, terms asset.
 	ids := []envelope.OutPoint{gas.ID}
 	fee := c.etFullQuote(etFullMint, ids, ref)
 	change := new(big.Int).Sub(gas.Output.PublicAssets[0].Amount, fee)
-	if change.Cmp(big.NewInt(67)) != 0 {
-		c.t.Fatal("local payer did not get 86 real XAP Gas before F MINT")
+	if change.Cmp(wantChange) != 0 {
+		c.t.Fatal("F MINT change differs from the funded move budget", change, wantChange)
 	}
-	fout := txcore.TieredTransferOutput{Tier: txcore.TierFullyHidden, SpendChain: etFullChain}
-	returnGas := txcore.TieredTransferOutput{Tier: txcore.TierTransparent, SpendChain: etFullChain, PublicCondition: gas.Output.PublicCondition,
-		PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: change}}}
 	seed := etFullSeed(c.t)
 	defer clear(seed[:])
-	data, err := c.ethFull.Mint().Build(v, d, []txcore.FullNativePublicInput{gas}, txcore.PrivateMintBody{Ticker: terms.Ticker,
-		TieredTransfer: txcore.TieredTransfer{Context: v.Context, Inputs: etFullRefs(ids), Fee: fee, ExtraFee: new(big.Int),
-			Outputs: []txcore.TieredTransferOutput{fout, returnGas}}}, recipients[1], seed, trace.keys[0].SenderRecovery)
-	compactOK(c.t, err)
-	trace.f[0] = c.postETFull(pins, *q.ExpectedView, etFullMint, a, data, ids, terms.Ticker, ref)
+	plan, data, signedMint := c.signETPublicMint(q, v, a, d, []txcore.FullNativePublicInput{gas},
+		recipients[1], seed, trace.keys[0].SenderRecovery, nil, c.ethFull.Mint())
+	if plan.Outputs[0].Tier != txcore.TierFullyHidden || plan.Fee.Cmp(fee) != 0 ||
+		plan.Outputs[1].PublicAssets[0].Amount.Cmp(change) != 0 {
+		c.t.Fatal("shared issuance plan differs from the independently quoted F payout and Gas change")
+	}
+	fout := plan.Outputs[0]
+	trace.f[0] = c.postETFull(pins, *q.ExpectedView, etFullMint, a, data, ids, terms.Ticker, ref, signedMint)
 	q = c.readETFull(pins, trace.f[0], ref)
 	v = c.etFullView(q, source, ref)
 	c.etLocalTSpent(q, trace.f[0].outs, []bool{false, false})
-	f1, changeNote := c.openETFullMint(q, trace.f[0], v, d, trace.keys[0], trace.keys[1], a.addr)
-	trace.t[1] = c.postETLocalT("eth_f_receiver_gas", a, b.addr, []etLocalTNote{changeNote}, ref, 4)
+	f1, changeNote := c.openETFullMint(q, trace.f[0], v, d, trace.keys[0], trace.keys[1], a.addr, wantChange)
+	trace.t[1] = c.postETLocalT("eth_f_receiver_gas", a, b.addr, []etLocalTNote{changeNote}, ref, etFullPayFee)
 	q = c.readETLocalT(trace.t[1], ref)
 	v = c.etFullView(q, source, ref)
 	d.Issued = c.etFullIssued(q, source, trace.firstMint, trace.f[0].p.String())
@@ -371,33 +393,43 @@ func (c *compactLive) runETFull(first indexapi.TransactionResponse, terms asset.
 	ids = []envelope.OutPoint{p.ID, gas.ID}
 	c.etLocalTSpent(q, ids, []bool{false, false})
 	fee = c.etFullQuote(etFullMix, ids, ref)
-	if new(big.Int).Sub(gas.Output.PublicAssets[0].Amount, fee).Cmp(big.NewInt(38)) != 0 {
-		c.t.Fatal("independent receiver did not get exactly 63 real XAP Gas before the funded F move")
+	if got := new(big.Int).Sub(gas.Output.PublicAssets[0].Amount, fee); got.Cmp(fundedGas) != 0 {
+		c.t.Fatal("independent receiver's paid F move misses its Gas budget", got, fundedGas)
 	}
 	nextSeed := etFullSeed(c.t)
 	defer clear(nextSeed[:])
-	data, err = c.ethFull.FundedMove().Build(v, d, p, gas, txcore.TieredTransfer{Context: v.Context, Inputs: etFullRefs(ids),
+	data, err := c.ethFull.FundedMove().Build(v, d, p, gas, txcore.TieredTransfer{Context: v.Context, Inputs: etFullRefs(ids),
 		Outputs: []txcore.TieredTransferOutput{fout}, Fee: fee, ExtraFee: new(big.Int)}, f1, trace.keys[1].SpendSecret,
 		recipients[2], nextSeed, trace.keys[1].SenderRecovery)
 	compactOK(c.t, err)
 	trace.f[1] = c.postETFull(pins, *q.ExpectedView, etFullMix, b, data, ids, terms.Ticker, ref)
-	q = c.readETFull(pins, trace.f[1], ref)
-	v = c.etFullView(q, source, ref)
-	f2 := c.openETFullTransfer(q, trace.f[1], v, trace.keys[2], trace.keys[1], terms.Ticker, terms.MintAmount, big.NewInt(38))
-	p = c.etFullPrevious(q, trace.f[1])
-	ids = []envelope.OutPoint{p.ID}
+	c.readETFull(pins, trace.f[1], ref)
+	return trace
+}
+
+func (c *compactLive) runETFull(first indexapi.TransactionResponse, terms asset.PublicDeployTerms, deployment string, ref asset.Ref) *etFullTrace {
+	c.t.Helper()
+	trace := c.fundETFull(first, terms, deployment, ref, c.etFixtureGas(etFullLocalGas))
+	pins := etFullProofPins(c.t, c.ethFull)
+	q := c.etFullPins(pins)
+	v := c.etFullView(q, trace.deploy, ref)
+	f2 := c.openETFullTransfer(q, trace.f[1], v, trace.keys[2], trace.keys[1], terms.Ticker, terms.MintAmount, c.etFixtureGas(etFullLocalGas))
+	p := c.etFullPrevious(q, trace.f[1])
+	ids := []envelope.OutPoint{p.ID}
 	c.etLocalTSpent(q, ids, []bool{false})
-	fee = c.etFullQuote(etFullMove, ids, ref)
+	fee := c.etFullQuote(etFullMove, ids, ref)
 	lastSeed := etFullSeed(c.t)
 	defer clear(lastSeed[:])
-	data, err = c.ethFull.Move().Build(v, p, txcore.TieredTransfer{Context: v.Context, Inputs: etFullRefs(ids),
-		Outputs: []txcore.TieredTransferOutput{fout}, Fee: fee, ExtraFee: new(big.Int)}, f2, trace.keys[2].SpendSecret,
-		recipients[3], lastSeed, trace.keys[2].SenderRecovery)
+	recipient, err := xapsdk.CompactRecipient(trace.keys[3])
 	compactOK(c.t, err)
-	trace.f[2] = c.postETFull(pins, *q.ExpectedView, etFullMove, next, data, ids, terms.Ticker, ref)
+	data, err := c.ethFull.Move().Build(v, p, txcore.TieredTransfer{Context: v.Context, Inputs: etFullRefs(ids),
+		Outputs: []txcore.TieredTransferOutput{{Tier: txcore.TierFullyHidden, SpendChain: etFullChain}}, Fee: fee, ExtraFee: new(big.Int)},
+		f2, trace.keys[2].SpendSecret, recipient, lastSeed, trace.keys[2].SenderRecovery)
+	compactOK(c.t, err)
+	trace.f[2] = c.postETFull(pins, *q.ExpectedView, etFullMove, etFullActor(c.t, 5), data, ids, terms.Ticker, ref)
 	q = c.readETFull(pins, trace.f[2], ref)
 	trace.live = *q.ExpectedView
-	c.checkETFullEnd(q, trace, source, ref)
+	c.checkETFullEnd(q, trace, trace.deploy, ref)
 	return trace
 }
 
@@ -407,7 +439,7 @@ func (c *compactLive) checkETFullEnd(q indexapi.Query, r *etFullTrace, d xapsdk.
 		c.t.Fatal("private transfer changed the original fixed issuance")
 	}
 	v := c.etFullView(q, d, ref)
-	c.openETFullTransfer(q, r.f[2], v, r.keys[3], r.keys[2], d.Terms.Ticker, d.Terms.MintAmount, big.NewInt(14))
+	c.openETFullTransfer(q, r.f[2], v, r.keys[3], r.keys[2], d.Terms.Ticker, d.Terms.MintAmount, c.etFixtureGas(375))
 	c.etLocalTSpent(q, []envelope.OutPoint{r.t[0].out.id, r.f[0].outs[0], r.f[0].outs[1], r.t[1].out.id, r.f[1].outs[0],
 		r.f[2].outs[0], r.ordinaryBusiness}, []bool{true, true, true, true, true, false, false})
 }
@@ -442,12 +474,12 @@ func (c *compactLive) proveETFullReplay(r *etFullTrace, ref asset.Ref) {
 	v := c.etFullView(q, d, ref)
 	dep := txcore.EthereumPublicMintDeployment{Host: v.NativeDeployments[d.Terms.Ticker], Terms: d.Terms,
 		Issued: c.etFullIssued(q, d, r.firstMint, r.f[0].p.String())}
-	c.openETFullMint(q, r.f[0], v, dep, r.keys[0], r.keys[1], r.payer)
-	c.openETFullTransfer(q, r.f[1], v, r.keys[2], r.keys[1], d.Terms.Ticker, d.Terms.MintAmount, big.NewInt(38))
+	c.openETFullMint(q, r.f[0], v, dep, r.keys[0], r.keys[1], r.payer, c.etFixtureGas(etFullLocalGas+etFullPayFee+etFullMix.shape().fee))
+	c.openETFullTransfer(q, r.f[1], v, r.keys[2], r.keys[1], d.Terms.Ticker, d.Terms.MintAmount, c.etFixtureGas(etFullLocalGas))
 	c.checkETFullEnd(q, r, d, ref)
 }
 
-func (r *etFullTrace) report() map[string]any {
+func (r *etFullTrace) report(c *compactLive) map[string]any {
 	labels := [...]string{"ethereum_full_mint", "ethereum_first_funded_move", "ethereum_next_owner_move"}
 	rows := make([]map[string]any, 0, len(r.f))
 	for i, a := range r.f {
@@ -456,5 +488,5 @@ func (r *etFullTrace) report() map[string]any {
 			"outputs": etLocalTIDs(a.outs), "xap_fee": a.fee.String(), "native_eth_fee_wei": a.nativeFee.String()})
 	}
 	return map[string]any{"replay": "independent fresh sidecar on the same canonical history", "actions": rows,
-		"ordinary_gas_payments": etLocalTReport(r.t[:]), "terminal_fixture_basket": map[string]string{r.deploy.Terms.Ticker: r.deploy.Terms.MintAmount.String(), "gas": "14"}}
+		"ordinary_gas_payments": etLocalTReport(r.t[:]), "terminal_fixture_basket": map[string]string{r.deploy.Terms.Ticker: r.deploy.Terms.MintAmount.String(), "gas": c.etFixtureGas(375).String()}}
 }

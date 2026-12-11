@@ -45,9 +45,9 @@ func BuildRegtestBitcoinFullMintSpend(base *wire.MsgTx, ctx envelope.Context, pr
 	if len(body.Inputs) != 2 {
 		return nil, indexapi.ErrRequest
 	}
-	virtual, virtualLong := body.Inputs[0].PreviousOutPoint.Long()
-	gasID, gasLong := body.Inputs[1].PreviousOutPoint.Long()
-	if !virtualLong || !gasLong || virtual == gasID {
+	virtual := body.Inputs[0].PreviousOutPoint
+	gasID := body.Inputs[1].PreviousOutPoint
+	if virtual.Hash == (envelope.TxID{}) || gasID.Hash == (envelope.TxID{}) || virtual == gasID {
 		return nil, indexapi.ErrRequest
 	}
 	fund, err := readBTCFees([]BitcoinFeeInput{gas}, gasFact.PkScript)

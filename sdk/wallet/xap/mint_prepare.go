@@ -30,6 +30,9 @@ type MintRequest struct {
 // Fees come from the separately supplied inputs/change in this convenience
 // path; the lower-level API also supports paying GAS mint fees from issuance.
 func (c *IndexClient) PrepareMint(ctx context.Context, keys *PersonalKeys, r MintRequest, n CompactNetwork, p *txcore.Prover, verifier *txcore.Verifier) (*PreparedAction, error) {
+	if err := asset.ValidateMintChain(r.Chain); err != nil {
+		return nil, err
+	}
 	if keys == nil || n.Policy == nil || keys.Universe != n.Policy.Instance().Universe || r.Ref.Validate() != nil {
 		return nil, indexapi.ErrRequest
 	}

@@ -24,7 +24,30 @@ import (
 var compactUniverse = sha256.Sum256([]byte("XAP-NoteID-basket-three-real-devchains-20261109"))
 var liveBudget = txcore.Budget{Bytes: 64000, Work: 4000000}
 
-const compactNativeTMode = "XAP_SDK_BTC_NATIVE_T"
+const (
+	compactNativeTMode = "XAP_SDK_BTC_NATIVE_T"
+	btcETHFullMode     = "XAP_SDK_BTC_ETH_FULL_F"
+	btcETHFullLive     = "compact-btc-eth-full-f-data"
+)
+
+func checkBTCETHFullSelect(t *testing.T) bool {
+	t.Helper()
+	mode := os.Getenv(btcETHFullMode)
+	if mode == "" || mode == "0" {
+		return false
+	}
+	if mode != "1" || os.Getenv("XAP_SDK_COMPACT") != "1" || runtime.GOOS != "darwin" ||
+		compactETMode() || os.Getenv(compactNativeMMode) == "1" || compactM2Enabled() ||
+		os.Getenv(compactNativeFMode) == "1" || os.Getenv(compactNativeTMode) == "1" ||
+		os.Getenv("XAP_SDK_NATIVE_T_ETH_D3") == "1" || os.Getenv(ethSNMode) == "1" ||
+		os.Getenv("XAP_SDK_ET_LOCAL_T") == "1" || os.Getenv("XAP_SDK_ET_LOCAL_F") == "1" ||
+		os.Getenv("XAP_SDK_ET_LOCAL_M") == "1" || os.Getenv("XAP_DEPLOYMENT") == "1" ||
+		os.Getenv("XAP_DEPLOYMENT_BOUNDARY") == "1" || os.Getenv("XAP_GAS_MULTIBATCH") == "1" ||
+		os.Getenv("XAP_PSXT") == "1" {
+		t.Fatal("BTC→ETH F requires its exclusive owned Darwin three-host fixture")
+	}
+	return true
+}
 
 func compactOK(t *testing.T, e error) {
 	t.Helper()
@@ -58,6 +81,9 @@ func TestCompactPrepareRegtest(t *testing.T) {
 	}
 	if os.Getenv(compactNativeFMode) == "1" {
 		t.Fatal("use the explicit owned native F setup entrypoint")
+	}
+	if os.Getenv(btcETHFullMode) == "1" {
+		t.Fatal("use the explicit owned BTC→ETH F setup entrypoint")
 	}
 	if os.Getenv(compactNativeTMode) == "1" {
 		t.Fatal("use the explicit owned native T setup entrypoint")
@@ -93,8 +119,12 @@ func prepareCompactRegtest(t *testing.T, isolated func(*config.CompactParameters
 	if os.Getenv("XAP_DEPLOYMENT") == "1" && os.Getenv("XAP_GAS_MULTIBATCH") != "1" {
 		m.TickerRule.Height = 200 // fixed activation boundary for non-retroactivity
 	}
-	if os.Getenv("XAP_GAS_MULTIBATCH") == "1" || compactETMode() {
+	// M2 exercises two independent ordinary business flows from real Gas batches.
+	if os.Getenv("XAP_GAS_MULTIBATCH") == "1" || compactETMode() || nativeM2 {
 		m.Gas.Registration.Definition.Supply = new(big.Int).Mul(m.Gas.Registration.Definition.MintAmount, big.NewInt(2))
+	}
+	if compactETMode() {
+		m.Gas.Registration.Definition.Supply = new(big.Int).Mul(m.Gas.Registration.Definition.MintAmount, big.NewInt(int64(etGasBatches())))
 	}
 	path := filepath.Join(dir, "compact-params")
 	compactOK(t, os.Mkdir(path, 0700))
@@ -145,6 +175,34 @@ func prepareCompactRegtest(t *testing.T, isolated func(*config.CompactParameters
 			compactOK(t, err)
 			safetySave(t, filepath.Join(path, layout.Relation()+".bin"), raw)
 			m.SemiProfiles = append(m.SemiProfiles, config.SemiProfile{Layout: layout, Digest: digest})
+		}
+	}
+	if compactETPrivateBTCMints() {
+		for _, tier := range []txcore.DisclosureTier{txcore.TierAssetHidden, txcore.TierFullyHidden} {
+			relation, raw, digest, err := txcore.PrepareBTCPrivateMintDev(tier, 1, true, liveBudget)
+			compactOK(t, err)
+			profile := config.MintProfile{Relation: relation, Tier: tier, GasInputs: 1, HasChange: true, Digest: digest}
+			safetySave(t, filepath.Join(path, profile.File()), raw)
+			m.MintProfiles = append(m.MintProfiles, profile)
+		}
+		if *btcBasketCase {
+			for _, layout := range btcBasketLayouts() {
+				_, raw, digest, err := txcore.PrepareBasketDev(layout, liveBudget)
+				compactOK(t, err)
+				profile := config.BasketProfile{Layout: layout, Digest: digest}
+				safetySave(t, filepath.Join(path, profile.File()), raw)
+				m.BasketProfiles = append(m.BasketProfiles, profile)
+			}
+		} else {
+			layout := etBTCSemiSpendLayout()
+			raw, digest, err := txcore.PrepareSemiDevelopment(layout, liveBudget)
+			compactOK(t, err)
+			safetySave(t, filepath.Join(path, layout.Relation()+".bin"), raw)
+			m.SemiProfiles = append(m.SemiProfiles, config.SemiProfile{Layout: layout, Digest: digest})
+			relation, raw, digest, err := txcore.PrepareBTCFullMintSpendDev(true, liveBudget)
+			compactOK(t, err)
+			safetySave(t, filepath.Join(path, relation+".bin"), raw)
+			m.BTCFullMintSpendPin = digest
 		}
 	}
 	if isolated != nil {

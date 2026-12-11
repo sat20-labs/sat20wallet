@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"math/big"
 	"path/filepath"
 	"strings"
@@ -36,6 +35,7 @@ type compactBTCETHOriginal struct {
 	predecessor     envelope.OutPoint
 	ethLock         []byte
 	ethGas          *big.Int
+	registration    *snwire.MsgTx
 }
 
 // compactBTCETHFeeInput carries the one input already authenticated by the
@@ -97,14 +97,14 @@ func (c *compactLive) prepareBTCETHCombinedOriginal(mint xapsdk.BitcoinFeeInput,
 	if change.Sign() <= 0 {
 		c.t.Fatal("fixed Gas batch must cover the ETH leg, BTC Gas change and quoted XAP fee separately from sats")
 	}
-	body := txcore.TieredTransfer{Context: ctx, Inputs: []envelope.TxIn{{PreviousOutPoint: envelope.NewLongRef(id), Sequence: base.TxIn[0].Sequence}},
+	body := txcore.TieredTransfer{Context: ctx, Inputs: []envelope.TxIn{{PreviousOutPoint: id, Sequence: base.TxIn[0].Sequence}},
 		Outputs: []txcore.TieredTransferOutput{
-			{Tier: txcore.TierTransparent, SpendChain: btc, PublicCondition: prev.PkScript, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: change}}},
-			{Tier: txcore.TierTransparent, SpendChain: eth, PublicCondition: ethLock, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: new(big.Int).Set(ethGas)}}},
+			{Tier: txcore.TierTransparent, SpendChain: btc, PublicCondition: prev.PkScript, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: change}}},
+			{Tier: txcore.TierTransparent, SpendChain: eth, PublicCondition: ethLock, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: new(big.Int).Set(ethGas)}}},
 		}, Fee: fee, ExtraFee: new(big.Int)}
-	unsigned, err := xapsdk.BuildRegtestBitcoinMixedTransparentTransfer(base, ctx, body, []uint64{1, 0}, facts.TermsView.Enabled, c.signer, funding, feeSat, c.network.Budget.Bytes)
+	host, walletTerms, err := c.client.SignBitcoinGasExport(c.ctx, indexapi.Query{Scope: indexapi.Live, ExpectedView: &facts.Snapshot}, c.network,
+		c.signer, base, body, []uint64{1, 0}, funding, feeSat)
 	compactOK(c.t, err)
-	host := c.signETFunder(unsigned, previous, id)
 
 	h := host.TxHash()
 	carrier := uint32(len(base.TxOut))
@@ -114,7 +114,7 @@ func (c *compactLive) prepareBTCETHCombinedOriginal(mint xapsdk.BitcoinFeeInput,
 		map[envelope.OutPoint]bool{id: true}, c.network.Budget)
 	compactOK(c.t, err)
 	physical, virtual := envelope.OutPoint{Hash: h, Index: 0}, envelope.OutPoint{Hash: terms.TxID, Index: 1}
-	if terms.HostTxID != h || terms.TxID == h || len(terms.Outputs) != 2 || !terms.Outputs[0].Physical || terms.Outputs[0].ID != physical ||
+	if terms.TxID != walletTerms.TxID || !bytes.Equal(terms.Base, walletTerms.Base) || terms.HostTxID != h || terms.TxID == h || len(terms.Outputs) != 2 || !terms.Outputs[0].Physical || terms.Outputs[0].ID != physical ||
 		terms.Outputs[1].Physical || terms.Outputs[1].ID != virtual || terms.Outputs[1].Descriptor.SpendChain != eth ||
 		!bytes.Equal(terms.Outputs[1].Descriptor.PublicCondition, ethLock) || terms.Fee.Cmp(fee) != 0 {
 		c.t.Fatal("signed H does not contain the exact H:0 and original P:1 Gas routes")
@@ -132,9 +132,12 @@ func (c *compactLive) prepareBTCETHCombinedOriginal(mint xapsdk.BitcoinFeeInput,
 	}
 	var raw bytes.Buffer
 	compactOK(c.t, host.Serialize(&raw))
+	registration, err := xapsdk.BitcoinETHRegistration(terms)
+	compactOK(c.t, err)
 	return compactBTCETHOriginal{instance: c.instance, universe: ctx.Universe, raw: raw.Bytes(), payload: terms.Payload,
 		hostID: h, witness: host.WitnessHash(), carrier: carrier, local: terms.Outputs[0].ID, imported: terms.Outputs[1].ID,
-		predecessor: terms.Inputs[0], ethLock: terms.Outputs[1].Descriptor.PublicCondition, ethGas: terms.Outputs[1].Descriptor.PublicAssets[0].Amount}
+		predecessor: terms.Inputs[0], ethLock: terms.Outputs[1].Descriptor.PublicCondition, ethGas: terms.Outputs[1].Descriptor.PublicAssets[0].Amount,
+		registration: registration}
 }
 
 // The two external fixture builders do not expose SDK's internal signer.
@@ -205,39 +208,10 @@ func (c *compactLive) compactBTCETHSourceEnv(id indexapi.Identity, socket string
 	return "XAP_DEV_ASCEND_SOCKET=" + socket, "SATOSHINET_RPCTEST_XAP_COMBINED=" + string(bind)
 }
 
-// registration is deliberately constructible before confirmation, for the
-// negative no-source case. Constructing the stock metadata does not admit it.
-func (o compactBTCETHOriginal) registration() (*snwire.MsgTx, error) {
-	if o.hostID == (envelope.TxID{}) || len(o.ethLock) != 21 || o.ethLock[0] != 1 {
-		return nil, fmt.Errorf("missing original BTC host or Ethereum EOA lock")
-	}
-	locator, err := hex.DecodeString(o.hostID.String()) // stock locator uses display order
-	if err != nil {
-		return nil, err
-	}
-	ascend, err := sncommon.EncodePureXAPAscendScript(append([]byte{0, byte(sncommon.DevXAPBTCChain)}, locator...))
-	if err != nil {
-		return nil, err
-	}
-	descend, err := sncommon.DescendD3Script(sncommon.DescendD3Payload{Destination: sncommon.DevXAPETHChain, Kind: sncommon.DescendD3XAP, PayScript: o.ethLock})
-	if err != nil {
-		return nil, err
-	}
-	r := snwire.NewMsgTx(snwire.TxVersion)
-	in := snwire.NewTxIn(&snwire.OutPoint{Index: snwire.AnchorTxOutIndex}, ascend, nil)
-	in.Sequence = snwire.AnchorTxOutIndex
-	r.AddTxIn(in)
-	r.AddTxOut(snwire.NewTxOut(0, nil, descend))
-	if !sncommon.IsDevBTCETHCombinedMetadata(r) {
-		return nil, fmt.Errorf("R differs from the stock zero-fee ASCEND/D3 profile")
-	}
-	return r, nil
-}
-
 // submitBTCETHCombinedRegistration is called after the existing BTC control
-// has mined H and the actual XAP indexer observes it waiting for R. It verifies
+// has mined H and the XAP indexer has applied it to its original block. It verifies
 // H/W and the original slot against Bitcoin Core and submits R through the
-// existing authenticated SatoshiNet mempool RPC; it does not mine or credit it.
+// wallet through the XAP Indexer to the SatoshiNet mempool.
 // The caller uses the returned original BTC slot when checking the receipt.
 func (c *compactLive) submitBTCETHCombinedRegistration(o compactBTCETHOriginal, height uint64, hash string) (*snwire.MsgTx, uint32) {
 	c.t.Helper()
@@ -275,25 +249,24 @@ func (c *compactLive) submitBTCETHCombinedRegistration(o compactBTCETHOriginal, 
 	}
 	view, err := c.etBTCMixedStatus(o)
 	compactOK(c.t, err)
-	if view.HostState != "mined" || view.Block == nil || view.Block.Height != height || view.Block.Hash != hash || view.XAPState != "pending" || len(view.Actions) != 1 {
-		c.t.Fatal("expected the actual mined original to await registration, without applying effects")
+	if view.HostState != "mined" || view.Block == nil || view.Block.Height != height || view.Block.Hash != hash || view.XAPState != "accepted" || len(view.Actions) != 1 {
+		c.t.Fatal("expected the source effects in the original BTC block before registration")
 	}
 	a := view.Actions[0]
-	if a.Index != o.carrier || a.State != "pending" || a.Reason != "awaiting_source" || a.TxID != "" || len(a.SUTXOIDs) != 0 || !bytes.Equal(a.Envelope, o.payload) {
-		c.t.Fatal("pending XAP projection does not match the signed H or has premature output IDs")
+	if a.Index != o.carrier || a.State != "accepted" || a.TxID != o.imported.Hash.String() ||
+		len(a.SUTXOIDs) != 2 || a.SUTXOIDs[0] != o.local.String() || a.SUTXOIDs[1] != o.imported.String() || !bytes.Equal(a.Envelope, o.payload) {
+		c.t.Fatal("source effects differ from the signed BTC transaction")
 	}
 	regtestRPC(c.t, c.btc, "getblockhash", []any{height}, false, &atHeight)
 	if atHeight != hash {
 		c.t.Fatal("BTC original detached before SatoshiNet submission")
 	}
-	r, err := o.registration()
-	compactOK(c.t, err)
+	r := o.registration
 	var raw bytes.Buffer
 	compactOK(c.t, r.Serialize(&raw))
-	var regID string
-	regtestRPC(c.t, c.sn, "sendrawtransaction", []any{hex.EncodeToString(raw.Bytes()), false}, false, &regID)
-	if regID != r.TxHash().String() || r.WitnessHash() != r.TxHash() {
-		c.t.Fatal("SatoshiNet did not return the exact zero-witness R")
+	if r.WitnessHash() != r.TxHash() {
+		c.t.Fatal("unexpected witness in SatoshiNet registration")
 	}
+	c.etBroadcast(c.chain(1), raw.Bytes(), r.TxHash().String())
 	return r, slot
 }

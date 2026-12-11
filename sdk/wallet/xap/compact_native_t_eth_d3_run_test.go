@@ -153,8 +153,15 @@ func TestCompactNativeTETHD3(t *testing.T) {
 func etD3SameIssuer(c *compactLive, actual indexapi.Status, pinned indexapi.Identity) {
 	c.t.Helper()
 	i := actual.Identity
-	if !actual.Ready || i.Validate() != nil || !slices.Equal(i.Hosts, pinned.Hosts) || len(i.Hosts) != 3 ||
-		!slices.Equal(i.Relations, pinned.Relations) || len(i.Relations) != 1 || i.Instance != pinned.Instance || i.Instance != c.instance ||
+	wantCount := 1 + len(c.nativeMBasketPins()) + len(c.manifest.BasketProfiles)
+	if c.ethFull != nil {
+		wantCount += len(c.ethFull.Pins())
+	}
+	if c.ethSemi != nil {
+		wantCount += len(c.ethSemi.pins)
+	}
+	if i.Validate() != nil || !slices.Equal(i.Hosts, pinned.Hosts) || len(i.Hosts) != 3 ||
+		!slices.Equal(i.Relations, pinned.Relations) || len(i.Relations) != wantCount || i.Instance != pinned.Instance || i.Instance != c.instance ||
 		i.Universe != pinned.Universe || i.CompactBinding != pinned.CompactBinding ||
 		i.IssuanceChain != pinned.IssuanceChain || i.MaxActionBytes != pinned.MaxActionBytes ||
 		actual.LiveView.Instance != i.Instance || actual.StableView.Instance != i.Instance {
@@ -163,11 +170,25 @@ func etD3SameIssuer(c *compactLive, actual indexapi.Status, pinned indexapi.Iden
 }
 
 func etD3VerifyIssuer(c *compactLive, s indexapi.Status, hosts [3]indexapi.Host, baseline indexapi.Relation) {
+	etD3VerifyIssuerPrefix(c, s, hosts, baseline, true)
+}
+
+func etD3VerifyIssuerPrefix(c *compactLive, s indexapi.Status, hosts [3]indexapi.Host, baseline indexapi.Relation, requireEmptyPrefix bool) {
 	c.t.Helper()
 	i := s.Identity
 	etD3SameIssuer(c, s, i)
+	pins := []indexapi.Relation{baseline}
+	if c.ethFull != nil {
+		pins = append(pins, c.ethFull.Pins()...)
+	}
+	if c.ethSemi != nil {
+		pins = append(pins, c.ethSemi.pins...)
+	}
+	pins = append(pins, c.nativeMBasketPins()...)
+	pins = append(pins, c.btcBasketPins()...)
+	slices.SortFunc(pins, func(a, b indexapi.Relation) int { return strings.Compare(a.Name, b.Name) })
 	if !slices.Equal(i.Hosts, hosts[:]) || i.IssuanceChain != c.chain(0) || i.Universe != indexapi.Hex(c.network.Policy.Instance().Universe) ||
-		!slices.Equal(i.Relations, []indexapi.Relation{baseline}) {
+		!slices.Equal(i.Relations, pins) {
 		c.t.Fatal("ETH D3 requires its exact BTC/SatoshiNet/Geth genesis, activation and baseline verifier identity")
 	}
 	budget, slots, fp, rule, err := i.Binding()
@@ -182,10 +203,12 @@ func etD3VerifyIssuer(c *compactLive, s indexapi.Status, hosts [3]indexapi.Host,
 			c.t.Fatal("ETH D3 sidecar did not enable the exact source/target slots")
 		}
 	}
-	for _, v := range []indexapi.View{s.LiveView, s.StableView} {
-		frontier, ok := v.Tip(c.chain(1))
-		if !ok || frontier != (indexapi.Frontier{Height: -1}) || len(v.Chains) != 3 {
-			c.t.Fatal("the ETH D3 issuer must bind listener-first with no preexisting SatoshiNet prefix")
+	if requireEmptyPrefix {
+		for _, v := range []indexapi.View{s.LiveView, s.StableView} {
+			frontier, ok := v.Tip(c.chain(1))
+			if !ok || frontier != (indexapi.Frontier{Height: -1}) || len(v.Chains) != 3 {
+				c.t.Fatal("the ETH D3 issuer must bind listener-first with no preexisting SatoshiNet prefix")
+			}
 		}
 	}
 }
@@ -207,9 +230,9 @@ func etD3HostConfig(c *compactLive) ([3]indexapi.Host, string) {
 	// SN is not running yet. The stock expected hash is checked against both
 	// independently started nodes before either T block is produced.
 	snGenesis := snparams.RegressionNetParams.GenesisHash.String()
-	hosts := [3]indexapi.Host{{Chain: c.chain(0), Network: "regtest", Genesis: actualBTC, StartHeight: 109},
-		{Chain: c.chain(1), Network: "regtest", Genesis: snGenesis, StartHeight: nativeMBridge},
-		{Chain: c.chain(2), Network: "regtest", Genesis: genesis, StartHeight: 1}}
+	hosts := [3]indexapi.Host{{Chain: c.chain(0), Network: "regtest", Genesis: actualBTC},
+		{Chain: c.chain(1), Network: "regtest", Genesis: snGenesis},
+		{Chain: c.chain(2), Network: "regtest", Genesis: genesis}}
 	var cfg strings.Builder
 	for idx, h := range hosts {
 		name := [3]string{"bitcoin", "satoshinet", "ethereum"}[idx]
@@ -302,8 +325,8 @@ func etD3RunOwned(t *testing.T, dir, phys string, owner etD3Owner) map[string]an
 	compactOK(t, err)
 	var boot, core *nativeMNode
 	t.Cleanup(func() { nativeMDrain(t, boot, core) }) // Keep real issuer live until both FD owners are drained.
-	boot = nativeTSpawn(t, dir, "node", owner.boot, owner.l1, owner.bootPub, owner.bootWords, binding)
-	core = nativeTSpawn(t, dir, "core", owner.core, owner.l1, owner.corePub, owner.coreWords, binding)
+	boot = nativeTSpawn(t, dir, "node", owner.boot, owner.l1, owner.bootPub, owner.bootWords, binding, false)
+	core = nativeTSpawn(t, dir, "core", owner.core, owner.l1, owner.corePub, owner.coreWords, binding, false)
 	owner.bootWords, owner.coreWords = "", ""
 	snGenesis := *snparams.RegressionNetParams.GenesisHash
 	nativeMWaitNode(t, ctx, boot, snGenesis.String(), true)

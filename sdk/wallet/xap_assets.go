@@ -125,6 +125,14 @@ func (p *Manager) xapAssets(ctx context.Context, config XAPAssetConfig) (*xapSes
 // It never requests or retains another password. An immutable scope clone
 // survives the short wallet lock; no network request retains that lock.
 func (p *Manager) xapKeys(session *xapSession) (*xapsdk.PersonalKeys, error) {
+	cloned, err := p.xapWallet(session)
+	if err != nil {
+		return nil, err
+	}
+	return xapAccountKeys(cloned, session.scope.Account, session.scope.Universe)
+}
+
+func (p *Manager) xapWallet(session *xapSession) (walletcommon.Wallet, error) {
 	if err := p.checkXAPScope(session); err != nil {
 		return nil, err
 	}
@@ -143,15 +151,27 @@ func (p *Manager) xapKeys(session *xapSession) (*xapsdk.PersonalKeys, error) {
 	if err := p.checkXAPScope(session); err != nil {
 		return nil, err
 	}
-	source, ok := cloned.(walletcommon.XAPKeySource)
+	return cloned, nil
+}
+
+func xapAccountKeys(w walletcommon.Wallet, account uint32, universeID string) (*xapsdk.PersonalKeys, error) {
+	source, ok := w.(walletcommon.XAPKeySource)
 	if !ok {
 		return nil, errors.New("XAP requires the HD wallet key capability")
 	}
-	universe, err := indexapi.ParseID(session.scope.Universe)
+	universe, err := indexapi.ParseID(universeID)
 	if err != nil {
 		return nil, err
 	}
-	return xapsdk.DerivePersonalKeys(source, session.scope.Account, universe)
+	keys, err := xapsdk.DerivePersonalKeys(source, account, universe)
+	if err != nil {
+		return nil, err
+	}
+	if err := keys.BindBitcoinAccount(w.GetPubKeyByIndex(account)); err != nil {
+		keys.Clear()
+		return nil, err
+	}
+	return keys, nil
 }
 
 // XAPSyncAssets advances a bounded, reconstructible scan. It does not discover

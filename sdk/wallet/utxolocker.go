@@ -218,20 +218,34 @@ func (p *UtxoLocker) LockUtxo(utxo, reason string) error {
 // LockUtxoForOwner creates a persistent DApp-owned lock. It cannot claim an
 // existing wallet/system lock or a lock belonging to another DApp identity.
 func (p *UtxoLocker) LockUtxoForOwner(utxo, reason string, owner UtxoLockOwner) error {
-	if strings.TrimSpace(utxo) == "" || strings.TrimSpace(reason) == "" || !owner.valid() {
+	return p.lockUtxosForOwner([]string{utxo}, reason, owner)
+}
+
+func (p *UtxoLocker) lockUtxosForOwner(utxos []string, reason string, owner UtxoLockOwner) error {
+	if len(utxos) == 0 || strings.TrimSpace(reason) == "" || !owner.valid() {
 		return fmt.Errorf("invalid owned UTXO lock")
 	}
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	p.reload()
-	if current := p.lockmap[utxo]; current != nil {
-		if sameUtxoLockOwner(current.Owner, &owner) {
-			return nil
+	puts := make(map[string]*LockedUtxo, len(utxos))
+	now := time.Now().Unix()
+	for _, utxo := range utxos {
+		if strings.TrimSpace(utxo) == "" {
+			return fmt.Errorf("invalid owned UTXO lock")
 		}
-		return fmt.Errorf("%w: %s", ErrUtxoLockOwner, utxo)
+		if current := p.lockmap[utxo]; current != nil {
+			if !sameUtxoLockOwner(current.Owner, &owner) {
+				return fmt.Errorf("%w: %s", ErrUtxoLockOwner, utxo)
+			}
+			continue
+		}
+		puts[utxo] = &LockedUtxo{LockedTime: now, Reason: reason, Owner: &owner}
 	}
-	lock := &LockedUtxo{LockedTime: time.Now().Unix(), Reason: reason, Owner: &owner}
-	return p.persistReservationChangesLocked(map[string]*LockedUtxo{utxo: lock}, nil)
+	if len(puts) == 0 {
+		return nil
+	}
+	return p.persistReservationChangesLocked(puts, nil)
 }
 
 // UnlockUtxoForOwner refuses ownerless legacy/system locks and locks owned by

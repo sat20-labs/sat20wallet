@@ -1,139 +1,43 @@
 package xap
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"net/http"
-	"net/url"
-	"strings"
-	"time"
 
 	"github.com/sat20-labs/xaplib/indexapi"
-	"github.com/sat20-labs/xaplib/sutxo"
 )
 
-// IndexClient has exactly one business endpoint and a pinned effective-ledger
-// instance. There is no host RPC, redirect, indexer-discovery or fallback route.
-// The caller owns retry, persisted scan position and account lifecycle.
+// IndexClient shares the bounded indexer transport and read validators with
+// the node; wallet-specific state and signing remain in the SDK.
 type IndexClient struct {
-	base     url.URL
+	client   *indexapi.Client
 	instance string
-	http     http.Client
 }
 
 func NewIndexClient(endpoint, instance string, transport http.RoundTripper) (*IndexClient, error) {
-	u, e := url.Parse(endpoint)
-	if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" {
-		return nil, indexapi.ErrRequest
+	client, err := indexapi.NewClient(endpoint, instance, transport)
+	if err != nil {
+		return nil, err
 	}
-	if _, e := indexapi.ParseID(instance); e != nil {
-		return nil, e
-	}
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-	u.Path = strings.TrimRight(u.Path, "/")
-	c := &IndexClient{base: *u, instance: instance}
-	c.http = http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("XAP index redirects are forbidden") }}
-	return c, nil
+	return &IndexClient{client: client, instance: instance}, nil
 }
 func (c *IndexClient) call(ctx context.Context, path string, request, response any) error {
 	if c == nil {
 		return indexapi.ErrNotReady
 	}
-	var body io.Reader
-	method := http.MethodGet
-	if request != nil {
-		raw, e := json.Marshal(request)
-		if e != nil {
-			return e
-		}
-		if len(raw) > indexapi.MaxRequestBytes {
-			return indexapi.ErrTooLarge
-		}
-		body = bytes.NewReader(raw)
-		method = http.MethodPost
-	}
-	target := c.base
-	target.Path += path
-	req, e := http.NewRequestWithContext(ctx, method, target.String(), body)
-	if e != nil {
-		return e
-	}
-	req.Header.Set("Accept", "application/json")
-	if request != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	res, e := c.http.Do(req)
-	if e != nil {
-		return e
-	}
-	defer res.Body.Close()
-	if res.ContentLength > indexapi.MaxBytes {
-		return indexapi.ErrTooLarge
-	}
-	raw, e := io.ReadAll(io.LimitReader(res.Body, indexapi.MaxBytes+1))
-	if e != nil {
-		return e
-	}
-	if len(raw) > indexapi.MaxBytes {
-		return indexapi.ErrTooLarge
-	}
-	decode := func(dst any) error {
-		d := json.NewDecoder(bytes.NewReader(raw))
-		d.DisallowUnknownFields()
-		if e := d.Decode(dst); e != nil {
-			return e
-		}
-		var extra any
-		if d.Decode(&extra) != io.EOF {
-			return errors.New("trailing XAP index response")
-		}
-		return nil
-	}
-	if res.StatusCode != http.StatusOK {
-		var failure indexapi.ErrorResponse
-		if e := decode(&failure); e != nil || failure.Error == nil || !indexapi.KnownCode(failure.Error.Code) {
-			return fmt.Errorf("invalid XAP index error response (HTTP %d)", res.StatusCode)
-		}
-		return failure.Error
-	}
-	if e = decode(response); e != nil {
-		return fmt.Errorf("invalid XAP index response: %w", e)
-	}
-	return nil
+	return c.client.Call(ctx, path, request, response)
 }
 func (c *IndexClient) Status(ctx context.Context) (indexapi.Status, error) {
-	var out indexapi.Status
-	if e := c.call(ctx, "/v1/xap/status", nil, &out); e != nil {
-		return indexapi.Status{}, e
+	if c == nil {
+		return indexapi.Status{}, indexapi.ErrNotReady
 	}
-	if e := out.Validate(); e != nil {
-		return indexapi.Status{}, e
-	}
-	if out.Identity.Instance != c.instance {
-		return indexapi.Status{}, indexapi.ErrInstance
-	}
-	return out, nil
+	return c.client.Status(ctx)
 }
 func (c *IndexClient) checkView(q indexapi.Query, v indexapi.View) error {
-	if e := v.Validate(); e != nil {
-		return e
+	if c == nil {
+		return indexapi.ErrNotReady
 	}
-	if v.Instance != c.instance {
-		return indexapi.ErrInstance
-	}
-	if v.Scope != q.Scope.Normalized() {
-		return indexapi.ErrRequest
-	}
-	if q.ExpectedView != nil && !q.ExpectedView.Equal(v) {
-		return indexapi.ErrChanged
-	}
-	return nil
+	return c.client.CheckView(q, v)
 }
 func (c *IndexClient) Assets(ctx context.Context, q indexapi.IDsRequest) (indexapi.AssetsResponse, error) {
 	if e := q.Validate(); e != nil {
@@ -206,7 +110,7 @@ func (c *IndexClient) SUTXOs(ctx context.Context, q indexapi.IDsRequest) (indexa
 			return r, indexapi.ErrRequest
 		}
 		if item.Error != nil {
-			if item.Error.Code != indexapi.ErrNotFound.Code || item.SUTXO != nil {
+			if (item.Error.Code != indexapi.ErrNotFound.Code && item.Error.Code != indexapi.ErrUnsupported.Code) || item.SUTXO != nil {
 				return r, indexapi.ErrRequest
 			}
 			continue
@@ -269,6 +173,24 @@ func (c *IndexClient) Spent(ctx context.Context, q indexapi.SpentRequest) (index
 	}
 	return r, nil
 }
+
+// checkInputAvailability checks the pinned ledger view before preparing a spend.
+func (c *IndexClient) checkInputAvailability(ctx context.Context, q indexapi.SpentRequest) error {
+	spent, err := c.Spent(ctx, q)
+	if err != nil {
+		return err
+	}
+	for _, input := range spent.Items {
+		if input.Spent || input.BurnedAt != nil {
+			return ErrPersonalSpent
+		}
+		if input.RegistrationPending {
+			return indexapi.ErrNotReady
+		}
+	}
+	return nil
+}
+
 // FeeRange returns gross historical collections, not a withdrawal balance.
 func (c *IndexClient) FeeRange(ctx context.Context, q indexapi.FeeRangeRequest) (indexapi.FeeRange, error) {
 	if err := q.Validate(); err != nil {
@@ -288,48 +210,10 @@ func (c *IndexClient) FeeRange(ctx context.Context, q indexapi.FeeRangeRequest) 
 }
 
 func (c *IndexClient) ScanPage(ctx context.Context, q indexapi.ScanRequest) (indexapi.ScanResponse, error) {
-	if e := q.Validate(); e != nil {
-		return indexapi.ScanResponse{}, e
+	if c == nil {
+		return indexapi.ScanResponse{}, indexapi.ErrNotReady
 	}
-	var r indexapi.ScanResponse
-	if e := c.call(ctx, "/v1/xap/actions/scan", q, &r); e != nil {
-		return indexapi.ScanResponse{}, e
-	}
-	if e := c.checkView(q.Query, r.View); e != nil {
-		return indexapi.ScanResponse{}, e
-	}
-	if _, e := indexapi.ParseBlockFee(r.Chain, r.TotalFee); e != nil {
-		return indexapi.ScanResponse{}, e
-	}
-	if r.Chain != q.Chain || r.Height != q.Height || len(r.Actions) > q.Limit || uint64(r.NextOffset) != uint64(q.Offset)+uint64(len(r.Actions)) || !r.Done && len(r.Actions) == 0 {
-		return indexapi.ScanResponse{}, indexapi.ErrRequest
-	}
-	if _, e := indexapi.ParseID(r.BlockHash); e != nil {
-		return indexapi.ScanResponse{}, e
-	}
-	if q.BlockHash != "" && q.BlockHash != r.BlockHash {
-		return indexapi.ScanResponse{}, indexapi.ErrChanged
-	}
-	tip, ok := r.View.Tip(q.Chain)
-	if !ok || tip.Height < 0 || r.Height > uint64(tip.Height) || r.Height == uint64(tip.Height) && r.BlockHash != tip.Hash {
-		return indexapi.ScanResponse{}, indexapi.ErrRequest
-	}
-	var previous uint64
-	for i, a := range r.Actions {
-		p, e := indexapi.DecimalUint(a.Position)
-		if e != nil {
-			return indexapi.ScanResponse{}, indexapi.ErrRequest
-		}
-		height, tx, e := sutxo.SplitBirthPosition(p)
-		if e != nil || height != r.Height || tx == sutxo.SystemTxIndex || i > 0 && p <= previous || len(a.Envelope) == 0 {
-			return indexapi.ScanResponse{}, indexapi.ErrRequest
-		}
-		previous = p
-		if _, e = indexapi.ParseTxID(a.TxID); e != nil {
-			return indexapi.ScanResponse{}, e
-		}
-	}
-	return r, nil
+	return c.client.ScanPage(ctx, q)
 }
 
 // ScanBlock returns no partial list on any pagination/view error. Large callers
@@ -362,7 +246,7 @@ func (c *IndexClient) ScanBlock(ctx context.Context, q indexapi.ScanRequest) (in
 				return indexapi.ScanResponse{}, indexapi.ErrRequest
 			}
 			previous = p
-			size += len(a.Envelope) + 256
+			size += len(a.Envelope) + len(a.Base) + a.BTCSettlement.SizeBound() + 256
 			if size > indexapi.MaxBytes {
 				return indexapi.ScanResponse{}, indexapi.ErrTooLarge
 			}

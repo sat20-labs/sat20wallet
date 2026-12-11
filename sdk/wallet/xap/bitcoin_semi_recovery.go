@@ -11,6 +11,7 @@ import (
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/txcore"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 // RecoverRegtestBitcoinSemiOpening opens one explicitly selected H:vout of a
@@ -91,7 +92,7 @@ func (c *IndexClient) RecoverRegtestBitcoinSemiOpening(ctx context.Context, q in
 	accepted := false
 	for _, action := range block.Actions {
 		if action.Position == pub.Position {
-			accepted = action.TxID == pub.TxID && bytes.Equal(action.Envelope, pub.Envelope)
+			accepted = action.TxID == pub.TxID && bytes.Equal(action.Envelope, pub.Envelope) && bytes.Equal(action.Base, pub.Base)
 			break
 		}
 	}
@@ -100,6 +101,32 @@ func (c *IndexClient) RecoverRegtestBitcoinSemiOpening(ctx context.Context, q in
 	}
 	if out.PaymentCommitment != payment {
 		return fail(indexapi.ErrNotFound)
+	}
+	// The structural Publication check cannot authenticate its claimed
+	// ChainSlot. For migrated carriers pin it to our configured instance
+	// and the actual selected wallet lock before opening any receiver data.
+	if routed.RequiresCanonicalBase() {
+		precisions := make(map[string]uint8, len(v.NativeAssets))
+		for ticker, definition := range v.NativeAssets {
+			precisions[ticker] = definition.Precision
+		}
+		p, ids, err := routed.CheckCanonicalRegistry(v.Context, id.Hash, pub.Base, n.Slots, precisions, n.Budget.Bytes)
+		if err != nil || p.String() != pub.TxID || uint64(pub.Output) >= uint64(len(ids)) || ids[pub.Output] != id {
+			return fail(indexapi.ErrRequest)
+		}
+		tx, err := xwire.ParseBase(pub.Base, n.Budget.Bytes, false)
+		if err != nil || uint64(pub.Output) >= uint64(len(tx.TxOut)) {
+			return fail(indexapi.ErrRequest)
+		}
+		slot, err := xwire.ResolveChainSlot(n.Slots, regtest)
+		if err != nil {
+			return fail(indexapi.ErrInstance)
+		}
+		selected := tx.TxOut[pub.Output]
+		if selected.SAssets == nil || selected.SAssets.Mode != xwire.PrivacyModeSemi ||
+			selected.SAssets.SpendChain != uint32(slot) || !bytes.Equal(selected.PkScript, script) {
+			return fail(indexapi.ErrRequest)
+		}
 	}
 
 	// No more queries. Compare the committed script to the selected local

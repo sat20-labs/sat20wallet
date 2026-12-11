@@ -217,7 +217,7 @@ func (c *compactLive) psxtRecover(slot byte, p *xapsdk.PreparedAction, page inde
 	if len(page.Actions) != 1 || page.Actions[0].TxID != indexapi.Hex(p.TxID()) {
 		c.t.Fatal("recovery action mismatch")
 	}
-	got, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), page.Actions[0], c.network, c.keys[sub], false)
+	got, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), page.Actions[0], c.network, c.keys[sub])
 	compactOK(c.t, err)
 	if len(got) != len(want) {
 		c.t.Fatal("participant output count", len(got), len(want))
@@ -233,16 +233,6 @@ func (c *compactLive) psxtRecover(slot byte, p *xapsdk.PreparedAction, page inde
 			}
 		}
 		compactOK(c.t, n.SUTXO.CheckOwner(c.keys[sub].SpendSecret))
-	}
-	sent, err := c.client.RecoverCompactAction(c.ctx, indexapi.Query{}, c.chain(slot), page.Actions[0], c.network, c.keys[sub], true)
-	compactOK(c.t, err)
-	if len(sent) != len(got) {
-		c.t.Fatal("outgoing recovery crossed participant groups")
-	}
-	for i, n := range sent {
-		if n.ID != got[i].ID {
-			c.t.Fatal("view/outgoing recovery mismatch")
-		}
 	}
 	return got
 }

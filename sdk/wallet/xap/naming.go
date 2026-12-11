@@ -120,6 +120,13 @@ func (c *IndexClient) Names(ctx context.Context, q indexapi.NameRequest) (indexa
 	if response.Name != q.Name || len(response.Items) > indexapi.MaxItems || response.Ambiguous != (len(response.Items) > 1) {
 		return response, indexapi.ErrRequest
 	}
+	if response.Public != nil {
+		if response.Public.Validate() != nil || len(response.Items) != 0 || response.Ambiguous ||
+			q.Chain != nil && response.Public.Chain != *q.Chain {
+			return response, indexapi.ErrRequest
+		}
+		return response, nil
+	}
 	previous := ""
 	for _, a := range response.Items {
 		key, err := indexapi.ParseID(a.ID)
@@ -150,6 +157,9 @@ func (c *IndexClient) ResolveName(ctx context.Context, q indexapi.NameRequest) (
 	r, err := c.Names(ctx, q)
 	if err != nil {
 		return indexapi.Asset{}, err
+	}
+	if r.Public != nil {
+		return indexapi.Asset{}, indexapi.ErrUnsupported // no legacy AssetKey for public definitions
 	}
 	if len(r.Items) == 0 {
 		return indexapi.Asset{}, indexapi.ErrNotFound

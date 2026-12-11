@@ -69,9 +69,11 @@ def main(sdk, output):
     mod = (sdk / "go.mod").read_text()
     for module, before, after in REQUIRES:
         line = f"\t{module} {before}\n"
-        if mod.count(line) != 1:
+        target = f"\t{module} {after}\n"
+        if mod.count(line) == 1 and mod.count(target) == 0:
+            mod = mod.replace(line, target, 1)
+        elif mod.count(line) != 0 or mod.count(target) != 1:
             raise ValueError(f"SDK lock changed; re-audit the E-T pin for {module}")
-        mod = mod.replace(line, f"\t{module} {after}\n", 1)
 
     sdk_sums = read_sums(sdk / "go.sum")
     node_sums = read_sums(node / "go.sum")

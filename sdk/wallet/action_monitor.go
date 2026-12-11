@@ -128,7 +128,8 @@ func (p *Manager) actionMonitorThread(ctx context.Context, stop <-chan struct{},
 			return
 		}
 		p.HandleLocalActionStatus(sendTxInL1)
-		p.handleBTCLuckyMonitorTick(sendTxInL1)
+		// Lucky Mining is disabled on the XAP development branch.
+		// p.handleBTCLuckyMonitorTick(sendTxInL1)
 		p.notifyMonitorTick(sendTxInL1)
 	}
 	if sendTxInL1 {

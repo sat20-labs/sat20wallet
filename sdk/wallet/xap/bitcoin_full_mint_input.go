@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"slices"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/sat20-labs/xaplib/asset"
 	"github.com/sat20-labs/xaplib/chainindex"
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
@@ -15,42 +17,42 @@ import (
 	"github.com/sat20-labs/xaplib/txcore"
 )
 
-// readAcceptedRegtestBitcoinFullMint binds an already accepted F P:0 to its
+// readAcceptedRegtestBitcoinPrivateMint binds an already accepted M/F mint to its
 // original Bitcoin transaction, including witness, in the configured live
 // view. The caller selects P and supplies untrusted public raw block bytes,
 // never the expected H, W, host position or carrier. Only the pinned index
 // establishes accepted XAP history. This does not establish new consensus,
 // proof validity, maturity, ownership or current spendability.
-func (c *IndexClient) readAcceptedRegtestBitcoinFullMint(ctx context.Context, q indexapi.Query, n CompactNetwork,
-	p envelope.TxID, rawBlock []byte) (txcore.BTCPrivateMint, error) {
+func (c *IndexClient) readAcceptedRegtestBitcoinPrivateMint(ctx context.Context, q indexapi.Query, n CompactNetwork,
+	p envelope.TxID, rawBlock []byte) (txcore.BTCPrivateMint, uint64, error) {
 	var zero txcore.BTCPrivateMint
 	const btc = uint32(envelope.Bitcoin)<<8 | uint32(envelope.Regtest)
 	if q.ExpectedView == nil || q.Scope.Normalized() != indexapi.Live ||
 		p == (envelope.TxID{}) || len(rawBlock) == 0 {
-		return zero, indexapi.ErrRequest
+		return zero, 0, indexapi.ErrRequest
 	}
 	if len(rawBlock) > wire.MaxBlockPayload {
-		return zero, indexapi.ErrTooLarge
+		return zero, 0, indexapi.ErrTooLarge
 	}
 	q, err := c.beginBTCGas(ctx, q, n)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	origin, err := c.ActionOrigin(ctx, indexapi.ActionOriginRequest{Query: q, TxID: p.String()})
 	if err != nil {
-		return zero, err // an unaccepted or still-pending carrier is not an origin
+		return zero, 0, err // an unaccepted or still-pending carrier is not an origin
 	}
 	if origin.System || origin.Chain != btc {
-		return zero, indexapi.ErrUnsupported
+		return zero, 0, indexapi.ErrUnsupported
 	}
 	h, err := indexapi.ParseTxID(origin.HostTxID)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	scan, err := c.ScanBlock(ctx, indexapi.ScanRequest{Query: q, Chain: btc, Height: origin.Block.Height,
 		BlockHash: origin.Block.Hash, Limit: indexapi.MaxItems})
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	var record *indexapi.Action
 	for i := range scan.Actions {
@@ -58,24 +60,24 @@ func (c *IndexClient) readAcceptedRegtestBitcoinFullMint(ctx context.Context, q 
 			continue
 		}
 		if record != nil {
-			return zero, indexapi.ErrChanged
+			return zero, 0, indexapi.ErrChanged
 		}
 		record = &scan.Actions[i]
 	}
 	if record == nil {
-		return zero, indexapi.ErrChanged
+		return zero, 0, indexapi.ErrChanged
 	}
 	position, err := indexapi.DecimalUint(record.Position)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	height, slot, err := sutxo.SplitBirthPosition(position)
 	if err != nil || height != origin.Block.Height || slot == 0 || slot >= sutxo.SystemTxIndex {
-		return zero, indexapi.ErrRequest
+		return zero, 0, indexapi.ErrRequest
 	}
 	host, err := readBitcoinFullMintSlot(rawBlock, origin.Block.Hash, slot, h)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 
 	// Scan returns the complete accepted envelope, not a trusted vout.
@@ -88,29 +90,124 @@ func (c *IndexClient) readAcceptedRegtestBitcoinFullMint(ctx context.Context, q 
 			continue
 		}
 		if found {
-			return zero, chainindex.ErrEvidence
+			return zero, 0, chainindex.ErrEvidence
 		}
 		carrier, found = uint32(i), true
 	}
 	if !found {
-		return zero, chainindex.ErrEvidence
+		return zero, 0, chainindex.ErrEvidence
 	}
-	mint, raw, err := txcore.ReadBTCPrivateMint(host, carrier, n.Policy.Instance(), h, host.WitnessHash(), n.Budget.Bytes)
+	mint, raw, err := txcore.ReadBTCPrivateMint(host, carrier, n.Policy.Instance(), h, host.WitnessHash(), n.Slots, map[string]uint8{"gas": n.Policy.Precision()}, n.Budget.Bytes)
+	if err != nil {
+		return zero, 0, err
+	}
+	outs := mint.Outputs()
+	if !bytes.Equal(raw, record.Envelope) || !bytes.Equal(mint.Base(), record.Base) || mint.TxID() != p || len(outs) == 0 {
+		return zero, 0, chainindex.ErrEvidence
+	}
+	switch mint.Tier() {
+	case txcore.TierAssetHidden:
+		if !outs[0].Physical || outs[0].ID.Hash != h || len(outs[0].PkScript) == 0 {
+			return zero, 0, chainindex.ErrEvidence
+		}
+	case txcore.TierFullyHidden:
+		if outs[0].Physical || outs[0].ID != (envelope.OutPoint{Hash: p, Index: 0}) || len(outs[0].PkScript) != 0 {
+			return zero, 0, chainindex.ErrEvidence
+		}
+	default:
+		return zero, 0, indexapi.ErrUnsupported
+	}
+	if err := c.current(ctx, *q.ExpectedView); err != nil {
+		return zero, 0, err
+	}
+	return mint, height, nil
+}
+
+
+// BitcoinPrivateMintRecovery is local recipient material for a verified
+// accepted mint origin. M uses its actual H:vout, F uses its actual P:n.
+// Openings are deliberately excluded from JSON and do not grant spend
+// authority, establish current maturity or prove that the output is unspent.
+type BitcoinPrivateMintRecovery struct {
+	Output txcore.BTCMixedOutput
+	Deployment txcore.NativeDeployment
+	Terms asset.PublicDeployTerms
+	Tier txcore.DisclosureTier
+	Semi *txcore.SemiOpening `json:"-"`
+	Full *txcore.FullNativeOpening `json:"-"`
+}
+
+// RecoverRegtestBitcoinPrivateMint reconstructs the exact admitted mint from
+// the caller's untrusted original raw block, anchored by the accepted
+// indexer's pinned position, Merkle and witness commitments. Both recipient
+// recovery paths resolve the same immutable public deployment. This works
+// for spent outputs, never needs the sender key, and does not invent a
+// legacy Compact AssetRef or declare the opening spendable.
+func (c *IndexClient) RecoverRegtestBitcoinPrivateMint(ctx context.Context, q indexapi.Query, n CompactNetwork,
+	p envelope.TxID, rawBlock []byte, keys *PersonalKeys) (BitcoinPrivateMintRecovery, error) {
+	var zero BitcoinPrivateMintRecovery
+	if c == nil || ctx == nil || n.Policy == nil || keys == nil ||
+		keys.Universe != n.Policy.Instance().Universe || q.ExpectedView == nil {
+		return zero, indexapi.ErrRequest
+	}
+	// Detach the caller's view; the entire recovery uses this one pin.
+	snapshot := *q.ExpectedView
+	snapshot.Chains = slices.Clone(snapshot.Chains)
+	q.ExpectedView = &snapshot
+	mint, height, err := c.readAcceptedRegtestBitcoinPrivateMint(ctx, q, n, p, rawBlock)
 	if err != nil {
 		return zero, err
 	}
-	if mint.Tier() != txcore.TierFullyHidden {
-		return zero, indexapi.ErrUnsupported
-	}
-	outs := mint.Outputs()
-	if !bytes.Equal(raw, record.Envelope) || mint.TxID() != p || len(outs) == 0 || outs[0].Physical ||
-		outs[0].ID != (envelope.OutPoint{Hash: p, Index: 0}) || len(outs[0].PkScript) != 0 {
-		return zero, chainindex.ErrEvidence
-	}
-	if err := c.current(ctx, *q.ExpectedView); err != nil {
+	btc := mint.Context().Chain
+	accepted, err := c.ResolvePublicDeployment(ctx, indexapi.NameRequest{Query: q, Name: mint.Ticker(), TickerOnly: true, Chain: &btc}, n)
+	if err != nil {
 		return zero, err
 	}
-	return mint, nil
+	if !accepted.Origin.View.Equal(snapshot) || accepted.Origin.Chain != btc ||
+		accepted.Terms.CheckMintMode(mint.Tier()) != nil {
+		return zero, indexapi.ErrChanged
+	}
+	mintChain, err := accepted.Terms.MintChainFor(accepted.Origin.Chain)
+	if err != nil || mintChain != btc {
+		return zero, indexapi.ErrChanged
+	}
+	mature, err := asset.MintMature(accepted.Origin.Chain, accepted.Origin.Block.Height, height)
+	if err != nil || !mature {
+		return zero, indexapi.ErrChanged
+	}
+	// Only immutable authenticated deployment fields are needed to open
+	// this already admitted output. Do not supply a made-up Issued value or
+	// pretend that a recovery view authorizes a new MINT.
+	d := txcore.BTCPublicMintDeployment{
+		Host: txcore.NativeDeployment{HostChain: accepted.Origin.Chain, HostTxID: accepted.Origin.HostTxID},
+		Terms: accepted.Terms, Height: accepted.Origin.Block.Height,
+	}
+	v := txcore.View{Context: mint.Context(), Enabled: map[uint32]bool{btc: true},
+		NativeDeployments: map[string]txcore.NativeDeployment{mint.Ticker(): d.Host}}
+	out := mint.Outputs()[0]
+	result := BitcoinPrivateMintRecovery{Output: out, Deployment: d.Host, Terms: d.Terms, Tier: mint.Tier()}
+	switch result.Tier {
+	case txcore.TierAssetHidden:
+		opening, err := txcore.OpenBTCSemiMintOutput(v, d, mint.BodyBytes(), n.Budget.Bytes, out.PkScript, keys.ViewSecret)
+		if err != nil {
+			return zero, err
+		}
+		result.Semi = &opening
+	case txcore.TierFullyHidden:
+		recipient, err := CompactRecipient(keys)
+		if err != nil {
+			return zero, err
+		}
+		opening, err := txcore.OpenFullNativeMintOutput(v, d, mint.BodyBytes(), n.Budget.Bytes, keys.ViewSecret, recipient.OwnerRoot)
+		if err != nil {
+			return zero, err
+		}
+		result.Full = &opening
+	}
+	if err := c.current(ctx, snapshot); err != nil {
+		return zero, err
+	}
+	return result, nil
 }
 
 // The expected block hash and actual slot come from accepted history. Both

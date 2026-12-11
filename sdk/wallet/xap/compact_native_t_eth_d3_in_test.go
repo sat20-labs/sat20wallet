@@ -81,15 +81,13 @@ func etD3Original(c *compactLive, q indexapi.Query, issuer indexapi.Identity, mi
 		c.t.Fatal("the actual BTC XAP spend must charge 220 GAS and preserve 1000 whole GAS for native SN, separately from miner sats")
 	}
 	body := txcore.TieredTransfer{Context: ctx, Fee: fee, ExtraFee: new(big.Int),
-		Inputs: []envelope.TxIn{{PreviousOutPoint: envelope.NewLongRef(id), Sequence: base.TxIn[0].Sequence}},
+		Inputs: []envelope.TxIn{{PreviousOutPoint: id, Sequence: base.TxIn[0].Sequence}},
 		Outputs: []txcore.TieredTransferOutput{
-			{Tier: txcore.TierTransparent, SpendChain: btc, PublicCondition: sendLock, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: change}}},
-			{Tier: txcore.TierTransparent, SpendChain: sn, PublicCondition: snLock, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Amount: export}}},
+			{Tier: txcore.TierTransparent, SpendChain: btc, PublicCondition: sendLock, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: change}}},
+			{Tier: txcore.TierTransparent, SpendChain: sn, PublicCondition: snLock, PublicAssets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: c.network.Policy.Precision(), Amount: export}}},
 		}}
-	unsigned, err := xapsdk.BuildRegtestBitcoinMixedTransparentTransfer(base, ctx, body, []uint64{1, 0}, v.Enabled, c.signer, funds,
-		compactETFeeSat, c.network.Budget.Bytes)
+	signed, walletTerms, err := c.client.SignBitcoinGasExport(c.ctx, q, c.network, c.signer, base, body, []uint64{1, 0}, funds, compactETFeeSat)
 	compactOK(c.t, err)
-	signed := c.signETFunder(unsigned, previous, id) // Actual one-vin PSBT and BTC script Engine.
 	const carrier = 1
 	h, w := signed.TxHash(), signed.WitnessHash()
 	mixed, err := txcore.ReadBTCMixedTransfer(signed, carrier, ctx, h, c.network.Budget.Bytes)
@@ -99,7 +97,7 @@ func etD3Original(c *compactLive, q indexapi.Query, issuer indexapi.Identity, mi
 	compactOK(c.t, err)
 	local := envelope.OutPoint{Hash: h, Index: 0}
 	original := envelope.OutPoint{Hash: terms.TxID, Index: 1}
-	if h == (envelope.TxID{}) || w == (envelope.TxID{}) || w == h || terms.HostTxID != h || original.Hash == h || original.Hash == (envelope.TxID{}) ||
+	if walletTerms.TxID != terms.TxID || !bytes.Equal(walletTerms.Base, terms.Base) || h == (envelope.TxID{}) || w == (envelope.TxID{}) || w == h || terms.HostTxID != h || original.Hash == h || original.Hash == (envelope.TxID{}) ||
 		len(signed.TxOut) != 2 || signed.TxOut[carrier].Value != 0 || prev.Value-signed.TxOut[0].Value != compactETFeeSat ||
 		!slices.Equal(terms.Inputs, ids) || terms.Fee.Cmp(fee) != 0 || len(terms.Outputs) != 2 ||
 		!terms.Outputs[0].Physical || terms.Outputs[0].ID != local || terms.Outputs[0].Descriptor.SpendChain != btc ||
@@ -121,7 +119,9 @@ func etD3Original(c *compactLive, q indexapi.Query, issuer indexapi.Identity, mi
 	if !after.LiveView.Equal(facts.Snapshot) || !after.StableView.Equal(before.StableView) {
 		c.t.Fatal("ETH D3 BTC source left the exact held view while signing")
 	}
-	return compactTOriginal{instance: issuer.Instance, universe: ctx.Universe, raw: raw.Bytes(), payload: terms.Payload,
+	anchor, err := xapsdk.BitcoinSatoshiNetAnchor(terms, c.network.Budget.Bytes)
+	compactOK(c.t, err)
+	return compactTOriginal{anchor: anchor, instance: issuer.Instance, universe: ctx.Universe, raw: raw.Bytes(), payload: terms.Payload,
 		lock: snLock, host: h, witness: w, carrier: carrier, bonded: id, change: local, original: original,
 		fee: fee, exportGas: export, changeGas: change, precision: knownGas.Precision, feeSat: compactETFeeSat}
 }
@@ -156,7 +156,7 @@ func etD3Inbound(c *compactLive, boot, core *nativeMNode, warm, snGenesis snhash
 	}
 	held := etD3Wait(c, etD3Head(c, 0), eth, nativeMBridge, bridge, bridgeView)
 	o := etD3Original(c, held, issuer, mint)
-	c.etSendBTC(o.raw, o.host.String())
+	c.etBroadcast(c.chain(0), o.raw, o.host.String())
 	hash := c.mineBTC(o.host.String())
 	birth, txs := nativeMBTCBlock(c, issuer.Hosts[0].Genesis, c.tip(0), hash)
 	etD3Wait(c, indexapi.Frontier{Height: int64(birth.Height), Hash: birth.Hash}, eth, nativeMBridge, bridge, bridgeView)
@@ -193,7 +193,7 @@ func etD3Inbound(c *compactLive, boot, core *nativeMNode, warm, snGenesis snhash
 			n, h = child, nativeMChild
 		}
 		etD3Wait(c, btc, eth, h, n, func(indexapi.Query) bool {
-			return nativeTSettlement(c, o, birth, ref, btc.Hash, uint64(btc.Height), r, block, child, child != (snhash.Hash{}))
+			return nativeTSettlement(c, o, birth, btc, r, block, indexapi.Frontier{Height: int64(h), Hash: n.String()})
 		})
 	}
 	receipts(snhash.Hash{})
@@ -208,7 +208,7 @@ func etD3Inbound(c *compactLive, boot, core *nativeMNode, warm, snGenesis snhash
 	}
 	mature := indexapi.Frontier{Height: int64(birth.Height) + nativeMBTCDepth, Hash: parent}
 	receipts(snhash.Hash{})
-	check(mature, snhash.Hash{}) // H+6 alone cannot settle or charge the original.
+	check(mature, snhash.Hash{}) // The target also needs an actual child of R.
 	child := nativeTPlain(c, boot, core, p, nativeMChild, block, r)
 	receipts(child)
 	check(mature, child)
