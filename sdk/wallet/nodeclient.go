@@ -655,6 +655,9 @@ func (p *NodeClient) SendActionSyncReqContext(ctx context.Context, req *wwire.Ac
 		return nil, err
 	}
 
+	if result.Code != 0 {
+		return nil, fmt.Errorf("STP action sync rejected (code %d): %s", result.Code, result.Msg)
+	}
 	return &result, nil
 }
 
