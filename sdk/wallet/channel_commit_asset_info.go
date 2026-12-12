@@ -6,9 +6,17 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/btcsuite/btcd/wire"
+
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet/utils"
 )
+
+// A protocol that owns a local index supplies already accepted output facts
+// for display, not a proof package to be revalidated by the generic channel.
+type stpLocalCommitOutputReader interface {
+	localCommitOutputs(*Manager, *Channel, *wire.MsgTx) ([]*TxOutput, error)
+}
 
 func (p *Manager) GetCommitTxAssetInfo(channelId string) (*TxAssetInfo, error) {
 	channel := p.GetChannel(channelId)
@@ -158,7 +166,12 @@ func (p *Manager) GetCommitTxAssetInfo(channelId string) (*TxAssetInfo, error) {
 				return nil, err
 			}
 		}
-		if proofAdapter, ok := protocol.(STPAssetChannelProtocol); ok {
+		var outputs []*TxOutput
+		indexed, local := protocol.(stpLocalCommitOutputReader)
+		local = local && channel.IsPrivateChannel()
+		if local {
+			outputs, err = indexed.localCommitOutputs(p, channel, tx)
+		} else if proofAdapter, ok := protocol.(STPAssetChannelProtocol); ok {
 			proof := channel.LocalCommitment.AssetProofs[protocol.Protocol()]
 			if len(proof) == 0 {
 				if channel.HasProtocolAsset(protocol.Protocol()) {
@@ -166,21 +179,24 @@ func (p *Manager) GetCommitTxAssetInfo(channelId string) (*TxAssetInfo, error) {
 				}
 				continue
 			}
-			verified, err := proofAdapter.VerifyChannelProof(p, channel, tx, proof, STPOpCommit)
-			if err != nil {
-				return nil, err
+			outputs, err = proofAdapter.VerifyChannelProof(p, channel, tx, proof, STPOpCommit)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, view := range outputs {
+			index := int(view.OutPoint().Index)
+			if index >= len(classifiedOutputs) || view.OutPoint().Hash != tx.TxHash() {
+				return nil, fmt.Errorf("channel output identity mismatch")
 			}
-			for _, view := range verified {
-				index := int(view.OutPoint().Index)
-				if index >= len(classifiedOutputs) || view.OutPoint().Hash != tx.TxHash() {
-					return nil, fmt.Errorf("channel output identity mismatch")
+			for _, asset := range view.Assets {
+				if asset.Name.Protocol != protocol.Protocol() {
+					return nil, fmt.Errorf("channel output contains another protocol")
 				}
-				for _, asset := range view.Assets {
-					if asset.Name.Protocol != protocol.Protocol() {
-						return nil, fmt.Errorf("channel output contains another protocol")
-					}
-					classifiedOutputs[index].Assets = append(classifiedOutputs[index].Assets, asset)
+				if local {
+					asset = *asset.Clone()
 				}
+				classifiedOutputs[index].Assets = append(classifiedOutputs[index].Assets, asset)
 			}
 		}
 	}

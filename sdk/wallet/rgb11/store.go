@@ -913,7 +913,8 @@ func (s *ProjectionStore) SavePendingTransferStates(pendingList []*PendingTransf
 }
 
 // CompareAndSavePendingTransferStates compares the exact local records. Signed
-// Direct broadcast completion also permits a concurrent forward delivery ACK.
+// Direct batch signing and broadcast completion also permit a concurrent
+// forward delivery ACK.
 func (s *ProjectionStore) CompareAndSavePendingTransferStates(expected, pendingList []*PendingTransfer) error {
 	if len(expected) != len(pendingList) || len(expected) == 0 {
 		return ErrValidationReceipt
@@ -937,6 +938,8 @@ func directBroadcastRows(expected, desired []*PendingTransfer) []directBroadcast
 		return nil
 	}
 
+	signing := len(expected) > 1 && first.State.BatchID != "" && desired[0] != nil &&
+		desired[0].State.Status == "broadcast-attempted"
 	rows := make([]directBroadcastRow, len(expected))
 	hasMerge := false
 	for i, before := range expected {
@@ -948,7 +951,10 @@ func directBroadcastRows(expected, desired []*PendingTransfer) []directBroadcast
 			!bytes.Equal(before.SignedTx, first.SignedTx) || !bytes.Equal(before.SignedPSBT, first.SignedPSBT) {
 			return nil
 		}
-		merge := mayMergeDirectBroadcastACK(before, after)
+		merge := mayMergeDirectBroadcastACK(before, after, signing)
+		if signing && !bytes.Equal(after.SignedTx, desired[0].SignedTx) {
+			return nil
+		}
 		rows[i] = directBroadcastRow{before: before, after: after, mergeACK: merge}
 		hasMerge = hasMerge || merge
 	}
@@ -956,7 +962,11 @@ func directBroadcastRows(expected, desired []*PendingTransfer) []directBroadcast
 		return nil
 	}
 
-	tx, ok := recoveryWitnessTx(first.SignedTx, first.State.WitnessTxID)
+	signedBytes := first.SignedTx
+	if signing {
+		signedBytes = desired[0].SignedTx
+	}
+	tx, ok := recoveryWitnessTx(signedBytes, first.State.WitnessTxID)
 	if !ok || !tx.HasWitness() {
 		return nil
 	}
@@ -965,22 +975,40 @@ func directBroadcastRows(expected, desired []*PendingTransfer) []directBroadcast
 			return nil
 		}
 	}
+	if signing {
+		// Only witness bytes may have been added; the signer has already
+		// verified them before saving the batch.
+		var unsigned bytes.Buffer
+		if tx.SerializeNoWitness(&unsigned) != nil || !bytes.Equal(unsigned.Bytes(), first.SignedTx) {
+			return nil
+		}
+	}
 	return rows
 }
 
-func mayMergeDirectBroadcastACK(before, after *PendingTransfer) bool {
+func mayMergeDirectBroadcastACK(before, after *PendingTransfer, signing bool) bool {
 	state := &before.State
-	if state.Status != "broadcast-attempted" || after.State.Status != "broadcast" ||
+	if state.Status != "broadcast-attempted" ||
 		!state.AddressMode || state.Direction != "send" || state.TransportMode != "address-dkvs" ||
 		before.ChannelSend != nil || state.DeliveryMode != "direct" || state.RelayDurability != "MAILBOX_COMMITTED" ||
 		state.DeliveryRecordKey == "" || state.DeliveryRecordHash == "" ||
 		state.AckStatus != "mailbox-committed" || state.DeliveryAcknowledged {
 		return false
 	}
-	statusOnly := *after
-	statusOnly.State.Status = state.Status
+	unchanged := *after
+	if signing {
+		if after.State.Status != state.Status {
+			return false
+		}
+		unchanged.SignedTx = before.SignedTx
+	} else {
+		if after.State.Status != "broadcast" {
+			return false
+		}
+		unchanged.State.Status = state.Status
+	}
 	baseline, err := encode(before)
-	proposed, encodeErr := encode(&statusOnly)
+	proposed, encodeErr := encode(&unchanged)
 	return err == nil && encodeErr == nil && bytes.Equal(baseline, proposed)
 }
 
@@ -1043,8 +1071,10 @@ func (s *ProjectionStore) saveDirectBroadcast(rows []directBroadcastRow) (errRet
 			if !bytes.Equal(raw, accepted) {
 				return ErrLocalSnapshotChanged
 			}
-			acknowledged.State.Status = "broadcast"
-			next[i] = &acknowledged
+			updated := *row.after
+			updated.State.AckStatus = acknowledged.State.AckStatus
+			updated.State.DeliveryAcknowledged = acknowledged.State.DeliveryAcknowledged
+			next[i] = &updated
 		}
 		for i, pending := range next {
 			encoded, err := encode(pending)

@@ -11,6 +11,9 @@ import (
 )
 
 func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
+	if err := p.checkRGBPayNewState(info); err != nil {
+		return err
+	}
 	view, err := reservationAssetEvidenceView(info)
 	if err != nil {
 		return err
@@ -51,6 +54,9 @@ func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
 	if err := completeSTPAssetView(view); err != nil {
 		return err
 	}
+	if err := p.checkRGBPayNewState(info); err != nil {
+		return err
+	}
 	sigs, preTxSigs, nextTxSigs, otherPrevTxSigs, otherTxSigs, err := PartialSignCommitTxWithOthers(channel, commitTx, inscribes, next, others)
 	if err != nil {
 		Log.Errorf("PartialSignCommitTx failed. %v", err)
@@ -58,7 +64,7 @@ func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
 	}
 
 	info.RemoteCommitInfo.CommitTx = commitTx
-	info.RemoteCommitInfo.CommitAssetProofs = commitmentWireProofs(channel.RemoteCommitment.AssetProofs)
+	info.RemoteCommitInfo.CommitAssetProofs = paymentWireProofs(info, channel.RemoteCommitment.AssetProofs)
 	info.RemoteCommitInfo.CommitSig = sigs
 	info.RemoteCommitInfo.CommitPrevTxs = nil
 	info.RemoteCommitInfo.CommitPrevTxSig = nil
@@ -112,7 +118,10 @@ func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
 	if err := p.verifySTPChannelProofsWithView(channel, commitTx, channel.RemoteCommitment.AssetProofs, STPOpCommit, view); err != nil {
 		return err
 	}
-	return p.persistCommitmentWithView(channel, channel.RemoteCommitment, "remote", view)
+	if err := p.persistCommitmentWithView(channel, channel.RemoteCommitment, "remote", view, info); err != nil {
+		return err
+	}
+	return p.checkRGBPayNewState(info)
 }
 
 func (p *Manager) ReceiveNewCommitment(info *RevocationInfo, commitSig *wwire.CommitSigInfo, prevSignedTx []*wire.MsgTx) error {
@@ -120,8 +129,14 @@ func (p *Manager) ReceiveNewCommitment(info *RevocationInfo, commitSig *wwire.Co
 }
 
 func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig *wwire.CommitSigInfo, prevSignedTx []*wire.MsgTx, captured common.Wallet) error {
+	if info != nil {
+		info.verifiedSweeps = [32]byte{}
+	}
 	if commitSig == nil || commitSig.RecoveryOnly {
 		return fmt.Errorf("unexpected auxiliary recovery reply in commitment authorization")
+	}
+	if err := p.checkRGBPayNewState(info); err != nil {
+		return err
 	}
 	view, err := reservationAssetEvidenceView(info)
 	if err != nil {
@@ -167,7 +182,7 @@ func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig 
 		Log.Errorf("CreateCommitTx failed. %v", err)
 		return err
 	}
-	if !equalSTPAssetProofs(commitmentWireProofs(channel.LocalCommitment.AssetProofs), commitSig.CommitAssetProofs) {
+	if !equalSTPAssetProofs(paymentWireProofs(info, channel.LocalCommitment.AssetProofs), commitSig.CommitAssetProofs) {
 		return fmt.Errorf("commitment channel proof differs from the independently built transaction")
 	}
 	if err := p.verifySTPChannelProofsWithView(channel, commitTx, channel.LocalCommitment.AssetProofs, STPOpCommit, view); err != nil {
@@ -182,6 +197,9 @@ func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig 
 		return err
 	}
 	if err := checkSTPSweepGroups(channel, commitTx, others, commitSig); err != nil {
+		return err
+	}
+	if err := p.checkRGBPayNewState(info); err != nil {
 		return err
 	}
 	err = p.SignAndVerifyCommitTxWithOthers(info.Channel, prevSignedTx, commitTx, commitSig.CommitSig,
@@ -239,7 +257,11 @@ func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig 
 	info.LocalCommitInfo.CommitSigInfo = *commitSig
 	info.Channel.LocalCommitment.DeAnchorSig = commitSig.CommitDeAnchorSig
 	info.Channel.LocalCommitment.DeAnchorTx = deAnchorTx
-	return p.persistCommitmentWithView(channel, channel.LocalCommitment, "local", view)
+	if err := p.persistCommitmentWithView(channel, channel.LocalCommitment, "local", view, info); err != nil {
+		return err
+	}
+	info.verifiedSweeps, _ = sweepFingerprint(channel.LocalCommitment)
+	return nil
 }
 
 func (p *Manager) RevokeCurrentCommitment(info *RevocationInfo) (*wwire.RevokeAndAck, error) {
@@ -247,13 +269,20 @@ func (p *Manager) RevokeCurrentCommitment(info *RevocationInfo) (*wwire.RevokeAn
 }
 
 func (p *Manager) revokeCurrentCommitmentForWallet(info *RevocationInfo, captured common.Wallet) (*wwire.RevokeAndAck, error) {
+	if err := p.checkRGBPayNewState(info); err != nil {
+		return nil, err
+	}
 	view, err := reservationAssetEvidenceView(info)
 	if err != nil {
 		return nil, err
 	}
 	channel := info.Channel
-	if err := verifySTPSweeps(channel.LocalCommitment); err != nil {
-		return nil, err
+	verified := info.verifiedSweeps
+	info.verifiedSweeps = [32]byte{}
+	if current, ok := sweepFingerprint(channel.LocalCommitment); !ok || current != verified {
+		if err := verifySTPSweeps(channel.LocalCommitment); err != nil {
+			return nil, err
+		}
 	}
 	if err := completeSTPAssetView(view); err != nil {
 		return nil, err
@@ -274,6 +303,9 @@ func (p *Manager) revokeCurrentCommitmentForWallet(info *RevocationInfo, capture
 
 	// 只有在对端的新 commitment 已经验证通过后，才释放当前 commitment secret。
 	// 这个 secret 会让对端具备惩罚本方旧 commitment tx 的能力。
+	if err := p.checkRGBPayNewState(info); err != nil {
+		return nil, err
+	}
 	revocationMsg := &wwire.RevokeAndAck{}
 	commitSecret := localWallet.GetCommitSecret(info.Channel.PeerNodeId, uint32(channel.CommitHeight))
 	if commitSecret == nil {
@@ -386,7 +418,7 @@ func (p *Manager) ReceiveRevocation(info *RevocationInfo, revMsg *wwire.RevokeAn
 		// Only this verified old-secret punishment branch may activate the
 		// separately signed auxiliary children. Current-main close keeps them dormant.
 		punishTxs = append(punishTxs, revokedAuxiliary...)
-		if err := p.GetWatchTower().addCommitTxWithAssetView(info.OldChannel, info.OldChannel.RemoteCommitment.CommitTx, punishTxs, oldView); err != nil {
+		if err := p.recordSTPRevocation(info.OldChannel, info.OldChannel.RemoteCommitment.CommitTx, punishTxs, oldView); err != nil {
 			return err
 		}
 	}

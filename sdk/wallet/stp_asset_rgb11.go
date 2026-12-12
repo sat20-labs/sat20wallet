@@ -68,7 +68,7 @@ func (protocol rgb11STPProtocol) evidence(p *Manager) (rgb11wallet.BitcoinEviden
 // Only internal construction reaches this helper. Peer proof receipt must
 // independently rebuild the transaction rather than grant Prepared status.
 func (protocol rgb11STPProtocol) validateConstructedPackage(pkg *rgb11wallet.ChannelPackage, tx *wire.MsgTx,
-	evidence rgb11wallet.BitcoinEvidenceProvider) ([]byte, error) {
+	evidence rgb11wallet.BitcoinEvidenceProvider, localMain ...bool) ([]byte, error) {
 	if err := completeSTPAssetView(protocol.view); err != nil {
 		return nil, err
 	}
@@ -80,6 +80,15 @@ func (protocol rgb11STPProtocol) validateConstructedPackage(pkg *rgb11wallet.Cha
 		if err := protocol.view.addLocallyConstructed(tx, raw); err != nil {
 			return nil, err
 		}
+	}
+	if len(localMain) != 0 && localMain[0] {
+		if err := protocol.rememberBuiltRGBMain(pkg, tx, raw); err != nil {
+			return nil, err
+		}
+		return raw, completeSTPAssetView(protocol.view)
+	}
+	if protocol.publishedPayRoot() != nil {
+		return nil, fmt.Errorf("%w: RGB candidate has no local constructed facts", errSTPRGBEvidenceMissing)
 	}
 	if _, err := protocol.checkSpliceCandidate(pkg, tx, raw, evidence, true); err != nil {
 		return nil, err
@@ -147,11 +156,18 @@ func stpRGB11Evidence(p *Manager) (rgb11wallet.BitcoinEvidenceProvider, error) {
 	return p.rgbManager.evidence, nil
 }
 
-func stpRGB11Inventory(channel *Channel) (*rgb11wallet.ChannelInventory, error) {
+func stpRGB11Inventory(channel *Channel, views ...stpAssetEvidenceView) (*rgb11wallet.ChannelInventory, error) {
 	if channel == nil {
 		return nil, fmt.Errorf("missing RGB11 channel")
 	}
-	raw := channel.AssetFunding[rgb11wallet.Protocol]
+	var view stpAssetEvidenceView
+	if len(views) != 0 {
+		view = views[0]
+	}
+	raw, err := channel.manager.runtimeRGBFunding(channel, view)
+	if err != nil {
+		return nil, err
+	}
 	if len(raw) == 0 {
 		return &rgb11wallet.ChannelInventory{Version: 1}, nil
 	}
@@ -512,6 +528,9 @@ func (protocol rgb11STPProtocol) ValidateChannelFunding(p *Manager, channel *Cha
 	if asset == nil {
 		return nil, fmt.Errorf("missing RGB11 funding asset")
 	}
+	if protocol.view != nil && protocol.view.facts != nil && protocol.view.facts.spliceAdmission != nil {
+		return protocol.view.facts.useRGBSpliceAdmission(p, channel, asset, inputs, raw)
+	}
 	if err := protocol.ValidateAsset(&asset.AssetName, STPOpSpliceIn); err != nil {
 		return nil, err
 	}
@@ -713,6 +732,9 @@ func sameSTPRGB11AccountKeys(left, right []localRGB11Account) bool {
 }
 
 func (protocol rgb11STPProtocol) TickerFromFunding(p *Manager, name *indexer.AssetName, raw []byte) (*indexer.TickerInfo, error) {
+	if protocol.view != nil && protocol.view.facts != nil && protocol.view.facts.spliceAdmission != nil {
+		return protocol.view.facts.spliceAdmission.readTicker(name, raw)
+	}
 	local, err := protocol.view.localFundingAsset(p, name)
 	if err != nil {
 		return nil, err

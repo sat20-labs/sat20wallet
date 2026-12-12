@@ -31,6 +31,7 @@ func (p *FundingReservation) GenerateChannel() *Channel {
 
 type ClosingReservation struct {
 	ClosingDataInDB
+	CloseEvidence *ChannelReservationEvidence `json:"-"`
 
 	Req                *wwire.CloseChannelRequest
 	ReqSig             []byte
@@ -87,6 +88,8 @@ type CommitInfo struct {
 }
 
 type RevocationInfo struct {
+	// RGBRecoveryJournal enables the ordinary-payment RGB custody handoff.
+	RGBRecoveryJournal bool
 	// ChannelEvidence is the asset adapter's opaque phase-local runtime state.
 	// It is not part of reservation DataInDB or any wire message.
 	ChannelEvidence *ChannelReservationEvidence
@@ -98,6 +101,8 @@ type RevocationInfo struct {
 	// verified. Revealing it lets the peer punish our old local commitment.
 	LocalRev        *wwire.RevokeAndAck
 	LocalCommitInfo CommitInfo
+	// verifiedSweeps only lives between receiving and revoking a commitment.
+	verifiedSweeps [32]byte
 
 	// RemoteRevKey is the current remote revocation public key. A received
 	// revocation secret must derive back to this key before we advance state.
@@ -123,6 +128,8 @@ type RevocationInfo struct {
 type PaymentReservation struct {
 	PaymentDataInDB
 	RevocationInfo
+	// CoreRecovery is the first reply; it contains no parent authorization.
+	CoreRecovery *wwire.CommitSigInfo
 
 	TickerInfo *indexer.TickerInfo
 

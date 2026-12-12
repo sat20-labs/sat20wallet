@@ -57,6 +57,12 @@ type ChannelExpansionObservation struct {
 	ascend *sindexer.AscendData
 }
 
+// CanExpandFresh is true only for an observed outpoint without an existing
+// Anchor. It never refreshes the observation or changes admission state.
+func (o *ChannelExpansionObservation) CanExpandFresh() bool {
+	return o != nil && o.point != "" && o.output != nil && o.output.OutPointStr == o.point && o.ascend == nil
+}
+
 func (p *Manager) ObserveChannelExpansion(channel *Channel, asset *indexer.AssetName, point string) (*ChannelExpansionObservation, error) {
 	if channel == nil || asset == nil {
 		return nil, fmt.Errorf("missing channel expansion input context")
@@ -149,7 +155,10 @@ func (p *Manager) AllowObservedChannelExpansion(resv *SplicingReservation, utxo 
 	var candidate *Channel
 	var anchorProof []byte
 	if _, supportsFunding := protocol.(STPAssetFundingProtocol); supportsFunding {
-		candidate, _ = stpFundingValidationContext(channel, nil)
+		candidate, _, err = p.stpFundingValidationContext(channel, nil, view)
+		if err != nil {
+			return err
+		}
 		if err := p.acceptSTPChannelFundsWithView(candidate, assetName, []*TxOutput{info}, resv.AssetFunding, resv.AssetEntropy, view); err != nil {
 			return err
 		}
@@ -231,6 +240,7 @@ func (p *Manager) AdoptChannelExpansion(resv *SplicingReservation) error {
 		channel.AssetFunding = cloneSTPAssetProofs(admitted.funding)
 		channel.AssetEntropy = admitted.entropy
 	}
+	p.captureRGBExpand(resv)
 	resv.SplicingOutput = admitted.input
 	resv.admittedExpansion = nil
 	return nil
@@ -399,9 +409,12 @@ func (p *Manager) loadChannelExpansionOutputs(address string, controlled map[str
 func (p *Manager) planExpansion(channel *Channel, reads *expandReads, requested *indexer.AssetName) error {
 	channel.Mutex.RLock()
 	address, controlled := channel.Address, channel.UtxosInControl()
-	proofInventories := captureExpansionInventories(channel, requested)
+	proofInventories, err := p.captureExpansionInventories(channel, requested)
 	custody := snapshotExternalFundingCustody(channel)
 	channel.Mutex.RUnlock()
+	if err != nil {
+		return err
+	}
 
 	outputs, staged, err := p.loadChannelExpansionOutputs(address, controlled, custody, requested)
 	if err != nil {
@@ -585,14 +598,14 @@ func (p *Manager) expandAssetInChannelForWallet(channel *Channel, assetName *swi
 			itemErrors = append(itemErrors, err)
 			continue
 		}
-		evidence, err := p.prepareExpandEvidence(channel, assetName, output, request, reads)
-		if err != nil {
-			itemErrors = append(itemErrors, fmt.Errorf("input %s: %w", output, err))
-			continue
-		}
 		observation, err := p.ObserveChannelExpansion(channel, assetName, output)
 		if err != nil {
 			itemErrors = append(itemErrors, fmt.Errorf("read expansion input %s: %w", output, err))
+			continue
+		}
+		evidence, err := p.prepareExpandEvidence(channel, assetName, output, request, reads, observation.CanExpandFresh())
+		if err != nil {
+			itemErrors = append(itemErrors, fmt.Errorf("input %s: %w", output, err))
 			continue
 		}
 		channel.Mutex.Lock()
@@ -725,7 +738,10 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 		input := observation.output.Clone()
 		// A client-validated carrier needs its previously supplied consignment.
 		// Preparing it does not insert a P2WSH balance into the ordinary wallet.
-		candidate, _ := stpFundingValidationContext(channel, nil)
+		candidate, _, err := p.stpFundingValidationContext(channel, nil, view)
+		if err != nil {
+			return "", nil, 0, err
+		}
 		resv.AssetFunding, err = p.prepareSTPChannelFundsWithView(candidate, resv.AssetName, []*TxOutput{input}, view)
 		if err != nil {
 			return "", nil, 0, err
@@ -919,8 +935,8 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 			Log.Errorf("SaveReservation failed. %v", err)
 			break
 		}
-		if err = p.saveChannelToDB(resv.Channel); err != nil {
-			Log.Errorf("saveChannelToDB failed. %v", err)
+		if err = p.SaveSpliceInSnapshot(&resv); err != nil {
+			Log.Errorf("save expansion snapshot failed. %v", err)
 			break
 		}
 		if !batch || resv.RecoverAscended {

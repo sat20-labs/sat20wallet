@@ -511,6 +511,10 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, current RGB11L1C
 		return p.saveRGB11L1MonitorCheckpoint(checkpoint)
 	}
 
+	healthy := ctx
+	if ctx != nil && client && len(accepted) == 1 && accepted[0] != nil && accepted[0].point == current {
+		healthy = context.WithValue(ctx, rgb11MonitorRefreshKey{}, true)
+	}
 	if client && (state.coldStartup == rgb11ColdAwaitAccount) {
 		// Keep the same former Await scope/checkpoint protected until either
 		// account import or its exact existing cold check has finished.
@@ -561,7 +565,7 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, current RGB11L1C
 			return nil
 		}
 		if !reconciled {
-			if err := p.refreshRGB11OnHealthyTip(ctx); err != nil {
+			if err := p.refreshRGB11OnHealthyTip(healthy); err != nil {
 				return err
 			}
 		}
@@ -580,7 +584,7 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, current RGB11L1C
 			return nil
 		}
 		// The block hashes are unchanged. Mempool state can still change.
-		if err := p.refreshRGB11OnHealthyTip(ctx); err != nil {
+		if err := p.refreshRGB11OnHealthyTip(healthy); err != nil {
 			return err
 		}
 		return p.finishRGB11PendingStartup(ctx, nil)
@@ -619,7 +623,7 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, current RGB11L1C
 			event.Deep, result.Reorged, result.Conflicted)
 	} else if state.coldAligned != nil {
 		return nil
-	} else if err := p.refreshRGB11OnHealthyTip(ctx); err != nil {
+	} else if err := p.refreshRGB11OnHealthyTip(healthy); err != nil {
 		return err
 	}
 	checkpointHashAt := hashAt
@@ -1644,6 +1648,10 @@ func (p *rgb11Manager) refreshRGB11OnHealthyTip(ctx context.Context) error {
 		ctx = context.WithValue(ctx, rgb11ChainObservationKey{}, true)
 		_, err := p.RefreshRGB11State(ctx)
 		if err != nil {
+			var advance *rgb11TxAdvance
+			if errors.As(err, &advance) {
+				return nil // bounded refresh was overtaken; next ordinary tick continues
+			}
 			var isolated *rgb11IsolatedProofDamage
 			if !errors.As(err, &isolated) {
 				p.setRGB11ReconciliationState("error")

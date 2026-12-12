@@ -110,8 +110,17 @@ func (p *Manager) clientRGB11SpliceIn(own *SplicingReservation) bool {
 
 var errRGB11SpliceInPending = errors.New("RGB11 splice-in confirmation unavailable")
 
-func (p *Manager) confirmedSpliceInFacts(tx *wire.MsgTx, pkg *rgb11wallet.ChannelPackage) (*rgb11CandidateEvidence, error) {
-	if tx == nil || !tx.HasWitness() || len(pkg.Steps) != 1 || pkg.Steps[0].Context.Operation != string(STPOpSpliceIn) {
+func (p *Manager) confirmedSpliceInFacts(tx *wire.MsgTx, pkg *rgb11wallet.ChannelPackage, observed ...*bitcoinMonitorTip) (*rgb11CandidateEvidence, error) {
+	var tip *bitcoinMonitorTip
+	if len(observed) != 0 {
+		tip = observed[0]
+	}
+	return p.confirmRGBSpliceTx(tx, pkg, STPOpSpliceIn, tip)
+}
+
+func (p *Manager) confirmRGBSpliceTx(tx *wire.MsgTx, pkg *rgb11wallet.ChannelPackage, op STPAssetOperation,
+	monitor *bitcoinMonitorTip) (*rgb11CandidateEvidence, error) {
+	if tx == nil || !tx.HasWitness() || len(pkg.Steps) != 1 || pkg.Steps[0].Context.Operation != string(op) {
 		return nil, ErrRGB11AssetPreservation
 	}
 	step := pkg.Steps[0]
@@ -122,6 +131,9 @@ func (p *Manager) confirmedSpliceInFacts(tx *wire.MsgTx, pkg *rgb11wallet.Channe
 	evidence, err := stpRGB11Evidence(p)
 	if err != nil {
 		return nil, err
+	}
+	if monitor != nil {
+		evidence = &indexerBitcoinEvidenceProvider{client: monitor.source, genesis: GetChainParam().GenesisHash.String()}
 	}
 	facts := newRGB11CandidateEvidence(evidence)
 	source, ok := facts.BitcoinEvidenceProvider.(*indexerBitcoinEvidenceProvider)
@@ -138,12 +150,27 @@ func (p *Manager) confirmedSpliceInFacts(tx *wire.MsgTx, pkg *rgb11wallet.Channe
 	if err := tx.Serialize(&signed); err != nil || !bytes.Equal(signed.Bytes(), facts.rawTxs[id]) {
 		return nil, ErrRGB11AssetPreservation
 	}
-	tip, err := source.GetTip()
+	var tip *rgb11wallet.BitcoinTip
+	if monitor == nil {
+		tip, err = source.GetTip()
+	} else {
+		if status.BlockHeight > monitor.point.Height {
+			return nil, errRGB11SpliceInPending
+		}
+		point, readErr := readL1CarrierPoint(monitor, status.BlockHeight)
+		if readErr != nil || point.Hash != status.BlockHash {
+			return nil, errRGB11SpliceInPending
+		}
+		tip = &rgb11wallet.BitcoinTip{Height: monitor.point.Height, BlockHash: monitor.point.Hash}
+	}
 	if err != nil || tip == nil || tip.Height < status.BlockHeight || !canonicalSettlementTxID(tip.BlockHash) ||
 		tip.Height == status.BlockHeight && tip.BlockHash != status.BlockHash {
 		return nil, errRGB11SpliceInPending
 	}
 	facts.observedTip = tip
+	if op != STPOpSpliceIn {
+		return facts, nil
+	}
 	facts.spliceIn = &rgb11SpliceInEvidence{txid: id, sources: make(map[string]indexer.AssetName, len(step.Sources))}
 	for _, input := range step.Sources {
 		vin := slices.IndexFunc(tx.TxIn, func(in *wire.TxIn) bool {
@@ -194,13 +221,17 @@ func (protocol rgb11STPProtocol) importChannelSettlement(p *Manager, tx *wire.Ms
 	var spliceIn *rgb11CandidateEvidence
 	var spliceArchive *stpRGBReservationEvidence
 	var spliceWitnesses map[string]bool
-	if p.clientRGB11SpliceIn(own) {
+	if p.clientRGB11SpliceIn(own) && pkg.Steps[len(pkg.Steps)-1].Context.Operation == string(STPOpSpliceIn) {
 		spliceArchive = &stpRGBReservationEvidence{
 			channel: channel, channelID: channel.ChannelId, archiveGeneration: p.stpArchive.generation.Load(),
 		}
-		spliceIn, err = p.confirmedSpliceInFacts(tx, pkg)
-		if err != nil {
-			return err
+		if len(shared) == 1 && shared[0] != nil && shared[0].spliceIn != nil {
+			spliceIn = shared[0]
+		} else {
+			spliceIn, err = p.confirmedSpliceInFacts(tx, pkg)
+			if err != nil {
+				return err
+			}
 		}
 		checked = spliceIn
 		spliceWitnesses = map[string]bool{spliceIn.spliceIn.txid: true}

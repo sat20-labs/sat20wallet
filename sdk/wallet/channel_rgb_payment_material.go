@@ -25,6 +25,7 @@ type stpChannelArchive struct {
 	repairPending atomic.Bool
 	rewinding     atomic.Bool
 	restoring     atomic.Bool
+	runtime       atomic.Pointer[rgbSTPRuntimeCache]
 }
 
 var errSTPChannelRestoreUnavailable = errors.New("channel historical evidence is not available for restoration")
@@ -44,15 +45,6 @@ type stpRGBChannelEvidenceRuntime struct {
 	localPlan         *stpRGBLocalHistoryPlan
 	witnessGeneration uint64
 	paymentWitnesses  map[string]*stpRGBPaymentWitness
-}
-
-func (*stpRGBChannelEvidenceRuntime) channelEvidenceRuntime() {}
-
-func (c *Channel) lockRGBChannelEvidenceRuntime() (*stpRGBChannelEvidenceRuntime, func()) {
-	state, unlock := c.lockChannelEvidenceRuntime(rgb11wallet.Protocol, func() stpChannelEvidenceRuntime {
-		return new(stpRGBChannelEvidenceRuntime)
-	})
-	return state.(*stpRGBChannelEvidenceRuntime), unlock
 }
 
 func stpRGBPaymentWitnessKey(f *stpRGBReservationEvidence, id string) []byte {
@@ -153,7 +145,7 @@ func (p *Manager) loadSTPChannelWitnesses(f *stpRGBReservationEvidence, ids map[
 			missing = append(missing, id)
 			continue
 		}
-		f.channel.cacheSTPRGBPaymentWitness(id, record, f.archiveGeneration)
+		p.cacheSTPRGBPaymentWitness(f.channel, id, record, f.archiveGeneration)
 	}
 	slices.Sort(missing)
 	return missing
@@ -317,7 +309,7 @@ func (p *Manager) keepSTPRGBPaymentWitnesses(f *stpRGBReservationEvidence, keys 
 func (p *Manager) storedSTPRGBPaymentWitness(f *stpRGBReservationEvidence, id string) *stpRGBPaymentWitness {
 	c := f.channel
 	if c != nil {
-		state, release := c.lockRGBChannelEvidenceRuntime()
+		state, release := p.lockRGBSTPRuntime(c)
 		var record *stpRGBPaymentWitness
 		if state.witnessGeneration == f.archiveGeneration {
 			record = state.paymentWitnesses[id]
@@ -346,7 +338,7 @@ func (p *Manager) rememberSTPRGBPaymentWitness(f *stpRGBReservationEvidence, id 
 	}
 	if old := p.storedSTPRGBPaymentWitness(f, id); old != nil &&
 		old.Mined.BlockHash == record.Mined.BlockHash && old.Mined.BlockHeight == record.Mined.BlockHeight && bytes.Equal(old.Tx, record.Tx) && old.valid(id) {
-		f.channel.cacheSTPRGBPaymentWitness(id, old, f.archiveGeneration)
+		p.cacheSTPRGBPaymentWitness(f.channel, id, old, f.archiveGeneration)
 		return nil
 	}
 	if p.db != nil && f.channelID != "" {
@@ -358,15 +350,15 @@ func (p *Manager) rememberSTPRGBPaymentWitness(f *stpRGBReservationEvidence, id 
 			return err
 		}
 	}
-	f.channel.cacheSTPRGBPaymentWitness(id, record, f.archiveGeneration)
+	p.cacheSTPRGBPaymentWitness(f.channel, id, record, f.archiveGeneration)
 	return nil
 }
 
-func (c *Channel) cacheSTPRGBPaymentWitness(id string, record *stpRGBPaymentWitness, generation uint64) {
+func (p *Manager) cacheSTPRGBPaymentWitness(c *Channel, id string, record *stpRGBPaymentWitness, generation uint64) {
 	if c == nil {
 		return
 	}
-	state, release := c.lockRGBChannelEvidenceRuntime()
+	state, release := p.lockRGBSTPRuntime(c)
 	defer release()
 	if state.paymentWitnesses == nil || state.witnessGeneration != generation {
 		state.witnessGeneration = generation
@@ -548,7 +540,7 @@ func (p *Manager) reuseAcceptedSTPHistory(f *stpRGBReservationEvidence, key [32]
 	if c == nil {
 		return false
 	}
-	state, release := c.lockRGBChannelEvidenceRuntime()
+	state, release := p.lockRGBSTPRuntime(c)
 	plan := state.localPlan
 	release()
 	if plan == nil || plan.key != key || plan.generation != f.archiveGeneration || len(p.loadSTPChannelWitnesses(f, plan.required)) != 0 {
@@ -564,8 +556,8 @@ func (p *Manager) reuseAcceptedSTPHistory(f *stpRGBReservationEvidence, key [32]
 }
 
 func (f *stpRGBReservationEvidence) rememberAcceptedSTPHistory(key [32]byte, required map[string]bool) {
-	c := f.channel
-	if c == nil {
+	c, p := f.channel, f.manager
+	if c == nil || p == nil {
 		return
 	}
 	anchors := make(map[string]RGB11L1ChainPoint, len(required))
@@ -576,7 +568,7 @@ func (f *stpRGBReservationEvidence) rememberAcceptedSTPHistory(key [32]byte, req
 			return
 		}
 	}
-	state, release := c.lockRGBChannelEvidenceRuntime()
+	state, release := p.lockRGBSTPRuntime(c)
 	state.localPlan = &stpRGBLocalHistoryPlan{key: key, generation: f.archiveGeneration, required: required, embedded: f.localHistory, anchors: anchors}
 	release()
 }

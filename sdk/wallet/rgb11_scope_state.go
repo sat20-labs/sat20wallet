@@ -48,6 +48,17 @@ type rgb11ScopeStateRegistry struct {
 	assetViewFlights        singleflight.Group
 	assetViews              map[string]*l1AssetView
 	assetGenerations        map[string]uint64
+	assetPublisher          *Manager
+	assetPublishPending     map[string]struct{}
+	assetPublishRunning     bool
+	stpObservedTip          rgbSTPIndexTip
+	stpReconciledTip        rgbSTPIndexTip
+	stpIndexPending         rgbSTPIndexTip
+	stpIndexRunning         bool
+	stpIndexRoots           map[string]*rgbSTPIndexRoot
+	stpProjectionEpoch      uint64
+	forceSettleReady        map[[32]byte]rgbForceCloseReady
+	spliceSettleReady       map[[32]byte]rgbSpliceReadyAt
 	states                  map[string]rgb11ScopeBackupState
 	reconciliations         map[string]*rgb11ScopeReconciliation
 	retryDelay              time.Duration
@@ -102,8 +113,7 @@ func (r *rgb11ScopeStateRegistry) update(scope string, apply func(*rgb11ScopeBac
 	if !slices.EqualFunc(oldFaults, state.ProofFaults, func(a, b rgb11wallet.ProofFault) bool {
 		return a.OutPoint == b.OutPoint && a.AssetName == b.AssetName
 	}) || !maps.Equal(oldConflicts, state.ReservationConflicts) {
-		delete(r.assetViews, scope)
-		r.assetGenerations[scope]++
+		r.invalidateColdViewLocked(scope)
 	}
 	r.mu.Unlock()
 }
@@ -161,8 +171,10 @@ func (r *rgb11ScopeStateRegistry) setColdCarrierCheckLocked(key, status string) 
 }
 
 func (r *rgb11ScopeStateRegistry) invalidateColdViewLocked(key string) {
+	r.stpProjectionEpoch++
 	delete(r.assetViews, key)
 	r.assetGenerations[key]++
+	r.queueAssetPublishLocked(key)
 }
 
 func (r *rgb11ScopeStateRegistry) startColdStartup(key string) {

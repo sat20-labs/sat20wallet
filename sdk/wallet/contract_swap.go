@@ -1675,7 +1675,9 @@ func (p *SwapContractRuntime) InvokeWithBlock_SatsNet(data *InvokeDataInBlock_Sa
 }
 
 func (p *SwapContractRuntime) InvokeWithBlock(data *InvokeDataInBlock) error {
-
+	if p.rgb11PublicContract() && p.GetTemplateName() == TEMPLATE_CONTRACT_TRANSCEND {
+		defer clearDepositAnchors(data, p.URL())
+	}
 	err := p.ContractRuntimeBase.InvokeWithBlock(data)
 	if err != nil {
 		return err
@@ -1688,7 +1690,7 @@ func (p *SwapContractRuntime) InvokeWithBlock(data *InvokeDataInBlock) error {
 		p.ContractRuntimeBase.InvokeCompleted(data)
 		p.mutex.Unlock()
 
-		p.sendInvokeResultTx()
+		p.sendInvokeResultTx_SatsNet(data)
 	} else {
 		p.mutex.Lock()
 		p.ContractRuntimeBase.InvokeCompleted(data)
@@ -3952,7 +3954,7 @@ func (p *SwapContractRuntime) matchOrders(persist bool) error {
 }
 
 // 涉及发送各种tx，运行在线程中
-func (p *SwapContractRuntime) sendInvokeResultTx_SatsNet() error {
+func (p *SwapContractRuntime) sendInvokeResultTx_SatsNet(l1 ...*InvokeDataInBlock) error {
 	if p.resv.LocalIsInitiator() {
 		if p.isSending {
 			return nil
@@ -3972,7 +3974,7 @@ func (p *SwapContractRuntime) sendInvokeResultTx_SatsNet() error {
 		}
 
 		// 先存，再提
-		err = p.deposit()
+		err = p.deposit(l1...)
 		if err != nil {
 			Log.Errorf("contract %s deposit failed, %v", url, err)
 		}
@@ -4477,7 +4479,7 @@ func (p *SwapContractRuntime) updateWithDealInfo_deposit(dealInfo *DealInfo) {
 }
 
 // 收到deposit的交易，执行二层分发
-func (p *SwapContractRuntime) deposit() error {
+func (p *SwapContractRuntime) deposit(l1 ...*InvokeDataInBlock) error {
 
 	// 发送
 	if p.resv.LocalIsInitiator() {
@@ -4506,7 +4508,7 @@ func (p *SwapContractRuntime) deposit() error {
 				if output == nil {
 					return fmt.Errorf("contract deposit source %s is unavailable", inUtxo)
 				}
-				anchorTx, err := p.buildDepositAnchorTx(item.Id, output, v.Address, h, INVOKE_RESULT_DEPOSIT)
+				anchorTx, err := p.buildDepositAnchorTx(item.Id, output, v.Address, h, INVOKE_RESULT_DEPOSIT, takeDepositAnchor(p.URL(), inUtxo, l1))
 				if err != nil {
 					Log.Errorf("contract %s buildAndBroadcastAnchorTx %s failed, %v", url, output.OutPointStr, err)
 					return err

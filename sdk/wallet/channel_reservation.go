@@ -35,6 +35,7 @@ type ClosingDataInDB struct {
 	PreTxs          []*wire.MsgTx
 	CloseTx         *wire.MsgTx
 	AssetProofs     map[string][]byte
+	RGBProofRef     [32]byte `json:"-"`
 	DeAnchorTx      *swire.MsgTx
 }
 
@@ -95,6 +96,7 @@ type SplicingDataInDB struct {
 	// Set locally only after the asset adapter durably protected the exact
 	// destination. Older or inbound peer reservations have no such claim.
 	AssetRecipientBound bool
+	SettlementRef       [32]byte `json:"-"` // owner-local confirmed Splice In, never an STP wire field
 
 	SplicingTx       *wire.MsgTx
 	AssetFunding     map[string][]byte

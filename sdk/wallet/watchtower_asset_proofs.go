@@ -13,22 +13,19 @@ import (
 	indexer "github.com/sat20-labs/indexer/common"
 )
 
-// Bitcoin witnesses alone cannot recover a client-validated asset. Keep the
-// original commitment and every asset recovery proof in the same durable
-// value as the signed punishment chain, before acknowledging revocation.
+// Bitcoin witnesses alone cannot recover a client-validated asset. New
+// ordinary private payments stage the authenticated RGB archive atomically
+// with this signed chain; existing proof-bearing records remain readable.
 type stpPunishRecord struct {
 	Version      uint32
 	ChannelID    string
 	CommitTxID   string
 	Transactions []*wire.MsgTx
+	RGBProofHash [32]byte
 	Proofs       map[string]map[string][]byte // confirmed transaction ID -> protocol proof
 }
 
-func (p *WatchTower) buildPunishmentAssetProofs(channel *Channel, commit *wire.MsgTx, txs []*wire.MsgTx) (map[string]map[string][]byte, error) {
-	return p.buildPunishAssetProofsWithView(channel, commit, txs, nil)
-}
-
-func (p *WatchTower) buildPunishAssetProofsWithView(channel *Channel, commit *wire.MsgTx, txs []*wire.MsgTx, view stpAssetEvidenceView) (map[string]map[string][]byte, error) {
+func (p *Manager) buildPunishAssetProofsWithView(channel *Channel, commit *wire.MsgTx, txs []*wire.MsgTx, view stpAssetEvidenceView) (map[string]map[string][]byte, error) {
 	if channel == nil || commit == nil {
 		return nil, fmt.Errorf("missing punishment context")
 	}
@@ -74,7 +71,7 @@ func (p *WatchTower) buildPunishAssetProofsWithView(channel *Channel, commit *wi
 				if tx == nil {
 					return fmt.Errorf("nil punishment transaction")
 				}
-				if _, err := protocol.VerifyChannelProof(p.manager, nil, tx, raw, STPOpPunish); err != nil {
+				if _, err := protocol.VerifyChannelProof(p, nil, tx, raw, STPOpPunish); err != nil {
 					continue
 				}
 				if matched != "" && matched != tx.TxID() {
@@ -111,7 +108,7 @@ func (p *WatchTower) buildPunishAssetProofsWithView(channel *Channel, commit *wi
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(old.AuxiliaryRecovery)) {
-		verified, err := p.manager.verifyRevokedAuxiliaryRecovery(channel, name, view, true)
+		verified, err := p.verifyRevokedAuxiliaryRecovery(channel, name, view, true)
 		if err != nil {
 			return nil, err
 		}
@@ -164,10 +161,14 @@ func loadSTPPunishRecord(database indexer.KVDB, channelID, commitID string) (*st
 	}
 	allowed := map[string]bool{commitID: true}
 	for _, tx := range record.Transactions {
-		if tx == nil {
-			return nil, fmt.Errorf("nil asset punishment transaction")
+		id, err := rgbSTPTxID(tx)
+		if err != nil || id == "" {
+			return nil, fmt.Errorf("invalid asset punishment transaction")
 		}
-		allowed[tx.TxID()] = true
+		allowed[id] = true
+	}
+	if err := readOwnRGBPunish(database, &record, allowed); err != nil {
+		return nil, err
 	}
 	for id, proofs := range record.Proofs {
 		if !allowed[id] || len(proofs) == 0 {
@@ -184,8 +185,8 @@ func loadSTPPunishRecord(database indexer.KVDB, channelID, commitID string) (*st
 
 // A mempool acknowledgement is not an asset settlement receipt. On failure the
 // watchtower's retry marker and full proof package remain durable.
-func (p *WatchTower) importPunishmentAssets(channelID, commitID string) error {
-	record, err := loadSTPPunishRecord(p.manager.db, channelID, commitID)
+func (p *Manager) importPunishmentAssets(channelID, commitID string) error {
+	record, err := loadSTPPunishRecord(p.db, channelID, commitID)
 	if err != nil {
 		return err
 	}
@@ -207,10 +208,10 @@ func (p *WatchTower) importPunishmentAssets(channelID, commitID string) error {
 			continue
 		}
 		seen[id] = true
-		if !p.manager.GetIndexerRPCClient().IsTxConfirmed(id) {
-			return fmt.Errorf("asset punishment %s is awaiting confirmation", id)
+		if !p.GetIndexerRPCClient().IsTxConfirmed(id) {
+			return fmt.Errorf("%w: %s", errRGBPunishWait, id)
 		}
-		raw, err := p.manager.GetIndexerRPCClient().GetRawTx(id)
+		raw, err := p.GetIndexerRPCClient().GetRawTx(id)
 		if err != nil {
 			return err
 		}
@@ -218,7 +219,7 @@ func (p *WatchTower) importPunishmentAssets(channelID, commitID string) error {
 		if err != nil || tx.TxID() != id {
 			return fmt.Errorf("asset punishment canonical transaction is unavailable")
 		}
-		if err := p.manager.ImportSTPChannelSettlement(tx, record.Proofs[id]); err != nil {
+		if err := p.ImportSTPChannelSettlement(tx, record.Proofs[id]); err != nil {
 			return err
 		}
 	}
@@ -226,6 +227,11 @@ func (p *WatchTower) importPunishmentAssets(channelID, commitID string) error {
 }
 
 func saveSTPPunishRecord(database indexer.KVDB, record *stpPunishRecord,
+	plainRetry ...func(*stpPunishRecord, *stpPunishRecord) bool) error {
+	return saveSTPPunishOwned(database, record, false, plainRetry...)
+}
+
+func saveSTPPunishOwned(database indexer.KVDB, record *stpPunishRecord, rgbOwned bool,
 	plainRetry ...func(*stpPunishRecord, *stpPunishRecord) bool) error {
 	key := []byte(GetPunishTxKey(record.ChannelID, record.CommitTxID))
 	if previous, err := loadSTPPunishRecord(database, record.ChannelID, record.CommitTxID); err == nil && previous != nil {
@@ -250,6 +256,9 @@ func saveSTPPunishRecord(database indexer.KVDB, record *stpPunishRecord,
 		}
 	} else if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 		return err
+	}
+	if rgbOwned {
+		return saveRGBSTPPunish(database, key, record)
 	}
 	raw, err := EncodeToBytes(record)
 	if err != nil {

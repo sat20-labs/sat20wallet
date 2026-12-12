@@ -116,6 +116,18 @@ func (protocol rgb11STPProtocol) buildCandidate(ctx context.Context, sources []r
 	if local := protocol.ownSplice(); local != nil {
 		return rgb11wallet.LocalChannelFunding(local.funding).Build(ctx, sources, tx, dbc, assignments, channel, evidence)
 	}
+	if protocol.view != nil && protocol.view.facts != nil && protocol.view.facts.payIndex != nil &&
+		(channel.Operation == string(STPOpCommit) ||
+			(protocol.view.facts.coopClose && channel.Operation == string(STPOpCoopClose))) {
+		root := protocol.view.facts.payIndex
+		return rgb11wallet.LocalChannelFunding(func(source rgb11wallet.ChannelFunding) ([]rgb11wallet.ValidatedAllocation, error) {
+			allocations := root.facts[source.OutPoint]
+			if len(allocations) == 0 {
+				return nil, errSTPRGBEvidenceMissing
+			}
+			return allocations, nil
+		}).BuildWithFacts(ctx, sources, tx, dbc, assignments, channel, evidence)
+	}
 	return rgb11wallet.BuildChannelStep(ctx, sources, tx, dbc, assignments, channel, evidence)
 }
 
@@ -134,7 +146,11 @@ func (protocol rgb11STPProtocol) checkSpliceCandidate(pkg *rgb11wallet.ChannelPa
 			return report, err
 		}
 	}
-	return rgb11wallet.ValidateChannelPackage(context.Background(), pkg, tx, evidence)
+	report, err := rgb11wallet.ValidateChannelPackage(context.Background(), pkg, tx, evidence)
+	if err == nil {
+		protocol.rememberRGBExpand(pkg, tx, raw, report.TerminalAllocations)
+	}
+	return report, err
 }
 
 // Called only after the opposite payment key signed the exact locally

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
@@ -19,6 +20,9 @@ var errSTPRGBEvidenceMissing = errors.New("RGB reservation evidence is missing o
 // consumers do not perform network reads or persist these observations.
 // A later protocol message must refresh mutable chain observations.
 type stpRGBReservationEvidence struct {
+	payIndex           *rgbSTPIndexRoot
+	builtRGBMain       map[[32]byte]rgbSTPBuiltMain
+	expandFacts        map[[32]byte]rgbSTPBuiltMain
 	channelID          string
 	network            string
 	height             uint64
@@ -36,11 +40,18 @@ type stpRGBReservationEvidence struct {
 
 	// One synchronous operation owns these local construction observations.
 	// They are not shared with another reservation or persisted on restart.
-	active         *stpRGBEvidenceView
-	prepared       map[string][]byte
-	missing        error
-	oldRemoteTxID  string
-	oldRemoteProof []byte
+	active           *stpRGBEvidenceView
+	prepared         map[string][]byte
+	missing          error
+	oldRemoteTxID    string
+	oldRemoteProof   []byte
+	oldRemoteDigest  [32]byte
+	oldRemoteExists  bool
+	coopClose        bool
+	pinL1Branch      bool
+	payCommitDigests [3][32]byte
+	ownerFrame       bool
+	ownerScope       [32]byte
 
 	// Only inputs that determine the prequeried network dependencies are bound.
 	channel             *Channel
@@ -70,9 +81,11 @@ type stpRGBReservationEvidence struct {
 	acceptedSource      *stpAcceptedFunding // validated, exact external channel carrier
 
 	// Verified immutable name record and its exact RGB funding asset.
-	fundingName     *stpRGBFundingName
-	peerFundingHash [32]byte
-	ownSplice       *ownSpliceMaterial
+	fundingName        *stpRGBFundingName
+	peerFundingHash    [32]byte
+	spliceAdmission    *rgbSpliceAdmission
+	peerSpliceAdmitted bool
+	ownSplice          *ownSpliceMaterial
 }
 
 var _ stpChannelReservationState = (*stpRGBReservationEvidence)(nil)
@@ -159,6 +172,10 @@ func (v *stpRGBEvidenceView) complete() error {
 	if v.facts.archiveBound && v.facts.manager != nil && (v.facts.manager.stpArchive.rewinding.Load() || v.facts.archiveGeneration != v.facts.manager.stpArchive.generation.Load()) {
 		return fmt.Errorf("%w: channel proof was prepared before a Bitcoin reorg; retry", errSTPRGBEvidenceMissing)
 	}
+	if f := v.facts; (f.coopClose || f.pinL1Branch) && (f.payIndex == nil || f.manager == nil ||
+		f.payIndex.tip.epoch != f.manager.l1CarrierReorgEpoch.Load()) {
+		return errSTPRGBEvidenceMissing
+	}
 	// A reused peer splice must not cross an already recorded Core fork
 	// before the archive rewind advances its generation. This is the
 	// same local branch gate used by the funding-input signer.
@@ -168,6 +185,7 @@ func (v *stpRGBEvidenceView) complete() error {
 			return err
 		}
 	}
+
 	if v.facts.missing != nil {
 		return v.facts.missing
 	}
@@ -337,12 +355,21 @@ func (f *stpRGBReservationEvidence) oldRemoteView(channel *Channel) (*stpRGBEvid
 		return nil, errSTPRGBEvidenceMissing
 	}
 	proof := channel.RemoteCommitment.AssetProofs["rgb11"]
-	if len(proof) == 0 {
+	if len(proof) == 0 && !f.oldRemoteExists {
 		return f.useView(), nil
 	}
-	if channel.RemoteCommitment.CommitTx == nil || channel.RemoteCommitment.CommitTx.TxID() != f.oldRemoteTxID ||
-		!bytes.Equal(proof, f.oldRemoteProof) {
+	if !f.matchesRGBPayOld(channel) {
 		return nil, fmt.Errorf("RGB old obligation changed its exact captured transaction or proof")
+	}
+	if f.payIndex != nil {
+		facts, ok := f.payIndex.prior[f.oldRemoteDigest]
+		if !ok || facts.id != f.oldRemoteTxID {
+			return nil, errSTPRGBEvidenceMissing
+		}
+		v := f.newView()
+		v.context = facts.context
+		v.prepared = f.useView().prepared
+		return v, nil
 	}
 	pkg, err := rgb11wallet.DecodeChannelPackage(proof)
 	if err != nil {
@@ -362,6 +389,8 @@ func (f *stpRGBReservationEvidence) Clone() *stpRGBReservationEvidence {
 		return nil
 	}
 	copy := *f
+	copy.builtRGBMain = maps.Clone(f.builtRGBMain)
+	copy.expandFacts = maps.Clone(f.expandFacts)
 	copy.rawTxs = make(map[string]stpRGBRawFact, len(f.rawTxs))
 	for key, value := range f.rawTxs {
 		value.raw = append([]byte(nil), value.raw...)
@@ -426,6 +455,35 @@ func (f *stpRGBReservationEvidence) Clone() *stpRGBReservationEvidence {
 	return &copy
 }
 
+func payRGBCommitDigests(c *Channel) [3][32]byte {
+	return [3][32]byte{
+		rgbLiveInventoryDigest(c),
+		rgbLiveProofDigest(c, 1, c.LocalCommitment.AssetProofs[rgb11wallet.Protocol]),
+		rgbLiveProofDigest(c, 2, c.RemoteCommitment.AssetProofs[rgb11wallet.Protocol]),
+	}
+}
+
+func (f *stpRGBReservationEvidence) matchesRGBCommitScope(c *Channel) bool {
+	if f.payIndex != nil || f.ownerFrame {
+		return payRGBCommitDigests(c) == f.payCommitDigests
+	}
+	return bytes.Equal(c.AssetFunding[rgb11wallet.Protocol], f.capturedInventory) &&
+		bytes.Equal(c.LocalCommitment.AssetProofs[rgb11wallet.Protocol], f.capturedLocalProof) &&
+		bytes.Equal(c.RemoteCommitment.AssetProofs[rgb11wallet.Protocol], f.capturedRemoteProof)
+}
+
+func (f *stpRGBReservationEvidence) matchesRGBPayOld(c *Channel) bool {
+	if c == nil || c.RemoteCommitment == nil || c.RemoteCommitment.CommitTx == nil ||
+		c.RemoteCommitment.CommitTx.TxID() != f.oldRemoteTxID {
+		return false
+	}
+	proof := c.RemoteCommitment.AssetProofs[rgb11wallet.Protocol]
+	if f.payIndex != nil {
+		return rgbLiveProofDigest(c, 2, proof) == f.oldRemoteDigest
+	}
+	return bytes.Equal(proof, f.oldRemoteProof)
+}
+
 // ValidateForChannel is local-only and must run immediately after acquiring
 // the original business lock, before modifying channel or reservation state.
 func (f *stpRGBReservationEvidence) ValidateForChannel(channel *Channel, request []byte) error {
@@ -434,9 +492,7 @@ func (f *stpRGBReservationEvidence) ValidateForChannel(channel *Channel, request
 	}
 	if channel == nil || channel.LocalCommitment == nil || channel.RemoteCommitment == nil || channel != f.channel || channel.ChannelId != f.channelID || f.network != GetChainParam().Name || channel.Status != f.capturedStatus ||
 		channel.CommitHeight != f.capturedHeight || channel.ResvId != f.capturedResvID || sha256.Sum256(request) != f.requestHash ||
-		!bytes.Equal(channel.AssetFunding["rgb11"], f.capturedInventory) ||
-		!bytes.Equal(channel.LocalCommitment.AssetProofs["rgb11"], f.capturedLocalProof) ||
-		!bytes.Equal(channel.RemoteCommitment.AssetProofs["rgb11"], f.capturedRemoteProof) {
+		!f.matchesRGBCommitScope(channel) {
 		return fmt.Errorf("RGB evidence no longer matches its exact request or channel inputs")
 	}
 	if f.reservation != nil {
@@ -458,8 +514,7 @@ func (f *stpRGBReservationEvidence) ValidateForChannel(channel *Channel, request
 		if r.Channel != channel || r.Id != f.reservationID || r.Status != f.reservationStatus || r.OldChannel != f.paymentOldChannel {
 			return fmt.Errorf("RGB evidence changed its captured payment or phase")
 		}
-		if len(f.oldRemoteProof) != 0 && (r.OldChannel == nil || r.OldChannel.RemoteCommitment == nil || r.OldChannel.RemoteCommitment.CommitTx == nil ||
-			r.OldChannel.RemoteCommitment.CommitTx.TxID() != f.oldRemoteTxID || !bytes.Equal(r.OldChannel.RemoteCommitment.AssetProofs["rgb11"], f.oldRemoteProof)) {
+		if (len(f.oldRemoteProof) != 0 || f.oldRemoteExists) && !f.matchesRGBPayOld(r.OldChannel) {
 			return fmt.Errorf("RGB evidence changed its captured old payment obligation")
 		}
 		if f.manager != nil {

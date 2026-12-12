@@ -841,6 +841,9 @@ func (p *Manager) FunderProcessSplicingOutSigned(resv *SplicingReservation) erro
 		return err
 	}
 
+	if err := p.MarkSpliceOutSettlement(resv); err != nil {
+		return err
+	}
 	resv.LocalRev, err = p.RevokeCurrentCommitment(&resv.RevocationInfo)
 	if err != nil {
 		Log.Errorf("RevokeCurrentCommitment %s failed. %v", chanPoint, err)

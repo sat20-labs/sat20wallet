@@ -194,6 +194,48 @@ func (p *Manager) createVerifiedPunishTxWithView(channel *Channel, rev []byte, f
 	return punishTx, nil
 }
 
+// Resolve archived inputs only inside the wallet's recovery builder. The
+// shared Channel keeps its original signed graph throughout CSV and retry.
+func (p *Manager) sweepCommitmentFrame(channel *Channel) (*ChannelCommitment, error) {
+	if channel == nil || channel.LocalCommitment == nil {
+		return nil, fmt.Errorf("missing sweep commitment")
+	}
+	ref := channel.rgbOwnerRef.Load()
+	if ref == nil || !missingLiveRGBBranch(channel, ref) {
+		return channel.LocalCommitment, nil
+	}
+	if !ref.matches(&channel.ChannelInDB) {
+		return nil, errSTPRGBEvidenceMissing
+	}
+	frame, err := p.detachedRGBChannel(ref)
+	if err != nil {
+		return nil, err
+	}
+	commitment := frame.LocalCommitment
+	if !equalRGBSignedBranch(channel.LocalCommitment, commitment) {
+		return nil, errSTPRGBEvidenceMissing
+	}
+	return commitment, nil
+}
+
+// PrepareServerSweep builds the candidate consumed by the existing Core
+// co-signer. Historical proof material never leaves the owner builder.
+func (p *Manager) PrepareServerSweep(channel *Channel, outputs []int, bootstrap *secp256k1.PublicKey,
+	height uint32, script []byte, feeRate int64) (*SignedSweepTxPackage, error) {
+	commitment, err := p.sweepCommitmentFrame(channel)
+	if err != nil {
+		return nil, err
+	}
+	tx, fetcher, fee, err := p.CreateSweepTxForServer(commitment, outputs, channel.LocalChanCfg.PaymentKey, bootstrap,
+		uint32(channel.CsvDelay), height, script, feeRate)
+	if err != nil || tx == nil {
+		return nil, err
+	}
+	return &SignedSweepTxPackage{SweepTx: tx, Txs: []*wire.MsgTx{tx}, PrevFetcher: fetcher, Fee: fee,
+		CommitTxId: commitment.CommitTx.TxID(), SweepTxId: tx.TxID(),
+		AssetProofs: cloneSTPAssetProofs(commitment.RecoveryProofs)}, nil
+}
+
 func (p *Manager) BuildSignedSweepTxForClient(channel *Channel, height int, feeRate int64) (*SignedSweepTxPackage, error) {
 	// client sweep 花费的是本地 commitment tx 中属于自己的 delayed output。
 	// 如果本地 commitment 没有 local output，说明没有需要等待 CSV 后清扫的资产。
@@ -211,7 +253,11 @@ func (p *Manager) BuildSignedSweepTxForClient(channel *Channel, height int, feeR
 		return nil, err
 	}
 
-	commitTx := channel.LocalCommitment.CommitTx
+	commitment, err := p.sweepCommitmentFrame(channel)
+	if err != nil {
+		return nil, err
+	}
+	commitTx := commitment.CommitTx
 	localOutput, _, err := FindOutputIndexes(commitTx, toLocalScript.PkScript(), toRemoteScript.PkScript())
 	if err != nil {
 		Log.Errorf("findOutputIndexes failed. %v", err)
@@ -226,7 +272,7 @@ func (p *Manager) BuildSignedSweepTxForClient(channel *Channel, height int, feeR
 	Log.Infof("CreateAndSignSweepTxForClient pkscript: %s", hex.EncodeToString(toRemoteScript.PkScript()))
 
 	commitmentScript := toLocalScript.WitnessScriptToSign()
-	sweepTx, prevFetcher, fee, err := p.CreateSweepTxForClient(channel.LocalCommitment, localOutput,
+	sweepTx, prevFetcher, fee, err := p.CreateSweepTxForClient(commitment, localOutput,
 		channel.LocalChanCfg.PaymentKey, uint32(channel.CsvDelay), uint32(height), commitmentScript, feeRate)
 	if err != nil {
 		Log.Errorf("Failed to create sweep tx: %v", err)
@@ -237,7 +283,7 @@ func (p *Manager) BuildSignedSweepTxForClient(channel *Channel, height int, feeR
 	}
 
 	result := &SignedSweepTxPackage{
-		AssetProofs: cloneSTPAssetProofs(channel.LocalCommitment.RecoveryProofs),
+		AssetProofs: cloneSTPAssetProofs(commitment.RecoveryProofs),
 		SweepTx:     sweepTx,
 		Txs:         []*wire.MsgTx{sweepTx},
 		PrevFetcher: prevFetcher,

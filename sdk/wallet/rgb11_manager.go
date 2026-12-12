@@ -153,6 +153,7 @@ func (p *rgb11Manager) selectRGB11Scope() error {
 		p.rgbManager.projectionStore.ClearScope()
 		return err
 	}
+	p.rgbManager.publishSelectedAssetScope(scope)
 
 	return nil
 }
@@ -4580,7 +4581,8 @@ func (p *rgb11Manager) refreshRGB11State(ctx context.Context) (result *RGB11Refr
 	Log.Debugf("RGB snapshot operation: manager=%d source=refresh phase=begin", p.rgb11ReservationOwner().debugID)
 	opResult, err := p.runRGB11Candidate(ctx, rgb11CandidateOp{kind: rgb11RefreshCandidate})
 	if err != nil {
-		if errors.Is(err, errRGB11StaleLocal) || errors.Is(err, context.Canceled) ||
+		var advance *rgb11TxAdvance
+		if errors.As(err, &advance) || errors.Is(err, errRGB11StaleLocal) || errors.Is(err, context.Canceled) ||
 			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errRGB11FirstAnchorPending) {
 			return nil, err
 		}

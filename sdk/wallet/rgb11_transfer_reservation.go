@@ -1094,6 +1094,17 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 				return nil, err
 			}
 		}
+		if swap != nil {
+			if err := stageRGBSpliceScopeSwap(batch, p.rgb11ScopeKey()); err != nil {
+				if releaseFrontier != nil {
+					releaseFrontier(false)
+				}
+				if finishLocks != nil {
+					finishLocks(false)
+				}
+				return nil, err
+			}
+		}
 		if repairCore {
 			var err error
 			coreRepairs, err = owner.stageCoreSpliceRepairs(batch, swap.from.spliceReanchors)

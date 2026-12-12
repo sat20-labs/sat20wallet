@@ -32,8 +32,13 @@ func ParsePunishTxKey(key string) (string, string, error) {
 	return parts[0], parts[1], nil
 }
 
-func loadPunishTx(db db.KVDB, channelId, commitTxId string) ([]*wire.MsgTx, error) {
-	record, err := loadSTPPunishRecord(db, channelId, commitTxId)
+func loadPunishTx(kv db.KVDB, channelId, commitTxId string) ([]*wire.MsgTx, error) {
+	if done, err := kv.Read(punishDoneKey(channelId, commitTxId)); err == nil && len(done) != 0 {
+		return nil, db.ErrKeyNotFound
+	} else if err != nil && !errors.Is(err, db.ErrKeyNotFound) {
+		return nil, err
+	}
+	record, err := loadSTPPunishChain(kv, channelId, commitTxId)
 	if err != nil {
 		return nil, err
 	}
@@ -49,6 +54,11 @@ func deletePunishTx(db db.KVDB, channel *Channel, commitTxIds map[string]bool) e
 	defer batch.Close()
 
 	for k := range commitTxIds {
+		if pending, err := db.Read(punishDoneKey(channel.ChannelId, k)); err == nil && len(pending) != 0 {
+			continue
+		} else if err != nil && !errors.Is(err, punishRecordMissing()) {
+			return err
+		}
 		key := GetPunishTxKey(channel.ChannelId, k)
 		err := batch.Delete([]byte(key))
 		if err != nil {
@@ -63,23 +73,40 @@ func deletePunishTx(db db.KVDB, channel *Channel, commitTxIds map[string]bool) e
 	return nil
 }
 
-func deleteAllPunishTxWithChannel(db db.KVDB, channelId string) ([]string, error) {
+func punishRecordMissing() error { return db.ErrKeyNotFound }
+
+func deleteAllPunishTxWithChannel(kv db.KVDB, channelId string) ([]string, error) {
 	prefix := []byte(GetDBKeyPrefix() + DB_KEY_WT_PUNISHTX + channelId + "-")
-	keys, err := DeleteAllKeysWithPrefix(db, prefix)
-	if err != nil {
+	batch := kv.NewWriteBatch()
+	if batch == nil {
+		return nil, fmt.Errorf("watchtower cleanup storage unavailable")
+	}
+	defer batch.Close()
+	var removed []string
+	if err := kv.BatchRead(prefix, false, func(k, _ []byte) error {
+		_, id, err := ParsePunishTxKey(string(k))
+		if err != nil {
+			return err
+		}
+		marker, err := kv.Read(punishDoneKey(channelId, id))
+		if err == nil && len(marker) != 0 {
+			return nil
+		}
+		if err != nil && !errors.Is(err, db.ErrKeyNotFound) {
+			return err
+		}
+		if err := batch.Delete(k); err != nil {
+			return err
+		}
+		removed = append(removed, id)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-
-	result := make([]string, 0)
-	for _, k := range keys {
-		_, commitTxId, err := ParsePunishTxKey(string(k))
-		if err != nil {
-			Log.Errorf("ParsePunishTxKey failed. %v", err)
-			return nil, err
-		}
-		result = append(result, commitTxId)
+	if err := batch.Flush(); err != nil {
+		return nil, err
 	}
-	return result, nil
+	return removed, nil
 }
 
 func loadAllCommitTxIdFromDB(db db.KVDB) map[string]string {
@@ -90,6 +117,9 @@ func loadAllCommitTxIdFromDB(db db.KVDB) map[string]string {
 		ch, id, err := ParsePunishTxKey(string(k))
 		if err != nil {
 			Log.Errorf("ParsePunishTxKey failed. %v", err)
+			return nil
+		}
+		if marker, err := db.Read(punishDoneKey(ch, id)); err == nil && len(marker) != 0 {
 			return nil
 		}
 		result[id] = ch
@@ -150,7 +180,7 @@ func loadAllBroadcastedCommitTxIdFromDB(db db.KVDB) map[string]bool {
 // deleteAllWatchtowerDataWithPending removes the retry intent and all channel
 // evidence in one database batch. This prevents a restart from observing a
 // pending flag after its punish transactions were already deleted.
-func deleteAllWatchtowerDataWithPending(kv db.KVDB, channelId, commitTxId string) ([]string, []string, error) {
+func deleteAllWatchtowerDataWithPending(kv db.KVDB, channelId, commitTxId string, notice ...bool) ([]string, []string, error) {
 	punishPrefix := []byte(GetDBKeyPrefix() + DB_KEY_WT_PUNISHTX + channelId + "-")
 	utxoPrefix := []byte(GetDBKeyPrefix() + DB_KEY_WT_UTXOCMAP + channelId)
 	punishKeys := make([][]byte, 0)
@@ -188,24 +218,24 @@ func deleteAllWatchtowerDataWithPending(kv db.KVDB, channelId, commitTxId string
 		utxos = append(utxos, utxo)
 	}
 
-	var batch db.WriteBatch
-	receipt, err := loadSTPPunishRecord(kv, channelId, commitTxId)
-	if err != nil && !errors.Is(err, db.ErrKeyNotFound) {
+	batch, err := NewAtomicWriteBatch(kv)
+	if err != nil {
 		return nil, nil, err
 	}
-	if receipt != nil && len(receipt.Proofs) != 0 {
-		batch, err = NewAtomicWriteBatch(kv)
-		if err != nil {
+	awaitSettlement := len(notice) == 0 || !notice[0]
+	if awaitSettlement {
+		if err := batch.Put(punishDoneKey(channelId, commitTxId), []byte{1}); err != nil {
+			batch.Close()
 			return nil, nil, err
-		}
-	} else {
-		batch = kv.NewWriteBatch()
-		if batch == nil {
-			return nil, nil, fmt.Errorf("NewWriteBatch failed")
 		}
 	}
 	defer batch.Close()
 	for _, key := range punishKeys {
+		// Keep the completed case for the independent asset consumer.
+		// The generic completion marker makes it invisible to Watchtower.
+		if awaitSettlement && string(key) == GetPunishTxKey(channelId, commitTxId) {
+			continue
+		}
 		if err := batch.Delete(key); err != nil {
 			return nil, nil, err
 		}

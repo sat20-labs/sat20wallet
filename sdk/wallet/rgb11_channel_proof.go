@@ -461,10 +461,10 @@ func (p *Manager) loadChannelRGBSigningSource(owner string) (*ChannelInDB, error
 		if err != nil {
 			return nil, err
 		}
-		return decodeStoredChannel(id, raw)
+		return decodeStoredChannel(id, raw, p.db)
 	case strings.HasPrefix(owner, GetDBKeyPrefix()+"stp-commitment-"):
 		var entry stpCommitmentRecord
-		if DecodeFromBytes(raw, &entry) != nil || entry.Version != 1 || entry.Channel == nil || entry.Channel.ChannelId != entry.ChannelID ||
+		if decodeSTPJournal(p.db, raw, &entry) != nil || entry.Version != 1 || entry.Channel == nil || entry.Channel.ChannelId != entry.ChannelID ||
 			entry.Channel.CommitHeight < 0 || entry.Height != uint64(entry.Channel.CommitHeight)+1 ||
 			(entry.Role != "local" && entry.Role != "remote") || entry.Commitment == nil ||
 			entry.Channel.AssetEntropy != entry.AssetEntropy || !equalSTPAssetProofs(entry.Channel.AssetFunding, entry.AssetFunding) ||
@@ -474,7 +474,7 @@ func (p *Manager) loadChannelRGBSigningSource(owner string) (*ChannelInDB, error
 		return entry.Channel, nil
 	case strings.HasPrefix(owner, GetDBKeyPrefix()+"stp-prepared-recovery-"):
 		var entry stpPreparedRecoveryRecord
-		if DecodeFromBytes(raw, &entry) != nil || entry.Version != 1 || entry.Candidate == nil || entry.Candidate.ChannelId != entry.ChannelID ||
+		if decodeSTPPrepared(p.db, raw, &entry, true) != nil || entry.Version != 1 || entry.Candidate == nil || entry.Candidate.ChannelId != entry.ChannelID ||
 			entry.Candidate.CommitHeight < 0 || entry.Height != uint64(entry.Candidate.CommitHeight)+1 ||
 			owner != string(stpPreparedRecoveryKey(&Channel{ChannelInDB: *entry.Candidate})) {
 			return nil, wrong

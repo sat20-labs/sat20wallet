@@ -35,7 +35,7 @@ func (p *Manager) InitUnlockProcess(resv *PaymentReservation, feeUtxos []string)
 		p.updateOperationLogBestEffort(logID, OperationLogUpdate{Status: OperationLogFailed, Message: err.Error(), Details: map[string]string{"error": err.Error()}})
 		return "", err
 	}
-	if err := p.SaveBackupChannelToDB(&resv.OldChannel.ChannelInDB); err != nil {
+	if err := p.SavePaymentBackup(resv); err != nil {
 		p.updateOperationLogBestEffort(logID, OperationLogUpdate{Status: OperationLogFailed, Message: err.Error(), Details: map[string]string{"error": err.Error()}})
 		return "", err
 	}
@@ -172,7 +172,7 @@ func (p *Manager) InitUnlockProcess(resv *PaymentReservation, feeUtxos []string)
 		}
 		channel.CommitHeight += 1
 		channel.UpdateTime = resv.Id
-		p.saveChannelToDB(channel)
+		p.SavePaymentChannel(resv)
 		p.updateOperationLogBestEffort(logID, OperationLogUpdate{
 			Status:  OperationLogRunning,
 			Message: "Channel transfer signed; broadcasting SatoshiNet transaction",
@@ -229,7 +229,7 @@ func (p *Manager) InitLockProcess(resv *PaymentReservation, utxos, fees []string
 		p.updateOperationLogBestEffort(logID, OperationLogUpdate{Status: OperationLogFailed, Message: err.Error(), Details: map[string]string{"error": err.Error()}})
 		return "", err
 	}
-	if err := p.SaveBackupChannelToDB(&resv.OldChannel.ChannelInDB); err != nil {
+	if err := p.SavePaymentBackup(resv); err != nil {
 		p.updateOperationLogBestEffort(logID, OperationLogUpdate{Status: OperationLogFailed, Message: err.Error(), Details: map[string]string{"error": err.Error()}})
 		return "", err
 	}
@@ -351,7 +351,7 @@ func (p *Manager) InitLockProcess(resv *PaymentReservation, utxos, fees []string
 		}
 		channel.CommitHeight += 1
 		channel.UpdateTime = resv.Id
-		p.saveChannelToDB(channel)
+		p.SavePaymentChannel(resv)
 		p.updateOperationLogBestEffort(logID, OperationLogUpdate{
 			Status:  OperationLogRunning,
 			Message: "Channel deposit signed; broadcasting SatoshiNet transaction",
@@ -380,4 +380,29 @@ func (p *Manager) InitLockProcess(resv *PaymentReservation, utxos, fees []string
 	}
 
 	return resv.PaymentTx.TxID(), nil
+}
+
+// SavePaymentChannel only enables the RGB local-storage codec for ordinary
+// private payments, without changing the externally exported backup snapshot.
+func (p *Manager) SavePaymentChannel(resv *PaymentReservation) error {
+	if resv == nil || resv.Channel == nil {
+		return fmt.Errorf("payment channel is missing")
+	}
+	if err := p.saveRuntimeChannel(resv.Channel, resv.RGBRecoveryJournal, resv.ChannelEvidence.useView()); err != nil {
+		return err
+	}
+	p.publishAcceptedRGBPay(resv)
+	c := resv.Channel
+	if resv.RGBRecoveryJournal {
+		c.stripOwnedRGBLive()
+	}
+	p.backupChannel(c)
+	return nil
+}
+
+func (p *Manager) SavePaymentBackup(resv *PaymentReservation) error {
+	if resv == nil || resv.OldChannel == nil {
+		return fmt.Errorf("previous payment channel is missing")
+	}
+	return savePayChannelBackup(p.db, &resv.OldChannel.ChannelInDB, resv.RGBRecoveryJournal)
 }

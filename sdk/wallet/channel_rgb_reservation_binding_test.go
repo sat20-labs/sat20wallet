@@ -55,7 +55,10 @@ func TestOwnSpliceFundingReceipt(t *testing.T) {
 	if root.receipt == "" || facts.statuses[fixture.state.WitnessTxID].value != nil {
 		t.Fatal("fixture must have the exact receive receipt without a live witness observation")
 	}
-	candidate, changed := stpFundingValidationContext(channel, inputs)
+	candidate, changed, err := manager.stpFundingValidationContext(channel, inputs, evidence.useView())
+	if err != nil {
+		t.Fatal(err)
+	}
 	funding, err := manager.prepareSTPChannelFundsWithView(channel, asset, inputs, evidence.useView())
 	if err != nil {
 		t.Fatal(err)
@@ -192,8 +195,9 @@ func TestChannelEvidenceOpaqueHandleRetainsProtocolAndStickyFailure(t *testing.T
 func TestPlainChannelExpansionDoesNotCreateEvidenceRuntime(t *testing.T) {
 	channel := &Channel{ChannelInDB: *NewChannelInDB()}
 	reads := new(expandReads)
-	evidence, err := (&Manager{}).prepareExpandEvidence(channel, &ASSET_PLAIN_SAT, "plain", []byte("expand"), reads)
-	if err != nil || evidence != nil || reads.evidence != nil || channel.evidenceRuntime != nil {
+	manager := &Manager{}
+	evidence, err := manager.prepareExpandEvidence(channel, &ASSET_PLAIN_SAT, "plain", []byte("expand"), reads)
+	if err != nil || evidence != nil || reads.evidence != nil || manager.stpArchive.runtime.Load() != nil {
 		t.Fatalf("ordinary expansion initialized a private proof lifecycle: %v", err)
 	}
 }

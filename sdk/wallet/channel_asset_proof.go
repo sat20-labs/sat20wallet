@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
 // STPAssetChannelProtocol is the optional evidence boundary for channel assets.
@@ -193,15 +194,20 @@ func (p *Manager) buildSTPRecoveryWithAssetView(req STPAssetRecoveryRequest, vie
 // and private funding context in one independent durable value before a
 // signature leaves this node or an older commitment secret is disclosed.
 type stpCommitmentRecord struct {
-	Version         uint32
-	ChannelID       string
-	Height          uint64
-	Role            string
-	AssetFunding    map[string][]byte
-	AssetEntropy    [32]byte
-	Commitment      *ChannelCommitment
-	Channel         *ChannelInDB
-	RevokedPrevious bool
+	Version           uint32
+	ChannelID         string
+	Height            uint64
+	Role              string
+	AssetFunding      map[string][]byte
+	AssetEntropy      [32]byte
+	Commitment        *ChannelCommitment
+	Channel           *ChannelInDB
+	RevokedPrevious   bool
+	RGBRecovery       bool
+	RGBRecoveryHash   [32]byte
+	rgbRecoveryRaw    []byte
+	rgbRecoveryKey    []byte
+	rgbRecoveryLeaves rgbSTPProofLeaves
 }
 
 func stpCommitmentKey(channel *Channel, role string) []byte {
@@ -209,7 +215,8 @@ func stpCommitmentKey(channel *Channel, role string) []byte {
 }
 
 func needsProofJournal(channel *Channel, commitment *ChannelCommitment) bool {
-	return (channel != nil && len(channel.AssetFunding) != 0) || (commitment != nil && len(commitment.AssetProofs) != 0)
+	return (channel != nil && (len(channel.AssetFunding) != 0 || hasRGBOwnerMaterial(channel))) ||
+		(commitment != nil && len(commitment.AssetProofs) != 0)
 }
 
 func (p *Manager) verifySTPJournalContext(channel *Channel, commitment *ChannelCommitment) error {
@@ -239,8 +246,16 @@ func (p *Manager) persistSTPCommitment(channel *Channel, commitment *ChannelComm
 	return p.persistCommitmentWithView(channel, commitment, role, nil)
 }
 
-func (p *Manager) persistCommitmentWithView(channel *Channel, commitment *ChannelCommitment, role string, view stpAssetEvidenceView) error {
-	key, value, err := p.prepareCommitWriteWithView(channel, commitment, role, view)
+func (p *Manager) persistCommitmentWithView(channel *Channel, commitment *ChannelCommitment, role string, view stpAssetEvidenceView, info ...*RevocationInfo) error {
+	var record stpCommitmentRecord
+	opt := stpCommitWriteOption{record: &record}
+	if len(info) != 0 && info[0] != nil && info[0].RGBRecoveryJournal {
+		opt.rgbOwned = true
+		if old := info[0].OldChannel; old != nil {
+			opt.oldRGB = &old.ChannelInDB
+		}
+	}
+	key, value, err := p.prepareCommitWrite(channel, commitment, role, view, nil, opt)
 	if err != nil || len(key) == 0 {
 		return err
 	}
@@ -250,7 +265,21 @@ func (p *Manager) persistCommitmentWithView(channel *Channel, commitment *Channe
 	if err := p.archiveSTPAdmission(view); err != nil {
 		return err
 	}
-	return putSTPChannelOwnedRecord(p.db, p.utxoLockerL1, key, value, collectSTPChannelInputClaims(&channel.ChannelInDB))
+	if !record.RGBRecovery {
+		return putSTPChannelOwnedRecord(p.db, p.utxoLockerL1, key, value, collectSTPChannelInputClaims(&channel.ChannelInDB))
+	}
+	batch, err := NewAtomicWriteBatch(p.db)
+	if err != nil {
+		return err
+	}
+	defer batch.Close()
+	if err := batch.Put(key, value); err != nil {
+		return err
+	}
+	if err := stageRGBSTPRecovery(p.db, batch, &record); err != nil {
+		return err
+	}
+	return p.flushChannelInputClaims(batch, string(key), &channel.ChannelInDB)
 }
 
 // Prepare a journal value without publishing it. Callers updating more than
@@ -261,6 +290,19 @@ func (p *Manager) prepareSTPCommitmentWrite(channel *Channel, commitment *Channe
 }
 
 func (p *Manager) prepareCommitWriteWithView(channel *Channel, commitment *ChannelCommitment, role string, view stpAssetEvidenceView) ([]byte, []byte, error) {
+	return p.prepareCommitWrite(channel, commitment, role, view, nil)
+}
+
+type stpCommitWriteOption struct {
+	record   *stpCommitmentRecord
+	rgbOwned bool
+	oldRGB   *ChannelInDB
+}
+
+// verified, if present, was read and verified for this exact local candidate
+// by the caller in the same operation. Preserve its revocation marker.
+func (p *Manager) prepareCommitWrite(channel *Channel, commitment *ChannelCommitment, role string,
+	view stpAssetEvidenceView, verified *stpCommitmentRecord, options ...stpCommitWriteOption) ([]byte, []byte, error) {
 	if err := completeSTPAssetView(view); err != nil {
 		return nil, nil, err
 	}
@@ -271,34 +313,69 @@ func (p *Manager) prepareCommitWriteWithView(channel *Channel, commitment *Chann
 		commitment.DeAnchorTx == nil || (role != "local" && role != "remote") {
 		return nil, nil, fmt.Errorf("channel commitment has no complete durable signing context")
 	}
-	if err := p.verifyJournalContextWithView(channel, commitment, view); err != nil {
+	frame, err := p.rgbFundingFrame(channel, view)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(options) != 0 && options[0].oldRGB != nil {
+		frame, err = rgbBorrowOldBranch(frame, options[0].oldRGB, role)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	context := channel
+	if frame != &channel.ChannelInDB {
+		context = &Channel{ChannelInDB: *frame, manager: p, localWallet: channel.LocalWallet(), PeerRPC: channel.PeerRPC}
+	}
+	if err := p.verifyJournalContextWithView(context, commitment, view); err != nil {
 		return nil, nil, err
 	}
 	record := stpCommitmentRecord{Version: 1, ChannelID: channel.ChannelId,
-		Height: uint64(channel.CommitHeight) + 1, Role: role, AssetFunding: cloneSTPAssetProofs(channel.AssetFunding),
-		AssetEntropy: channel.AssetEntropy, Commitment: commitment, Channel: &channel.ChannelInDB}
-	previous, err := p.db.Read(stpCommitmentKey(channel, role))
-	if err == nil {
-		var stored stpCommitmentRecord
-		if err := DecodeFromBytes(previous, &stored); err != nil {
+		Height: uint64(channel.CommitHeight) + 1, Role: role, AssetFunding: cloneSTPAssetProofs(frame.AssetFunding),
+		AssetEntropy: channel.AssetEntropy, Commitment: commitment, Channel: frame}
+	if verified != nil {
+		record.RevokedPrevious = verified.RevokedPrevious
+		record.RGBRecovery = verified.RGBRecovery
+	} else {
+		previous, err := p.db.Read(stpCommitmentKey(channel, role))
+		if err == nil {
+			var stored stpCommitmentRecord
+			if err := decodeSTPJournal(p.db, previous, &stored); err != nil {
+				return nil, nil, err
+			}
+			record.RGBRecovery = stored.RGBRecovery && stored.Commitment != nil && stored.Commitment.CommitTx != nil &&
+				stored.Commitment.CommitTx.TxID() == commitment.CommitTx.TxID()
+			if stored.RevokedPrevious {
+				if role != "local" {
+					return nil, nil, fmt.Errorf("invalid channel revocation journal role")
+				}
+				if err := verifyCommitmentRecord(channel, commitment, &stored); err != nil {
+					return nil, nil, fmt.Errorf("cannot replace a channel commitment after revocation: %w", err)
+				}
+				record.RevokedPrevious = true
+			}
+		} else if !errors.Is(err, indexer.ErrKeyNotFound) {
 			return nil, nil, err
 		}
-		if stored.RevokedPrevious {
-			if role != "local" {
-				return nil, nil, fmt.Errorf("invalid channel revocation journal role")
-			}
-			if err := p.verifyStoredCommitment(channel, commitment); err != nil {
-				return nil, nil, fmt.Errorf("cannot replace a channel commitment after revocation: %w", err)
-			}
-			record.RevokedPrevious = true
-		}
-	} else if !errors.Is(err, indexer.ErrKeyNotFound) {
-		return nil, nil, err
 	}
 	if err := completeSTPAssetView(view); err != nil {
 		return nil, nil, err
 	}
-	raw, err := EncodeToBytes(&record)
+	if len(options) != 0 && options[0].rgbOwned && len(record.AssetFunding[rgb11wallet.Protocol]) != 0 && channel.IsPrivateChannel() {
+		record.RGBRecovery = true
+	}
+	if record.RGBRecovery {
+		if len(options) == 0 || options[0].record == nil {
+			return nil, nil, fmt.Errorf("RGB commitment requires atomic proof storage")
+		}
+		if err := freezeRGBSTPRecovery(&record); err != nil {
+			return nil, nil, err
+		}
+	}
+	raw, err := encodeSTPJournal(&record)
+	if len(options) != 0 && options[0].record != nil {
+		*options[0].record = record
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -306,33 +383,53 @@ func (p *Manager) prepareCommitWriteWithView(channel *Channel, commitment *Chann
 }
 
 func (p *Manager) verifyStoredCommitment(channel *Channel, commitment *ChannelCommitment) error {
+	_, err := p.readVerifiedCommitment(channel, commitment)
+	return err
+}
+
+func (p *Manager) readVerifiedCommitment(channel *Channel, commitment *ChannelCommitment) (*stpCommitmentRecord, error) {
 	if p.db == nil || channel == nil || commitment == nil || commitment.CommitTx == nil || commitment.DeAnchorTx == nil {
-		return fmt.Errorf("channel commitment must be durable before revocation")
+		return nil, fmt.Errorf("channel commitment must be durable before revocation")
 	}
 	raw, err := p.db.Read(stpCommitmentKey(channel, "local"))
 	if err != nil {
-		return fmt.Errorf("channel commitment journal is unavailable: %w", err)
+		return nil, fmt.Errorf("channel commitment journal is unavailable: %w", err)
 	}
 	var record stpCommitmentRecord
-	if err := DecodeFromBytes(raw, &record); err != nil {
+	if err := decodeSTPJournal(p.db, raw, &record); err != nil {
+		return nil, err
+	}
+	if err := verifyCommitmentRecord(channel, commitment, &record); err != nil {
+		return nil, err
+	}
+	return &record, nil
+}
+
+func verifyCommitmentRecord(channel *Channel, commitment *ChannelCommitment, record *stpCommitmentRecord) error {
+	if err := verifyCommitmentMeta(channel, commitment, record); err != nil {
 		return err
+	}
+	// Comparing only the main transaction would permit a changed or missing
+	// signed sweep, next transaction, or proof chain after revocation.
+	if !equalSTPCommitmentPackage(record.Commitment, commitment) {
+		return fmt.Errorf("channel commitment recovery package is not durable")
+	}
+	return nil
+}
+
+// verifyCommitmentMeta checks what equalSTPCommitmentPackage does not:
+// the journal's identity/funding snapshot and the main deanchor bytes.
+func verifyCommitmentMeta(channel *Channel, commitment *ChannelCommitment, record *stpCommitmentRecord) error {
+	if channel == nil || commitment == nil || commitment.CommitTx == nil || commitment.DeAnchorTx == nil {
+		return fmt.Errorf("channel commitment must be durable before revocation")
 	}
 	if record.Version != 1 || record.ChannelID != channel.ChannelId || record.Height != uint64(channel.CommitHeight)+1 ||
 		record.Role != "local" || record.AssetEntropy != channel.AssetEntropy ||
-		!equalSTPAssetProofs(record.AssetFunding, channel.AssetFunding) || record.Commitment == nil ||
+		!sameRuntimeSTPFunding(channel, record.AssetFunding) || record.Commitment == nil ||
 		record.Channel == nil || !equalSTPBitcoinChain(record.Channel.FundingParents, channel.FundingParents) ||
 		!reflect.DeepEqual(record.Channel.FundingPrevouts, channel.FundingPrevouts) ||
-		record.Commitment.CommitTx == nil || record.Commitment.DeAnchorTx == nil ||
-		!equalSTPAssetProofs(record.Commitment.AssetProofs, commitment.AssetProofs) {
+		record.Commitment.CommitTx == nil || record.Commitment.DeAnchorTx == nil {
 		return fmt.Errorf("channel commitment journal differs from the verified candidate")
-	}
-	storedTx, err := EncodeMsgTx(record.Commitment.CommitTx)
-	if err != nil {
-		return err
-	}
-	currentTx, err := EncodeMsgTx(commitment.CommitTx)
-	if err != nil || storedTx != currentTx {
-		return fmt.Errorf("channel commitment signatures are not durable")
 	}
 	storedDeanchor, err := EncodeMsgTx_SatsNet(record.Commitment.DeAnchorTx)
 	if err != nil {
@@ -341,12 +438,6 @@ func (p *Manager) verifyStoredCommitment(channel *Channel, commitment *ChannelCo
 	currentDeanchor, err := EncodeMsgTx_SatsNet(commitment.DeAnchorTx)
 	if err != nil || storedDeanchor != currentDeanchor {
 		return fmt.Errorf("channel commitment deanchor signatures are not durable")
-	}
-	// The whole recovery package is a signing obligation. Comparing only the
-	// main transaction would permit a changed or missing signed other-sweep,
-	// next transaction, or proof chain after the old secret was released.
-	if !equalSTPCommitmentPackage(record.Commitment, commitment) {
-		return fmt.Errorf("channel commitment recovery package is not durable")
 	}
 	return nil
 }
@@ -364,28 +455,28 @@ func commitmentWireProofs(proofs map[string][]byte) map[string][]byte {
 	return result
 }
 
-func (p *Manager) markSTPRevocationReady(channel *Channel) error {
-	if err := p.verifyStoredCommitment(channel, channel.LocalCommitment); err != nil {
-		return err
+// Ordinary private payments use the same funding already held by both
+// sides. All other protocol evidence and shared/splicing fields are unchanged.
+func paymentWireProofs(info *RevocationInfo, proofs map[string][]byte) map[string][]byte {
+	if info != nil && info.RGBRecoveryJournal && info.Channel != nil && info.Channel.IsPrivateChannel() {
+		// Skip the RGB entry before encoding so we neither copy nor hash
+		// the full local package just to discard its wire representation.
+		proofs = hideRGBProof(proofs)
 	}
-	key := stpCommitmentKey(channel, "local")
-	raw, err := p.db.Read(key)
+	return commitmentWireProofs(proofs)
+}
+
+func (p *Manager) markSTPRevocationReady(channel *Channel) error {
+	record, err := p.readVerifiedCommitment(channel, channel.LocalCommitment)
 	if err != nil {
 		return err
-	}
-	var record stpCommitmentRecord
-	if err := DecodeFromBytes(raw, &record); err != nil {
-		return err
-	}
-	if record.Channel == nil {
-		return fmt.Errorf("channel revocation journal has no recoverable funding snapshot")
 	}
 	record.RevokedPrevious = true
-	raw, err = EncodeToBytes(&record)
+	raw, err := encodeSTPJournal(record)
 	if err != nil {
 		return err
 	}
-	return putSTPChannelOwnedRecord(p.db, p.utxoLockerL1, key, raw, collectSTPChannelInputClaims(record.Channel))
+	return putSTPChannelOwnedRecord(p.db, p.utxoLockerL1, stpCommitmentKey(channel, "local"), raw, collectSTPChannelInputClaims(record.Channel))
 }
 
 // LoadSTPRevocationRecovery returns a fully authorized newer local candidate
@@ -410,7 +501,7 @@ func (p *Manager) loadSTPRevocationRecovery(stored *ChannelInDB) (*ChannelInDB, 
 		return nil, err
 	}
 	var record stpCommitmentRecord
-	if err := DecodeFromBytes(raw, &record); err != nil {
+	if err := decodeSTPJournal(p.db, raw, &record); err != nil {
 		return nil, err
 	}
 	if record.Version != 1 || record.ChannelID != stored.ChannelId || record.Height != uint64(stored.CommitHeight)+1 || record.Role != "local" {
@@ -587,7 +678,7 @@ func cloneSTPPrevouts(outputs map[string]*wire.TxOut) map[string]*wire.TxOut {
 }
 
 func retainSTPParent(channel *Channel, tx *wire.MsgTx, fetcher txscript.PrevOutputFetcher, required bool) error {
-	if !required && !indexedChannel(channel) && len(channel.AssetFunding) == 0 {
+	if !required && !indexedChannel(channel) && len(channel.AssetFunding) == 0 && !hasRGBOwnerMaterial(channel) {
 		return nil
 	}
 	if channel.FundingPrevouts == nil {
@@ -725,7 +816,10 @@ func (p *Manager) prepareSTPChannelFundsWithView(channel *Channel, asset *AssetN
 	if err := p.requireSTPPersistence(); err != nil {
 		return nil, err
 	}
-	candidate, candidateInputs := stpFundingValidationContext(channel, inputs)
+	candidate, candidateInputs, err := p.stpFundingValidationContext(channel, inputs, view)
+	if err != nil {
+		return nil, err
+	}
 	if candidate.AssetEntropy == ([32]byte{}) {
 		if fixed, ok := view.(interface{ fixedFundingEntropy() [32]byte }); ok {
 			candidate.AssetEntropy = fixed.fixedFundingEntropy()
@@ -770,7 +864,11 @@ func (p *Manager) prepareSTPChannelFundsWithView(channel *Channel, asset *AssetN
 // Validation may enrich the selected inputs with proven asset allocations.
 // Keep those annotations and the new entropy private until every check succeeds.
 // The remainder of the channel is read-only protocol context.
-func stpFundingValidationContext(channel *Channel, inputs []*TxOutput) (*Channel, []*TxOutput) {
+func (p *Manager) stpFundingValidationContext(channel *Channel, inputs []*TxOutput, view stpAssetEvidenceView) (*Channel, []*TxOutput, error) {
+	rgb, err := p.runtimeRGBFunding(channel, view)
+	if err != nil {
+		return nil, nil, err
+	}
 	candidate := &Channel{
 		ChannelInDB: channel.ChannelInDB,
 		PeerRPC:     channel.PeerRPC,
@@ -778,7 +876,10 @@ func stpFundingValidationContext(channel *Channel, inputs []*TxOutput) (*Channel
 		localWallet: channel.localWallet,
 	}
 	candidate.AssetFunding = cloneSTPAssetProofs(channel.AssetFunding)
-	return candidate, cloneSTPSelectedFundingInputs(inputs)
+	if len(rgb) != 0 && len(candidate.AssetFunding[rgb11wallet.Protocol]) == 0 {
+		restoreRGBProof(&candidate.AssetFunding, rgb)
+	}
+	return candidate, cloneSTPSelectedFundingInputs(inputs), nil
 }
 
 func cloneSTPSelectedFundingInputs(inputs []*TxOutput) []*TxOutput {
@@ -837,7 +938,7 @@ func (p *Manager) AcceptSTPChannelFunding(channel *Channel, asset *AssetName, in
 		channel.CommitHeight != candidate.CommitHeight || channel.UpdateTime != candidate.UpdateTime ||
 		channel.ChannelType != candidate.ChannelType || channel.LocalWalletId != candidate.LocalWalletId ||
 		channel.LocalChanCfg.WalletId != candidate.LocalChanCfg.WalletId || !bytes.Equal(channel.RedeemScript, candidate.RedeemScript) ||
-		channel.AssetEntropy != baseEntropy || !equalSTPAssetProofs(channel.AssetFunding, baseFunding) {
+		channel.AssetEntropy != baseEntropy || !sameRuntimeSTPFunding(channel, baseFunding) {
 		return fmt.Errorf("channel changed during external funding admission")
 	}
 	if err := ValidateSTPAssetForChannel(channel, &asset.AssetName, STPOpSpliceIn); err != nil {
@@ -892,7 +993,10 @@ func (p *Manager) acceptSTPChannelFundsWithView(channel *Channel, asset *AssetNa
 			return fmt.Errorf("unexpected %s funding evidence", name)
 		}
 	}
-	candidate, candidateInputs := stpFundingValidationContext(channel, inputs)
+	candidate, candidateInputs, err := p.stpFundingValidationContext(channel, inputs, view)
+	if err != nil {
+		return err
+	}
 	candidate.AssetEntropy = entropy
 	if view != nil {
 		if err := view.bindConstructedChannel(candidate); err != nil {
@@ -966,7 +1070,8 @@ func (p *Manager) verifySTPChannelProofsWithView(channel *Channel, tx *wire.MsgT
 			}
 		} else if channel.HasProtocolAsset(protocol.Protocol()) {
 			return fmt.Errorf("missing %s channel transaction proof", protocol.Protocol())
-		} else if len(channel.AssetFunding[protocol.Protocol()]) != 0 {
+		} else if len(channel.AssetFunding[protocol.Protocol()]) != 0 ||
+			protocol.Protocol() == rgb11wallet.Protocol && hasRGBOwnerMaterial(channel) {
 			// A fully exited protocol may leave an empty inventory and its
 			// final lifecycle proof. Verify that obligation before accepting
 			// a Bitcoin-only successor commitment.

@@ -24,9 +24,6 @@ func (p *Manager) SyncChannel(reason string, client NodeRPCClient) error {
 	localWallet := p.wallet.Clone()
 	p.mutex.RUnlock()
 	p.channelIdentityMu.RUnlock()
-	if err := p.rejectPendingChannelLifecycleSync(localWallet); err != nil {
-		return err
-	}
 	return p.syncChannelForWallet(context.Background(), reason, client, localWallet)
 }
 
@@ -53,10 +50,6 @@ func (p *Manager) syncChannelForWallet(ctx context.Context, reason string, clien
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := p.rejectPendingChannelLifecycleSync(localWallet); err != nil {
-		return err
-	}
-
 	if err := p.rebuildChannelFromPeerChanInfoForWallet(channelData, localWallet); err != nil {
 		Log.Errorf("RebuildChannelFromPeerChanInfo failed. %v", err)
 		return errors.Join(err, priorRepairErr)
@@ -275,14 +268,19 @@ func (p *Manager) replaceChannelFromPeer(channel *Channel, localWallet common.Wa
 				return err
 			}
 		}
-		if err := p.SaveChannelInDB(&channel.ChannelInDB); err != nil {
+		// The peer snapshot is validated as detached input above; persist the
+		// ordinary local channel and its input claims atomically, with its RGB
+		// material owned by the local RGB store rather than the channel row.
+		if err := p.saveRuntimeChannel(channel, canStoreRGBChan(&channel.ChannelInDB)); err != nil {
 			return err
 		}
 		if channel.Status == CS_READY {
+			channel.stripOwnedRGBLive()
 			if current != nil {
 				// Preserve the runtime pointer for operations already waiting on
 				// its mutex; they must see the new state when they acquire it.
 				current.ChannelInDB = channel.ChannelInDB
+				current.rgbOwnerRef.Store(channel.rgbOwnerRef.Load())
 				current.PeerRPC = channel.PeerRPC
 				current.localWallet = channel.localWallet
 				channel = current

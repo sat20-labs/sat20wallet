@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -2998,7 +2999,7 @@ func (p *ContractRuntimeBase) invokeCompleted() {
 }
 
 func (p *ContractRuntimeBase) buildDepositAnchorTx(itemId int64, output *indexer.TxOutput, destAddr string,
-	height int, reason string) (*swire.MsgTx, error) {
+	height int, reason string, reuse ...*rgb11DepositHandoff) (*swire.MsgTx, error) {
 	if output == nil {
 		return nil, fmt.Errorf("deposit source is unavailable")
 	}
@@ -3008,6 +3009,10 @@ func (p *ContractRuntimeBase) buildDepositAnchorTx(itemId int64, output *indexer
 	invoice, _ := UnsignedContractResultInvoice(p.URL(), reason, more)
 	nullDataScript, _ := sindexer.NullDataScript(sindexer.CONTENT_TYPE_INVOKERESULT, invoice)
 
+	if len(reuse) != 0 && reuse[0] != nil {
+		ctx := context.WithValue(context.Background(), rgb11DepositHandoffKey{}, reuse[0])
+		return p.stp.GetWalletMgr().BuildAssetContractDepositAnchor(ctx, p.runtime, destAddr, output, assetName, nullDataScript)
+	}
 	anchorTx, err := p.stp.CreateContractDepositAnchorTx(p.runtime, destAddr, output, assetName, nullDataScript)
 	if err != nil {
 		Log.Errorf("CreateContractDepositAnchorTx %s %s failed, %v", assetName.String(), output.OutPointStr, err)

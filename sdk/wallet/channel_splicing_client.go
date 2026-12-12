@@ -236,6 +236,9 @@ func (p *Manager) funderInitSpliceInWithEvidence(channel *Channel, assetName *sw
 			break
 		}
 
+		if err = p.MarkSpliceSettlement(&resv); err != nil {
+			break
+		}
 		resv.LocalRev, err = p.RevokeCurrentCommitment(&resv.RevocationInfo)
 		mark("prepare_revocation")
 		if err != nil {
@@ -262,7 +265,7 @@ func (p *Manager) funderInitSpliceInWithEvidence(channel *Channel, assetName *sw
 			Log.Errorf("SaveReservation failed. %v", err)
 			break
 		}
-		err = p.saveChannelToDB(resv.Channel)
+		err = p.SaveSpliceInSnapshot(&resv)
 		if err != nil {
 			Log.Errorf("saveChannelToDB failed. %v", err)
 			break
@@ -483,7 +486,7 @@ func (p *Manager) funderInitSpliceOutWithEvidence(channel *Channel, destAddr str
 			Log.Errorf("SaveReservation failed. %v", err)
 			break
 		}
-		err = p.saveChannelToDB(resv.Channel)
+		err = p.SaveSpliceOutSnapshot(&resv)
 		if err != nil {
 			Log.Errorf("saveChannelToDB failed. %v", err)
 			break
@@ -524,6 +527,34 @@ func (p *Manager) funderInitSpliceOutWithEvidence(channel *Channel, destAddr str
 	return splicingTxID, resv.Id, err
 }
 
+// SaveSpliceInSnapshot uses the existing owner-local codec for the final
+// ordinary private RGB state. The public/channel backup wire remains the
+// original snapshot while legacy consumers transition to detached reads.
+func (p *Manager) SaveSpliceInSnapshot(resv *SplicingReservation) error {
+	if resv == nil || resv.Channel == nil {
+		return fmt.Errorf("splicing channel is missing")
+	}
+	c := resv.Channel
+	if resv.InReq == nil || resv.InReq.Reason == SPLICING_REASON_REMOTE ||
+		len(resv.InReq.PreTxInputs) != 0 || resv.AssetName == nil {
+		return p.SaveChannelToDB(c)
+	}
+	// Expansion negotiates an existing carrier over the same STP messages.
+	// A plain expansion can still advance a commitment holding prior RGB.
+	compact := canStoreRGBChan(&c.ChannelInDB) || hasRGBOwnerMaterial(c)
+	if resv.NeedSendSplicingTx {
+		compact = useRGBSpliceSnapshot(c, resv.AssetName) || c.rgbOwnerRef.Load() != nil
+	}
+	if !compact {
+		return p.SaveChannelToDB(c)
+	}
+	if err := p.saveRuntimeChannel(c, true, resv.ChannelEvidence.useView()); err != nil {
+		return err
+	}
+	p.backupChannel(c)
+	return nil
+}
+
 func (p *Manager) AllowSplicingIn(resv *SplicingReservation, utxos, fees []string, needStub int, stubValue int64) error {
 	if err := p.CheckSTPBaseInputs(fees); err != nil {
 		return err
@@ -540,10 +571,19 @@ func (p *Manager) AllowSplicingIn(resv *SplicingReservation, utxos, fees []strin
 		}
 	}
 
+	view, err := reservationAssetEvidenceView(&resv.RevocationInfo)
+	if err != nil {
+		return err
+	}
 	var assetInputs, feeInputs []*TxOutput
 	if resv.Inscribe != nil {
 		info := GenerateBRC20TransferOutput(resv.Inscribe.RevealTx, &resv.AssetName.AssetName, resv.Amt)
 		assetInputs = []*TxOutput{info}
+	} else if rgb, ok := view.(*stpRGBEvidenceView); ok && rgb.facts.spliceAdmission != nil {
+		assetInputs, err = rgb.facts.spliceAdmission.readInputs(utxos)
+		if err != nil {
+			return err
+		}
 	} else {
 		for _, utxo := range utxos {
 			info, err := p.GetIndexerClient().GetTxOutput(utxo)
@@ -564,10 +604,6 @@ func (p *Manager) AllowSplicingIn(resv *SplicingReservation, utxos, fees []strin
 		feeInputs = append(feeInputs, info)
 	}
 
-	view, err := reservationAssetEvidenceView(&resv.RevocationInfo)
-	if err != nil {
-		return err
-	}
 	resv.applyPeerSpliceFunding()
 	if err := p.acceptSTPChannelFundsWithView(resv.Channel, resv.AssetName, assetInputs, resv.AssetFunding, resv.AssetEntropy, view); err != nil {
 		return err

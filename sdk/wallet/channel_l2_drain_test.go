@@ -148,6 +148,19 @@ func TestChannelL2DrainConfirmedClosePreservesNewAssets(t *testing.T) {
 	require.Len(t, rpc.outputs, 1)
 }
 
+func TestChannelL2DrainSkipsFirstOpenHistoryOnReopen(t *testing.T) {
+	p, c, _, rpc := closedDrainFixture(t)
+	tx, _, _, err := p.buildChannelL2DrainDeAnchorTx(c.ChannelId)
+	require.NoError(t, err)
+	require.NotNil(t, tx)
+
+	// Those two endpoints only distinguish a first opening with no local record.
+	rpc.eventsErr = fmt.Errorf("event service unavailable")
+	rpc.ledgerErr = fmt.Errorf("ledger service unavailable")
+	require.NoError(t, p.EnsureChannelL2DrainedBeforeOpen(c.ChannelId, tx.TxID()))
+	require.ErrorContains(t, p.EnsureChannelL2DrainedBeforeOpen(c.ChannelId, ""), "CHANNEL_L2_DRAIN_REQUIRED")
+}
+
 func TestChannelL2DrainUsesStoredCommitmentAfterClosingSweep(t *testing.T) {
 	t.Run("confirmed original commitment", func(t *testing.T) {
 		p, c, l1, rpc := closedDrainFixture(t)

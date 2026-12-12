@@ -21,7 +21,6 @@ import (
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
-	"github.com/sat20-labs/satoshinet/anchortx/nativeproof"
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 	dkvs "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 	swire "github.com/sat20-labs/satoshinet/wire"
@@ -499,137 +498,14 @@ func (rgb11STPProtocol) authorizeLaunchPoolAsset(p *LaunchPoolContractRunTime) e
 	return nil
 }
 
-func (p *LaunchPoolContractRunTime) validateRGB11LaunchDeposit(ctx context.Context, deposit *RGB11ContractDeposit) error {
-	identity, err := p.rgb11LaunchPoolIdentity()
-	if err != nil {
-		return err
-	}
-	if deposit == nil || deposit.Source == nil || deposit.Source.Output == nil || deposit.Intent.Recipient != p.Address() ||
-		deposit.Intent.ContractURL != p.URL() || deposit.Intent.AssetName != p.AssetName.String() ||
-		deposit.Intent.Amount != p.launchAssetAmount(p.MaxSupply).Value.String() {
-		return fmt.Errorf("RGB launchpool installation changed fixed supply or destination")
-	}
-	proof, err := nativeproof.Decode(deposit.Source.PublicProof)
-	if err != nil {
-		return err
-	}
-	container, err := coreconsignment.Decode(proof.Consignment)
-	if err != nil {
-		return err
-	}
-	genesis, _, err := rgb11ContractFromValidatedHistory(proof.Consignment, container.ContractID)
-	if err != nil {
-		return err
-	}
-	h := sha256.Sum256(genesis)
-	if h != identity.genesisHash {
-		return fmt.Errorf("RGB launchpool installation changed its signed genesis")
-	}
-	if container.GenesisReport.Kind != schemas.NIA ||
-		container.GenesisReport.FungibleAmounts[4000] != p.launchAssetAmount(p.MaxSupply).Value.Uint64() {
-		return fmt.Errorf("RGB launchpool requires the complete fixed NIA supply")
-	}
-	if err := p.stp.GetWalletMgr().registerRGB11ContractBinding(p); err != nil {
-		return err
-	}
-	result, err := p.stp.GetWalletMgr().validateRGB11ChannelSource(ctx, p.localWallet, p.Address(), deposit.Source, nativeproof.Prepared)
-	if err != nil {
-		return err
-	}
-	if result.Asset.Amount.Precision != identity.precision || result.Asset.Amount.Cmp(p.launchAssetAmount(p.MaxSupply)) != 0 {
-		return fmt.Errorf("RGB launchpool RGB11 supply differs from its static contract")
-	}
-	initial := identity.source
-	contractID, err := rgb11wallet.RGB11ContractIDHex(result.ContractID)
-	if err != nil {
-		return err
-	}
-	var root *schemas.InputRef
-	for _, allocation := range result.History.HistoricalStates {
-		if allocation.Outpoint.TxID == [32]byte(initial.Hash) && allocation.Outpoint.Vout == initial.Index &&
-			hex.EncodeToString(allocation.Reference.OperationID[:]) == contractID &&
-			allocation.Reference.AssignmentType == 4000 && allocation.State.Class == "fungible" &&
-			allocation.State.Amount == p.launchAssetAmount(p.MaxSupply).Value.Uint64() {
-			if root != nil {
-				return fmt.Errorf("RGB launchpool has multiple full-supply issuance allocations")
-			}
-			ref := allocation.Reference
-			root = &ref
-		}
-	}
-	if root == nil {
-		return fmt.Errorf("RGB launchpool transition does not consume its fixed issuance source")
-	}
-	return validateRGB11LaunchConsumption(result.History, *root, deposit.Source.Output.OutPointStr)
-}
-
-// A full-supply historical state is not by itself a consumption proof. Follow
-// only the exact, core-validated input edges leading to the installing output.
-func validateRGB11LaunchConsumption(history coreconsignment.HistoryReport, root schemas.InputRef, terminal string) error {
-	point, err := wire.NewOutPointFromString(terminal)
-	if err != nil {
-		return err
-	}
-	inputs := make(map[[32]byte][]schemas.InputRef)
-	consumers := make(map[schemas.InputRef][32]byte)
-	for _, edge := range history.ValidatedConsumers {
-		if old, exists := consumers[edge.Input]; exists {
-			if old != edge.ConsumerOperationID {
-				return fmt.Errorf("RGB launchpool source has conflicting consumers")
-			}
-			continue
-		}
-		consumers[edge.Input] = edge.ConsumerOperationID
-		inputs[edge.ConsumerOperationID] = append(inputs[edge.ConsumerOperationID], edge.Input)
-	}
-	if _, consumed := consumers[root]; !consumed {
-		return fmt.Errorf("RGB launchpool issuance source was not consumed")
-	}
-	visiting, reached := make(map[schemas.InputRef]bool), make(map[schemas.InputRef]bool)
-	var visit func(schemas.InputRef) error
-	visit = func(ref schemas.InputRef) error {
-		if ref == root || reached[ref] {
-			return nil
-		}
-		if visiting[ref] || len(inputs[ref.OperationID]) == 0 {
-			return fmt.Errorf("RGB launchpool output is disconnected from its fixed issuance")
-		}
-		visiting[ref] = true
-		for _, input := range inputs[ref.OperationID] {
-			if err := visit(input); err != nil {
-				return err
-			}
-		}
-		delete(visiting, ref)
-		reached[ref] = true
-		return nil
-	}
-	found := false
-	for _, allocation := range history.HistoricalStates {
-		if allocation.Outpoint.TxID == [32]byte(point.Hash) && allocation.Outpoint.Vout == point.Index {
-			if allocation.Reference == root {
-				return fmt.Errorf("RGB launchpool did not transfer the issuance to its owners")
-			}
-			if err := visit(allocation.Reference); err != nil {
-				return err
-			}
-			found = true
-		}
-	}
-	if !found {
-		return fmt.Errorf("RGB launchpool installation output is absent from validated history")
+// This is the ordinary contract admission policy. It sees only the
+// installing asset, its signed intent's destination and the fixed quota.
+func (p *LaunchPoolContractRunTime) checkLaunchFundingIntent(url, recipient, asset, amount string) error {
+	if recipient != p.Address() || url != p.URL() || asset != p.AssetName.String() ||
+		amount != p.launchAssetAmount(p.MaxSupply).Value.String() {
+		return fmt.Errorf("launchpool installation changed fixed supply or destination")
 	}
 	return nil
-}
-
-// RGB11LaunchPoolInstallation permits only the fixed installing supply. It
-// is also used by the authenticated action-result handler before activation.
-func RGB11LaunchPoolInstallation(contract ContractRuntime, deposit *RGB11ContractDeposit) error {
-	pool, ok := contract.(*LaunchPoolContractRunTime)
-	if !ok || pool.AssetName.Protocol != rgb11wallet.Protocol || pool.HasRun != 0 {
-		return fmt.Errorf("not an installing RGB launchpool")
-	}
-	return pool.validateRGB11LaunchDeposit(context.Background(), deposit)
 }
 
 func (p *Manager) prepareRGB11LaunchPoolDeposit(ctx context.Context, pool *LaunchPoolContractRunTime, feeRate int64) (*RGB11ContractDeposit, error) {

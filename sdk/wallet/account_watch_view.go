@@ -261,15 +261,10 @@ func (p *Manager) scheduleAccountWatchSync(changes []string, view *accountWatchV
 		}
 		return p.refreshAccountServiceFromWatch(ctx, false, evidence)
 	}
-	if view == nil {
-		// Non-Watch callbacks keep their existing scheduling semantics.
-		m.schedule(accountManagedStateJobID, job)
-		return
-	}
 	m.mu.Lock()
 	if _, pending := m.jobs[accountManagedStateJobID]; pending {
-		// A different changed vector or an explicit job already needs a full
-		// pass. Never replace it with this potentially narrower observation.
+		// Merge every notification through account management, even without
+		// a Watch view. A full pass covers the pending and newly changed keys.
 		m.mu.Unlock()
 		p.requestAccountSync()
 		return

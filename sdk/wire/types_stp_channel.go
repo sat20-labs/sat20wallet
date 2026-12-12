@@ -201,8 +201,9 @@ type CommitSigInfo struct {
 
 type LockResp struct {
 	BaseResp
-	Id      int64 `json:"id"`
-	FeeRate int64 `json:"feeRate"`
+	CoreRecovery *CommitSigInfo `json:"coreRecovery,omitempty"`
+	Id           int64          `json:"id"`
+	FeeRate      int64          `json:"feeRate"`
 
 	// CommitSig
 	CommitSigInfo
@@ -264,11 +265,12 @@ type UnlockReq struct {
 
 type UnlockResp struct { // 是否同意更新状态
 	BaseResp
-	Id         int64  `json:"id"`
-	RevealKey  []byte `json:"revealKey"`
-	RevKey     []byte `json:"rev"`
-	NextRevKey []byte `json:"nextRevKey"`
-	FeeRate    int64  `json:"feeRate"`
+	CoreRecovery *CommitSigInfo `json:"coreRecovery,omitempty"`
+	Id           int64          `json:"id"`
+	RevealKey    []byte         `json:"revealKey"`
+	RevKey       []byte         `json:"rev"`
+	NextRevKey   []byte         `json:"nextRevKey"`
+	FeeRate      int64          `json:"feeRate"`
 }
 
 type RevokeAndAck struct {

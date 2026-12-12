@@ -256,6 +256,27 @@ func checkRGB11RecoveryAnchor(ctx context.Context, provider rgb11wallet.BitcoinE
 // RPC failures remain distinct and must never be converted to a tip retry.
 type rgb11EvidenceChange struct{ error }
 
+// A forward observation can rebuild an ordinary client monitor candidate.
+// It never authorizes publishing the candidate built from the old status.
+type rgb11TxAdvance struct {
+	status rgb11wallet.BitcoinTxStatus
+	tip    rgb11wallet.BitcoinTip
+}
+
+func (e *rgb11TxAdvance) Error() string { return "Bitcoin transaction confirmed during RGB11 refresh" }
+
+func rgb11TxMovedForward(txid string, old, next *rgb11wallet.BitcoinTxStatus) bool {
+	if !validRGB11ObservedTxStatus(old, txid) || !validRGB11ObservedTxStatus(next, txid) ||
+		!next.Confirmed || next.BlockHeight <= 0 || next.BlockHash == "" {
+		return false
+	}
+	if old.InMempool {
+		return true
+	}
+	return old.Confirmed && old.BlockHeight == next.BlockHeight && old.BlockHash == next.BlockHash &&
+		next.Confirmations > old.Confirmations
+}
+
 var errSpliceAbsenceChanged = errors.New("Bitcoin splice absence changed before publication")
 
 type deferSpliceAbsenceKey struct{}
@@ -336,7 +357,10 @@ func (e *rgb11CandidateEvidence) verifyStable(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(e.statuses[txid], value) {
+		if old := e.statuses[txid]; !reflect.DeepEqual(old, value) {
+			if ctx.Value(rgb11MonitorRefreshKey{}) != nil && rgb11TxMovedForward(txid, old, value) {
+				return &rgb11TxAdvance{status: *value}
+			}
 			return rgb11EvidenceChange{fmt.Errorf("Bitcoin transaction status %s changed while resolving RGB11 candidate", txid)}
 		}
 	}
@@ -954,6 +978,11 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		return nil, rgb11SettlementUncertainty(ctx, settlement, fmt.Errorf("read RGB11 projection starting tip: %w", errRGB11ProjectionEvidence(err)))
 	}
 	expectedTip := *before
+	if advance, _ := ctx.Value(rgb11TxAdvanceKey{}).(*rgb11TxAdvance); advance != nil && advance.tip != expectedTip {
+		// This retry was seeded only for the branch and tip which proved the
+		// advance. The next attempt must read everything from the new window.
+		return nil, errRGB11TipAdvanced
+	}
 	if settlement != nil && (p.requireRGB11CurrentL1Branch() != nil || !settlement.check(evidence.BitcoinEvidenceProvider, expectedTip)) {
 		return nil, rgb11ManualConflict("", "", "")
 	}
@@ -2007,7 +2036,29 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 			if err := evidence.verifyStable(ctx); err != nil {
 				if _, refresh := ctx.(rgb11RefreshContext); refresh {
 					var changed rgb11EvidenceChange
-					if errors.As(err, &changed) && errors.Is(checkTip(), errRGB11TipAdvanced) {
+					var advance *rgb11TxAdvance
+					if errors.As(err, &advance) {
+						switch tipErr := checkTip(); {
+						case errors.Is(tipErr, errRGB11TipAdvanced):
+							return errRGB11TipAdvanced
+						case tipErr == nil && settlement == nil:
+							advance.tip = expectedTip
+							status := advance.status
+							if status.BlockHeight <= expectedTip.Height &&
+								status.Confirmations == expectedTip.Height-status.BlockHeight+1 {
+								if status.BlockHeight == expectedTip.Height && status.BlockHash == expectedTip.BlockHash {
+									return advance
+								}
+								if source, ok := evidence.BitcoinEvidenceProvider.(*indexerBitcoinEvidenceProvider); ok &&
+									status.BlockHeight < expectedTip.Height && source.canonicalRGB11Tip(
+									rgb11wallet.BitcoinTip{Height: status.BlockHeight, BlockHash: status.BlockHash}) {
+									return advance
+								}
+							}
+						}
+						// Unverified status changes remain real errors, not retry events.
+						err = rgb11EvidenceChange{fmt.Errorf("Bitcoin transaction status %s changed without confirmed ancestry", advance.status.TxID)}
+					} else if errors.As(err, &changed) && errors.Is(checkTip(), errRGB11TipAdvanced) {
 						return errRGB11TipAdvanced
 					}
 				}

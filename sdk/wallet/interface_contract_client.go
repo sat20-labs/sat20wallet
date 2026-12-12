@@ -77,22 +77,29 @@ func (p *Manager) GetTranscendContractWithAssetNameInServer(assetName string) (s
 	if err != nil {
 		return "", err
 	}
+	if url := selectTranscendURL(urls, assetName); url != "" {
+		return url, nil
+	}
+	return "", fmt.Errorf("can't find transcend contract")
+}
+
+func selectTranscendURL(urls []string, assetName string) string {
 	var generic string
 	for _, url := range urls {
 		if !strings.HasSuffix(url, TEMPLATE_CONTRACT_TRANSCEND) {
 			continue
 		}
 		if ExtractAssetName(url) == assetName {
-			return url, nil
+			return url
 		}
 		if ExtractAssetName(url) == "::" {
 			generic = url
 		}
 	}
 	if generic != "" && assetName == indexer.ASSET_PLAIN_SAT.String() {
-		return generic, nil
+		return generic
 	}
-	return "", fmt.Errorf("can't find transcend contract")
+	return ""
 }
 
 func (p *Manager) HasContractInChannel(channelId string) bool {

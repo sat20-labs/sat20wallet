@@ -122,7 +122,7 @@ func (p *Manager) readClosedRGBProof(owner common.Wallet, channelID string, heig
 		return nil, nil, nil, err
 	}
 	var stored ChannelInDB
-	if err := DecodeFromBytes(raw, &stored); err != nil {
+	if err := decodeLocalSTPChan(p.GetDB(), raw, &stored); err != nil {
 		return nil, nil, nil, err
 	}
 	remote := stored.RemoteCommitment

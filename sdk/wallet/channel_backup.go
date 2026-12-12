@@ -15,6 +15,10 @@ func GetChannelBackupKey(channelId string) string {
 }
 
 func SaveBackupChannelInDB(kv db.KVDB, c *ChannelInDB) error {
+	return savePayChannelBackup(kv, c, false)
+}
+
+func savePayChannelBackup(kv db.KVDB, c *ChannelInDB, rgbOwned bool) error {
 	if c == nil {
 		return fmt.Errorf("nil channel")
 	}
@@ -23,12 +27,7 @@ func SaveBackupChannelInDB(kv db.KVDB, c *ChannelInDB) error {
 		Log.Errorf("PrepareForSave %s failed. %v", c.ChannelId, err)
 		return err
 	}
-	buf, err := EncodeToBytes(c)
-	if err != nil {
-		Log.Errorf("SaveBackupChannelInDB EncodeToBytes failed. %v", err)
-		return err
-	}
-	err = kv.Write([]byte(GetChannelBackupKey(c.ChannelId)), buf)
+	err = putLocalSTPChan(kv, nil, []byte(GetChannelBackupKey(c.ChannelId)), c, stpChannelInputClaims{}, rgbOwned)
 	if err != nil {
 		Log.Errorf("SaveBackupChannelInDB failed. %v", err)
 		return err
@@ -46,7 +45,7 @@ func LoadBackupChannelInDB(kv db.KVDB, channelId string) (*ChannelInDB, error) {
 	}
 
 	var channel ChannelInDB
-	err = DecodeFromBytes(buf, &channel)
+	err = decodeLocalSTPChan(kv, buf, &channel)
 	if err != nil {
 		Log.Errorf("DecodeFromBytes %s failed. %v", key, err)
 		return nil, err

@@ -57,6 +57,8 @@ type authenticatedContractInput struct {
 	protocol, contractURL, recipient, outpoint string
 	invokeParam                                string
 	output                                     *TxOutput
+	// Ephemeral RGB owner capability; only forwarded within the current L1 call.
+	depositAnchor *rgb11DepositHandoff
 }
 
 type stpPublicAssetMetadata interface {

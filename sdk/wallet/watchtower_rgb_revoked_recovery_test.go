@@ -209,8 +209,11 @@ func TestRGB11TowerReceiptRestart(t *testing.T) {
 			if err := tower.markPunishPending(commit.TxID()); err != nil {
 				t.Fatal(err)
 			}
-			if err := f.manager.completePunishBroadcastState(f.channel.ChannelId, commit.TxID()); err == nil {
-				t.Fatal("one confirmed branch completed both punishment receipts")
+			if err := f.manager.completePunishBroadcastState(f.channel.ChannelId, commit.TxID()); err != nil {
+				t.Fatalf("successful signed broadcast was coupled to asset receipts: %v", err)
+			}
+			if err := f.manager.importPunishmentAssets(f.channel.ChannelId, commit.TxID()); !errors.Is(err, errRGBPunishWait) {
+				t.Fatalf("one confirmed branch completed both punishment receipts: %v", err)
 			}
 			if err := f.db.Close(); err != nil {
 				t.Fatal(err)
@@ -227,17 +230,23 @@ func TestRGB11TowerReceiptRestart(t *testing.T) {
 					t.Fatal("restart changed an independent recovery proof")
 				}
 			}
-			if !tower.HasCommitTx(commit.TxID()) || !tower.HasBroadcastedCommitTx(commit.TxID()) {
-				t.Fatal("restart lost the pending punishment task")
+			if tower.HasCommitTx(commit.TxID()) || tower.HasBroadcastedCommitTx(commit.TxID()) {
+				t.Fatal("restart rebroadcast an already acknowledged signed chain")
+			}
+			if _, err := f.db.Read(punishDoneKey(f.channel.ChannelId, commit.TxID())); err != nil {
+				t.Fatal("restart lost the independent pending asset settlement")
 			}
 			for _, tx := range txs {
 				f.rpc.confirmed[tx.TxID()] = true
 			}
 			protocol.blocked[txs[1].TxID()] = true
-			if err := f.manager.completePunishBroadcastState(f.channel.ChannelId, commit.TxID()); err == nil {
+			if err := f.manager.importPunishmentAssets(f.channel.ChannelId, commit.TxID()); err == nil {
 				t.Fatal("Bitcoin confirmation replaced the missing asset receipt")
 			}
-			if !tower.HasCommitTx(commit.TxID()) || !tower.HasBroadcastedCommitTx(commit.TxID()) {
+			if tower.HasCommitTx(commit.TxID()) || tower.HasBroadcastedCommitTx(commit.TxID()) {
+				t.Fatal("failed second import reactivated the signed broadcast")
+			}
+			if _, err := f.db.Read(punishDoneKey(f.channel.ChannelId, commit.TxID())); err != nil {
 				t.Fatal("failed second import cleaned up the durable recovery")
 			}
 			delete(protocol.blocked, txs[1].TxID())
@@ -249,8 +258,9 @@ func TestRGB11TowerReceiptRestart(t *testing.T) {
 			if len(protocol.accepted) != 2 {
 				t.Fatal("retry did not import both unique transaction receipts")
 			}
-			if err := f.manager.completePunishBroadcastState(f.channel.ChannelId, commit.TxID()); err != nil {
-				t.Fatal(err)
+			f.manager.processRGBPunishEvents(context.Background())
+			if _, err := f.db.Read(punishDoneKey(f.channel.ChannelId, commit.TxID())); !errors.Is(err, indexer.ErrKeyNotFound) {
+				t.Fatal("both imported receipts did not retire the durable pending event")
 			}
 			if tower.HasCommitTx(commit.TxID()) || tower.HasBroadcastedCommitTx(commit.TxID()) {
 				t.Fatal("both imported receipts did not complete the recovery")
@@ -337,7 +347,8 @@ func TestTowerCollectsEachExactIndependentAuxiliaryChild(t *testing.T) {
 				children[0] = changed
 			}
 			tower := newWatchTower(manager, false)
-			err = tower.AddCommitTx(channel, parent, children)
+			manager.watchTower = tower
+			err = manager.RecordSTPRevocation(channel, parent, children)
 			if variant != "both" {
 				if err == nil || tower.HasCommitTx(parent.TxID()) {
 					t.Fatalf("unauthenticated auxiliary slot was persisted: %v", err)
@@ -363,4 +374,14 @@ func TestTowerCollectsEachExactIndependentAuxiliaryChild(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Legacy direct test fixtures exercise the RGB owner independently of the
+// production Watchtower transaction-only reader.
+func (p *WatchTower) importPunishmentAssets(channelID, commitID string) error {
+	return p.manager.importPunishmentAssets(channelID, commitID)
+}
+
+func (p *WatchTower) buildPunishmentAssetProofs(channel *Channel, commit *wire.MsgTx, txs []*wire.MsgTx) (map[string]map[string][]byte, error) {
+	return p.manager.buildPunishAssetProofsWithView(channel, commit, txs, nil)
 }

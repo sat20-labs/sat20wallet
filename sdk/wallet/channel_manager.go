@@ -23,9 +23,15 @@ func (p *Manager) EnableChannel(channel *Channel) error {
 			return err
 		} else if recovered != nil {
 			channel.ChannelInDB = *recovered
+			channel.setRGBOwnerRef([32]byte{})
 		}
 	}
 	p.mutex.Lock()
+	if channel.Status == CS_READY && p.channelMap[channel.ChannelId] != channel {
+		// A rollback may pass a detached compatibility snapshot. Only a
+		// newly installed, already durable owner frame may drop its mirrors.
+		channel.stripOwnedRGBLive()
+	}
 	p.installChannelLocked(channel)
 	p.mutex.Unlock()
 
@@ -516,7 +522,7 @@ func (p *Manager) SaveChannelToDB(c *Channel) error {
 	if c == nil {
 		return fmt.Errorf("channel is nil")
 	}
-	if err := p.SaveChannelInDB(&c.ChannelInDB); err != nil {
+	if err := p.saveRuntimeChannel(c, false); err != nil {
 		return err
 	}
 	p.backupChannel(c)
@@ -529,10 +535,11 @@ func (p *Manager) backupChannel(c *Channel) {
 	p.mutex.RLock()
 	handler := p.channelBackupHandler
 	p.mutex.RUnlock()
-	if handler == nil {
+	switch handler.(type) {
+	case nil, noopChannelBackupHandler:
 		return
 	}
-	buf, err := EncodeToBytes(&c.ChannelInDB)
+	buf, err := p.encodeChannelBackup(c)
 	if err != nil {
 		Log.Warningf("backup channel %s encoding failed: %v", c.ChannelId, err)
 		return

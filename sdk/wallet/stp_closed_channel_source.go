@@ -30,7 +30,7 @@ func (p *Manager) preserveClosedSourceForWallet(channelID string, owner common.W
 		return err
 	}
 	var stored ChannelInDB
-	if err := DecodeFromBytes(raw, &stored); err != nil {
+	if err := decodeLocalSTPChan(p.db, raw, &stored); err != nil {
 		return err
 	}
 	remote := stored.RemoteCommitment

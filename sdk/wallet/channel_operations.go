@@ -186,7 +186,7 @@ func (p *Manager) BatchUnlockFromChannelV2(channelId string, destAddr []string, 
 	if err != nil {
 		return "", 0, err
 	}
-	channelEvidence, err := p.PrepareChannelPaymentEvidence(channel, channelRequest)
+	channelEvidence, err := p.PrepareChannelPaymentEvidence(channel, channelRequest, true)
 	if err != nil {
 		return "", 0, err
 	}
@@ -264,10 +264,11 @@ func (p *Manager) BatchUnlockFromChannelV2(channelId string, destAddr []string, 
 			MoreData:        moreData,
 		},
 		RevocationInfo: RevocationInfo{
-			ChannelEvidence: channelEvidence,
-			OldChannel:      oldChannel,
-			Channel:         channel,
-			FeeRate:         p.GetFeeRate(),
+			RGBRecoveryJournal: true,
+			ChannelEvidence:    channelEvidence,
+			OldChannel:         oldChannel,
+			Channel:            channel,
+			FeeRate:            p.GetFeeRate(),
 		},
 		TickerInfo: tickerInfo,
 	}
@@ -276,6 +277,12 @@ func (p *Manager) BatchUnlockFromChannelV2(channelId string, destAddr []string, 
 	txid, err := p.InitUnlockProcess(resv, feeUtxos)
 	Log.Infof("BatchUnlockFromChannelV2 %s finished, %v", txid, time.Since(start))
 	return txid, resv.Id, err
+}
+
+// UseOrdinaryLock agrees on the existing request's scope on SDK and Core.
+// Lock-with-expand and funding-only Lock keep their previous protocol path.
+func UseOrdinaryLock(c *Channel, paid bool, memo []byte) bool {
+	return c != nil && c.IsPrivateChannel() && paid && string(memo) != LOCAL_ACTION_LOCK_WITH_EXPAND
 }
 
 func (p *Manager) LockToChannel(channelId string, assetName string, amt string,
@@ -319,7 +326,8 @@ func (p *Manager) LockToChannel(channelId string, assetName string, amt string,
 	if err != nil {
 		return "", 0, err
 	}
-	channelEvidence, err := p.PrepareChannelPaymentEvidence(channel, channelRequest)
+	ordinary := UseOrdinaryLock(channel, true, memo)
+	channelEvidence, err := p.PrepareChannelPaymentEvidence(channel, channelRequest, ordinary)
 	if err != nil {
 		return "", 0, err
 	}
@@ -394,11 +402,12 @@ func (p *Manager) LockToChannel(channelId string, assetName string, amt string,
 			Amt:             dAmt,
 		},
 		RevocationInfo: RevocationInfo{
-			ChannelEvidence: channelEvidence,
-			OldChannel:      oldChannel,
-			Channel:         channel,
-			FeeRate:         p.GetFeeRate(),
-			RevealPrivKey:   revealPrivKey,
+			RGBRecoveryJournal: ordinary,
+			ChannelEvidence:    channelEvidence,
+			OldChannel:         oldChannel,
+			Channel:            channel,
+			FeeRate:            p.GetFeeRate(),
+			RevealPrivKey:      revealPrivKey,
 		},
 		TickerInfo: tickerInfo,
 	}
@@ -831,7 +840,8 @@ func (p *Manager) ExpandChannel(channelId string, assetName string, utxo string,
 		return "", "", 0, err
 	}
 
-	channelEvidence, err := p.prepareChannelExpansionEvidence(channel, asset, utxo, channelRequest)
+	channelEvidence, err := p.prepareChannelExpansionEvidence(channel, asset, utxo, channelRequest,
+		observation.CanExpandFresh() && reason != SPLICING_REASON_REMOTE)
 	if err != nil {
 		return "", "", 0, err
 	}
@@ -1177,7 +1187,7 @@ func (p *Manager) reopenClosedChannelForWalletWithFundingPolicy(ctx context.Cont
 	var fundingFeeCfg *ChannelFeeConfig
 	fundingPrepared := false
 	if policy == closedReopenExistingFundingOnly {
-		stored, err := p.LoadChannelInDB(address)
+		stored, err := p.loadReopenChannelHeader(address)
 		if err != nil {
 			return "", err
 		}
@@ -1219,7 +1229,7 @@ func (p *Manager) reopenClosedChannelForWalletWithFundingPolicy(ctx context.Cont
 			return "", closedChannelRecoveryPending(owner, intent.Step, nil)
 		}
 		if !fundingPrepared {
-			stored, err := p.LoadChannelInDB(address)
+			stored, err := p.loadReopenChannelHeader(address)
 			if err != nil {
 				return "", err
 			}
@@ -1483,8 +1493,12 @@ func (p *Manager) PreviewChannelFunding() (*ChannelFundingView, error) {
 		return view, nil
 	}
 	output, err := p.selectRebuildOutput(address, ledger)
-	if err != nil || output == nil {
+	if err != nil {
 		return view, err
+	}
+	if output == nil {
+		view.Reason = "Channel history exists, but no plain funding output can reuse an exact confirmed Anchor."
+		return view, nil
 	}
 	contracts, err := p.GetDeployedContractInServer()
 	if err != nil {
@@ -1504,9 +1518,12 @@ func (p *Manager) PreviewChannelFunding() (*ChannelFundingView, error) {
 func (p *Manager) channelOutsideAssets(channel *Channel, stakeAsset string) (indexer.TxAssets, error) {
 	channel.Mutex.RLock()
 	address, controlled := channel.Address, channel.UtxosInControl()
-	proofInventories := captureExpansionInventories(channel, nil)
+	proofInventories, err := p.captureExpansionInventories(channel, nil)
 	custody := snapshotExternalFundingCustody(channel)
 	channel.Mutex.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	outputs, staged, err := p.loadChannelExpansionOutputs(address, controlled, custody, nil)
 	if err != nil {
 		return nil, err
@@ -1570,12 +1587,10 @@ func (p *Manager) selectRebuildOutput(address string, ledger []*sindexer.Channel
 		if protected {
 			continue
 		}
-		reason, ok := classifyRebuildFundingUtxo(ledger, utxo.OutPoint)
-		if !ok {
-			Log.Warnf("skip rebuild candidate %s: %s", utxo.OutPoint, reason)
+		if !hasExactRebuildAnchor(address, utxo.OutPoint, ledger) {
 			continue
 		}
-		Log.Infof("rebuild funding utxo %s accepted: %s", utxo.OutPoint, reason)
+		Log.Infof("rebuild funding utxo %s accepted: exact confirmed ascending outpoint", utxo.OutPoint)
 		return OutputInfoToOutput(utxo), nil
 	}
 	return nil, nil
@@ -1653,11 +1668,10 @@ func (p *Manager) RebuildChannelWithUtxo(fundingUtxo string) (string, error) {
 		if !bytes.Equal(output.OutValue.PkScript, pkScript) {
 			return "", fmt.Errorf("funding utxo %s is not locked to channel address %s", fundingUtxo, address)
 		}
-		reason, ok := classifyRebuildFundingUtxo(ledger, fundingUtxo)
-		if !ok {
-			return "", fmt.Errorf("funding utxo %s cannot rebuild without opening anchor: %s", fundingUtxo, reason)
+		if !hasExactRebuildAnchor(address, fundingUtxo, ledger) {
+			return "", fmt.Errorf("funding utxo %s has no exact confirmed ascending Anchor for this channel", fundingUtxo)
 		}
-		Log.Infof("rebuild funding utxo %s accepted: %s", fundingUtxo, reason)
+		Log.Infof("rebuild funding utxo %s accepted: exact confirmed ascending outpoint", fundingUtxo)
 	} else {
 		output, err = p.selectRebuildOutput(address, ledger)
 		if err != nil {
@@ -1772,7 +1786,7 @@ func (p *Manager) installDKVSChannel(candidate, current *Channel, owner common.W
 	}
 	if len(raw) != 0 {
 		var local ChannelInDB
-		if err := DecodeFromBytes(raw, &local); err != nil {
+		if err := decodeLocalSTPChan(p.db, raw, &local); err != nil {
 			return nil, err
 		}
 		if err := validateDKVSReplacement(&local, &candidate.ChannelInDB); err != nil {
@@ -1800,11 +1814,15 @@ func (p *Manager) installDKVSChannel(candidate, current *Channel, owner common.W
 	if p.utxoLockerL1 == nil && len(stpProtectedInputs(&candidate.ChannelInDB)) != 0 {
 		return nil, fmt.Errorf("channel backup cannot restore protected inputs without the L1 locker")
 	}
-	if err := p.SaveChannelInDB(&candidate.ChannelInDB); err != nil {
+	if err := p.saveRuntimeChannel(candidate, canStoreRGBChan(&candidate.ChannelInDB)); err != nil {
 		return nil, err
+	}
+	if candidate.Status == CS_READY {
+		candidate.stripOwnedRGBLive()
 	}
 	if current != nil {
 		current.ChannelInDB, current.PeerRPC, current.localWallet = candidate.ChannelInDB, candidate.PeerRPC, candidate.localWallet
+		current.rgbOwnerRef.Store(candidate.rgbOwnerRef.Load())
 		candidate = current
 	}
 	if candidate.Status > CS_CLOSED {

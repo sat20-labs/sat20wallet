@@ -7,6 +7,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	indexer "github.com/sat20-labs/indexer/common"
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 )
 
@@ -26,6 +27,10 @@ func ValidateRecoveryOnly(request *wwire.CommitSigInfo) error {
 // commitment down to its dependent-sweep authorization. Returning nil preserves
 // the existing request/response flow for protocols without this capability.
 func (p *Manager) CommitRecoveryRequest(info *RevocationInfo) (*wwire.CommitSigInfo, error) {
+	return p.commitRecoveryRequest(info, true)
+}
+
+func (p *Manager) commitRecoveryRequest(info *RevocationInfo, checkStorage bool) (*wwire.CommitSigInfo, error) {
 	if _, err := reservationAssetEvidenceView(info); err != nil {
 		return nil, err
 	}
@@ -39,11 +44,13 @@ func (p *Manager) CommitRecoveryRequest(info *RevocationInfo) (*wwire.CommitSigI
 		info.OldChannel.ChannelId != info.Channel.ChannelId || info.OldChannel.CommitHeight != info.Channel.CommitHeight {
 		return nil, fmt.Errorf("missing safe previous channel for channel recovery preparation")
 	}
-	batch, err := NewAtomicWriteBatch(p.db)
-	if err != nil {
-		return nil, err
+	if checkStorage {
+		batch, err := NewAtomicWriteBatch(p.db)
+		if err != nil {
+			return nil, err
+		}
+		batch.Close()
 	}
-	batch.Close()
 	source := info.RemoteCommitInfo.CommitSigInfo
 	request := &wwire.CommitSigInfo{
 		RecoveryOnly: true, RecoveryCommitTxID: info.Channel.RemoteCommitment.CommitTx.TxID(),
@@ -53,11 +60,19 @@ func (p *Manager) CommitRecoveryRequest(info *RevocationInfo) (*wwire.CommitSigI
 	return request, ValidateRecoveryOnly(request)
 }
 
-func cloneSTPRecoveryChannel(channel *Channel) (*Channel, error) {
+func cloneSTPRecoveryChannel(channel *Channel, views ...stpAssetEvidenceView) (*Channel, error) {
 	if channel == nil {
 		return nil, fmt.Errorf("missing recovery channel")
 	}
-	raw, err := EncodeToBytes(&channel.ChannelInDB)
+	var view stpAssetEvidenceView
+	if len(views) != 0 {
+		view = views[0]
+	}
+	frame, err := channel.manager.rgbFundingFrame(channel, view)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := EncodeToBytes(frame)
 	if err != nil {
 		return nil, err
 	}
@@ -72,17 +87,30 @@ func cloneSTPRecoveryChannel(channel *Channel) (*Channel, error) {
 // dependent packages. The detached candidate never advances live state and
 // this response cannot authorize the parent, funding ancestors or revocation.
 func (p *Manager) PrepareCommitRecoveryReply(info *RevocationInfo, request *wwire.CommitSigInfo) (*wwire.CommitSigInfo, error) {
-	view, err := reservationAssetEvidenceView(info)
-	if err != nil {
+	if err := ValidateRecoveryOnly(request); err != nil {
 		return nil, err
 	}
-	if err := ValidateRecoveryOnly(request); err != nil {
+	return p.prepareRecoveryReply(info, request)
+}
+
+// PrepareCoreRecovery returns only the Core's child signatures for the first
+// payment reply. It does not grant or consume authorization of the parent.
+func (p *Manager) PrepareCoreRecovery(info *RevocationInfo) (*wwire.CommitSigInfo, error) {
+	return p.prepareRecoveryReply(info, nil)
+}
+
+func (p *Manager) prepareRecoveryReply(info *RevocationInfo, request *wwire.CommitSigInfo) (*wwire.CommitSigInfo, error) {
+	if err := p.checkRGBPayNewState(info); err != nil {
+		return nil, err
+	}
+	view, err := reservationAssetEvidenceView(info)
+	if err != nil {
 		return nil, err
 	}
 	if info == nil || info.Channel == nil || info.Channel.CommitHeight < 0 || p.GetWallet() == nil {
 		return nil, fmt.Errorf("channel does not support channel recovery preparation")
 	}
-	channel, err := cloneSTPRecoveryChannel(info.Channel)
+	channel, err := cloneSTPRecoveryChannel(info.Channel, view)
 	if err != nil {
 		return nil, err
 	}
@@ -106,9 +134,13 @@ func (p *Manager) PrepareCommitRecoveryReply(info *RevocationInfo, request *wwir
 	}
 	channel.LocalCommitment.Others = others
 	if !needsRecoveryExchange(channel, channel.LocalCommitment) {
+		if request == nil {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("commitment has no recovery transactions or proofs")
 	}
-	if tx.TxID() != request.RecoveryCommitTxID || !equalSTPAssetProofs(commitmentWireProofs(channel.LocalCommitment.AssetProofs), request.CommitAssetProofs) {
+	if request != nil && (tx.TxID() != request.RecoveryCommitTxID ||
+		!equalSTPAssetProofs(paymentWireProofs(info, channel.LocalCommitment.AssetProofs), request.CommitAssetProofs)) {
 		return nil, fmt.Errorf("recovery preparation differs from the independently constructed commitment")
 	}
 	if err := p.verifySTPChannelProofsWithView(channel, tx, channel.LocalCommitment.AssetProofs, STPOpCommit, view); err != nil {
@@ -116,6 +148,17 @@ func (p *Manager) PrepareCommitRecoveryReply(info *RevocationInfo, request *wwir
 	}
 	if err := completeSTPAssetView(view); err != nil {
 		return nil, err
+	}
+	if request == nil {
+		// The first reply grants only the detached child signatures; no peer
+		// parent signature exists yet. The peer verifies and saves these before
+		// granting the parent. Formal commitsig still verifies its signatures.
+		prev, sigs, err := PartialSignCommitmentOthers(channel, tx, others)
+		if err != nil {
+			return nil, err
+		}
+		return &wwire.CommitSigInfo{RecoveryOnly: true, RecoveryCommitTxID: tx.TxID(),
+			CommitOtherPrevTxSig: prev, CommitOtherTxSig: sigs}, nil
 	}
 	if err := checkSTPSweepGroups(channel, tx, others, request); err != nil {
 		return nil, err
@@ -133,12 +176,13 @@ func (p *Manager) PrepareCommitRecoveryReply(info *RevocationInfo, request *wwir
 }
 
 type stpPreparedRecoveryRecord struct {
-	Version    uint32
-	ChannelID  string
-	Height     uint64
-	CommitTxID string
-	OldChannel *ChannelInDB
-	Candidate  *ChannelInDB
+	RGBRecoveryHash [32]byte
+	Version         uint32
+	ChannelID       string
+	Height          uint64
+	CommitTxID      string
+	OldChannel      *ChannelInDB
+	Candidate       *ChannelInDB
 }
 
 func stpPreparedRecoveryKey(channel *Channel) []byte {
@@ -152,7 +196,7 @@ func (p *Manager) AcceptCommitRecovery(info *RevocationInfo, response *wwire.Com
 	if err != nil {
 		return err
 	}
-	request, err := p.CommitRecoveryRequest(info)
+	request, err := p.commitRecoveryRequest(info, false)
 	if err != nil {
 		return err
 	}
@@ -162,9 +206,16 @@ func (p *Manager) AcceptCommitRecovery(info *RevocationInfo, response *wwire.Com
 		len(response.CommitAssetProofs) != 0 {
 		return fmt.Errorf("invalid channel recovery preparation response")
 	}
-	candidate, err := cloneSTPRecoveryChannel(info.Channel)
+	candidate, err := cloneSTPRecoveryChannel(info.Channel, view)
 	if err != nil {
 		return err
+	}
+	if info.RGBRecoveryJournal && info.OldChannel != nil {
+		frame, err := rgbBorrowOldBranch(&candidate.ChannelInDB, &info.OldChannel.ChannelInDB, "remote")
+		if err != nil {
+			return err
+		}
+		candidate.ChannelInDB = *frame
 	}
 	remote := candidate.RemoteCommitment
 	if remote.hasAuxiliaryAssetRecovery() {
@@ -173,6 +224,7 @@ func (p *Manager) AcceptCommitRecovery(info *RevocationInfo, response *wwire.Com
 	if err := acceptSTPSweepSigs(candidate, response); err != nil {
 		return err
 	}
+	var rgbStage func(indexer.WriteBatch) error
 	if err := p.publishSTPSweeps(candidate, remote.Others, func(candidate *Channel) ([]byte, []byte, error) {
 		key := stpPreparedRecoveryKey(candidate)
 		record := stpPreparedRecoveryRecord{Version: 1, ChannelID: candidate.ChannelId,
@@ -181,7 +233,7 @@ func (p *Manager) AcceptCommitRecovery(info *RevocationInfo, response *wwire.Com
 		previous, err := p.db.Read(key)
 		if err == nil {
 			var existing stpPreparedRecoveryRecord
-			if err := DecodeFromBytes(previous, &existing); err != nil {
+			if err := decodeSTPPrepared(p.db, previous, &existing, true); err != nil {
 				return nil, nil, err
 			}
 			if existing.Version != record.Version || existing.ChannelID != record.ChannelID || existing.Height != record.Height ||
@@ -194,11 +246,36 @@ func (p *Manager) AcceptCommitRecovery(info *RevocationInfo, response *wwire.Com
 		} else if !errors.Is(err, indexer.ErrKeyNotFound) {
 			return nil, nil, err
 		}
+		if info.RGBRecoveryJournal && candidate.IsPrivateChannel() && len(candidate.AssetFunding[rgb11wallet.Protocol]) != 0 {
+			var raw []byte
+			raw, rgbStage, err = writeRGBSTPPrepared(p.db, &record)
+			return key, raw, err
+		}
 		raw, err := EncodeToBytes(&record)
 		return key, raw, err
-	}, view); err != nil {
+	}, view, func(batch indexer.WriteBatch) error {
+		if rgbStage == nil {
+			return nil
+		}
+		return rgbStage(batch)
+	}); err != nil {
 		return err
 	}
 	info.Channel.RemoteCommitment.Others = candidate.RemoteCommitment.Others
 	return nil
+}
+
+// AcceptCoreRecovery applies the preflight returned by the first lock/unlock
+// reply before the caller can authorize a parent or disclose a revocation.
+func (p *Manager) AcceptCoreRecovery(info *PaymentReservation) error {
+	if info == nil || info.Channel == nil || info.Channel.RemoteCommitment == nil {
+		return fmt.Errorf("missing channel payment recovery context")
+	}
+	if !needsRecoveryExchange(info.Channel, info.Channel.RemoteCommitment) {
+		if info.CoreRecovery != nil {
+			return fmt.Errorf("unexpected core recovery reply")
+		}
+		return nil
+	}
+	return p.AcceptCommitRecovery(&info.RevocationInfo, info.CoreRecovery)
 }

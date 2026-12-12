@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	"github.com/sat20-labs/satoshinet/anchortx/nativeproof"
 )
 
 type rgb11DepositHandoffKey struct{}
@@ -34,6 +35,8 @@ type rgb11DepositHandoff struct {
 	witness        []byte
 	source         *indexerBitcoinEvidenceProvider
 	evidence       *rgb11CandidateEvidence
+	anchorFacts    *nativeproof.Result
+	recipient      string
 }
 
 func rgb11DepositHandoffFrom(ctx context.Context) *rgb11DepositHandoff {
@@ -42,6 +45,79 @@ func rgb11DepositHandoffFrom(ctx context.Context) *rgb11DepositHandoff {
 	}
 	value, _ := ctx.Value(rgb11DepositHandoffKey{}).(*rgb11DepositHandoff)
 	return value
+}
+
+// Copy only the verified leaf facts needed by the Anchor. The history
+// and resolver remain owned by RGB and are not reused by any later operation.
+func (h *rgb11DepositHandoff) rememberAnchorFacts(result *nativeproof.Result) {
+	if result == nil || result.Mode != nativeproof.Current || result.Outpoint != h.outpoint {
+		return
+	}
+	facts := &nativeproof.Result{Mode: result.Mode, ContractID: result.ContractID,
+		SchemaID: result.SchemaID, Asset: result.Asset, Value: result.Value}
+	facts.Asset.Amount = *result.Asset.Amount.Clone()
+	h.anchorFacts = facts
+}
+
+func clearDepositAnchors(data *InvokeDataInBlock, url string) {
+	if data == nil {
+		return
+	}
+	for _, invoke := range data.InvokeTxVect {
+		if invoke != nil && invoke.authenticatedAssetInput != nil && invoke.authenticatedAssetInput.contractURL == url {
+			invoke.authenticatedAssetInput.depositAnchor = nil
+		}
+	}
+}
+
+func takeDepositAnchor(url, outpoint string, l1 []*InvokeDataInBlock) *rgb11DepositHandoff {
+	if len(l1) != 1 || l1[0] == nil {
+		return nil
+	}
+	for _, invoke := range l1[0].InvokeTxVect {
+		if invoke == nil {
+			continue
+		}
+		input := invoke.authenticatedAssetInput
+		if input != nil && input.contractURL == url && input.outpoint == outpoint {
+			h := input.depositAnchor
+			input.depositAnchor = nil
+			return h
+		}
+	}
+	return nil
+}
+
+func (p *Manager) consumeDepositAnchorFacts(ctx context.Context, h *rgb11DepositHandoff,
+	contract ContractRuntime, recipient string, source *RGB11ChannelSource) *nativeproof.Result {
+	if h == nil || h.anchorFacts == nil || ctx.Err() != nil || h.contractURL != contract.URL() || h.recipient != recipient {
+		return nil
+	}
+	facts := h.anchorFacts
+	h.anchorFacts = nil
+	scope, err := p.stpRGB11Scope(contract.GetRuntimeBase().GetLocalWallet())
+	if err != nil || h.matchesSource(scope, contract.Address(), source) != nil {
+		return nil
+	}
+	p.l1CarrierFrontierMu.Lock()
+	defer p.l1CarrierFrontierMu.Unlock()
+	p.status.RLock()
+	defer p.status.RUnlock()
+	if !h.anchorFrontierMatches(p, p.status.L1PendingEffects) {
+		return nil
+	}
+	return facts
+}
+
+// Caller holds the Core frontier and status read guards. The pending effect
+// and proof digest are published atomically with the admitted RGB source.
+func (h *rgb11DepositHandoff) anchorFrontierMatches(p *Manager, pending *l1ApplyObligation) bool {
+	return pending != nil && pending.Block == h.obligation.Block && pending.ParentHash == h.obligation.ParentHash &&
+		p.l1CarrierReorgEpoch.Load() == h.view.reorg && p.l1CarrierApplyGeneration == h.view.application &&
+		p.l1CarrierRewinds == 0 && p.status.SyncHeightL1 == int(h.view.point.Height) &&
+		p.status.BlockHashMapL1[p.status.SyncHeightL1] == h.view.point.Hash &&
+		(p.status.L1BranchRecovery == nil || p.status.L1BranchRecovery.RolledBack) &&
+		pending.Proofs[rgb11DepositHandoffIdentity(h.scope, h.contractURL, h.outpoint, h.receipt)] == sha256.Sum256(h.witness)
 }
 
 func (p *rgb11Manager) proveRGB11DepositHandoff(ctx context.Context, contract ContractRuntime,
@@ -327,7 +403,7 @@ func (p *Manager) rgb11DepositAnchorSigner(ctx context.Context, contract Contrac
 	p.status.RUnlock()
 	p.l1CarrierFrontierMu.Unlock()
 	if pending == nil {
-		if fork != nil {
+		if rgb11DepositHandoffFrom(ctx) != nil || fork != nil {
 			return nil, errL1BranchRecoveryInProgress
 		}
 		return func(invoice []byte) ([]byte, error) {
@@ -400,6 +476,9 @@ func (p *Manager) rgb11DepositAnchorSigner(ctx context.Context, contract Contrac
 		p.status.RLock()
 		defer p.status.RUnlock()
 		current := p.status.L1PendingEffects
+		if h := rgb11DepositHandoffFrom(ctx); h != nil && !h.anchorFrontierMatches(p, current) {
+			return nil, errL1BranchRecoveryInProgress
+		}
 		if p.l1CarrierReorgEpoch.Load() != epoch || p.l1CarrierRewinds != 0 ||
 			current == nil || current.Block != pending.Block || current.ParentHash != pending.ParentHash ||
 			current.Proofs[id] != digest || p.status.L1BranchRecovery != nil && !p.status.L1BranchRecovery.RolledBack {

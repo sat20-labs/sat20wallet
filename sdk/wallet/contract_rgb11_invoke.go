@@ -37,7 +37,8 @@ func (protocol rgb11STPProtocol) preparePublicL1Invokes(p *ContractRuntimeBase, 
 			continue
 		}
 		outpoint := fmt.Sprintf("%s:%d", invoke.Tx.TxID(), invoke.InvokeVout)
-		receipt, err := p.stp.GetWalletMgr().materializeRGB11ContractInput(context.Background(), p.runtime, outpoint, data, invoke)
+		var anchor *rgb11DepositHandoff
+		receipt, err := p.stp.GetWalletMgr().materializeRGB11ContractInput(context.Background(), p.runtime, outpoint, data, invoke, &anchor)
 		if errors.Is(err, ErrRGB11ContractInputNotFound) {
 			continue
 		}
@@ -51,7 +52,7 @@ func (protocol rgb11STPProtocol) preparePublicL1Invokes(p *ContractRuntimeBase, 
 		receipt.Output.UtxoId = indexer.ToUtxoId(data.Height, invoke.TxIndex, invoke.InvokeVout)
 		invoke.authenticatedAssetInput = &authenticatedContractInput{
 			protocol: protocol.Protocol(), contractURL: p.URL(), outpoint: outpoint,
-			recipient: receipt.Recipient, invokeParam: string(encoded), output: receipt.Output,
+			recipient: receipt.Recipient, invokeParam: string(encoded), output: receipt.Output, depositAnchor: anchor,
 		}
 		invoke.TxOutput, invoke.Invoker = receipt.Output, receipt.Recipient
 		invoke.InvokeParam = &sindexer.ContractInvokeData{ContractPath: p.URL(), InvokeParam: encoded}

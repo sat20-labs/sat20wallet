@@ -20,6 +20,7 @@ func TestTowerRetriesPlainPunishFee(t *testing.T) {
 	wallet := NewInternalWalletWithMnemonic(channelHeartbeatTestMnemonic, "", GetChainParam())
 	manager := &Manager{db: database, wallet: wallet}
 	tower := newWatchTower(manager, false)
+	manager.watchTower = tower
 	channel := &Channel{ChannelInDB: *NewChannelInDB(), manager: manager, localWallet: wallet}
 	channel.LocalChanCfg.PaymentKey = wallet.GetPaymentPubKey()
 	_, other := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{9}, 32))
@@ -74,9 +75,16 @@ func TestTowerRetriesPlainPunishFee(t *testing.T) {
 	}
 	old := signed(800, destination)
 	retry := signed(1_500, destination)
-	store := func(tx *wire.MsgTx) error { return tower.AddCommitTx(channel, parent, []*wire.MsgTx{tx}) }
+	// The coordinator owns authorized fee changes. The signed-only tower
+	// must not reinterpret or replace an already durable remedy.
+	store := func(tx *wire.MsgTx) error {
+		return manager.recordSTPRevocation(channel, parent, []*wire.MsgTx{tx}, nil)
+	}
 	if err := store(old); err != nil {
 		t.Fatal(err)
+	}
+	if err := tower.AddCommitTx(channel, parent, []*wire.MsgTx{retry}); err != errSTPPunishChainChanged {
+		t.Fatalf("signed-only Watchtower accepted a different remedy: %v", err)
 	}
 	if err := store(signed(1_500, redirect)); err == nil {
 		t.Fatal("valid signatures could redirect the existing punishment")

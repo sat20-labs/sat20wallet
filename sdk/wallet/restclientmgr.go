@@ -431,7 +431,8 @@ func (p *IndexerRPCClientMgr) GetAssetSummaryWithAddress(address string) *indexe
 }
 func (p *IndexerRPCClientMgr) getAssetSummary(address string) (*indexerwire.AssetSummary, error) {
 	if p.localAssets != nil {
-		return p.localAssets.GetAssetSummary(address)
+		summary, _, err := p.localAssets.readOnlineL1AssetSummary(address, true)
+		return summary, err
 	}
 	return p.getActiveIndexer().GetAssetSummaryWithAddress(address), nil
 }

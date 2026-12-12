@@ -1466,7 +1466,7 @@ func (p *Manager) initializeLocalChannels(includeInFlight bool) error {
 	if initialized {
 		return nil
 	}
-	channels, err := p.loadStartupChannelSnapshots()
+	channels, refs, err := p.loadStartupChannelSnapshots()
 	if err != nil {
 		return err
 	}
@@ -1476,7 +1476,7 @@ func (p *Manager) initializeLocalChannels(includeInFlight bool) error {
 			continue
 		}
 		current := p.GetChannel(id)
-		recoveredCommitment := false
+		recoveredCommitment, pendingReady := false, false
 		if stored.Status == CS_READY && current == nil {
 			pending, err := p.inspectSTPReadyJournals(stored)
 			if errors.Is(err, errInvalidSTPReadyJournal) {
@@ -1487,6 +1487,7 @@ func (p *Manager) initializeLocalChannels(includeInFlight bool) error {
 				initializationErrors = append(initializationErrors, fmt.Errorf("channel %s recovery read: %w", id, err))
 				continue
 			}
+			pendingReady = pending
 			if pending && !includeInFlight {
 				Log.Warningf("channel %s requires signed recovery before READY installation", id)
 				continue
@@ -1543,8 +1544,21 @@ func (p *Manager) initializeLocalChannels(includeInFlight bool) error {
 		if channel == nil {
 			channel = &Channel{ChannelInDB: *stored, manager: p,
 				localWallet: owner.Clone(), PeerRPC: p.GetPeerNodeClient(stored)}
+			if !recoveredCommitment {
+				channel.setRGBOwnerRef(refs[id].owner)
+			}
 			if includeInFlight {
 				channel.LocalWalletId = owner.GetId()
+			}
+			if !recoveredCommitment && channel.Status == CS_READY {
+				if old := refs[id].legacy; !pendingReady && old != ([32]byte{}) {
+					if err := p.compactLegacyRGBReady(channel, old); err != nil {
+						p.mutex.Unlock()
+						initializationErrors = append(initializationErrors, fmt.Errorf("channel %s local RGB owner: %w", id, err))
+						continue
+					}
+				}
+				channel.stripOwnedRGBLive()
 			}
 		} else if channel.localWallet == nil || channel.localWallet.GetWalletId() != owner.GetWalletId() {
 			p.mutex.Unlock()
@@ -1553,6 +1567,7 @@ func (p *Manager) initializeLocalChannels(includeInFlight bool) error {
 		} else if recoveredCommitment {
 			// Apply the verified journal overlay to the same runtime object.
 			channel.ChannelInDB = *stored
+			channel.setRGBOwnerRef([32]byte{})
 			channel.LocalWalletId = owner.GetId()
 		}
 		p.installChannelLocked(channel)
@@ -1708,7 +1723,8 @@ func (p *Manager) loadPendingSplicingChannel(resv *SplicingReservation) (*Channe
 	if !accountExists {
 		return nil, fmt.Errorf("splicing wallet account is unavailable")
 	}
-	stored, err := p.LoadChannelInDB(resv.ChannelId)
+	var ref [32]byte
+	stored, err := loadChannelWithRef(p.db, resv.ChannelId, &ref)
 	if err != nil {
 		return nil, err
 	}
@@ -1747,8 +1763,10 @@ func (p *Manager) loadPendingSplicingChannel(resv *SplicingReservation) (*Channe
 			return nil, fmt.Errorf("splicing prerequisite transaction is missing")
 		}
 	}
-	return &Channel{ChannelInDB: *stored, manager: p, localWallet: wallet,
-		PeerRPC: p.GetPeerNodeClient(stored)}, nil
+	channel := &Channel{ChannelInDB: *stored, manager: p, localWallet: wallet,
+		PeerRPC: p.GetPeerNodeClient(stored)}
+	channel.setRGBOwnerRef(ref)
+	return channel, nil
 }
 
 func (p *Manager) rehydratePendingClosingRuntime() {
@@ -1786,6 +1804,10 @@ func (p *Manager) rehydratePendingClosingRuntime() {
 				continue
 			}
 			p.DelResvWithId(id)
+			continue
+		}
+		if err := dropRGBCoopMirror(replacement, channel); err != nil {
+			Log.Warnf("restore cooperative RGB proof owner %d failed. %v", id, err)
 			continue
 		}
 		replacement.Channel = channel
@@ -2080,7 +2102,8 @@ func (p *Manager) loadPendingClosingChannel(channelID string, reservationID int6
 	if channelID == "" {
 		return nil, false, fmt.Errorf("closing reservation has empty channel id")
 	}
-	stored, err := p.LoadChannelInDB(channelID)
+	var ref [32]byte
+	stored, err := loadChannelWithRef(p.db, channelID, &ref)
 	if err != nil {
 		return nil, false, fmt.Errorf("load channel %s: %w", channelID, err)
 	}
@@ -2102,14 +2125,17 @@ func (p *Manager) loadPendingClosingChannel(channelID string, reservationID int6
 		(stored.Status < CS_CLOSING_STARTED || stored.Status > CS_CLOSE_FORCELY_SWEEP_CONFIRMED) {
 		return nil, false, fmt.Errorf("channel %s status %d is not a restart-safe closing state", channelID, stored.Status)
 	}
-	return NewChannel(stored, p), false, nil
+	channel := NewChannel(stored, p)
+	channel.setRGBOwnerRef(ref)
+	return channel, false, nil
 }
 
 func (p *Manager) loadPendingFundingChannel(channelID string, reservationID int64, walletID common.WalletId) (*Channel, error) {
 	if channelID == "" {
 		return nil, fmt.Errorf("funding reservation has empty channel id")
 	}
-	stored, err := p.LoadChannelInDB(channelID)
+	var ref [32]byte
+	stored, err := loadChannelWithRef(p.db, channelID, &ref)
 	if err != nil {
 		return nil, fmt.Errorf("load channel %s: %w", channelID, err)
 	}
@@ -2143,7 +2169,9 @@ func (p *Manager) loadPendingFundingChannel(channelID string, reservationID int6
 			return nil, fmt.Errorf("channel %s local wallet cannot be recovered from its payment key", channelID)
 		}
 	}
-	return NewChannel(stored, p), nil
+	channel := NewChannel(stored, p)
+	channel.setRGBOwnerRef(ref)
+	return channel, nil
 }
 
 func (p *Manager) SaveWalletReservation(resv Reservation) error {

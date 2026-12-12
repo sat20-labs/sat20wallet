@@ -374,20 +374,23 @@ func TestSTPRGBConfirmedHistoryRequiresLocalChainAnchor(t *testing.T) {
 	manager.saveRGBConfirmedHistory(facts, tip)
 
 	reused := newSTPRGBReservationEvidence()
-	channel.reuseRGBConfirmedHistory(reused, tip)
+	reused.channel = channel
+	manager.reuseRGBConfirmedHistory(reused, tip)
 	if len(reused.rawTxs) != 1 || len(reused.statuses) != 1 || len(reused.outspends) != 1 || len(reused.utxos) != 1 ||
 		reused.outspends[spent.String()].value == nil {
 		t.Fatalf("expected only the anchored transaction and confirmed spend: %+v", reused)
 	}
 	reorged := newSTPRGBReservationEvidence()
-	channel.reuseRGBConfirmedHistory(reorged, RGB11L1ChainPoint{Height: tip.Height, Hash: strings.Repeat("c", 64)})
+	reorged.channel = channel
+	manager.reuseRGBConfirmedHistory(reorged, RGB11L1ChainPoint{Height: tip.Height, Hash: strings.Repeat("c", 64)})
 	if len(reorged.rawTxs)+len(reorged.statuses)+len(reorged.outspends)+len(reorged.utxos) != 0 {
 		t.Fatalf("retained facts across a tip reorg: %+v", reorged)
 	}
 	facts.statuses[id] = stpRGBStatusFact{value: &rgb11wallet.BitcoinTxStatus{TxID: id, Confirmed: true, BlockHeight: 9, BlockHash: strings.Repeat("d", 64)}}
 	manager.saveRGBConfirmedHistory(facts, tip)
 	reused = newSTPRGBReservationEvidence()
-	channel.reuseRGBConfirmedHistory(reused, tip)
+	reused.channel = channel
+	manager.reuseRGBConfirmedHistory(reused, tip)
 	if len(reused.rawTxs)+len(reused.outspends) != 0 {
 		t.Fatalf("retained an observation not on the locally known chain: %+v", reused)
 	}

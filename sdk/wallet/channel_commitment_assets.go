@@ -215,6 +215,9 @@ func (p *Manager) createCommitTxWithAssetView(whoseCommit int, channel *Channel,
 		return nil, nil, nil, nil, err
 	}
 	if recoveryAdapter != nil {
+		if bound, ok := stpProtocolWithAssetView(stpAssetProtocols.byName[recoveryProtocol], view).(stpServerAssetRecoveryAdapter); ok {
+			recoveryAdapter = bound
+		}
 		journal, err := recoveryAdapter.initialServerAssetJournal(channel, proofs[recoveryProtocol])
 		if err != nil {
 			return nil, nil, nil, nil, err

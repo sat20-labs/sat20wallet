@@ -320,8 +320,11 @@ func (p *Manager) hasActiveSpliceOrigin(record *rgb11SpliceRecipient) bool {
 		return false
 	}
 	origin, err := p.readSignedSpliceOrigin(record)
+	// Legacy origins still perform their own recipient observation. A
+	// typed ordinary Out has transferred that responsibility to this
+	// shared RGB monitor and must not suppress its own pending receipt.
 	return err == nil && origin != nil && origin.Status == RS_SPLICINGOUT_BROADCASTED &&
-		splicingRecipientProtocol(origin.AssetName) != nil
+		origin.SettlementRef == ([32]byte{}) && splicingRecipientProtocol(origin.AssetName) != nil
 }
 
 func (p *Manager) reconcileRGB11SpliceRecipients(ctx context.Context, tip *bitcoinMonitorTip) error {
@@ -493,46 +496,58 @@ func (p *Manager) takeSpliceRepairs(consumer *l1CarrierMonitor) {
 	})
 }
 
-func (rgb11STPProtocol) settleSpliceRecipient(p *Manager, resv *SplicingReservation,
-	importSettlement func() error, finish func(indexer.WriteBatch) error) error {
+func rgbSpliceRecipientPoint(resv *SplicingReservation) (string, error) {
 	tx := resv.SplicingTx
 	if tx == nil {
-		return ErrRGB11AssetPreservation
+		return "", ErrRGB11AssetPreservation
 	}
 	// Derive the point from the original package: SplicingOutput is a
 	// transient planner field and is absent when a reservation is reloaded.
 	pkg, err := rgb11wallet.DecodeChannelPackage(resv.AssetProofs[rgb11wallet.Protocol])
 	if err != nil || pkg == nil || len(pkg.Steps) != 1 {
-		return ErrRGB11AssetPreservation
+		return "", ErrRGB11AssetPreservation
 	}
 	script, err := AddrToPkScript(resv.DestAddr, GetChainParam())
 	if err != nil {
-		return err
+		return "", err
 	}
 	var point string
 	for _, allocation := range pkg.Steps[0].Assignments {
 		vout := allocation.OutputIndex
 		if uint64(vout) >= uint64(len(tx.TxOut)) {
-			return ErrRGB11AssetPreservation
+			return "", ErrRGB11AssetPreservation
 		}
 		if bytes.Equal(script, tx.TxOut[vout].PkScript) {
 			if point != "" {
-				return ErrRGB11AssetPreservation
+				return "", ErrRGB11AssetPreservation
 			}
 			point = (&wire.OutPoint{Hash: tx.TxHash(), Index: vout}).String()
 		}
 	}
 	if point == "" {
-		return ErrRGB11AssetPreservation
+		return "", ErrRGB11AssetPreservation
+	}
+	return point, nil
+}
+
+func (rgb11STPProtocol) settleSpliceRecipient(p *Manager, resv *SplicingReservation,
+	importSettlement func() error, finish func(indexer.WriteBatch) error) error {
+	tx := resv.SplicingTx
+	point, err := rgbSpliceRecipientPoint(resv)
+	if err != nil {
+		return err
 	}
 	saved, err := p.db.Read(rgb11SpliceRecipientCompleteKey(point))
 	var shared *rgb11CandidateEvidence
-	if !p.IsServerMode() && errors.Is(err, indexer.ErrKeyNotFound) {
+	if !p.IsServerMode() && resv.SettlementRef == ([32]byte{}) && errors.Is(err, indexer.ErrKeyNotFound) {
 		shared, err = p.observeClientSpliceReceipt(point, tx)
 		if err != nil {
 			return err
 		}
 		saved, err = p.db.Read(rgb11SpliceRecipientCompleteKey(point))
+	}
+	if errors.Is(err, indexer.ErrKeyNotFound) && resv.SettlementRef != ([32]byte{}) {
+		return errRGB11SpliceInPending
 	}
 	if err != nil {
 		return fmt.Errorf("RGB11 splice-out recipient settlement not recorded: %w", err)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 
 	indexer "github.com/sat20-labs/indexer/common"
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
 type stpExpansionInventoryAdapter interface {
@@ -20,7 +21,7 @@ func (p *Manager) expansionAssetName(name *indexer.AssetName) (*indexer.AssetNam
 
 // channel.Mutex is held only to copy selected protocol records. Non-private
 // asset selection never decodes another protocol's channel inventory.
-func captureExpansionInventories(channel *Channel, requested *indexer.AssetName) map[string][]byte {
+func (p *Manager) captureExpansionInventories(channel *Channel, requested *indexer.AssetName) (map[string][]byte, error) {
 	captured := make(map[string][]byte)
 	for protocol, raw := range channel.AssetFunding {
 		if requested != nil && requested.Protocol != protocol {
@@ -30,7 +31,15 @@ func captureExpansionInventories(channel *Channel, requested *indexer.AssetName)
 			captured[protocol] = bytes.Clone(raw)
 		}
 	}
-	return captured
+	if (requested == nil || requested.Protocol == rgb11wallet.Protocol) && len(captured[rgb11wallet.Protocol]) == 0 &&
+		channel.rgbOwnerRef.Load() != nil {
+		raw, err := p.runtimeRGBFunding(channel, nil)
+		if err != nil {
+			return nil, err
+		}
+		captured[rgb11wallet.Protocol] = bytes.Clone(raw)
+	}
+	return captured, nil
 }
 
 func expansionInventoryAssets(records map[string][]byte) (map[string][]indexer.AssetInfo, error) {

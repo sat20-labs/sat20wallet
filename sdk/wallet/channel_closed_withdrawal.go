@@ -50,7 +50,7 @@ func (p *Manager) withdrawClosedChannelExactParent(channelID, expectedParentID s
 		return 0, err
 	}
 	var stored ChannelInDB
-	if err := DecodeFromBytes(raw, &stored); err != nil {
+	if err := decodeLocalSTPChan(p.db, raw, &stored); err != nil {
 		return 0, err
 	}
 	remote := stored.RemoteCommitment
@@ -261,8 +261,8 @@ func (p *Manager) persistClosedWithdrawal(owner *LocalActionPerformData, intent 
 	if !bytes.Equal(latest, expectedChannel) {
 		if complete {
 			var expected, actual ChannelInDB
-			expectedErr := DecodeFromBytes(expectedChannel, &expected)
-			actualErr := DecodeFromBytes(latest, &actual)
+			expectedErr := decodeLocalSTPChan(p.db, expectedChannel, &expected)
+			actualErr := decodeLocalSTPChan(p.db, latest, &actual)
 			sameRemote := expected.RemoteCommitment != nil && actual.RemoteCommitment != nil &&
 				equalSTPBitcoinTx(expected.RemoteCommitment.CommitTx, actual.RemoteCommitment.CommitTx)
 			Log.Warningf("closed withdrawal completion CAS mismatch: manager=%d channel_tag=%s expected_hash=%s actual_hash=%s expected_decoded=%t actual_decoded=%t status=%d/%d update_time=%d/%d commit_height=%d/%d same_remote_parent=%t same_local_wallet=%t",
@@ -400,7 +400,7 @@ func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) er
 		return err
 	}
 	var channel ChannelInDB
-	if err := DecodeFromBytes(channelRaw, &channel); err != nil {
+	if err := decodeLocalSTPChan(p.db, channelRaw, &channel); err != nil {
 		return err
 	}
 	if channel.UpdateTime != id || channel.LocalWalletId != w.GetId() || channel.LocalChanCfg.WalletId != w.GetSubAccount() {

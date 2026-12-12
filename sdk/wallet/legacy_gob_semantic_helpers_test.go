@@ -98,10 +98,11 @@ func legacyFixtureRGB11Field(typ, field string) bool {
 	case "CommitmentTx":
 		return field == "AssetProofs" || field == "RecoveryProofs"
 	case "ClosingDataInDB":
-		return field == "AssetProofs"
+		// RGBProofRef locates byte-identified local owner material.
+		return field == "AssetProofs" || field == "RGBProofRef"
 	case "SplicingDataInDB":
 		return field == "AssetFunding" || field == "AssetProofs" || field == "AssetEntropy" ||
-			field == "AnchorAssetProof" || field == "AssetRecipientBound"
+			field == "AnchorAssetProof" || field == "AssetRecipientBound" || field == "SettlementRef"
 	}
 	return false
 }

@@ -140,7 +140,7 @@ func (p *Manager) collectRGB11PrivateSettlementDescends(owner common.Wallet,
 	raw, err := p.db.Read([]byte(GetChannelKey(privateID)))
 	if err == nil {
 		var stored ChannelInDB
-		if err := DecodeFromBytes(raw, &stored); err != nil {
+		if err := decodeLocalSTPChan(p.db, raw, &stored); err != nil {
 			return nil, err
 		}
 		if stored.ChannelId != privateID || stored.LocalWalletId != owner.GetWalletId().Id ||

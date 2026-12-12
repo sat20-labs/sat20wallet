@@ -155,6 +155,7 @@ func NewManager(cfg *common.Config, db db.KVDB) *Manager {
 func (p *Manager) Start() {
 	p.resumeAccountStorageRuntime()
 	p.resumeAccountBackgroundTasks()
+	p.startRGBAssetPublication()
 	p.l1IndexerClient.Start()
 	p.l2IndexerClient.Start()
 	if p.watchTower != nil {

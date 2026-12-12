@@ -39,19 +39,31 @@ func TestRGB11TowerRetryRestart(t *testing.T) {
 		!equalSTPBitcoinChain(record.Transactions, loaded.Transactions) {
 		t.Fatalf("RGB11 package changed across reopen: %v", err)
 	}
-	if err := f.manager.completePunishBroadcastState(f.channel.ChannelId, commit.TxID()); err == nil {
-		t.Fatal("mempool-only RGB11 punishment was cleaned up")
+	if err := f.manager.completePunishBroadcastState(f.channel.ChannelId, commit.TxID()); err != nil {
+		t.Fatalf("broadcast completion waited for asset settlement: %v", err)
+	}
+	if tower.HasCommitTx(commit.TxID()) || tower.HasBroadcastedCommitTx(commit.TxID()) {
+		t.Fatal("successful broadcast left an active Watchtower retry")
+	}
+	if _, err := f.db.Read(punishDoneKey(f.channel.ChannelId, commit.TxID())); err != nil {
+		t.Fatal("broadcast did not retain the pending RGB completion")
+	}
+	if err := f.manager.importPunishmentAssets(f.channel.ChannelId, commit.TxID()); !errors.Is(err, errRGBPunishWait) {
+		t.Fatalf("mempool-only RGB11 punishment was accepted: %v", err)
 	}
 	f.rpc.confirmed[punish.TxID()] = true
 	f.rpc.raw[punish.TxID()], err = EncodeMsgTx(punish)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.manager.completePunishBroadcastState(f.channel.ChannelId, commit.TxID()); err == nil {
+	if err := f.manager.importPunishmentAssets(f.channel.ChannelId, commit.TxID()); err == nil {
 		t.Fatal("invalid RGB11 Current receipt was accepted after Bitcoin confirmation")
 	}
-	if !tower.HasCommitTx(commit.TxID()) || !tower.HasBroadcastedCommitTx(commit.TxID()) {
-		t.Fatal("failed RGB11 import removed the recovery task")
+	if tower.HasCommitTx(commit.TxID()) || tower.HasBroadcastedCommitTx(commit.TxID()) {
+		t.Fatal("failed RGB11 import restarted the Watchtower broadcast")
+	}
+	if _, err := f.db.Read(punishDoneKey(f.channel.ChannelId, commit.TxID())); err != nil {
+		t.Fatal("failed RGB11 import discarded pending completion")
 	}
 	if _, err := loadSTPPunishRecord(f.db, f.channel.ChannelId, commit.TxID()); err != nil {
 		t.Fatal(err)
@@ -96,6 +108,20 @@ func TestRGB11TowerAtomicCleanup(t *testing.T) {
 	}
 	f.db.operations, f.db.failOperation, f.db.failFlush = 0, 0, false
 	if _, _, err := deleteAllWatchtowerDataWithPending(f.db, f.channel.ChannelId, commit.TxID()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Read([]byte(keys[0])); err != nil {
+		t.Fatalf("broadcast discarded the exact legacy RGB recovery source: %v", err)
+	}
+	for _, key := range keys[1:] {
+		if _, err := f.db.Read([]byte(key)); !errors.Is(err, indexer.ErrKeyNotFound) {
+			t.Fatalf("broadcast retained an active retry/index %s: %v", key, err)
+		}
+	}
+	if _, err := f.db.Read(punishDoneKey(f.channel.ChannelId, commit.TxID())); err != nil {
+		t.Fatal("cleanup failed to atomically persist pending completion")
+	}
+	if err := retireRGBPunishEvent(f.db, f.channel.ChannelId, commit.TxID()); err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range keys {

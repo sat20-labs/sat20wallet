@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/btcutil/psbt"
@@ -533,25 +534,98 @@ func TestLocalRGBHoldingSurvivesUnavailablePublicSummary(t *testing.T) {
 
 	// Leave projection DB and Locker untouched. Drop both the public
 	// in-memory base and the derived local view, as on a cold UI session.
-	delete(provider.summaries, address)
+	publicSummary := provider.summaries[address]
 	manager.l1AssetSummaryMu.Lock()
 	clear(manager.l1AssetSummaryBases)
 	manager.l1AssetSummaryMu.Unlock()
 	manager.rgbManager.invalidateL1AssetView()
+	registry, key := manager.rgbManager.scopeStates, manager.rgbManager.rgb11ScopeKey()
+	l1.localAssets = manager
+	if _, err := manager.indexedTickerOutputs(address, &issued.AssetName); !errors.Is(err, ErrL1AssetBalanceUnavailable) {
+		t.Fatalf("missing RGB index must differ from zero holdings: %v", err)
+	}
+	if rows := manager.GetIndexerClient().GetUtxoListWithTicker(address, &issued.AssetName); rows != nil {
+		t.Fatalf("unpublished index must be unavailable, got %+v", rows)
+	}
+	if output, err := manager.GetIndexerClient().GetTxOutput(f.outpoint); output != nil || !errors.Is(err, ErrL1AssetBalanceUnavailable) {
+		t.Fatalf("outpoint lookup must not treat an unpublished RGB carrier as plain BTC: %+v %v", output, err)
+	}
+	if summary, err := l1.getAssetSummary(address); summary != nil || !errors.Is(err, ErrL1AssetBalanceUnavailable) {
+		t.Fatalf("address summary must not expose an unpublished RGB index as zero: %+v %v", summary, err)
+	}
+	rune := indexer.AssetName{Protocol: indexer.PROTOCOL_NAME_RUNES, Type: "f", Ticker: "PUBLIC"}
+	withRune := cloneAssetSummary(publicSummary)
+	withRune.Data = append(withRune.Data, &indexer.AssetInfo{Name: rune, Amount: *indexer.NewDefaultDecimal(7)})
+	provider.summaries[address] = withRune
+	if amount := manager.GetAssetBalance(address, &rune); amount == nil || amount.String() != "7" {
+		t.Fatalf("unpublished RGB index blocked a public Runes balance: %v", amount)
+	}
+	delete(provider.summaries, address)
+	registry.mu.RLock()
+	cold := registry.assetViews[key]
+	registry.mu.RUnlock()
+	if cold != nil {
+		t.Fatal("an indexer query rebuilt the unpublished RGB index")
+	}
+	// The producer, not the query or a UI callback, publishes the holding.
+	manager.startRGBAssetPublication()
+	t.Cleanup(manager.stopAccountBackgroundTasks)
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		registry.mu.RLock()
+		published := registry.assetViews[key]
+		registry.mu.RUnlock()
+		if published != nil && published.outputs[f.outpoint] != nil {
+			break
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("RGB projection was not published after invalidation")
+		case <-poll.C:
+		}
+	}
 	local, err := manager.rgbManager.GetRGB11AssetBalance(&issued.AssetName)
 	if err != nil || local == nil || local.Value.Uint64() != 100 {
 		t.Fatalf("offline fixture lost the persisted local balance: %v %v", local, err)
 	}
-	l1.localAssets = manager
 	rows := manager.GetIndexerClient().GetUtxoListWithTicker(address, &issued.AssetName)
 	if len(rows) != 1 || rows[0].OutPoint != f.outpoint || rows[0].ToTxOutput().GetAsset(&issued.AssetName).Cmp(local) != 0 {
 		t.Fatalf("offline ticker query did not return the persisted RGB allocation: %+v", rows)
 	}
+	withPublicRGB := cloneAssetSummary(publicSummary)
+	withPublicRGB.Data = append(withPublicRGB.Data, &indexer.AssetInfo{Name: issued.AssetName, Amount: *indexer.NewDefaultDecimal(999)})
+	provider.summaries[address] = withPublicRGB
+	summary, amounts, err := manager.readOnlineL1AssetSummary(address, true)
+	if err != nil || !known(amounts) {
+		t.Fatalf("published address summary lost the indexed RGB holding: %+v %v", amounts, err)
+	}
+	result := "0"
+	for _, row := range summary.Data {
+		if row.Name == issued.AssetName {
+			result = row.Amount.String()
+		}
+	}
+	if result != amounts[knownName].Available {
+		t.Fatalf("address summary used an RGB row from the public indexer: %s", result)
+	}
+	delete(provider.summaries, address)
+	manager.l1AssetSummaryMu.Lock()
+	clear(manager.l1AssetSummaryBases)
+	manager.l1AssetSummaryMu.Unlock()
 	base := f.rpc.outputs[f.outpoint]
 	delete(f.rpc.outputs, f.outpoint)
 	output, err := manager.GetIndexerClient().GetTxOutput(f.outpoint)
 	if !errors.Is(err, ErrL1OutputLocalOnly) || output == nil || output.GetAsset(&issued.AssetName).Cmp(local) != 0 {
 		t.Fatalf("offline outpoint lookup must return the same allocation with unknown public status: %+v %v", output, err)
+	}
+	script := bytes.Clone(output.OutValue.PkScript)
+	output.OutValue.PkScript[0] ^= 0xff
+	again, err := manager.GetIndexerClient().GetTxOutput(f.outpoint)
+	if !errors.Is(err, ErrL1OutputLocalOnly) || again == nil || !bytes.Equal(again.OutValue.PkScript, script) {
+		t.Fatalf("outpoint lookup leaked mutable index data: %v", err)
 	}
 	psbtAssets, err := manager.GetTxAssetInfoFromPsbt(makeInspectPSBT(t, base))
 	if err != nil || psbtAssets == nil || !psbtAssets.L1StatusUnknown ||
@@ -590,6 +664,17 @@ func TestLocalRGBHoldingSurvivesUnavailablePublicSummary(t *testing.T) {
 	cached, err := manager.GetL1AssetDisplay(address, false)
 	if err != nil || cached == nil || cached.TotalSats == nil || *cached.TotalSats != "0" || cached.PublicStatus != "cached" {
 		t.Fatalf("SDK fallback must distinguish a saved public number from a fresh response: %+v %v", cached, err)
+	}
+	withWhite := cloneAssetSummary(publicSummary)
+	withWhite.Data = append(withWhite.Data, &indexer.AssetInfo{Name: indexer.ASSET_PLAIN_SAT, Amount: *indexer.NewDefaultDecimal(30000)})
+	provider.summaries[address] = withWhite
+	provider.beforePlainResult = manager.rgbManager.invalidateL1AssetView
+	plainReads := provider.plainReads
+	if summary, err := l1.getAssetSummary(address); summary != nil || !errors.Is(err, ErrL1AssetBalanceUnavailable) {
+		t.Fatalf("address summary mixed public rows with a replaced RGB snapshot: %+v %v", summary, err)
+	}
+	if provider.plainReads != plainReads+1 {
+		t.Fatal("test did not exercise the second public indexer read")
 	}
 }
 
@@ -839,6 +924,29 @@ func TestPSBTSiblingRGBApproval(t *testing.T) {
 	}
 	active := manager.wallet.GetAddress()
 	manager.l1IndexerClient.localAssets = manager
+	// Wait for the real publisher to make the originating sibling's
+	// committed holding available; the PSBT reader must not build the view.
+	manager.startRGBAssetPublication()
+	t.Cleanup(manager.stopAccountBackgroundTasks)
+	registry := manager.rgbManager.scopeStates
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		registry.mu.RLock()
+		view := registry.assetViews[oldScope]
+		ready := view != nil && view.outputs[f.outpoint] != nil
+		registry.mu.RUnlock()
+		if ready {
+			break
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("RGB index did not publish the originating sibling's output")
+		case <-poll.C:
+		}
+	}
 	output, err := manager.GetIndexerRPCClient().GetTxOutput(f.outpoint)
 	if err != nil || output == nil {
 		t.Fatalf("indexer lookup did not overlay the verified local RGB asset: %+v %v", output, err)
@@ -863,5 +971,68 @@ func TestPSBTSiblingRGBApproval(t *testing.T) {
 	display, err = manager.GetTxAssetInfoFromPsbt(encoded)
 	if display != nil || !errors.Is(err, ErrL1AssetBalanceUnavailable) || manager.wallet.GetAddress() != active {
 		t.Fatalf("a damaged sibling was mislabeled or changed the active account: %+v %v", display, err)
+	}
+}
+
+// Creating accounts 1 and 2 in one switch must publish both, even when
+// account 1 is never selected and a read must not build its view.
+func TestRGBAssetPublisherWarmsUnselectedNewAccount(t *testing.T) {
+	f := newRGB11NamingIssueFixture(t)
+	manager := f.manager
+	manager.rgbManager.scopeStates.stopReconciliations()
+	manager.startRGBAssetPublication()
+	t.Cleanup(manager.stopAccountBackgroundTasks)
+
+	if err := manager.SwitchAccount(2); err != nil {
+		t.Fatal(err)
+	}
+	middle := manager.wallet.GetAddressByIndex(1)
+	selected := manager.wallet.GetAddress()
+	if middle == "" || selected == "" || selected == middle {
+		t.Fatal("expected distinct account 1 and 2 addresses")
+	}
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		one, errOne := manager.readPublishedL1AssetView(middle)
+		two, errTwo := manager.readPublishedL1AssetView(selected)
+		if one != nil && two != nil && errOne == nil && errTwo == nil {
+			break
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("new account views not published: account 1: %v; account 2: %v", errOne, errTwo)
+		case <-poll.C:
+		}
+	}
+	// Simulate the worker having dequeued the only request for account 1
+	// just before a second, metadata-only catalog commit.
+	stale, ok := manager.localRGB11ScopeForAddress(middle)
+	if !ok {
+		t.Fatal("account 1 missing from committed catalog")
+	}
+	registry := manager.rgbManager.scopeStates
+	key := rgb11StorageScope(stale.walletID, stale.accountIndex)
+	registry.mu.Lock()
+	delete(registry.assetViews, key)
+	registry.mu.Unlock()
+	if err := manager.UpdateWalletName(stale.walletID, "new publication test name"); err != nil {
+		t.Fatal(err)
+	}
+	manager.publishRGBAssetScope(stale)
+
+	retryDeadline := time.NewTimer(3 * time.Second)
+	defer retryDeadline.Stop()
+	for {
+		if view, err := manager.readPublishedL1AssetView(middle); view != nil && err == nil {
+			return
+		}
+		select {
+		case <-retryDeadline.C:
+			t.Fatal("catalog change dropped the in-flight publication request")
+		case <-poll.C:
+		}
 	}
 }

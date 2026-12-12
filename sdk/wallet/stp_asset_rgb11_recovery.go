@@ -179,13 +179,33 @@ func (protocol rgb11STPProtocol) BuildChannelRecovery(p *Manager, req STPAssetRe
 	if err != nil {
 		return nil, err
 	}
-	step, err := rgb11wallet.BuildChannelStep(context.Background(), sources, tx, 0, assignments, channelContext, evidence)
+	var step *rgb11wallet.ChannelStep
+	var local bool
+	if protocol.publishedPayRoot() != nil {
+		built, ok := protocol.lookupRGBTxFacts(raw)
+		if ok {
+			local = true
+			step, err = rgb11wallet.LocalChannelFunding(func(source rgb11wallet.ChannelFunding) ([]rgb11wallet.ValidatedAllocation, error) {
+				allocations := built.allocs[source.OutPoint]
+				if len(allocations) == 0 {
+					return nil, errSTPRGBEvidenceMissing
+				}
+				return allocations, nil
+			}).BuildWithFacts(context.Background(), sources, tx, 0, assignments, channelContext, evidence)
+		}
+	}
+	if !local {
+		if protocol.publishedPayRoot() != nil {
+			return nil, fmt.Errorf("%w: RGB recovery parent has not been published", errSTPRGBEvidenceMissing)
+		}
+		step, err = rgb11wallet.BuildChannelStep(context.Background(), sources, tx, 0, assignments, channelContext, evidence)
+	}
 	if err != nil {
 		return nil, err
 	}
 	child := &rgb11wallet.ChannelPackage{Version: pkg.Version, Funding: pkg.Funding,
 		Steps: append(append([]rgb11wallet.ChannelStep(nil), pkg.Steps...), *step)}
-	proof, err := protocol.validateConstructedPackage(child, tx, evidence)
+	proof, err := protocol.validateConstructedPackage(child, tx, evidence, local)
 	if err != nil {
 		return nil, err
 	}

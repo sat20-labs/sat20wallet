@@ -35,8 +35,9 @@ func (protocol rgb11STPProtocol) handleAssetNotice(ctx context.Context, p *Manag
 		return fmt.Errorf("RGB11 deposit acknowledgement is not from the other channel owner")
 	}
 	if !base.IsActive() {
-		if err := RGB11LaunchPoolInstallation(contract, &deposit); err != nil {
-			return err
+		pool, ok := contract.(*LaunchPoolContractRunTime)
+		if !ok || pool.HasRun != 0 {
+			return fmt.Errorf("not an installing RGB launchpool")
 		}
 	}
 	if err := p.ReceiveRGB11ContractDeposit(ctx, contract, &deposit); err != nil {

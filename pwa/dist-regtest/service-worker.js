@@ -6,24 +6,24 @@ const withBase = (path) => `${APP_BASE}${path}`
 // Both markers are replaced in dist/service-worker.js after Vite has emitted
 // the complete production bundle. A missing marker fails the build.
 const BUILD_ASSET_PATHS = [
-  "/assets/Tools-De_ay-xB.js",
-  "/assets/index-B63biSUD.css",
-  "/assets/index-D-j3A8Iw.js",
-  "/assets/main-CC7y2itL.css",
-  "/assets/main-CGOFWbGu.js",
+  "/assets/Tools-DicVB44o.js",
+  "/assets/index-a9PXGCPI.js",
+  "/assets/index-q164a6jG.css",
+  "/assets/main-B7inn0fN.js",
+  "/assets/main-D_3j6Ybf.css",
   "/assets/solc-browser-bkLe_NDp.js",
   "/assets/solc.worker-Bt3AFwXp.js"
 ]
 const RELEASE_MANIFEST = {
   "schemaVersion": 1,
-  "releaseId": "0.1.46-20261106T225010Z-pwa",
+  "releaseId": "0.1.46-20261211T014501Z",
   "version": "0.1.46",
-  "buildId": "20261106T225010Z-pwa",
-  "commit": "fde00ec629f6",
-  "publishedAt": "2026-11-06T22:50:10.655Z",
+  "buildId": "20261211T014501Z",
+  "commit": "f458f0bb2d79",
+  "publishedAt": "2026-12-11T01:45:01.556Z",
   "serviceWorker": {
     "schemaVersion": 1,
-    "releaseId": "0.1.46-20261106T225010Z-pwa",
+    "releaseId": "0.1.46-20261211T014501Z",
     "killSwitch": false
   },
   "assets": [
@@ -31,37 +31,37 @@ const RELEASE_MANIFEST = {
       "path": "/index.html",
       "mime": "text/html",
       "size": 1000,
-      "sha256": "281b192b0a7a467be57650b0f2983649a9797d11daa9692d5bca84bbdda60196"
+      "sha256": "75d4f810c23ceb4b410524ce1642bb9a6fae7ff385b1f30b403a62944db033d9"
     },
     {
-      "path": "/assets/Tools-De_ay-xB.js",
+      "path": "/assets/Tools-DicVB44o.js",
       "mime": "text/javascript",
-      "size": 163157,
-      "sha256": "8a8394c04f975f38540d89efa4446e6eb753c83c594fad56412435695ae4ee59"
+      "size": 165903,
+      "sha256": "e87fb2464706fdc53bbed2ce51f00027d2998fa4a2dc1df55c3ef4afe14c8654"
     },
     {
-      "path": "/assets/index-B63biSUD.css",
+      "path": "/assets/index-a9PXGCPI.js",
+      "mime": "text/javascript",
+      "size": 297303,
+      "sha256": "c41efcb59921f8c17255e82044cb0f691760333ec2d3151bfea75ea83271eb2d"
+    },
+    {
+      "path": "/assets/index-q164a6jG.css",
       "mime": "text/css",
-      "size": 173,
-      "sha256": "e3d6529e81276383036104ae0fe22fb0db2c38576e685d251aaecf9300d0be84"
+      "size": 197,
+      "sha256": "eb609ebbbe8df1fd9d7e1af694734a34453bd9ba0b9b587c5ae734aaad728bb5"
     },
     {
-      "path": "/assets/index-D-j3A8Iw.js",
+      "path": "/assets/main-B7inn0fN.js",
       "mime": "text/javascript",
-      "size": 256972,
-      "sha256": "db0ea8e6dfae679e412c835c9d9d09426871155efc7f90b94fc52d4396fbcd59"
+      "size": 3409456,
+      "sha256": "786c7be974f8748d5500c75f6cd7b9e6f29c0a58c21257762c03a1e3c04201fd"
     },
     {
-      "path": "/assets/main-CC7y2itL.css",
+      "path": "/assets/main-D_3j6Ybf.css",
       "mime": "text/css",
-      "size": 73010,
-      "sha256": "2f64eb27b5218757f9706f25c0e095d2f4a82260f21ef99f5e4a84d1c1505db4"
-    },
-    {
-      "path": "/assets/main-CGOFWbGu.js",
-      "mime": "text/javascript",
-      "size": 3427801,
-      "sha256": "0c451416af299123a68949d1ec414be0d5bd9135581e9202d3d7b72614bfec3c"
+      "size": 74037,
+      "sha256": "6113aebe11c922f9334ac7602f8a8cbe77181d8d3015cbc7e8cf7c944d73dcca"
     },
     {
       "path": "/assets/solc-browser-bkLe_NDp.js",
@@ -84,8 +84,8 @@ const RELEASE_MANIFEST = {
     {
       "path": "/wasm/sat20wallet.wasm",
       "mime": "application/wasm",
-      "size": 39305847,
-      "sha256": "830a890ae161aab5912d2a74e4fc0d2aaf89e57fb14584acf0361315ad76c6c8"
+      "size": 45278357,
+      "sha256": "2973a4215c96a0db074f34118dc2ccd260dffe60a8383e7d1f1f6dff6a3baaf9"
     }
   ]
 }
@@ -341,10 +341,9 @@ const networkFirstNavigation = async (request) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return
   const requestUrl = new URL(event.request.url)
-  if (requestUrl.origin !== self.location.origin) {
-    event.respondWith(fetch(event.request))
-    return
-  }
+  // Let the browser fetch wallet APIs directly so their requests do not
+  // extend the old worker’s lifetime during an update.
+  if (requestUrl.origin !== self.location.origin) return
 
   if (event.request.mode === 'navigate') {
     event.respondWith((async () => {

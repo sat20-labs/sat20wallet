@@ -271,16 +271,30 @@ func (p *Manager) HandleChannelReservationStatus(sendTxInL1 bool) {
 			case RS_SPLICINGIN_BROADCASTED, RS_SPLICINGIN_CONFIRMED:
 				if !resv.NeedSendSplicingTx {
 					_ = p.HandleSplicingInStarted(resv)
-				} else if p.clientRGB11SpliceIn(resv) {
-					_ = p.HandleSplicingInConfirmed(resv) // this path reads the joint confirmation
-				} else {
-					txId := resv.SplicingTx.TxID()
-					if p.GetIndexerRPCClient().IsTxConfirmed(txId) {
-						Log.Infof("L1 Tx confirmed: %s", txId)
+					continue
+				}
+				switch monitoredSpliceState(p, resv) {
+				case stpSpliceReady:
+					_ = p.HandleSplicingInConfirmed(resv)
+				case stpSpliceUnmanaged:
+					if spliceInChecksJointConfirmation(p, resv) {
 						_ = p.HandleSplicingInConfirmed(resv)
+					} else {
+						txId := resv.SplicingTx.TxID()
+						if p.GetIndexerRPCClient().IsTxConfirmed(txId) {
+							Log.Infof("L1 Tx confirmed: %s", txId)
+							_ = p.HandleSplicingInConfirmed(resv)
+						}
 					}
 				}
 			case RS_SPLICINGOUT_BROADCASTED:
+				switch monitoredSpliceState(p, resv) {
+				case stpSpliceReady:
+					_ = p.HandleSplicingOutChannelReady(resv)
+					continue
+				case stpSpliceWaiting:
+					continue
+				}
 				if !p.IsServerMode() && resv.AssetRecipientBound && splicingRecipientProtocol(resv.AssetName) != nil {
 					_ = p.HandleSplicingOutChannelReady(resv)
 					continue // the recipient path checks this exact signed transaction
@@ -318,6 +332,10 @@ func (p *Manager) HandleChannelReservationStatus(sendTxInL1 bool) {
 			case CS_CLOSING_STARTED:
 				_ = p.HandleClosingStarted(resv)
 			case CS_CLOSING_BROADCASTED, CS_CLOSING_CONFIRMED:
+				if resv.RGBProofRef != ([32]byte{}) {
+					_ = p.HandleChannelClosed(resv)
+					continue
+				}
 				txId := resv.Channel.ClosingTx.TxID()
 				if p.GetIndexerRPCClient().IsTxConfirmed(txId) {
 					Log.Infof("L1 Tx confirmed: %s", txId)
@@ -629,8 +647,15 @@ func (p *Manager) HandleSplicingInStarted(resv *SplicingReservation) error {
 }
 
 func (p *Manager) HandleSplicingInConfirmed(resv *SplicingReservation) error {
-	if len(resv.AssetProofs) != 0 {
-		if err := p.importSTPSettlement(resv.SplicingTx, resv.AssetProofs, resv); err != nil {
+	importSettlement := func(proofs map[string][]byte) error {
+		return p.importSTPSettlement(resv.SplicingTx, proofs, resv)
+	}
+	handled, err := finishMonitoredSplice(p, resv, importSettlement)
+	if err != nil {
+		return err
+	}
+	if !handled && len(resv.AssetProofs) != 0 {
+		if err := importSettlement(resv.AssetProofs); err != nil {
 			return err
 		}
 	}
@@ -655,11 +680,55 @@ func (p *Manager) HandleSplicingInConfirmed(resv *SplicingReservation) error {
 	return p.SaveWalletReservation(resv)
 }
 
+// Credit/confirmation already ran before this terminal operation. For a
+// local BRC20 deposit, the former no-prerequisite predicate would ignore the
+// signed inscription pair that the normal wallet and Core already accepted.
+func ownedSpliceInReady(resv *SplicingReservation) bool {
+	if resv == nil || resv.Channel == nil || !resv.Channel.IsPrivateChannel() ||
+		resv.RecoverAscended || resv.InReq == nil || resv.InReq.Reason == SPLICING_REASON_REMOTE {
+		return false
+	}
+	req := resv.InReq
+	if len(req.PreTxInputs) == 0 {
+		return true
+	}
+	if resv.AssetName == nil || resv.AssetName.Protocol != "brc20" || !resv.NeedSendSplicingTx ||
+		resv.Status != RS_SPLICINGIN_ANCHOR_BROADCASTED || resv.AnchorTx == nil ||
+		resv.SplicingTx == nil || !resv.SplicingTx.HasWitness() || len(resv.PreTxs) != 2 || len(req.Utxos) != 1 {
+		return false
+	}
+	commit, reveal := resv.PreTxs[0], resv.PreTxs[1]
+	if commit == nil || reveal == nil || !commit.HasWitness() || !reveal.HasWitness() ||
+		len(commit.TxIn) != len(req.PreTxInputs) || len(reveal.TxIn) != 1 || reveal.TxIn[0] == nil ||
+		reveal.TxIn[0].PreviousOutPoint.Hash != commit.TxHash() {
+		return false
+	}
+	for i, in := range commit.TxIn {
+		if in == nil || in.PreviousOutPoint.String() != req.PreTxInputs[i] {
+			return false
+		}
+	}
+	revealID := reveal.TxHash()
+	for _, in := range resv.SplicingTx.TxIn {
+		if in != nil && in.PreviousOutPoint.Hash == revealID && in.PreviousOutPoint.String() == req.Utxos[0] {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Manager) HandleSplicingInChannelReady(resv *SplicingReservation) error {
+	if p.needsRGBExpandIndex(resv) {
+		p.publishRGBExpand(resv)
+	}
 	Log.Infof("handleSplicingInChannelReady channel ready: %s", resv.ChannelId)
+	detachOwner := ownedSpliceInReady(resv)
 	resv.Status = RS_CLOSED
 	if err := p.SaveWalletReservation(resv); err != nil {
 		return err
+	}
+	if detachOwner {
+		p.stripSettledRGBSplice(resv)
 	}
 	if resv.NeedSendSplicingTx {
 		p.SendMessageToUpper(MSG_SPLICING_IN, resv.ChannelId)
@@ -677,6 +746,21 @@ func (p *Manager) HandleSplicingInChannelReady(resv *SplicingReservation) error 
 		Status:   resv.Status,
 	})
 	return nil
+}
+
+// The terminal owner snapshot is durable by this stage. A newer operation
+// or a detached old reservation must not mutate the current shared Channel.
+func (p *Manager) stripSettledRGBSplice(resv *SplicingReservation) {
+	c := resv.Channel
+	if c == nil || c.rgbOwnerRef.Load() == nil {
+		return
+	}
+	c.Mutex.Lock()
+	defer c.Mutex.Unlock()
+	if c.Status != CS_READY || p.GetChannel(c.ChannelId) != c || c.ResvId != 0 && c.ResvId != resv.Id {
+		return
+	}
+	c.stripOwnedRGBLive()
 }
 
 func (p *Manager) HandleSplicingOutStarted(resv *SplicingReservation) error {
@@ -710,7 +794,21 @@ func (p *Manager) HandleSplicingOutDeAnchorConfirmed(resv *SplicingReservation) 
 
 func (p *Manager) HandleSplicingOutChannelReady(resv *SplicingReservation) error {
 	importSettlement := func() error { return p.ImportSTPChannelSettlement(resv.SplicingTx, resv.AssetProofs) }
-	if recipient := splicingRecipientProtocol(resv.AssetName); recipient != nil && resv.AssetRecipientBound {
+	handled, err := finishMonitoredSplice(p, resv, func(proofs map[string][]byte) error {
+		return p.ImportSTPChannelSettlement(resv.SplicingTx, proofs)
+	})
+	if err != nil {
+		return err
+	}
+	if handled {
+		resv.Status = RS_CLOSED
+		if !resv.AssetRecipientBound {
+			if err := p.SaveWalletReservation(resv); err != nil {
+				return err
+			}
+		}
+		Log.Infof("handleSplicingOutChannelReady channel ready: %s", resv.ChannelId)
+	} else if recipient := splicingRecipientProtocol(resv.AssetName); recipient != nil && resv.AssetRecipientBound {
 		// Wait for the accepted recipient before importing the original
 		// channel settlement. Both that work and notifications run outside
 		// the adapter's final local branch gate.
@@ -737,6 +835,9 @@ func (p *Manager) HandleSplicingOutChannelReady(resv *SplicingReservation) error
 		if err := p.SaveWalletReservation(resv); err != nil {
 			return err
 		}
+	}
+	if ordinaryPrivateSpliceOut(resv) {
+		p.stripSettledRGBSplice(resv)
 	}
 	p.SendMessageToUpper(MSG_SPLICING_OUT, resv.ChannelId)
 	if resv.IsInitiator && resv.Channel != nil && resv.Channel.PeerRPC != nil {
@@ -783,7 +884,14 @@ func (p *Manager) HandleChannelClosed(resv *ClosingReservation) error {
 	if resv == nil || resv.Channel == nil {
 		return fmt.Errorf("invalid closing reservation")
 	}
-	if err := p.ImportSTPChannelSettlement(resv.Channel.ClosingTx, resv.Channel.ClosingAssetProofs); err != nil {
+	proofs := resv.Channel.ClosingAssetProofs
+	if resv.RGBProofRef != ([32]byte{}) {
+		if _, ok := p.forceCloseReady(resv.RGBProofRef); !ok {
+			return errRGB11SpliceInPending
+		}
+		proofs = hideRGBProof(proofs)
+	}
+	if err := p.ImportSTPChannelSettlement(resv.Channel.ClosingTx, proofs); err != nil {
 		return err
 	}
 	Log.Infof("channel closed: %s", resv.ChannelId)

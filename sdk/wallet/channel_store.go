@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,7 +27,11 @@ func SaveChannelInDB(kv db.KVDB, c *ChannelInDB) error {
 	return saveChannelInDB(kv, nil, c)
 }
 
-func saveChannelInDB(kv db.KVDB, locker *UtxoLocker, c *ChannelInDB) error {
+func saveChannelInDB(kv db.KVDB, locker *UtxoLocker, c *ChannelInDB, rgbOwned ...bool) error {
+	return saveChannelSnapshot(kv, locker, c, len(rgbOwned) != 0 && rgbOwned[0], nil)
+}
+
+func saveChannelSnapshot(kv db.KVDB, locker *UtxoLocker, c *ChannelInDB, rgbOwned bool, ref *[32]byte) error {
 	if c == nil {
 		return fmt.Errorf("nil channel")
 	}
@@ -39,13 +44,8 @@ func saveChannelInDB(kv db.KVDB, locker *UtxoLocker, c *ChannelInDB) error {
 		Log.Errorf("PrepareForSave %s failed. %v", c.ChannelId, err)
 		return err
 	}
-	buf, err := EncodeToBytes(c)
-	if err != nil {
-		Log.Errorf("SaveChannelInDB EncodeToBytes failed. %v", err)
-		return err
-	}
 	key := []byte(GetChannelKey(c.ChannelId))
-	err = putSTPChannelOwnedRecord(kv, locker, key, buf, claims)
+	err = putLocalSTPChan(kv, locker, key, c, claims, rgbOwned, ref)
 	if err != nil {
 		Log.Errorf("SaveChannelInDB %s failed. %v", c.ChannelId, err)
 		return err
@@ -55,6 +55,10 @@ func saveChannelInDB(kv db.KVDB, locker *UtxoLocker, c *ChannelInDB) error {
 }
 
 func LoadChannelInDB(kv db.KVDB, channelId string) (*ChannelInDB, error) {
+	return loadChannelWithRef(kv, channelId, nil)
+}
+
+func loadChannelWithRef(kv db.KVDB, channelId string, ref *[32]byte) (*ChannelInDB, error) {
 	key := GetChannelKey(channelId)
 	buf, err := kv.Read([]byte(key))
 	if err != nil {
@@ -63,30 +67,38 @@ func LoadChannelInDB(kv db.KVDB, channelId string) (*ChannelInDB, error) {
 		}
 		return nil, err
 	}
-	return decodeStoredChannel(channelId, buf)
+	return decodeStoredChannelRef(channelId, buf, kv, ref)
 }
 
 func LoadAllChannelInDBFromDB(kv db.KVDB) (map[string]*ChannelInDB, error) {
-	return loadStoredChannels(kv, nil)
+	return loadStoredChannels(kv, nil, nil)
 }
 
 // Startup can isolate a malformed entry, but a failed database scan is still
 // an error. On-demand/bulk APIs remain strict. Neither path writes records or
 // touches the separate Locker ledger.
-func (p *Manager) loadStartupChannelSnapshots() (map[string]*ChannelInDB, error) {
-	return loadStoredChannels(p.db, func(key []byte, err error) {
-		Log.Warningf("quarantine channel record %s at startup: %v", key, err)
-	})
+type channelDiskRef struct {
+	owner  [32]byte
+	legacy [32]byte
 }
 
-func loadStoredChannels(kv db.KVDB, quarantine func([]byte, error)) (map[string]*ChannelInDB, error) {
+func (p *Manager) loadStartupChannelSnapshots() (map[string]*ChannelInDB, map[string]channelDiskRef, error) {
+	refs := make(map[string]channelDiskRef)
+	channels, err := loadStoredChannels(p.db, func(key []byte, err error) {
+		Log.Warningf("quarantine channel record %s at startup: %v", key, err)
+	}, refs)
+	return channels, refs, err
+}
+
+func loadStoredChannels(kv db.KVDB, quarantine func([]byte, error), refs map[string]channelDiskRef) (map[string]*ChannelInDB, error) {
 	result := make(map[string]*ChannelInDB)
 	prefix := []byte(GetDBKeyPrefix() + DB_KEY_CHANNEL)
 	err := kv.BatchRead(prefix, false, func(k, v []byte) error {
 		id, err := ParseChannelKey(string(k))
 		var channel *ChannelInDB
+		var ref [32]byte
 		if err == nil {
-			channel, err = decodeStoredChannel(id, v)
+			channel, err = decodeStoredChannelRef(id, v, kv, &ref)
 		}
 		if err != nil {
 			if quarantine != nil {
@@ -96,15 +108,30 @@ func loadStoredChannels(kv db.KVDB, quarantine func([]byte, error)) (map[string]
 			return err
 		}
 		result[channel.ChannelId] = channel
+		if refs != nil {
+			if ref != ([32]byte{}) {
+				refs[channel.ChannelId] = channelDiskRef{owner: ref}
+			} else if channel.Status == CS_READY && canStoreRGBChan(channel) {
+				refs[channel.ChannelId] = channelDiskRef{legacy: sha256.Sum256(v)}
+			}
+		}
 		Log.Infof("channel %s loaded, status %x, commit height %d", channel.ChannelId, channel.Status, channel.CommitHeight)
 		return nil
 	})
 	return result, err
 }
 
-func decodeStoredChannel(channelID string, raw []byte) (*ChannelInDB, error) {
+func decodeStoredChannel(channelID string, raw []byte, database ...db.KVDB) (*ChannelInDB, error) {
+	var kv db.KVDB
+	if len(database) != 0 {
+		kv = database[0]
+	}
+	return decodeStoredChannelRef(channelID, raw, kv, nil)
+}
+
+func decodeStoredChannelRef(channelID string, raw []byte, kv db.KVDB, ref *[32]byte) (*ChannelInDB, error) {
 	var channel ChannelInDB
-	if err := DecodeFromBytes(raw, &channel); err != nil {
+	if err := decodeLocalSTPChan(kv, raw, &channel, ref); err != nil {
 		return nil, fmt.Errorf("decode channel %s: %w", channelID, err)
 	}
 	if channelID == "" || channel.ChannelId != channelID {
@@ -151,7 +178,7 @@ func (p *Manager) inspectSTPReadyJournals(stored *ChannelInDB) (pending bool, er
 			return false, err
 		}
 		var record stpCommitmentRecord
-		if err := DecodeFromBytes(raw, &record); err != nil {
+		if err := decodeSTPJournal(p.db, raw, &record); err != nil {
 			return false, fmt.Errorf("%w: %s commitment: %v", errInvalidSTPReadyJournal, role, err)
 		}
 		if err := validateSTPReadyCommitment(stored, &record, role, height); err != nil {
@@ -167,7 +194,7 @@ func (p *Manager) inspectSTPReadyJournals(stored *ChannelInDB) (pending bool, er
 		return false, err
 	}
 	var prepared stpPreparedRecoveryRecord
-	if err := DecodeFromBytes(raw, &prepared); err != nil {
+	if err := decodeSTPPrepared(p.db, raw, &prepared, false); err != nil {
 		return false, fmt.Errorf("%w: prepared recovery: %v", errInvalidSTPReadyJournal, err)
 	}
 	if prepared.Version != 1 || prepared.ChannelID != stored.ChannelId || prepared.Height != height ||

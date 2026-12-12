@@ -156,7 +156,10 @@ func TestPrivateChannelOrdinaryAscendedRecovery(t *testing.T) {
 				l2.outputs[point].OutValue.Value--
 			}
 			resv := &SplicingReservation{SplicingDataInDB: SplicingDataInDB{AssetName: &PLAIN_ASSET}, RevocationInfo: RevocationInfo{Channel: channel}}
-			err := p.AllowExpand(resv, l1.output.OutPointStr)
+			observation, err := p.observeChannelExpansion(l1.output.OutPointStr)
+			require.NoError(t, err)
+			require.False(t, observation.CanExpandFresh(), "an existing Anchor must select recovery before RGB evidence is prepared")
+			err = p.AllowObservedChannelExpansion(resv, l1.output.OutPointStr, observation)
 			if test.err != "" {
 				require.ErrorContains(t, err, test.err)
 				require.False(t, resv.RecoverAscended)

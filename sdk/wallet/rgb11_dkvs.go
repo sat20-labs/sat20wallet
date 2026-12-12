@@ -226,6 +226,22 @@ func (p *rgb11Manager) syncRGBMailbox(ctx context.Context,
 			if len(marker) == 1 && marker[0] == rgbACKNeedsRetry && !retryACK {
 				continue
 			}
+			replay, replayErr := p.settledDirectMailboxReplay(ctx, direct)
+			switch {
+			case replayErr != nil:
+				result.Invalid++
+				result.ErrorDetails = append(result.ErrorDetails, fmt.Sprintf("consignment %s: %v", messageID, replayErr))
+				continue
+			case replay == directReplayWaiting:
+				result.WaitingTx++
+				continue
+			case replay == directReplayDone:
+				if err := p.markRGB11AddressMessageProcessed("consignment", messageID); err != nil {
+					return nil, err
+				}
+				result.AlreadyDone++
+				continue
+			}
 			receipt, ackRecord, err := p.acceptRGB11AddressDirect(ctx, direct)
 			if receipt != nil && errors.Is(err, errRGBACKSend) {
 				// The verified receive is already durable. A failed courtesy
@@ -645,17 +661,7 @@ type rgb11DirectReceipt struct {
 // scripts identify the recipient locally, even after a sibling output is spent.
 func (p *rgb11Manager) minedDirectReceipt(ctx context.Context, container *coreconsignment.Container,
 	raw []byte, messageID string) (*rgb11DirectReceipt, error) {
-	bundles, ok := container.Value.Field("bundles")
-	if !ok || len(bundles.Unwrap().Items) == 0 {
-		return nil, ErrRGB11AddressMailbox
-	}
-	items := bundles.Unwrap().Items
-	witness, ok := items[len(items)-1].Unwrap().Field("tx")
-	witness = witness.Unwrap()
-	if !ok || witness.Kind != strict_types.ValueStruct {
-		return nil, ErrRGB11AddressMailbox
-	}
-	tx, err := rgb11DiscardStrictTx(witness)
+	tx, err := rgb11DirectMailboxWitness(container)
 	if err != nil {
 		return nil, err
 	}
@@ -667,6 +673,20 @@ func (p *rgb11Manager) minedDirectReceipt(ctx context.Context, container *coreco
 	}
 	provider, _ := evidence.(*indexerBitcoinEvidenceProvider)
 	return p.buildMinedDirectReceipt(ctx, raw, tx, status, evidence, provider, messageID, nil)
+}
+
+func rgb11DirectMailboxWitness(container *coreconsignment.Container) (*wire.MsgTx, error) {
+	bundles, ok := container.Value.Field("bundles")
+	if !ok || len(bundles.Unwrap().Items) == 0 {
+		return nil, ErrRGB11AddressMailbox
+	}
+	items := bundles.Unwrap().Items
+	witness, ok := items[len(items)-1].Unwrap().Field("tx")
+	witness = witness.Unwrap()
+	if !ok || witness.Kind != strict_types.ValueStruct {
+		return nil, ErrRGB11AddressMailbox
+	}
+	return rgb11DiscardStrictTx(witness)
 }
 
 func (p *rgb11Manager) buildMinedDirectReceipt(ctx context.Context, raw []byte, tx *wire.MsgTx,

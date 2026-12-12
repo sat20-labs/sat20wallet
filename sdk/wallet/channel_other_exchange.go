@@ -2,8 +2,10 @@ package wallet
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -33,13 +35,17 @@ func stpOtherTransactions(other *CommitmentTx) ([]*wire.MsgTx, error) {
 
 // Persist the verified sweeps and the existing journal in the same batch.
 func (p *Manager) publishSTPSweeps(channel *Channel, updated []*CommitmentTx,
-	prepare func(*Channel) ([]byte, []byte, error), view stpAssetEvidenceView) error {
+	prepare func(*Channel) ([]byte, []byte, error), view stpAssetEvidenceView, extraStage ...func(indexer.WriteBatch) error) error {
 	commitment := channel.RemoteCommitment
-	candidate, _ := stpFundingValidationContext(channel, nil)
+	candidate, _, err := p.stpFundingValidationContext(channel, nil, view)
+	if err != nil {
+		return err
+	}
 	remote := *commitment
 	remote.Others = updated
 	candidate.RemoteCommitment = &remote
-	remoteKey, remoteValue, err := p.prepareCommitWriteWithView(candidate, &remote, "remote", view)
+	var remoteRecord, localRecord stpCommitmentRecord
+	remoteKey, remoteValue, err := p.prepareCommitWrite(candidate, &remote, "remote", view, nil, stpCommitWriteOption{record: &remoteRecord})
 	if err != nil {
 		return err
 	}
@@ -58,17 +64,17 @@ func (p *Manager) publishSTPSweeps(channel *Channel, updated []*CommitmentTx,
 		raw, err := p.db.Read(stpCommitmentKey(candidate, "local"))
 		if err == nil {
 			var stored stpCommitmentRecord
-			if err := DecodeFromBytes(raw, &stored); err != nil {
+			if err := decodeSTPJournal(p.db, raw, &stored); err != nil {
 				return err
 			}
 			if equalSTPCommitmentPackage(stored.Commitment, candidate.LocalCommitment) {
 				// Matching transaction bytes alone are insufficient: the role,
 				// funding inventory, entropy and signed deanchor must also be
 				// the exact obligation whose snapshot is being refreshed.
-				if err := p.verifyStoredCommitment(candidate, candidate.LocalCommitment); err != nil {
+				if err := verifyCommitmentMeta(candidate, candidate.LocalCommitment, &stored); err != nil {
 					return err
 				}
-				localKey, localValue, err = p.prepareCommitWriteWithView(candidate, candidate.LocalCommitment, "local", view)
+				localKey, localValue, err = p.prepareCommitWrite(candidate, candidate.LocalCommitment, "local", view, &stored, stpCommitWriteOption{record: &localRecord})
 				if err != nil {
 					return err
 				}
@@ -93,14 +99,25 @@ func (p *Manager) publishSTPSweeps(channel *Channel, updated []*CommitmentTx,
 			if err := batch.Put(remoteKey, remoteValue); err != nil {
 				return err
 			}
+			if err := stageRGBSTPRecovery(p.db, batch, &remoteRecord); err != nil {
+				return err
+			}
 		}
 		if len(localKey) != 0 {
 			if err := batch.Put(localKey, localValue); err != nil {
 				return err
 			}
+			if err := stageRGBSTPRecovery(p.db, batch, &localRecord); err != nil {
+				return err
+			}
 		}
 		if len(extraKey) != 0 {
 			if err := batch.Put(extraKey, extraValue); err != nil {
+				return err
+			}
+		}
+		if len(extraStage) != 0 {
+			if err := extraStage[0](batch); err != nil {
 				return err
 			}
 		}
@@ -247,6 +264,57 @@ func extractSTPSweepSigs(channel *Channel, commitment *ChannelCommitment) ([][][
 	return previous, sweeps, nil
 }
 
+// sweepFingerprint identifies only the scripts already checked in
+// ReceiveNewCommitment: the parent prevouts and the complete signed sweep
+// groups. Packages with unverified next transactions cannot reuse the check.
+func sweepFingerprint(c *ChannelCommitment) (sum [32]byte, ok bool) {
+	if c == nil || len(c.Others) == 0 {
+		return sum, false
+	}
+	h := sha256.New()
+	if !sweepTxShape(c.CommitTx) || c.CommitTx.SerializeNoWitness(h) != nil {
+		return sum, false
+	}
+	_ = wire.WriteVarInt(h, 0, uint64(len(c.Others)))
+	for _, group := range c.Others {
+		if group == nil || len(group.NextTxs) != 0 {
+			return sum, false
+		}
+		_ = wire.WriteVarInt(h, 0, uint64(len(group.PrevTxs)))
+		for _, tx := range group.PrevTxs {
+			if !writeSweepTx(h, tx) {
+				return sum, false
+			}
+		}
+		if !writeSweepTx(h, group.CommitTx) {
+			return sum, false
+		}
+	}
+	copy(sum[:], h.Sum(nil))
+	return sum, true
+}
+
+func writeSweepTx(w io.Writer, tx *wire.MsgTx) bool {
+	return sweepTxShape(tx) && tx.Serialize(w) == nil
+}
+
+func sweepTxShape(tx *wire.MsgTx) bool {
+	if tx == nil {
+		return false
+	}
+	for _, in := range tx.TxIn {
+		if in == nil {
+			return false
+		}
+	}
+	for _, out := range tx.TxOut {
+		if out == nil {
+			return false
+		}
+	}
+	return true
+}
+
 func verifySTPSweeps(commitment *ChannelCommitment) error {
 	if commitment == nil || commitment.CommitTx == nil {
 		return fmt.Errorf("missing parent for channel other-sweep")
@@ -298,6 +366,7 @@ func (p *Manager) verifyRevokedSweeps(channel *Channel, punish *wire.MsgTx, view
 	if old == nil || len(old.AssetProofs) == 0 {
 		return nil
 	}
+	verified := false
 	for i, sweep := range old.Others {
 		if sweep == nil || len(sweep.AssetProofs) == 0 {
 			continue
@@ -308,8 +377,11 @@ func (p *Manager) verifyRevokedSweeps(channel *Channel, punish *wire.MsgTx, view
 		if err := verifyServerRecoverySeparation(sweep, nil, deps); err != nil {
 			return err
 		}
-		if err := verifySTPSweeps(old); err != nil {
-			return err
+		if !verified {
+			if err := verifySTPSweeps(old); err != nil {
+				return err
+			}
+			verified = true
 		}
 		if err := p.verifySTPChannelProofsWithView(channel, sweep.CommitTx, sweep.AssetProofs, STPOpPunish, view); err != nil {
 			return err

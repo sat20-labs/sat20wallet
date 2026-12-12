@@ -244,7 +244,8 @@ func (p *Manager) RegisterRGB11SettlementSource(ctx context.Context, local commo
 // settlement path. Publicly presented new sources retain normal write checks.
 func (p *Manager) registerRGB11SettlementSource(ctx context.Context, local common.Wallet,
 	channelID string, source *RGB11ChannelSource, observed bool) error {
-	if _, err := p.validateRGB11ChannelSource(ctx, local, channelID, source, nativeproof.Current); err != nil {
+	validated, err := p.validateRGB11ChannelSource(ctx, local, channelID, source, nativeproof.Current)
+	if err != nil {
 		return err
 	}
 	if len(source.PrivateWitness) != 0 || len(source.DescendTxIDs) != 0 {
@@ -287,6 +288,11 @@ func (p *Manager) registerRGB11SettlementSource(ctx context.Context, local commo
 			}
 			return scope.importObservedRGB11PoolTransfer(ctx, stored, reconcile)
 		})
+	if err == nil {
+		if h := rgb11DepositHandoffFrom(ctx); h != nil {
+			h.rememberAnchorFacts(validated)
+		}
+	}
 	return err
 }
 

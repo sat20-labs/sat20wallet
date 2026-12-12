@@ -622,6 +622,7 @@ func (p *Manager) commitWalletCatalogMutationLocked(candidate *WalletInfo, statu
 		applyStatusSnapshot(p.status, status)
 	}
 	p.bumpAccountGenerationLocked()
+	p.queueNewAccountAssetViews(candidate.Id, firstNew, candidate.Accounts)
 	if profile != nil {
 		p.scheduleAccountManagedStateSync()
 	}

@@ -21,7 +21,7 @@ func (p *Manager) readSTPPreparedRecovery(channel *Channel) (*stpPreparedRecover
 		return nil, err
 	}
 	var record stpPreparedRecoveryRecord
-	if err := DecodeFromBytes(raw, &record); err != nil {
+	if err := decodeSTPPrepared(p.db, raw, &record, true); err != nil {
 		return nil, err
 	}
 	if record.Version != 1 || record.ChannelID != channel.ChannelId || record.Height != uint64(channel.CommitHeight)+1 ||
@@ -203,6 +203,7 @@ func (p *Manager) RetryPreparedRecovery(channel *Channel) (bool, error) {
 		return false, nil
 	}
 	channel.ChannelInDB = candidate.ChannelInDB
+	channel.setRGBOwnerRef([32]byte{})
 	channel.Mutex.Unlock()
 	generation, err := captureChannelSafetyGeneration(channel)
 	if err != nil {
@@ -212,12 +213,20 @@ func (p *Manager) RetryPreparedRecovery(channel *Channel) (bool, error) {
 }
 
 func (p *Manager) importSTPPreparedFunding(channel *Channel) error {
+	return p.importPreparedFundingBy(channel, "", false)
+}
+
+func (p *Manager) importPreparedFundingBy(channel *Channel, name string, exclude bool) error {
 	record, err := p.readSTPPreparedRecovery(channel)
 	if err != nil || record == nil {
 		return err
 	}
 	for _, protocol := range stpAssetProtocols.ordered {
-		if len(channel.AssetFunding[protocol.Protocol()]) == 0 {
+		if name != "" && (protocol.Protocol() == name) == exclude {
+			continue
+		}
+		if len(channel.AssetFunding[protocol.Protocol()]) == 0 &&
+			(protocol.Protocol() != "rgb11" || !hasRGBOwnerMaterial(channel)) {
 			continue
 		}
 		if settlement, ok := protocol.(STPAssetPreparedFundingSettlement); ok {

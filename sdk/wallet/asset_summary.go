@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -236,6 +237,10 @@ func (p *Manager) GetAssetSummaryWithAvailability(address string) (*indexerwire.
 var errL1WhiteBalanceUnavailable = fmt.Errorf("%w: classified Bitcoin outputs", ErrL1AssetBalanceUnavailable)
 
 func (p *Manager) getOnlineL1AssetSummary(address string) (*indexerwire.AssetSummary, map[string]L1AssetLocalAvailability, error) {
+	return p.readOnlineL1AssetSummary(address, false)
+}
+
+func (p *Manager) readOnlineL1AssetSummary(address string, published bool) (*indexerwire.AssetSummary, map[string]L1AssetLocalAvailability, error) {
 	if address == "" {
 		if p.wallet == nil {
 			return nil, nil, ErrRGB11WalletLocked
@@ -250,10 +255,23 @@ func (p *Manager) getOnlineL1AssetSummary(address string) (*indexerwire.AssetSum
 	if base == nil {
 		return nil, nil, fmt.Errorf("get L1 asset summary for %s failed", address)
 	}
+	if published {
+		// The local RGB index is authoritative for RGB rows, even if a
+		// public provider happens to include a row with that protocol.
+		base.Data = slices.DeleteFunc(base.Data, func(row *indexer.AssetInfo) bool {
+			return row != nil && row.Name.Protocol == rgb11wallet.Protocol
+		})
+		base.Total = uint64(len(base.Data))
+	}
 	if key != p.l1AssetSummaryBaseKey(address) {
 		return nil, nil, fmt.Errorf("L1 summary network changed during read")
 	}
-	view, script, localErr := p.l1AddressQuery(address)
+	view, script, localErr := p.l1AddressView(address, published)
+	if published && errors.Is(localErr, ErrL1AssetBalanceUnavailable) {
+		// Do not let a partial public summary turn an unavailable RGB
+		// index into an apparently complete zero balance.
+		return nil, nil, localErr
+	}
 	var carriers map[string]int64
 	if localErr == nil {
 		carriers, localErr = p.l1WhiteCarriers(address, view)
@@ -263,7 +281,7 @@ func (p *Manager) getOnlineL1AssetSummary(address string) (*indexerwire.AssetSum
 	var availability map[string]L1AssetLocalAvailability
 	if localErr == nil {
 		classified := cloneAssetSummary(base)
-		whiteErr, localErr = p.correctL1SummaryWhiteFromOutputs(address, source, classified, view, carriers)
+		whiteErr, localErr = p.correctL1SummaryWhiteFromOutputs(address, source, classified, view, carriers, published)
 		if localErr == nil {
 			var scoped *l1AssetView
 			scoped, localErr = view.forScript(script)
@@ -274,6 +292,11 @@ func (p *Manager) getOnlineL1AssetSummary(address string) (*indexerwire.AssetSum
 	}
 	if key != p.l1AssetSummaryBaseKey(address) {
 		return nil, nil, fmt.Errorf("L1 summary network changed during read")
+	}
+	if published && localErr != nil {
+		// A scope change during the public output lookup must not leak
+		// a partial response that looks like a complete zero RGB balance.
+		return nil, nil, fmt.Errorf("%w: %w", ErrL1AssetBalanceUnavailable, localErr)
 	}
 	// Cache the public portion with the plain-sat correction that was valid
 	// for this observation, not a raw value to be mixed with newer carriers.
@@ -335,7 +358,7 @@ func (p *Manager) l1WhiteCarriers(address string, view *l1AssetView) (map[string
 }
 
 func (p *Manager) correctL1SummaryWhiteFromOutputs(address string, source IndexerRPCClient, summary *indexerwire.AssetSummary,
-	view *l1AssetView, carriers map[string]int64) (whiteErr, localErr error) {
+	view *l1AssetView, carriers map[string]int64, published bool) (whiteErr, localErr error) {
 	channel := p.rgbManager != nil && p.GetChannel(address) != nil
 	if !channel && len(carriers) == 0 {
 		return nil, nil
@@ -360,7 +383,7 @@ func (p *Manager) correctL1SummaryWhiteFromOutputs(address string, source Indexe
 		// Check the raw inventory before excluding locally managed carriers.
 		minimum = &white.Amount
 	}
-	total, listErr, localErr := p.classifiedL1WhiteSats(address, script, source, view, minimum)
+	total, listErr, localErr := p.classifiedL1WhiteSats(address, script, source, view, minimum, published)
 	// Public list failure carries the same external unavailable sentinel as
 	// a local fault, but it never invalidates independently proven RGB rows.
 	if localErr != nil || listErr != nil {
@@ -391,13 +414,13 @@ func removeL1SummaryWhite(summary *indexerwire.AssetSummary) {
 	summary.Total = uint64(len(rows))
 }
 
-func (p *Manager) classifiedL1WhiteSats(address string, script []byte, source IndexerRPCClient, view *l1AssetView, minimum *Decimal) (total int64, listErr, localErr error) {
+func (p *Manager) classifiedL1WhiteSats(address string, script []byte, source IndexerRPCClient, view *l1AssetView, minimum *Decimal, published bool) (total int64, listErr, localErr error) {
 	exact, ok := source.(completeL1PlainOutputs)
 	if !ok {
 		return 0, fmt.Errorf("indexer does not provide a complete output list"), nil
 	}
 	outputs, fetchErr := exact.GetCompleteL1PlainOutputs(address)
-	current, _, err := p.l1AddressQuery(address)
+	current, _, err := p.l1AddressView(address, published)
 	if err != nil {
 		return 0, nil, err
 	}

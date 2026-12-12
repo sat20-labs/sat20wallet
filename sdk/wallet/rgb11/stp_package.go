@@ -41,13 +41,14 @@ type ChannelAssignment struct {
 }
 
 type ChannelStep struct {
-	Context     ChannelContext      `json:"context"`
-	Sources     []ChannelFunding    `json:"sources"`
-	Assignments []ChannelAssignment `json:"assignments"`
-	DBCIndex    uint32              `json:"dbc_index"`
-	Tx          []byte              `json:"tx"`
-	Consignment []byte              `json:"consignment"`
-	Reveals     [][]byte            `json:"reveals"`
+	Context          ChannelContext      `json:"context"`
+	Sources          []ChannelFunding    `json:"sources"`
+	Assignments      []ChannelAssignment `json:"assignments"`
+	DBCIndex         uint32              `json:"dbc_index"`
+	Tx               []byte              `json:"tx"`
+	Consignment      []byte              `json:"consignment"`
+	Reveals          [][]byte            `json:"reveals"`
+	localAllocations []ValidatedAllocation
 }
 
 // ChannelPackage retains complete real transitions for the candidate and its
@@ -139,9 +140,30 @@ func (local LocalChannelFunding) Build(ctx context.Context, sources []ChannelFun
 	return buildChannelStep(ctx, sources, tx, dbcIndex, assignments, channel, evidence, local)
 }
 
+// BuildWithFacts additionally returns local Opouts for spending this exact
+// constructed transaction. It does not alter the protocol package or ledger.
+func (local LocalChannelFunding) BuildWithFacts(ctx context.Context, sources []ChannelFunding, tx *wire.MsgTx, dbcIndex uint32,
+	assignments []ChannelAssignment, channel ChannelContext, evidence BitcoinEvidenceProvider) (*ChannelStep, error) {
+	if local == nil {
+		return nil, ErrValidationReceipt
+	}
+	return buildChannelStep(ctx, sources, tx, dbcIndex, assignments, channel, evidence, local, true)
+}
+
+func (step *ChannelStep) BuiltChannelAllocations() []ValidatedAllocation {
+	if step == nil {
+		return nil
+	}
+	out := append([]ValidatedAllocation(nil), step.localAllocations...)
+	for i := range out {
+		out[i].Amount = *out[i].Amount.Clone()
+	}
+	return out
+}
+
 func buildChannelStep(ctx context.Context, sources []ChannelFunding, tx *wire.MsgTx, dbcIndex uint32,
 	assignments []ChannelAssignment, channel ChannelContext, evidence BitcoinEvidenceProvider,
-	local LocalChannelFunding) (*ChannelStep, error) {
+	local LocalChannelFunding, collectFacts ...bool) (*ChannelStep, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -254,7 +276,7 @@ func buildChannelStep(ctx context.Context, sources []ChannelFunding, tx *wire.Ms
 	if assigned.Cmp(total) != 0 {
 		return nil, fmt.Errorf("RGB11 channel assignments do not conserve source quantity")
 	}
-	transition, _, err := operations.BuildTransition(operations.TransitionSpec{ContractID: [32]byte(contractID), Nonce: binary.LittleEndian.Uint64(seed[:8]),
+	transition, transitionFact, err := operations.BuildTransition(operations.TransitionSpec{ContractID: [32]byte(contractID), Nonce: binary.LittleEndian.Uint64(seed[:8]),
 		TransitionType: 10000, Inputs: inputs, Outputs: outputs})
 	if err != nil {
 		return nil, err
@@ -297,8 +319,31 @@ func buildChannelStep(ctx context.Context, sources []ChannelFunding, tx *wire.Ms
 	if err != nil {
 		return nil, err
 	}
-	return &ChannelStep{Context: channel, Sources: ordered, Assignments: orderedAssignments, DBCIndex: dbcIndex,
-		Tx: encoded, Consignment: raw, Reveals: reveals}, nil
+	step := &ChannelStep{Context: channel, Sources: ordered, Assignments: orderedAssignments, DBCIndex: dbcIndex,
+		Tx: encoded, Consignment: raw, Reveals: reveals}
+	if len(collectFacts) != 0 && collectFacts[0] {
+		// BuildTransition orders concealed assignments by secret bytes,
+		// not by the order of their Bitcoin outputs.
+		sorted := append([][32]byte(nil), terminals...)
+		sort.Slice(sorted, func(i, j int) bool { return bytes.Compare(sorted[i][:], sorted[j][:]) < 0 })
+		indexes := make(map[[32]byte]uint32, len(sorted))
+		for i, terminal := range sorted {
+			if i > 0 && sorted[i-1] == terminal {
+				return nil, ErrValidationReceipt
+			}
+			indexes[terminal] = uint32(i)
+		}
+		op := hex.EncodeToString(transitionFact.OperationID[:])
+		id := unsigned.TxID()
+		for i, assignment := range orderedAssignments {
+			step.localAllocations = append(step.localAllocations, ValidatedAllocation{
+				OutPoint: fmt.Sprintf("%s:%d", id, assignment.OutputIndex), AssetName: asset,
+				Amount: *assignment.Amount.Clone(), OperationID: op, AssignmentType: 4000,
+				AssignmentIndex: indexes[terminals[i]], StateClass: "fungible",
+			})
+		}
+	}
+	return step, nil
 }
 
 func channelSourceFacts(ctx context.Context, source ChannelFunding, evidence BitcoinEvidenceProvider, network string,

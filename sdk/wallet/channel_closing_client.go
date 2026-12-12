@@ -36,7 +36,11 @@ func (p *Manager) AllowClose(resv *ClosingReservation) error {
 }
 
 func (p *Manager) CreateCoopCloseTx(channel *Channel, toDAOPkScript, revealKey []byte,
-	feeRate int64) (*wire.MsgTx, []*InscribeResv, error) {
+	feeRate int64, owner ...*ChannelReservationEvidence) (*wire.MsgTx, []*InscribeResv, error) {
+	var view stpAssetEvidenceView
+	if len(owner) != 0 && owner[0] != nil {
+		view = owner[0].useView()
+	}
 
 	remotePubKey := channel.RemoteChanCfg.PaymentKey
 	localPubKey := channel.LocalChanCfg.PaymentKey
@@ -71,7 +75,7 @@ func (p *Manager) CreateCoopCloseTx(channel *Channel, toDAOPkScript, revealKey [
 		LocalScript: toLocalScript, RemoteScript: toRemoteScript,
 		RevealKey: revealKey, FeeRate: feeRate, Weight: &weightEstimate,
 	}
-	assetPlans, err := p.planSTPCommitmentAssets(assetReq)
+	assetPlans, err := p.planSTPCommitAssetsWithView(assetReq, view)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -116,6 +120,9 @@ func (p *Manager) CreateCoopCloseTx(channel *Channel, toDAOPkScript, revealKey [
 		return nil, nil, err
 	}
 
+	if err := completeSTPAssetView(view); err != nil {
+		return nil, nil, err
+	}
 	PrintJsonTx(closingTx, "co-closing")
 	Log.Infof("closeTx(%d->%d): feeRate=%d, requiredFee=%d", len(closingTx.TxIn), len(closingTx.TxOut), feeRate, requiredFee)
 	return closingTx, inscribes, nil
@@ -124,7 +131,7 @@ func (p *Manager) CreateCoopCloseTx(channel *Channel, toDAOPkScript, revealKey [
 func (p *Manager) FunderProcessClosingSigned(resv *ClosingReservation) (*wwire.ClosingSigned, error) {
 	remoteSig := resv.RemoteSigned
 
-	closingTx, inscribes, err := p.CreateCoopCloseTx(resv.Channel, p.GetDAOPkScript(resv.Channel), resv.RevealPrivKey, resv.Req.FeeRate)
+	closingTx, inscribes, err := p.CreateCoopCloseTx(resv.Channel, p.GetDAOPkScript(resv.Channel), resv.RevealPrivKey, resv.Req.FeeRate, resv.CloseEvidence)
 	if err != nil {
 		return nil, err
 	}
@@ -155,6 +162,9 @@ func (p *Manager) FunderProcessClosingSigned(resv *ClosingReservation) (*wwire.C
 		return nil, err
 	}
 
+	if err := p.CheckRGBCoopClose(resv.CloseEvidence); err != nil {
+		return nil, err
+	}
 	resv.LocalSigned = &wwire.ClosingSigned{
 		Id:          resv.Id,
 		DeAnchorSig: deAnchorSig,
@@ -172,8 +182,15 @@ func (p *Manager) CloserInitCoopCloseProcess(channelID string, feeRate int64) (s
 	if !p.IsPeerOnline(channel.PeerNodeId) {
 		return "", "", fmt.Errorf("peer is offline")
 	}
+	evidence, err := p.PrepareRGBCoopClose(channel)
+	if err != nil {
+		return "", "", err
+	}
 	channel.Mutex.Lock()
 	defer channel.Mutex.Unlock()
+	if err := evidence.ValidateForChannel(channel, nil); err != nil {
+		return "", "", err
+	}
 
 	if feeRate == 0 {
 		feeRate = p.GetFeeRate()
@@ -199,7 +216,7 @@ func (p *Manager) CloserInitCoopCloseProcess(channelID string, feeRate int64) (s
 		return "", "", err
 	}
 
-	resv := ClosingReservation{Channel: channel}
+	resv := ClosingReservation{Channel: channel, CloseEvidence: evidence}
 	resv.ChannelId = channel.ChannelId
 	resv.InitRuntime()
 	resv.Status = RS_INIT
@@ -268,11 +285,18 @@ func (p *Manager) CloserInitCoopCloseProcess(channelID string, feeRate int64) (s
 		resv.Channel.UpdateTime = resv.Id
 		resv.Channel.DeAnchorTx = resv.DeAnchorTx
 		resv.Channel.ClosingTx = resv.CloseTx
-		if err = SaveReservation(p.db, &resv.ClosingDataInDB); err != nil {
+		var owned bool
+		owned, err = p.SaveRGBCoopClose(&resv)
+		if err != nil {
 			break
 		}
-		if err = p.saveChannelToDB(resv.Channel); err != nil {
-			break
+		if !owned {
+			if err = SaveReservation(p.db, &resv.ClosingDataInDB); err != nil {
+				break
+			}
+			if err = p.saveChannelToDB(resv.Channel); err != nil {
+				break
+			}
 		}
 
 		p.addResv(&resv)

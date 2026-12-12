@@ -206,7 +206,14 @@ func (p *Manager) startClosedChannelAssetRestoreForWallet(ctx context.Context, w
 	if err != nil {
 		return 0, err
 	}
-	evidence, err := p.prepareChannelExpansionEvidence(channel, asset, exactUTXO, request)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	observation, err := p.ObserveChannelExpansion(channel, asset, exactUTXO)
+	if err != nil {
+		return 0, err
+	}
+	evidence, err := p.prepareChannelExpansionEvidence(channel, asset, exactUTXO, request, observation.CanExpandFresh())
 	if err != nil {
 		return 0, err
 	}
@@ -215,10 +222,6 @@ func (p *Manager) startClosedChannelAssetRestoreForWallet(ctx context.Context, w
 		return 0, fmt.Errorf("can't get ticker %s info", assetName)
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	observation, err := p.ObserveChannelExpansion(channel, asset, exactUTXO)
-	if err != nil {
 		return 0, err
 	}
 	channel.Mutex.Lock()

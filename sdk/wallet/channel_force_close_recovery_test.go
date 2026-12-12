@@ -280,4 +280,61 @@ func TestCloseSweepExactReplay(t *testing.T) {
 	if err := f.manager.persistForceCloseLocked(f.resv, next, CS_CLOSE_FORCELY_SWEEP_BROADCASTED); err == nil {
 		t.Fatal("a replacement channel sweep overwrote the frozen broadcast package")
 	}
+	t.Run("local RGB owner archive", func(t *testing.T) {
+		// Exercise the local archive codec with the same signed sweep that
+		// already survived a physical restart above. These opaque bytes are
+		// not used for RGB admission or chain settlement.
+		proof := []byte("opaque proof must survive before validation")
+		saved := f.resv.ClosingDataInDB
+		saved.AssetProofs = map[string][]byte{"rgb11": proof}
+		batch, err := NewAtomicWriteBatch(f.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer batch.Close()
+		if err := f.manager.stageRGBCloseProof(batch, &f.channel.ChannelInDB, &saved); err != nil {
+			t.Fatal(err)
+		}
+		if saved.RGBProofRef == ([32]byte{}) || len(saved.AssetProofs["rgb11"]) != 0 {
+			t.Fatal("local close archive did not replace the inline RGB bytes")
+		}
+		key := []byte(GetResvKey(RESV_TYPE_CLOSE, saved.Id))
+		raw, err := EncodeToBytes(&saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := batch.Put(key, raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := batch.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		batch.Close()
+		broadcasts := len(f.rpc.broadcasts)
+		f.restart(t)
+		actual := &f.resv.ClosingDataInDB
+		if actual.RGBProofRef != saved.RGBProofRef || len(actual.AssetProofs["rgb11"]) != 0 ||
+			!equalSTPBitcoinChain(saved.PreTxs, actual.PreTxs) ||
+			!equalSTPBitcoinChain([]*wire.MsgTx{saved.CloseTx}, []*wire.MsgTx{actual.CloseTx}) {
+			t.Fatal("physical restart did not preserve the exact compact signed package")
+		}
+		c := &f.channel.ChannelInDB
+		loaded, err := f.manager.readRGBCloseProof(c, actual)
+		if err != nil || !bytes.Equal(loaded, proof) {
+			t.Fatalf("physical restart lost the exact RGB owner proof: %v", err)
+		}
+		wrong := *c
+		wrong.FundingTime++
+		if got, err := f.manager.readRGBCloseProof(&wrong, actual); got != nil || !errors.Is(err, errSTPRGBEvidenceMissing) {
+			t.Fatalf("archive for a different funding generation did not fail closed: %v", err)
+		}
+		missing := *actual
+		missing.RGBProofRef[0] ^= 1
+		if got, err := f.manager.readRGBCloseProof(c, &missing); got != nil || err == nil {
+			t.Fatal("missing owner archive did not fail closed")
+		}
+		if len(f.rpc.broadcasts) != broadcasts {
+			t.Fatal("archive-only checks reached the network")
+		}
+	})
 }

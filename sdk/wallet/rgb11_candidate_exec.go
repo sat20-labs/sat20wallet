@@ -24,6 +24,8 @@ const (
 type rgb11RefreshContext struct{ context.Context }
 
 type rgb11CandidateFactsKey struct{}
+type rgb11MonitorRefreshKey struct{}
+type rgb11TxAdvanceKey struct{}
 
 type rgb11RecoveryEpochKey struct{}
 
@@ -89,6 +91,8 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 	lastRetry := errRGB11StaleLocal
 	var deferSpliceAbsence bool
 	firstAnchor := rgb11FirstAnchorFrom(ctx)
+	monitor := op.kind == rgb11RefreshCandidate && ctx.Value(rgb11MonitorRefreshKey{}) != nil
+	var advance *rgb11TxAdvance
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -111,9 +115,15 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 		if op.kind == rgb11RefreshCandidate {
 			attemptCtx = rgb11RefreshContext{attemptCtx}
 		}
-		if op.kind == rgb11RefreshCandidate && (ctx.Value(rgb11RecoveryAnchorKey{}) != nil || firstAnchor != nil) {
+		if op.kind == rgb11RefreshCandidate && (ctx.Value(rgb11RecoveryAnchorKey{}) != nil || firstAnchor != nil || monitor && attempt > 0) {
 			// A retry starts a new window and must never reuse stale facts.
 			facts := newRGB11CandidateEvidence(p.rgbManager.evidence)
+			if advance != nil {
+				status := advance.status
+				facts.statuses[status.TxID] = &status
+				attemptCtx = context.WithValue(attemptCtx, rgb11TxAdvanceKey{}, advance)
+				advance = nil
+			}
 			attemptCtx = rgb11RefreshContext{context.WithValue(attemptCtx, rgb11CandidateFactsKey{}, facts)}
 		}
 		result := &rgb11CandidateResult{current: current}
@@ -173,6 +183,10 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 			// Rebuild once without a negative verdict; an unrelated valid scope
 			// need not wait for the exact old producer to be queryable.
 			deferSpliceAbsence, lastRetry = true, err
+			continue
+		}
+		if monitor && errors.As(err, &advance) {
+			lastRetry = err
 			continue
 		}
 		if errors.Is(err, errRGB11StaleLocal) || errors.Is(err, errRGB11TipAdvanced) {

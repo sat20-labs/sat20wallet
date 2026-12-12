@@ -17,6 +17,8 @@ import (
 // ErrL1AssetBalanceUnavailable distinguishes a failed/unknown balance from zero.
 var ErrL1AssetBalanceUnavailable = errors.New("L1 asset balance unavailable")
 
+var errL1ViewUnpublished = fmt.Errorf("%w: RGB index not published", ErrL1AssetBalanceUnavailable)
+
 var errL1CarrierUnverified = errors.New("local L1 carrier cannot be verified")
 
 // ErrL1OutputLocalOnly accompanies an output with locally verified assets.
@@ -39,7 +41,14 @@ func walletL1AssetProtocol(name *indexer.AssetName) localL1AssetProtocol {
 	return adapter
 }
 
+// l1TickerKey selects a physical carrier script, not an account's balance.
+type l1TickerKey struct {
+	asset  indexer.AssetName
+	script string
+}
+
 type l1AssetView struct {
+	indexedTicker    map[l1TickerKey][]*TxOutput
 	outputs          map[string]*TxOutput
 	faults           map[string]error
 	available        indexer.TxAssets
@@ -71,46 +80,68 @@ func (p *rgb11Manager) invalidateL1AssetView() {
 func (p *rgb11Manager) invalidateL1AssetScope(key string) {
 	r := p.scopeStates
 	r.mu.Lock()
-	delete(r.assetViews, key)
-	r.assetGenerations[key]++
+	r.invalidateColdViewLocked(key)
 	r.mu.Unlock()
 	p.accountManagementOwner().queueLocalL1AssetUpdate()
 }
 
 func (p *rgb11Manager) localL1AssetView() (*l1AssetView, error) {
+	for {
+		view, err := p.loadL1AssetViewOnce()
+		if view != nil || err != nil {
+			return view, err
+		}
+	}
+}
+
+// One generation per call lets the publisher yield to newer events. A
+// cold reader may retry, but readers and the publisher install one shared
+// pointer per generation, inside the same singleflight.
+func (p *rgb11Manager) loadL1AssetViewOnce() (*l1AssetView, error) {
 	r, key := p.scopeStates, p.rgb11ScopeKey()
 	if r == nil || key == "" {
 		return nil, ErrRGB11WalletLocked
 	}
-	for {
-		r.mu.RLock()
-		view, generation := r.assetViews[key], r.assetGenerations[key]
-		r.mu.RUnlock()
-		if view != nil {
-			return view, nil
-		}
-		built, err, _ := r.assetViewFlights.Do(key+":"+strconv.FormatUint(generation, 10), func() (any, error) {
-			return p.buildL1AssetView()
-		})
-		r.mu.Lock()
-		if r.assetGenerations[key] != generation {
-			r.mu.Unlock()
-			continue // neither a result nor an error from the old snapshot is current
-		}
-		if err != nil {
-			r.mu.Unlock()
-			return nil, err
-		}
-		view = built.(*l1AssetView)
-		r.assetViews[key] = view
-		r.mu.Unlock()
+	r.mu.RLock()
+	view, generation := r.assetViews[key], r.assetGenerations[key]
+	r.mu.RUnlock()
+	if view != nil {
 		return view, nil
 	}
+	_, err, _ := r.assetViewFlights.Do(key+":"+strconv.FormatUint(generation, 10), func() (any, error) {
+		r.mu.RLock()
+		current, cached := r.assetGenerations[key] == generation, r.assetViews[key]
+		r.mu.RUnlock()
+		if !current || cached != nil {
+			return nil, nil
+		}
+		built, err := p.buildL1AssetView()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.assetGenerations[key] != generation {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		r.assetViews[key] = built
+		return nil, nil
+	})
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.assetGenerations[key] != generation {
+		return nil, nil
+	}
+	if view := r.assetViews[key]; view != nil {
+		return view, nil
+	}
+	return nil, err
 }
 
 func (p *rgb11Manager) buildL1AssetView() (*l1AssetView, error) {
 	view := &l1AssetView{
-		outputs: make(map[string]*TxOutput), faults: make(map[string]error), points: make(map[string]struct{}),
+		indexedTicker: make(map[l1TickerKey][]*TxOutput),
+		outputs:       make(map[string]*TxOutput), faults: make(map[string]error), points: make(map[string]struct{}),
 		outputsByAsset:   make(map[indexer.AssetName][]*TxOutput),
 		availableByPoint: make(map[string]map[indexer.AssetName]bool),
 		carriers:         make(map[string]l1AssetCarrier),
@@ -267,8 +298,22 @@ func (p *rgb11Manager) buildL1AssetView() (*l1AssetView, error) {
 			view.carriers[point] = l1AssetCarrier{script: projected.OutValue.PkScript, value: projected.OutValue.Value, binding: carrierBinding}
 			view.outputs[point] = projected
 		}
-		if channel || view.faults[point] != nil {
+		if view.faults[point] != nil {
 			continue
+		}
+		script := string(projected.OutValue.PkScript)
+		for _, asset := range projected.Assets {
+			if projected.GetAsset(&asset.Name) == nil {
+				continue
+			}
+			key := l1TickerKey{asset: asset.Name, script: script}
+			rows := view.indexedTicker[key]
+			if n := len(rows); n == 0 || rows[n-1] != projected {
+				view.indexedTicker[key] = append(rows, projected)
+			}
+		}
+		if channel {
+			continue // channel inventory is visible by script, not in account balances
 		}
 		for _, asset := range projected.Assets {
 			proof := proofIndex[point][asset.Name]
@@ -289,14 +334,25 @@ func (p *rgb11Manager) buildL1AssetView() (*l1AssetView, error) {
 	for _, outputs := range view.outputsByAsset {
 		sort.Slice(outputs, func(i, j int) bool { return outputs[i].OutPointStr < outputs[j].OutPointStr })
 	}
+	for _, outputs := range view.indexedTicker {
+		sort.Slice(outputs, func(i, j int) bool { return outputs[i].OutPointStr < outputs[j].OutPointStr })
+	}
 	return view, nil
 }
 
 // An account's primary address represents its wallet balance. An explicit
 // derived or channel address represents only outputs with that physical script.
 func (p *Manager) l1AddressQuery(address string) (*l1AssetView, []byte, error) {
+	return p.l1AddressView(address, false)
+}
+
+func (p *Manager) l1AddressView(address string, published bool) (*l1AssetView, []byte, error) {
+	readView := p.localL1AssetView
+	if published {
+		readView = p.readPublishedL1AssetView
+	}
 	if _, known := p.localRGB11ScopeForAddress(address); known {
-		view, err := p.localL1AssetView(address)
+		view, err := readView(address)
 		return view, nil, err
 	}
 	script, err := AddrToPkScript(address, GetChainParam())
@@ -310,6 +366,8 @@ func (p *Manager) l1AddressQuery(address string) (*l1AssetView, []byte, error) {
 	if !ok {
 		return nil, script, nil
 	}
+	channelScript := txscript.IsPayToWitnessScriptHash(script)
+	var waiting bool
 	for _, account := range p.localL1AssetAddresses() {
 		scope, ok := p.localRGB11ScopeForAddress(account)
 		if !ok || scope.walletID != active.walletID || scope.generation != active.generation {
@@ -320,10 +378,13 @@ func (p *Manager) l1AddressQuery(address string) (*l1AssetView, []byte, error) {
 		registry.mu.RLock()
 		cached := registry.assetViews[key]
 		registry.mu.RUnlock()
-		if cached == nil && txscript.IsPayToWitnessScriptHash(script) {
-			// Pool scripts have no witness receive key. Resolve them against
-			// the same local projection on both a cold and a warm read.
-			cached, err = p.localL1AssetView(account)
+		if cached == nil && channelScript {
+			if published {
+				waiting = true
+				continue
+			}
+			// Legacy UI consumers may materialize the local view on a cold read.
+			cached, err = readView(account)
 			if err != nil {
 				return nil, script, err
 			}
@@ -331,12 +392,12 @@ func (p *Manager) l1AddressQuery(address string) (*l1AssetView, []byte, error) {
 		if cached != nil {
 			for _, carrier := range cached.carriers {
 				if bytes.Equal(carrier.script, script) {
-					view, err := p.localL1AssetView(account)
+					view, err := readView(account)
 					return view, script, err
 				}
 			}
 		}
-		if txscript.IsPayToWitnessScriptHash(script) {
+		if channelScript {
 			continue
 		}
 		// Witness receive keys are already indexed by their exact script.
@@ -349,8 +410,12 @@ func (p *Manager) l1AddressQuery(address string) (*l1AssetView, []byte, error) {
 		} else if err != nil {
 			return nil, script, err
 		}
-		view, err := p.localL1AssetView(account)
+		view, err := readView(account)
 		return view, script, err
+	}
+	if waiting {
+		// An unpublished scope cannot yet rule out this pool script.
+		return nil, script, ErrL1AssetBalanceUnavailable
 	}
 	return nil, script, nil
 }
@@ -504,18 +569,19 @@ func (p *Manager) indexedTickerOutputs(address string, ticker *indexer.AssetName
 	if err != nil {
 		return nil, err
 	}
-	view, _, err := p.l1AddressQuery(address)
+	view, _, err := p.l1AddressView(address, true)
 	if err != nil || view == nil {
 		return nil, err
 	}
-	rows := make([]*indexerwire.TxOutputInfo, 0)
-	for _, point := range sortedRGB11EvidenceKeys(view.outputs) {
-		output, err := view.verifiedOutput(point)
-		if err == nil && output != nil && bytes.Equal(output.OutValue.PkScript, script) && output.GetAsset(ticker) != nil {
-			row := output.Clone().ToAssetsInUtxo()
-			row.PkScript = bytes.Clone(row.PkScript)
-			rows = append(rows, row)
-		}
+	if ticker == nil {
+		return nil, nil
+	}
+	outputs := view.indexedTicker[l1TickerKey{asset: *ticker, script: string(script)}]
+	rows := make([]*indexerwire.TxOutputInfo, 0, len(outputs))
+	for _, output := range outputs {
+		row := output.Clone().ToAssetsInUtxo()
+		row.PkScript = bytes.Clone(row.PkScript)
+		rows = append(rows, row)
 	}
 	return rows, nil
 }
@@ -589,19 +655,25 @@ func (p *IndexerRPCClientMgr) mergeAssetRows(rows []*indexerwire.TxOutputInfo) [
 func (p *Manager) getL1TxOutput(outpoint string) (*TxOutput, error) {
 	base, err := p.l1IndexerClient.getIndexedTxOutput(outpoint)
 	if err != nil || base == nil {
-		local, localErr := p.findLocalL1Output(outpoint, "")
+		local, localErr := p.findLocalL1Output(outpoint, "", true)
 		if localErr != nil {
 			return nil, localErr
 		}
 		if local != nil {
-			return local.Clone(), errors.Join(ErrL1OutputLocalOnly, err)
+			out := local.Clone()
+			out.OutValue.PkScript = bytes.Clone(local.OutValue.PkScript)
+			return out, errors.Join(ErrL1OutputLocalOnly, err)
 		}
 		return nil, err
 	}
-	return p.overlayKnownL1Output(outpoint, base)
+	return p.overlayKnownL1With(outpoint, base, true)
 }
 
 func (p *Manager) overlayKnownL1Output(point string, base *TxOutput) (*TxOutput, error) {
+	return p.overlayKnownL1With(point, base, false)
+}
+
+func (p *Manager) overlayKnownL1With(point string, base *TxOutput, published bool) (*TxOutput, error) {
 	known, err := p.utxoLockerL1.mayHaveRGB11Carrier(point)
 	if err != nil {
 		return nil, err
@@ -612,13 +684,17 @@ func (p *Manager) overlayKnownL1Output(point string, base *TxOutput) (*TxOutput,
 	if base.OutPointStr != point {
 		return nil, fmt.Errorf("%w: indexer output does not match %s", ErrL1AssetBalanceUnavailable, point)
 	}
-	return p.overlayVerifiedL1Output(base)
+	return p.overlayVerifiedL1With(base, published)
 }
 
 func (p *Manager) overlayVerifiedL1Output(base *TxOutput) (*TxOutput, error) {
+	return p.overlayVerifiedL1With(base, false)
+}
+
+func (p *Manager) overlayVerifiedL1With(base *TxOutput, published bool) (*TxOutput, error) {
 	point := base.OutPointStr
 	address, _ := AddrFromPkScript(base.OutValue.PkScript)
-	projected, err := p.findLocalL1Output(point, address)
+	projected, err := p.findLocalL1Output(point, address, published)
 	if err != nil {
 		return nil, err
 	}
@@ -628,13 +704,23 @@ func (p *Manager) overlayVerifiedL1Output(base *TxOutput) (*TxOutput, error) {
 	return nil, fmt.Errorf("%w: %w at %s", ErrL1AssetBalanceUnavailable, errL1CarrierUnverified, point)
 }
 
-func (p *Manager) findLocalL1Output(point, address string) (*TxOutput, error) {
+func (p *Manager) findLocalL1Output(point, address string, published bool) (*TxOutput, error) {
 	known, err := p.utxoLockerL1.mayHaveRGB11Carrier(point)
 	if err != nil {
 		return nil, err
 	}
-	if !known || p.rgbManager == nil {
+	if !known {
 		return nil, nil
+	}
+	if p.rgbManager == nil {
+		if published {
+			return nil, errors.Join(ErrL1AssetBalanceUnavailable, errL1CarrierUnverified)
+		}
+		return nil, nil
+	}
+	read := p.localL1AssetView
+	if published {
+		read = p.readPublishedL1AssetView
 	}
 	active, _ := p.localRGB11ScopeForAddress("")
 	preferred, ok := p.localRGB11ScopeForAddress(address)
@@ -642,7 +728,7 @@ func (p *Manager) findLocalL1Output(point, address string) (*TxOutput, error) {
 		preferred = active
 	}
 	lookup := func(scope localRGB11AddressScope) (*TxOutput, error) {
-		view, err := p.localL1AssetView(scope.address)
+		view, err := read(scope.address)
 		if err != nil || view == nil {
 			return nil, err
 		}
@@ -652,8 +738,12 @@ func (p *Manager) findLocalL1Output(point, address string) (*TxOutput, error) {
 		}
 		return output, nil
 	}
+	var pending error
 	if preferred.address != "" {
-		if output, err := lookup(preferred); err != nil || output != nil {
+		if output, err := lookup(preferred); errors.Is(err, errL1ViewUnpublished) {
+			// The selected account may not own this exact carrier.
+			pending = err
+		} else if err != nil || output != nil {
 			return output, err
 		}
 	}
@@ -665,6 +755,14 @@ func (p *Manager) findLocalL1Output(point, address string) (*TxOutput, error) {
 		}
 		scope, ok := p.localRGB11ScopeForAddress(other)
 		if !ok || scope.walletID != active.walletID || scope.generation != active.generation {
+			continue
+		}
+		if published {
+			if output, err := lookup(scope); errors.Is(err, errL1ViewUnpublished) {
+				pending = err
+			} else if output != nil || err != nil {
+				return output, err
+			}
 			continue
 		}
 		store := rgb11wallet.NewProjectionStore(p.db, nil)
@@ -680,7 +778,13 @@ func (p *Manager) findLocalL1Output(point, address string) (*TxOutput, error) {
 		}
 		return lookup(scope)
 	}
-	return nil, nil
+	if published {
+		if pending != nil {
+			return nil, errors.Join(pending, errL1CarrierUnverified)
+		}
+		return nil, fmt.Errorf("%w: %w at %s", ErrL1AssetBalanceUnavailable, errL1CarrierUnverified, point)
+	}
+	return nil, pending
 }
 
 func (p *rgb11Manager) overlayL1Output(outpoint string, base *TxOutput) (*TxOutput, error) {

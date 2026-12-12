@@ -11,7 +11,7 @@ import (
 const rgbClientRecoveryBranch = "rgb-client-recovery"
 
 func hasSTPRGBClientRecoveryContext(channel *Channel, commitment *ChannelCommitment) bool {
-	return channel != nil && len(channel.AssetFunding["rgb11"]) != 0 ||
+	return channel != nil && (len(channel.AssetFunding["rgb11"]) != 0 || hasRGBOwnerMaterial(channel)) ||
 		commitment != nil && len(commitment.AssetProofs["rgb11"]) != 0
 }
 
@@ -76,8 +76,8 @@ func (p *Manager) verifiedPunishRGBClientRecovery(channel *Channel, view *stpRGB
 	return recovery.CommitTx, nil
 }
 
-func (rgb11STPProtocol) initialServerAssetJournal(channel *Channel, proof []byte) ([]byte, error) {
-	return initialSTPRGBChannelJournal(channel, proof)
+func (protocol rgb11STPProtocol) initialServerAssetJournal(channel *Channel, proof []byte) ([]byte, error) {
+	return initialSTPRGBChannelJournal(channel, proof, protocol.publishedPayRoot())
 }
 
 func (rgb11STPProtocol) finalizesCommitmentParent() {}

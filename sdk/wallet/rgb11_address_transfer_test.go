@@ -421,6 +421,42 @@ func TestRGB11AddressMailboxUsesMessageManagerSenderSequence(t *testing.T) {
 	}
 }
 
+// A fixed recipient view may inspect its exact settled mail without asking any
+// Bitcoin evidence method or invoking consensus validation that needs them.
+type settledDirectNoEvidence struct {
+	rgb11wallet.BitcoinEvidenceProvider
+	calls int
+}
+
+func (p *settledDirectNoEvidence) GetGenesisHash() (string, error) {
+	p.calls++
+	return "", errors.New("unexpected replay genesis query")
+}
+func (p *settledDirectNoEvidence) GetTip() (*rgb11wallet.BitcoinTip, error) {
+	p.calls++
+	return nil, errors.New("unexpected replay tip query")
+}
+func (p *settledDirectNoEvidence) GetTxStatus(string) (*rgb11wallet.BitcoinTxStatus, error) {
+	p.calls++
+	return nil, errors.New("unexpected replay transaction status")
+}
+func (p *settledDirectNoEvidence) GetRawTx(string) ([]byte, error) {
+	p.calls++
+	return nil, errors.New("unexpected replay raw transaction")
+}
+func (p *settledDirectNoEvidence) GetUTXO(string) (*rgb11wallet.BitcoinUTXO, error) {
+	p.calls++
+	return nil, errors.New("unexpected replay spendability check")
+}
+func (p *settledDirectNoEvidence) GetOutspend(string) (*rgb11wallet.BitcoinOutspend, error) {
+	p.calls++
+	return nil, errors.New("unexpected replay spend history")
+}
+func (p *settledDirectNoEvidence) Broadcast([]byte) (string, error) {
+	p.calls++
+	return "", errors.New("unexpected replay broadcast")
+}
+
 func TestRGB11AddressTransferSchemeA(t *testing.T) {
 	senderWallet := NewInternalWalletWithMnemonic(
 		"inflict resource march liquid pigeon salad ankle miracle badge twelve smart wire", "", &chaincfg.TestNet4Params,
@@ -858,6 +894,7 @@ func TestRGB11AddressTransferSchemeA(t *testing.T) {
 	}
 
 	replayRemote := newRGB11MemoryDKVSHTTP()
+	var settledMessage *accountMessage
 	for key, record := range remote.records {
 		if strings.HasPrefix(key, "/account/") || strings.HasPrefix(key, rgb11wallet.RGB11RegistryPath+"/") {
 			replayRemote.records[key] = cloneRGB11DKVSRecord(record)
@@ -867,8 +904,59 @@ func TestRGB11AddressTransferSchemeA(t *testing.T) {
 		if decodeErr == nil && direct.Payload.Kind == AccountMessageKindRGB11Consignment &&
 			direct.Payload.ApplicationID == prepared.State.AddressMessageID {
 			replayRemote.records[key] = cloneRGB11DKVSRecord(record)
+			settledMessage = accountMessageView(direct)
 		}
 	}
+	require.NotNil(t, settledMessage)
+	t.Run("settled_direct_remail", func(t *testing.T) {
+		view, err := recipient.captureRGB11NetworkScope(true)
+		require.NoError(t, err)
+		watch := &settledDirectNoEvidence{}
+		view.evidence = watch
+		checked, err := view.settledDirectMailboxReplay(context.Background(), settledMessage)
+		require.NoError(t, err)
+		require.Equal(t, directReplayDone, checked)
+
+		mismatch := *settledMessage
+		mismatch.Sender = endpoint.AccountID
+		_, err = view.settledDirectMailboxReplay(context.Background(), &mismatch)
+		require.ErrorIs(t, err, ErrRGB11Inconsistent)
+		require.False(t, errors.Is(err, ErrRGB11AddressMailbox))
+
+		scope := view.rgb11ScopeKey()
+		before := view.rgb11ScopeState().ReconciliationState
+		view.updateRGB11ScopeState(func(s *rgb11ScopeBackupState) { s.ReconciliationState = "reorging" })
+		checked, err = view.settledDirectMailboxReplay(context.Background(), settledMessage)
+		view.updateRGB11ScopeState(func(s *rgb11ScopeBackupState) { s.ReconciliationState = before })
+		require.NoError(t, err)
+		require.Equal(t, directReplayWaiting, checked)
+
+		receiptKey := []byte("rgb11-" + scope + "-validation-" + received.ConsignmentHash)
+		receipt, err := view.db.Read(receiptKey)
+		require.NoError(t, err)
+		require.NoError(t, view.db.Delete(receiptKey))
+		t.Cleanup(func() { require.NoError(t, view.db.Write(receiptKey, receipt)) })
+		checked, err = view.settledDirectMailboxReplay(context.Background(), settledMessage)
+		require.NoError(t, err)
+		require.Equal(t, directReplayWaiting, checked)
+		require.NoError(t, view.db.Write(receiptKey, receipt))
+
+		marker := append([]byte("rgb11-local-"+scope+"-"), rgb11AddressProcessedMetadata("consignment", settledMessage.ID)...)
+		require.NoError(t, view.db.Delete(marker))
+		result, err := view.syncRGBMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{}, true, mailboxForceReceive)
+		require.NoError(t, err)
+		require.True(t, view.rgb11AddressMessageProcessed("consignment", settledMessage.ID))
+		require.Zero(t, result.Received)
+		require.Zero(t, result.ACKs)
+		// Earlier phases deliberately left opaque mailbox records behind.
+		// The exact retained Direct message must not be among the rejected items.
+		for _, detail := range result.ErrorDetails {
+			require.NotContains(t, detail, settledMessage.ID)
+		}
+		require.Positive(t, result.AlreadyDone)
+		require.Zero(t, watch.calls)
+	})
+
 	mailboxRecords := 0
 	for key := range replayRemote.records {
 		if strings.HasPrefix(key, "/mail/") {

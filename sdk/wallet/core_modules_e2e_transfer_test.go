@@ -425,6 +425,9 @@ func coreInvoiceTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain
 	coreRequire(t, "read cold blind allocation before re-spend", err)
 	coreAssert(t, blindRecovered.Value.Uint64() == 600,
 		"cold recovery did not retain the settled blind-invoice allocation")
+	// This recovered wallet can also see settled Direct mail on re-entry.
+	sender.StopDKVSSync()
+	coreBindMailboxBitcoinSource(t, sender, chain)
 	beforeBlindRespend := chain.broadcastCount()
 	coreSendRGB11AddressAmountAndSettle(t, chain, coldBlindReceiver, sender,
 		issued.AssetName, "100", beforeBlindRespend)
@@ -452,6 +455,26 @@ func coreTransferDeviceCleanup(t *testing.T, sender, receiver *Manager) {
 		coreWaitPrivateBackup(t, sender)
 		coreWaitPrivateBackup(t, receiver)
 	})
+}
+
+// Use the same pinned BTC source for history and live carrier evidence before
+// the fixture's existing mailbox wake. Its decorated holdings view cannot read
+// historical outputs reliably while the wallet projection is being restored.
+func coreBindMailboxBitcoinSource(t *testing.T, fixtureWallet *Manager, chain *coreE2EChain) func() {
+	t.Helper()
+	previousSource, previousEvidence := fixtureWallet.l1IndexerClient.primaryIndexer(), fixtureWallet.rgbManager.evidence
+	raw, ok := previousSource.(*coreE2EL1Indexer)
+	coreAssert(t, ok && raw.chain == chain && previousEvidence == chain && !fixtureWallet.dkvs.workerRunning(),
+		"mailbox fixture source must be the same controlled chain with its existing worker stopped")
+	historySource := &coreColdL1Indexer{coreE2EL1Indexer: &coreE2EL1Indexer{chain: chain}}
+	fixtureWallet.SetIndexerHttpClient(historySource)
+	fixtureWallet.rgbManager.evidence = newIndexerBitcoinEvidenceProvider(historySource)
+	coreAssert(t, fixtureWallet.l1IndexerClient.bitcoinMonitorSource() == historySource,
+		"restored mailbox reader must use the same controlled Bitcoin source for history and publication")
+	return func() {
+		fixtureWallet.SetIndexerHttpClient(previousSource)
+		fixtureWallet.rgbManager.evidence = previousEvidence
+	}
 }
 
 func coreSendRGB11AddressAmountAndSettle(t *testing.T, chain *coreE2EChain,
@@ -889,7 +912,13 @@ func coreDirectTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 	coreWaitRGB11MailboxACK(t, chain, receiver, prepared, before+1)
 	coreAssertRGB11DirectMempoolRecovery(t, receiver, prepared)
 	receiver = corePendingCheckpoint(t, "05_receiver_ACK_committed", receiver, cfg, chain, receiverMaterial)
-	coreWaitRGB11MailboxBroadcast(t, chain, sender, prepared, before)
+	func() {
+		// Keep the pinned source local to this recovered sender's explicit
+		// mailbox scan. The next checkpoint uses the original chain fixture.
+		restore := coreBindMailboxBitcoinSource(t, sender, chain)
+		defer restore()
+		coreWaitRGB11MailboxBroadcast(t, chain, sender, prepared, before)
+	}()
 	sender = corePendingCheckpoint(t, "06_ACK_recorded_sender", sender, cfg, chain, senderMaterial)
 
 	chain.confirm(prepared.TxID)

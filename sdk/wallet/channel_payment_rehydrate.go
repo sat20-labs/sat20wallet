@@ -145,7 +145,8 @@ func (p *Manager) loadPendingPaymentChannel(resv *PaymentReservation) (*Channel,
 	if !accountExists {
 		return nil, fmt.Errorf("payment wallet account is unavailable")
 	}
-	stored, err := p.LoadChannelInDB(resv.ChannelId)
+	var ref [32]byte
+	stored, err := loadChannelWithRef(p.db, resv.ChannelId, &ref)
 	if err != nil {
 		return nil, err
 	}
@@ -167,8 +168,10 @@ func (p *Manager) loadPendingPaymentChannel(resv *PaymentReservation) (*Channel,
 	if err := p.requireSTPReadyJournals(stored); err != nil {
 		return nil, err
 	}
-	return &Channel{ChannelInDB: *stored, manager: p, localWallet: wallet,
-		PeerRPC: p.GetPeerNodeClient(stored)}, nil
+	channel := &Channel{ChannelInDB: *stored, manager: p, localWallet: wallet,
+		PeerRPC: p.GetPeerNodeClient(stored)}
+	channel.setRGBOwnerRef(ref)
+	return channel, nil
 }
 
 func validatePendingPayment(channel *Channel, resv *PaymentReservation) (int, error) {

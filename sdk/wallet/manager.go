@@ -1290,7 +1290,14 @@ func (p *Manager) GetAssetBalance(address string, name *swire.AssetName) *Decima
 		return available.AddAlignPrecision(locked)
 	}
 
-	assets := p.l1IndexerClient.GetAssetSummaryWithAddress(address)
+	var assets *indexerwire.AssetSummary
+	if name.Protocol != "" {
+		// A public protocol's single-asset balance does not depend on the
+		// local RGB index. Native sat queries still need carrier accounting.
+		assets = p.l1IndexerClient.getActiveIndexer().GetAssetSummaryWithAddress(address)
+	} else {
+		assets = p.l1IndexerClient.GetAssetSummaryWithAddress(address)
+	}
 	if assets != nil {
 		for _, u := range assets.Data {
 			if u.Name == *name {

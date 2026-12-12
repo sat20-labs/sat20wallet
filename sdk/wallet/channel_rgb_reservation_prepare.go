@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -14,6 +15,7 @@ import (
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/rgb11/seals"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 	dkvs "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
@@ -28,15 +30,22 @@ type stpRGBExpansionReads struct {
 // reopen can recover its exact confirmed server-main carrier from the existing
 // closed backup without projecting it or counting it in the new channel yet.
 func (p *Manager) prepareRGBExpansionEvidence(channel *Channel, asset *indexer.AssetName,
-	point string, request []byte, reads *stpRGBExpansionReads) (*stpRGBReservationEvidence, error) {
+	point string, request []byte, reads *stpRGBExpansionReads, fresh bool) (*stpRGBReservationEvidence, error) {
 	if channel == nil {
 		return nil, fmt.Errorf("missing RGB evidence channel")
 	}
+	frame, err := p.readRGBReadyFrame(channel)
+	if err != nil {
+		return nil, err
+	}
 	channel.Mutex.RLock()
-	facts, inventories, packages, err := captureSTPRGBEvidence(channel, asset, []string{point}, nil, request, nil, nil)
+	facts, inventories, packages, err := captureSTPRGBEvidence(channel, asset, []string{point}, nil, request, nil, nil, frame)
 	owner := channel.LocalWallet()
 	if facts != nil {
 		facts.manager = p
+		if err == nil && fresh && asset != nil && asset.Protocol != rgb11wallet.Protocol {
+			p.bindRGBExpandRoot(channel, facts, nil)
+		}
 		if err == nil && asset != nil && asset.Protocol == rgb11wallet.Protocol {
 			accepted, loadErr := p.acceptedFunding(point)
 			if loadErr != nil {
@@ -57,6 +66,9 @@ func (p *Manager) prepareRGBExpansionEvidence(channel *Channel, asset *indexer.A
 		return facts, err
 	}
 	if asset == nil || asset.Protocol != rgb11wallet.Protocol {
+		if facts.payIndex != nil {
+			return facts, facts.useView().complete()
+		}
 		return facts, p.prepareAcceptedSTPMaterial(facts, inventories, packages, nil)
 	}
 	if err := p.captureSTPRGBFundingName(facts, asset); err != nil {
@@ -183,18 +195,25 @@ func (p *Manager) prepareAcceptedSTPMaterial(f *stpRGBReservationEvidence, inven
 // no business mutation, signing, import, or peer request occurs here.
 func (p *Manager) prepareRGBSpliceEvidence(channel *Channel, asset *indexer.AssetName,
 	inputs []string, funding map[string][]byte, request []byte, prior *stpRGBReservationEvidence) (*stpRGBReservationEvidence, error) {
-	return p.prepareSTPRGBSplicingEvidence(channel, asset, inputs, funding, request, prior, false)
+	return p.prepareSTPRGBSplicingEvidence(channel, asset, inputs, funding, request, prior, false, false)
 }
 
 // An exit spends the channel's existing RGB inventory. Do not ask the
 // Bitcoin indexer or the registry to reconfirm an already admitted proof.
 func (rgb11STPProtocol) spliceOutEvidence(p *Manager, channel *Channel, asset *indexer.AssetName,
 	inputs []string, request []byte) (stpChannelReservationState, error) {
+	if channel == nil {
+		return nil, fmt.Errorf("missing RGB splice-out channel")
+	}
+	frame, err := p.readRGBReadyFrame(channel)
+	if err != nil {
+		return nil, err
+	}
 	channel.Mutex.RLock()
-	facts, inventories, packages, err := captureSTPRGBEvidence(channel, asset, inputs, nil, request, nil, nil)
+	facts, inventories, packages, err := captureSTPRGBEvidence(channel, asset, inputs, nil, request, nil, nil, frame)
 	if err == nil && facts != nil && asset != nil && asset.Protocol == rgb11wallet.Protocol && len(inputs) != 0 {
 		var inventory *rgb11wallet.ChannelInventory
-		inventory, err = stpRGB11Inventory(channel)
+		inventory, err = rgb11wallet.DecodeChannelInventory(facts.capturedInventory)
 		if err == nil {
 			known := make(map[string]bool, len(inventory.Sources))
 			for _, source := range inventory.Sources {
@@ -218,12 +237,12 @@ func (rgb11STPProtocol) spliceOutEvidence(p *Manager, channel *Channel, asset *i
 // PreparePeerChannelSplicingIn delegates private funding to its proof adapter
 // and passes the same authenticated name binding into Bitcoin proof collection.
 func (p *Manager) prepareRGBPeerChannelSplicingIn(channel *Channel, asset *indexer.AssetName,
-	inputs []string, funding map[string][]byte, request []byte) (*stpRGBReservationEvidence, *indexer.TickerInfo, error) {
+	inputs []string, funding map[string][]byte, request []byte, fresh bool) (*stpRGBReservationEvidence, *indexer.TickerInfo, error) {
 	privateFunding := asset != nil && asset.Protocol == rgb11wallet.Protocol
 	if privateFunding && (p == nil || p.cfg == nil || p.cfg.IndexerL2 == nil) {
 		return nil, nil, fmt.Errorf("RGB11 public registration service is unavailable")
 	}
-	f, err := p.prepareSTPRGBSplicingEvidence(channel, asset, inputs, funding, request, nil, true)
+	f, err := p.prepareSTPRGBSplicingEvidence(channel, asset, inputs, funding, request, nil, true, fresh)
 	if err != nil || !privateFunding {
 		return f, nil, err // preserve the existing indexer-backed ticker path
 	}
@@ -233,21 +252,40 @@ func (p *Manager) prepareRGBPeerChannelSplicingIn(channel *Channel, asset *index
 
 func (p *Manager) prepareSTPRGBSplicingEvidence(channel *Channel, asset *indexer.AssetName,
 	inputs []string, funding map[string][]byte, request []byte, prior *stpRGBReservationEvidence,
-	requirePublic bool) (*stpRGBReservationEvidence, error) {
+	requirePublic, fresh bool) (*stpRGBReservationEvidence, error) {
 	if channel == nil {
 		return nil, fmt.Errorf("missing RGB evidence channel")
 	}
+	frame, err := p.readRGBReadyFrame(channel)
+	if err != nil {
+		return nil, err
+	}
 	channel.Mutex.RLock()
-	facts, inventories, packages, err := captureSTPRGBEvidence(channel, asset, inputs, funding, request, prior, nil)
+	facts, inventories, packages, err := captureSTPRGBEvidence(channel, asset, inputs, funding, request, prior, nil, frame)
 	owner := channel.LocalWallet()
 	if facts != nil {
 		facts.manager = p
+		// Core's existing request bytes contain the real expansion shape.
+		// Do not route true Splice In, remote or new RGB custody here.
+		if err == nil && requirePublic && fresh && prior == nil && asset != nil && asset.Protocol != rgb11wallet.Protocol &&
+			len(funding) == 0 && len(inputs) == 1 {
+			var req wwire.SplicingInRequest
+			if json.Unmarshal(request, &req) == nil && req.ChannelId == channel.ChannelId &&
+				req.AssetName == asset.String() && !req.NeedSendSplicingTx &&
+				req.Reason != SPLICING_REASON_REMOTE && len(req.PreTxInputs) == 0 &&
+				len(req.Utxos) == 1 && req.Utxos[0] == inputs[0] {
+				p.bindRGBExpandRoot(channel, facts, nil)
+			}
+		}
 	}
 	channel.Mutex.RUnlock()
 	if err != nil || facts == nil {
 		return facts, err
 	}
 	if asset == nil || asset.Protocol != rgb11wallet.Protocol {
+		if facts.payIndex != nil {
+			return facts, facts.useView().complete()
+		}
 		return facts, p.prepareAcceptedSTPMaterial(facts, inventories, packages, nil)
 	}
 	if requirePublic {
@@ -348,6 +386,9 @@ func (p *Manager) prepRGBSpliceReserveEvidence(resv *SplicingReservation, reques
 	if facts != nil {
 		facts.manager = p
 		facts.reservation = resv
+		if prior != nil {
+			facts.expandFacts = maps.Clone(prior.expandFacts)
+		}
 		facts.reservationID = resv.Id
 		facts.reservationStatus = resv.Status
 		facts.reservationFunding = append([]byte(nil), resv.AssetFunding[rgb11wallet.Protocol]...)
@@ -360,9 +401,46 @@ func (p *Manager) prepRGBSpliceReserveEvidence(resv *SplicingReservation, reques
 			}
 		}
 	}
+	if err == nil && facts != nil && prior != nil && prior.payIndex != nil && ordinaryRGBExpand(resv) {
+		if !p.bindRGBExpandRoot(channel, facts, prior) {
+			err = errSTPRGBEvidenceMissing
+		}
+	}
 	channel.Mutex.RUnlock()
 	if err != nil || facts == nil {
 		return facts, err
+	}
+	if facts.payIndex != nil {
+		return facts, facts.useView().complete()
+	}
+	if exit && scopedRGBSpliceOut(resv) && prior != nil {
+		// An exit introduces no external carrier. The previous phase took
+		// custody of these roots; bind exact candidate/witness dependencies
+		// here without planning the admitted proof graph a second time.
+		if err := p.reuseSpliceWitnesses(facts, prior); err != nil {
+			return nil, err
+		}
+		return facts, p.reuseRGBSplicePhase(facts, prior, inventories, packages)
+	}
+	if !exit && prior != nil && prior.archiveBound && resv.InReq != nil &&
+		!resv.NeedSendSplicingTx && resv.InReq.Reason != SPLICING_REASON_REMOTE &&
+		len(resv.InReq.PreTxInputs) == 0 && channel.IsPrivateChannel() &&
+		asset != nil && asset.Protocol != rgb11wallet.Protocol &&
+		len(facts.capturedInventory) != 0 && len(facts.reservationFunding) == 0 &&
+		bytes.Equal(facts.capturedInventory, prior.capturedInventory) {
+		// A non-RGB expansion does not replace any RGB carrier. Reuse only
+		// the accepted old witness set from this exact reservation; the new
+		// signed mixed commitment is still constructed and checked normally.
+		if err := p.reuseSpliceWitnesses(facts, prior); err != nil {
+			return nil, err
+		}
+		if err := p.reuseRGBSplicePhase(facts, prior, inventories, packages); err != nil {
+			return nil, err
+		}
+		if ENABLE_TESTING {
+			Log.Infof("STP expansion reuses unchanged RGB funding history")
+		}
+		return facts, nil
 	}
 	if exit || asset == nil || asset.Protocol != rgb11wallet.Protocol {
 		return facts, p.prepareAcceptedSTPMaterial(facts, inventories, packages, nil)
@@ -380,6 +458,11 @@ func (p *Manager) prepRGBSpliceReserveEvidence(resv *SplicingReservation, reques
 		facts.ownSplice = prior.ownSplice.clone()
 		if err := p.reuseSpliceWitnesses(facts, prior); err != nil {
 			return nil, err
+		}
+		facts.peerSpliceAdmitted = prior.peerSpliceAdmitted || prior.spliceAdmission != nil
+		if resv.Channel.IsPrivateChannel() && (facts.peerSpliceAdmitted ||
+			(resv.IsInitiator && prior.ownSplice != nil && len(resv.InReq.PreTxInputs) == 0 && resv.InReq.Reason != SPLICING_REASON_REMOTE)) {
+			return facts, p.reuseRGBSplicePhase(facts, prior, inventories, packages)
 		}
 		return facts, p.prepareAcceptedSTPMaterial(facts, inventories, packages, nil)
 	}
@@ -409,6 +492,9 @@ func (p *Manager) prepRGBPaymentReserveEvidence(resv *PaymentReservation, reques
 	facts, inventories, packages, err := captureSTPRGBEvidence(channel, nil, nil, nil, request, prior, resv.OldChannel)
 	if facts != nil {
 		facts.manager = p
+		if prior != nil {
+			facts.builtRGBMain = maps.Clone(prior.builtRGBMain)
+		}
 		facts.paymentReservation = resv
 		facts.paymentOldChannel = resv.OldChannel
 		facts.reservationID = resv.Id
@@ -422,6 +508,84 @@ func (p *Manager) prepRGBPaymentReserveEvidence(resv *PaymentReservation, reques
 		return nil, err
 	}
 	return facts, nil
+}
+
+// Consume published exact facts without replaying or prequerying their proof
+// graph on the wallet/Core request stack.
+func (p *Manager) prepPublishedRGBPay(c *Channel, resv *PaymentReservation, request []byte,
+	root *rgbSTPIndexRoot) (*stpRGBReservationEvidence, error) {
+	var prior *stpRGBReservationEvidence
+	var old *Channel
+	var err error
+	c.Mutex.RLock()
+	defer c.Mutex.RUnlock()
+	scope, _ := rgbSTPIndexScope(c)
+	if scope != root.scope || c.CommitHeight != root.commitHeight {
+		return nil, errSTPRGBEvidenceMissing
+	}
+	if resv != nil {
+		prior, err = stpRGBPriorReservationEvidence(resv.ChannelEvidence)
+		if err != nil {
+			return nil, err
+		}
+		old = resv.OldChannel
+	}
+	owner := c.LocalWallet()
+	if owner == nil || c.LocalCommitment == nil || c.RemoteCommitment == nil {
+		return nil, errSTPRGBEvidenceMissing
+	}
+	facts := newSTPRGBReservationEvidence()
+	facts.channel, facts.channelID, facts.network = c, c.ChannelId, GetChainParam().Name
+	facts.height, facts.entropy = uint64(c.CommitHeight)+1, c.AssetEntropy
+	facts.capturedStatus, facts.capturedHeight, facts.capturedResvID = c.Status, c.CommitHeight, c.ResvId
+	facts.payCommitDigests = payRGBCommitDigests(c)
+	if facts.payCommitDigests[0] != root.inventory {
+		return nil, errSTPRGBEvidenceMissing
+	}
+	facts.walletID, facts.account = owner.GetId(), owner.GetSubAccount()
+	facts.paymentKey = append([]byte(nil), owner.GetPaymentPubKey().SerializeCompressed()...)
+	facts.requestHash = sha256.Sum256(request)
+	facts.prepared = make(map[string][]byte)
+	if prior != nil {
+		if prior.channel != c || prior.channelID != c.ChannelId ||
+			prior.capturedResvID != c.ResvId && prior.capturedResvID != 0 {
+			return nil, errSTPRGBEvidenceMissing
+		}
+		// These are exact Bitcoin transaction bytes, not RGB proofs.
+		for id, tx := range prior.prepared {
+			facts.prepared[id] = append([]byte(nil), tx...)
+		}
+	}
+	obligation := c.RemoteCommitment
+	if old != nil {
+		obligation = old.RemoteCommitment
+	}
+	if obligation != nil && obligation.CommitTx != nil {
+		facts.oldRemoteTxID = obligation.CommitTx.TxID()
+		proof := obligation.AssetProofs[rgb11wallet.Protocol]
+		source := c
+		if old != nil {
+			source = old
+		}
+		facts.oldRemoteDigest = rgbLiveProofDigest(source, 2, proof)
+		facts.oldRemoteExists = facts.oldRemoteDigest != sha256.Sum256(nil)
+	}
+	facts.manager = p
+	facts.payIndex = root
+	facts.archiveBound = true
+	facts.archiveGeneration = p.stpArchive.generation.Load()
+	facts.genesisHash = GetChainParam().GenesisHash.String()
+	if resv != nil {
+		if prior != nil {
+			facts.archiveGeneration = prior.archiveGeneration
+			facts.builtRGBMain = maps.Clone(prior.builtRGBMain)
+		}
+		facts.paymentReservation = resv
+		facts.paymentOldChannel = resv.OldChannel
+		facts.reservationID = resv.Id
+		facts.reservationStatus = resv.Status
+	}
+	return facts, facts.useView().complete()
 }
 
 func stpRGBPublicFundingNameError(asset *indexer.AssetName, err error) error {
@@ -458,12 +622,36 @@ func (p *Manager) captureSTPRGBFundingName(f *stpRGBReservationEvidence, asset *
 }
 
 func captureSTPRGBEvidence(channel *Channel, asset *indexer.AssetName, inputs []string,
-	funding map[string][]byte, request []byte, prior *stpRGBReservationEvidence, old *Channel) (*stpRGBReservationEvidence, [][]byte, [][]byte, error) {
+	funding map[string][]byte, request []byte, prior *stpRGBReservationEvidence, old *Channel,
+	ownerFrames ...*rgbReadyOwnerFrame) (*stpRGBReservationEvidence, [][]byte, [][]byte, error) {
+	material := &channel.ChannelInDB
+	var ownerFrame *rgbReadyOwnerFrame
+	if len(ownerFrames) != 0 && ownerFrames[0] != nil {
+		ownerFrame = ownerFrames[0]
+		if channel.rgbOwnerRef.Load() != ownerFrame.ref || !ownerFrame.ref.matches(&channel.ChannelInDB) || channel.ResvId != 0 {
+			return nil, nil, nil, errSTPRGBEvidenceMissing
+		}
+		material = ownerFrame.channel
+		if ENABLE_TESTING {
+			Log.Infof("RGB11 operation captures existing custody from exact owner frame")
+		}
+	}
+	if ownerFrame == nil && channel.rgbOwnerRef.Load() != nil && len(material.AssetFunding[rgb11wallet.Protocol]) == 0 {
+		var view stpAssetEvidenceView
+		if prior != nil {
+			view = prior.useView()
+		}
+		frame, err := channel.manager.rgbFundingFrame(channel, view)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		material = frame
+	}
 	hasRGB := asset != nil && asset.Protocol == rgb11wallet.Protocol
 	if !hasRGB {
 		// An ordinary operation can carry forward the accepted inventory, but
 		// cannot introduce RGB proof bytes or relabel an existing RGB carrier.
-		accepted := channel.AssetFunding[rgb11wallet.Protocol]
+		accepted := material.AssetFunding[rgb11wallet.Protocol]
 		if proposed := funding[rgb11wallet.Protocol]; len(proposed) != 0 && !bytes.Equal(proposed, accepted) &&
 			(old == nil || !bytes.Equal(proposed, old.AssetFunding[rgb11wallet.Protocol])) {
 			return nil, nil, nil, fmt.Errorf("non-RGB operation proposed replacement RGB channel funding")
@@ -480,9 +668,9 @@ func captureSTPRGBEvidence(channel *Channel, asset *indexer.AssetName, inputs []
 			}
 		}
 	}
-	hasRGB = hasRGB || len(channel.AssetFunding[rgb11wallet.Protocol]) != 0 || len(funding[rgb11wallet.Protocol]) != 0
+	hasRGB = hasRGB || len(material.AssetFunding[rgb11wallet.Protocol]) != 0 || len(funding[rgb11wallet.Protocol]) != 0
 	if !hasRGB {
-		for _, commit := range []*ChannelCommitment{channel.LocalCommitment, channel.RemoteCommitment} {
+		for _, commit := range []*ChannelCommitment{material.LocalCommitment, material.RemoteCommitment} {
 			if commit != nil && len(commit.AssetProofs[rgb11wallet.Protocol]) != 0 {
 				hasRGB = true
 			}
@@ -492,7 +680,7 @@ func captureSTPRGBEvidence(channel *Channel, asset *indexer.AssetName, inputs []
 		return nil, nil, nil, nil
 	}
 	owner := channel.LocalWallet()
-	if owner == nil || channel.LocalCommitment == nil || channel.RemoteCommitment == nil {
+	if owner == nil || material.LocalCommitment == nil || material.RemoteCommitment == nil {
 		return nil, nil, nil, fmt.Errorf("missing RGB capture owner or commitments")
 	}
 	f := newSTPRGBReservationEvidence()
@@ -500,9 +688,14 @@ func captureSTPRGBEvidence(channel *Channel, asset *indexer.AssetName, inputs []
 	f.manager = channel.manager
 	f.height, f.entropy = uint64(channel.CommitHeight)+1, channel.AssetEntropy
 	f.capturedStatus, f.capturedHeight, f.capturedResvID = channel.Status, channel.CommitHeight, channel.ResvId
-	f.capturedInventory = append([]byte(nil), channel.AssetFunding[rgb11wallet.Protocol]...)
-	f.capturedLocalProof = append([]byte(nil), channel.LocalCommitment.AssetProofs[rgb11wallet.Protocol]...)
-	f.capturedRemoteProof = append([]byte(nil), channel.RemoteCommitment.AssetProofs[rgb11wallet.Protocol]...)
+	f.capturedInventory = append([]byte(nil), material.AssetFunding[rgb11wallet.Protocol]...)
+	f.capturedLocalProof = append([]byte(nil), material.LocalCommitment.AssetProofs[rgb11wallet.Protocol]...)
+	f.capturedRemoteProof = append([]byte(nil), material.RemoteCommitment.AssetProofs[rgb11wallet.Protocol]...)
+	if material != &channel.ChannelInDB || channel.rgbOwnerRef.Load() != nil {
+		f.ownerFrame = true
+		f.ownerScope, _ = rgbSTPIndexScope(channel)
+		f.payCommitDigests = payRGBCommitDigests(channel)
+	}
 	f.walletID, f.account = owner.GetId(), owner.GetSubAccount()
 	f.paymentKey = append([]byte(nil), owner.GetPaymentPubKey().SerializeCompressed()...)
 	f.requestHash, f.selectedInputs = sha256.Sum256(request), append([]string(nil), inputs...)
@@ -517,7 +710,7 @@ func captureSTPRGBEvidence(channel *Channel, asset *indexer.AssetName, inputs []
 		}
 	}
 	var inventories, packages [][]byte
-	for _, raw := range [][]byte{channel.AssetFunding[rgb11wallet.Protocol], funding[rgb11wallet.Protocol]} {
+	for _, raw := range [][]byte{material.AssetFunding[rgb11wallet.Protocol], funding[rgb11wallet.Protocol]} {
 		if len(raw) != 0 {
 			inventories = append(inventories, append([]byte(nil), raw...))
 		}
@@ -547,12 +740,12 @@ func captureSTPRGBEvidence(channel *Channel, asset *indexer.AssetName, inputs []
 		packages, err = f.captureRGBCommitSweeps(commit, packages)
 		return err
 	}
-	for _, commit := range []*ChannelCommitment{channel.LocalCommitment, channel.RemoteCommitment} {
+	for _, commit := range []*ChannelCommitment{material.LocalCommitment, material.RemoteCommitment} {
 		if err := captureCommit(commit); err != nil {
 			return nil, nil, nil, err
 		}
 	}
-	remote := channel.RemoteCommitment
+	remote := material.RemoteCommitment
 	if old != nil {
 		remote = old.RemoteCommitment
 		if err := captureCommit(old.LocalCommitment); err != nil {
@@ -899,11 +1092,12 @@ func (p *Manager) stpRGBObservedTip() RGB11L1ChainPoint {
 	return RGB11L1ChainPoint{Height: int64(height), Hash: p.status.BlockHashMapL1[height]}
 }
 
-func (c *Channel) reuseRGBConfirmedHistory(f *stpRGBReservationEvidence, tip RGB11L1ChainPoint) bool {
+func (p *Manager) reuseRGBConfirmedHistory(f *stpRGBReservationEvidence, tip RGB11L1ChainPoint) bool {
+	c := f.channel
 	if c == nil || tip.Hash == "" {
 		return false
 	}
-	state, release := c.lockRGBChannelEvidenceRuntime()
+	state, release := p.lockRGBSTPRuntime(c)
 	defer release()
 	if state.history.tip == tip && state.history.generation == f.archiveGeneration {
 		maps.Copy(f.rawTxs, state.history.raw)
@@ -969,7 +1163,7 @@ func (p *Manager) saveRGBConfirmedHistory(f *stpRGBReservationEvidence, tip RGB1
 			}
 		}
 	}
-	state, release := c.lockRGBChannelEvidenceRuntime()
+	state, release := p.lockRGBSTPRuntime(c)
 	state.history = next
 	release()
 }
@@ -986,7 +1180,7 @@ func (p *Manager) querySTPRGBFundingOnSource(f *stpRGBReservationEvidence, inven
 	provider rgb11wallet.BitcoinEvidenceProvider) error {
 	f.manager, f.archiveGeneration, f.archiveBound = p, p.stpArchive.generation.Load(), true
 	tip := p.stpRGBObservedTip()
-	reused := f.channel.reuseRGBConfirmedHistory(f, tip)
+	reused := p.reuseRGBConfirmedHistory(f, tip)
 	if err := queryRGBEvidence(f, inventories, packages, provider); err != nil {
 		return err
 	}
@@ -1146,8 +1340,8 @@ func (rgb11STPProtocol) splicingEvidence(p *Manager, channel *Channel, asset *in
 }
 
 func (rgb11STPProtocol) peerSplicingEvidence(p *Manager, channel *Channel, asset *indexer.AssetName, inputs []string,
-	funding map[string][]byte, request []byte) (stpChannelReservationState, *indexer.TickerInfo, error) {
-	facts, ticker, err := p.prepareRGBPeerChannelSplicingIn(channel, asset, inputs, funding, request)
+	funding map[string][]byte, request []byte, fresh bool) (stpChannelReservationState, *indexer.TickerInfo, error) {
+	facts, ticker, err := p.prepareRGBPeerChannelSplicingIn(channel, asset, inputs, funding, request, fresh)
 	state, err := normalizeSTPRGBReserveEvidence(facts, err)
 	return state, ticker, err
 }
@@ -1161,8 +1355,8 @@ func (rgb11STPProtocol) newExpansionEvidencePreparer(reuseReads bool) stpPrepare
 	if reuseReads {
 		reads = new(stpRGBExpansionReads)
 	}
-	return func(p *Manager, channel *Channel, asset *indexer.AssetName, point string, request []byte) (stpChannelReservationState, error) {
-		return normalizeSTPRGBReserveEvidence(p.prepareRGBExpansionEvidence(channel, asset, point, request, reads))
+	return func(p *Manager, channel *Channel, asset *indexer.AssetName, point string, request []byte, fresh bool) (stpChannelReservationState, error) {
+		return normalizeSTPRGBReserveEvidence(p.prepareRGBExpansionEvidence(channel, asset, point, request, reads, fresh))
 	}
 }
 

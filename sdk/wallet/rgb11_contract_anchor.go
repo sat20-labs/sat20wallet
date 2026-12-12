@@ -206,10 +206,18 @@ func (p *Manager) CreateRGB11DepositAnchor(ctx context.Context, contract Contrac
 	if err != nil {
 		return nil, err
 	}
-	validated, err := p.validateRGB11ChannelSource(ctx, contract.GetRuntimeBase().GetLocalWallet(),
-		contract.Address(), source, nativeproof.Current)
-	if err != nil {
-		return nil, err
+	h := rgb11DepositHandoffFrom(ctx)
+	validated := p.consumeDepositAnchorFacts(ctx, h, contract, destAddr, source)
+	if validated == nil {
+		if h != nil {
+			// No deposit handoff authority enters fallback validation/signing.
+			ctx = context.WithValue(ctx, rgb11DepositHandoffKey{}, (*rgb11DepositHandoff)(nil))
+		}
+		validated, err = p.validateRGB11ChannelSource(ctx, contract.GetRuntimeBase().GetLocalWallet(),
+			contract.Address(), source, nativeproof.Current)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(output.Assets) != 1 || output.Assets[0].Name != validated.Asset.Name ||
 		output.Assets[0].Amount.Cmp(&validated.Asset.Amount) != 0 || output.Value() != validated.Value {
