@@ -109,7 +109,7 @@ Strict 指工作区 `rgb11/strict_encoding`：固定整数为小端，集合/字
 | --- | --- | --- |
 | `wallets/global` | 第 2 节的 ManagedState，单独放在 `account/state`；index 中的 Codec 当前为 `wallets-v1`。 | `account_index_sync.go`、`account/state.go` |
 | `silentpay/<scope>` | 一个字节 `01` 表示该 scope 开启 SilentPay；未开启不输出该项。外层仍为加密 ManagedModule + DKB1。 | `silentpay_account.go` |
-| `rgb11/<scope>` | `RecoveryPackage`：Version、WalletID、AccountIndex、EngineBuildID、ProjectionRecords、EngineRecords；记录为 key/value 数组，携带恢复所需的公开证明、私有材料、活动转换等完整闭包。外部 `R11K` + codec 字节 + DEFLATE，内部紧凑 codec；当前业务 Version=1。 | `rgb11_account_provider.go`、`rgb11/recovery.go`、`rgb11/recovery_codec.go` |
+| `rgb11/<scope>` | `RecoveryPackage`：Version、WalletID、AccountIndex、EngineBuildID、ProjectionRecords、EngineRecords；记录为 key/value 数组，携带恢复所需的公开证明、私有材料、活动转换等完整闭包。外层为 `R11K`、一字节压缩标签和压缩流。默认写 `2`（Brotli level 6），仍可读 `1`（raw DEFLATE level 9）。内层 codec 与业务 Version 均为 `1`。同一作用域的业务内容仅压缩标签不同时，账户同步沿用已有签名记录。 | `rgb11_account_provider.go`、`rgb11/recovery.go`、`rgb11/recovery_codec.go` |
 
 其他模块的 index Codec 当前为 `v1`。这些 Codec 字段是 **value 内容**，不是 DKVS key；内层业务结构由 provider 负责，不能用任意模块 payload 互换。
 
@@ -121,9 +121,11 @@ Strict 指工作区 `rgb11/strict_encoding`：固定整数为小端，集合/字
 
 ### 3.3 DirectMessage 内的业务数据
 
-SDK `wallet/message_payload_codec.go` 把 `AccountMessagePayload` 编为 `AMSG` + version u8(1) + Kind + ApplicationID + Body；后三项均使用 Bitcoin CompactSize 长度前缀，Body 为原始 bytes，不经过 JSON/base64。`message_manager.go` 在编码后加密，再签名完整 DirectMessage；kind 包括 GENERIC、OFFLINE、RGB11_CONSIGNMENT、RGB11_ACK、ACCOUNT_MANAGED_ACTIVE。网络上的 mailbox key 始终使用消息 ID，业务 application ID 不直接成为 mailbox key。
+SDK `wallet/message_payload_codec.go` 把 `AccountMessagePayload` 编为 `AMSG` + version u8(1) + Kind + ApplicationID + Body；后三项均使用 Bitcoin CompactSize 长度前缀，Body 为原始 bytes，不经过 JSON/base64。`message_manager.go` 在编码后加密，再签名完整 DirectMessage；kind 包括 GENERIC、OFFLINE、RGB11_CONSIGNMENT、RGB11_CONSIGNMENT_GROUP、RGB11_ACK、ACCOUNT_MANAGED_ACTIVE。网络上的 mailbox key 始终使用消息 ID，业务 application ID 不直接成为 mailbox key。
 
 - RGB11 consignment：当前 `deliverRGB11AddressTransferStore` 发送 `AccountMessageKindRGB11Consignment`，载荷为接收方 consignment；当前发送路径为 DirectMessage。
+- RGB11 grouped consignment：普通钱包 Direct 批次给同一已绑定根账户的多个输出共用一条 `RGB11_CONSIGNMENT_GROUP`。Body 为版本 u8(1)、CompactSize 输出数（2–32）、严格升序且互异的 CompactSize vout、原生 consignment 至结尾。组 ID 绑定 Bitcoin 网络、发收账户、确定的 Bitcoin 交易主体、consignment 哈希和输出列表。仅签名账户描述符声明 capability bit 1 时使用。旧描述符仍可收单输出，重复输出组在签名前拒绝。Bitcoin 签发仍只等待每个收件 Core 的原 mailbox commit。
+- 分组发送只等待收件 Core 的真实 mailbox commit，收件钱包可以离线。钱包上线后逐输出核验并在同一作用域原子落盘，用原本机 processed 游标记录完成。钱包不发送分组 ACK。交易未确认时沿原待链路径保留保护，已确认才按链上见证完成。原邮箱 TTL 和清理规则照旧。
 - RGB11 ACK：`EncodeAddressACK` 为 4B：version u8(1)、status u8、code u16be；status 为 accepted / need-resend / rejected。
 - 账户活动备份：`AMA1` + provider 长度 u8 + provider + scope 长度 u16be + scope + SHA256(payload)(32B) + payload；由账户消息层加密投递。它与持久模块 Blob 的生命周期不同。
 - 旧 `DKWA` kind=3 offline codec 仍有定义（Version、FromPubKey、ToMailboxID、MessageID、EncryptedMessage、Metadata），但客户端 `SendOfflineMessage*` / `ReadOfflineMessages` 直接返回 `ErrDKVSMessageManagerRequired`。不能把它登记为当前消息发送协议。

@@ -1,0 +1,5 @@
+{
+  "cli": "/absolute/path/to/pinned-outbound-rgb-cli",
+  "schema": "/absolute/path/to/pinned-nia-schema",
+  "receiptTool": "/absolute/path/to/pinned-regtest-receipt-verifier"
+}

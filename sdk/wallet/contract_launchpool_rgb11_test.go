@@ -8,13 +8,13 @@ import (
 	"errors"
 	"math"
 	"math/big"
-	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	coreconsignment "github.com/sat20-labs/rgb11/consignment"
 	"github.com/sat20-labs/rgb11/schemas"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	swire "github.com/sat20-labs/satoshinet/wire"
 )
@@ -114,6 +114,7 @@ func TestRGB11LaunchImportFailure(t *testing.T) {
 		}
 	}
 	database.beforeFlush = nil
+	requireUnknownProofPSBT(t, manager, rpc.outputs[issuancePoint])
 	evidence.mu.Lock()
 	evidence.rawTx[point.Hash.String()] = original
 	evidence.mu.Unlock()
@@ -132,6 +133,7 @@ func TestRGB11LaunchImportFailure(t *testing.T) {
 	if err != nil || balance.String() != "400000" {
 		t.Fatalf("recovered NIA supply was not imported: %s: %v", balance, err)
 	}
+	assertRGB11LaunchInstallationClaim(t, manager, recovered, localAsset, issuancePoint)
 	changed := *content
 	changed.MaxSupply++
 	if _, err := manager.PrepareRGB11LaunchPool(context.Background(), "recover-genesis", &changed, request); err == nil {
@@ -146,6 +148,63 @@ func TestRGB11LaunchImportFailure(t *testing.T) {
 		if _, err := manager.PrepareRGB11LaunchPool(context.Background(), "invalid-genesis", content, invalid); err == nil {
 			t.Fatal("unsupported issuance was accepted for RGB11 launchpool")
 		}
+	}
+}
+
+func assertRGB11LaunchInstallationClaim(t *testing.T, manager *Manager, content *LaunchPoolContract,
+	asset indexer.AssetName, point string) {
+	t.Helper()
+	pool := NewLaunchPoolContractRuntime(manager)
+	pool.LaunchPoolContract = *content
+	pool.ChannelAddr = "installing-pool"
+	pool.LocalPubKey = manager.GetWallet().GetPaymentPubKey().SerializeCompressed()
+	pool.isInitiator = true
+	rgb := &rgb11Manager{Manager: manager}
+	supply := pool.launchAssetAmount(pool.MaxSupply)
+	claim, err := rgb.rgb11LaunchInstallationClaim(pool, pool.Address(), asset, supply)
+	if err != nil {
+		t.Fatalf("fixed issuance claim was not authorized: %v", err)
+	}
+	if _, err := rgb.rgb11LaunchInstallationClaim(pool, pool.Address(), asset,
+		pool.launchAssetAmount(pool.MaxSupply-1)); err == nil {
+		t.Fatal("partial supply was accepted as installation")
+	}
+	if _, err := rgb.rgb11LaunchInstallationClaim(pool, "another-pool", asset, supply); err == nil {
+		t.Fatal("changed beneficiary was accepted as installation")
+	}
+	issuer := pool.LocalPubKey
+	pool.LocalPubKey = []byte("another issuer")
+	_, err = rgb.rgb11LaunchInstallationClaim(pool, pool.Address(), asset, supply)
+	pool.LocalPubKey = issuer
+	if err == nil {
+		t.Fatal("another wallet was accepted as the issuer")
+	}
+	if _, available, err := rgb.rgb11SpendInputClaim(point, ""); err != nil || available {
+		t.Fatalf("ordinary send selected the launch installation source: %v", err)
+	}
+	rgb.launchInputClaim = claim
+	source, available, err := rgb.rgb11SpendInputClaim(point, "")
+	if err != nil || !available || source != string(rgb11LaunchPoolKey("source", point)) {
+		t.Fatalf("fixed source was unavailable for installation: %q %v %v", source, available, err)
+	}
+	if _, available, err := rgb.rgb11SpendInputClaim("other:0", ""); err != nil || available {
+		t.Fatalf("installation selected a different source: %v", err)
+	}
+	selected := []rgb11SpendAllocation{{proof: &rgb11wallet.AllocationProof{OutPoint: point}, target: true,
+		asset: &indexer.AssetInfo{Name: asset, Amount: *supply.Clone()}, inputClaimOwner: source}}
+	if _, err := rgb.rgb11SpendInputClaims(selected, supply.Value.Uint64()-1, false); err == nil {
+		t.Fatal("partial payment received a full-supply authorization")
+	}
+	sources, err := rgb.rgb11SpendInputClaims(selected, supply.Value.Uint64(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.utxoLockerL1.tryReserveWithInputClaims([]string{point}, sdkcommon.UtxoLockRGBPending,
+		"fixed-install", sources, sdkcommon.UtxoLockRGB); err != nil {
+		t.Fatalf("fixed installation could not reserve its own carrier: %v", err)
+	}
+	if err := manager.utxoLockerL1.ReleaseReservation([]string{point}, "fixed-install"); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -171,7 +230,7 @@ func TestRGB11LaunchFixedAnchor(t *testing.T) {
 	pool := NewLaunchPoolContractRuntime(&Manager{db: database})
 	pool.LaunchPoolContract = *rgb11LaunchTestContent()
 	pool.AssetName = indexer.AssetName{Protocol: rgb11wallet.Protocol, Type: indexer.ASSET_TYPE_FT, Ticker: "pool@aaaa"}
-	pool.RGBPrecision, pool.RGBGenesisHash, pool.RGBSourcePoint = 2, strings.Repeat("b", 64), strings.Repeat("c", 64)+":0"
+	pool.AssetDependencies = map[string][]byte{rgb11wallet.Protocol: (rgb11LaunchPoolIdentity{precision: 2}).encode()}
 	pool.ChannelAddr = "rgb11-launchpool-fixed-anchor"
 	tx := swire.NewMsgTx(swire.TxVersion)
 	tx.AddTxIn(&swire.TxIn{PreviousOutPoint: swire.OutPoint{Index: swire.AnchorTxOutIndex}, SignatureScript: []byte("signed fixed invoice")})
@@ -246,7 +305,8 @@ func TestRGB11LaunchConnectedEdges(t *testing.T) {
 func TestRGB11FractionalMint(t *testing.T) {
 	pool := NewLaunchPoolContractRuntime(&Manager{db: newMemoryKVDB()})
 	pool.LaunchPoolContract = *rgb11LaunchTestContent()
-	pool.AssetName.Protocol, pool.RGBPrecision, pool.Divisibility, pool.Limit = rgb11wallet.Protocol, 2, 2, 200_000
+	pool.AssetName.Protocol, pool.Divisibility, pool.Limit = rgb11wallet.Protocol, 2, 200_000
+	pool.AssetDependencies = map[string][]byte{rgb11wallet.Protocol: (rgb11LaunchPoolIdentity{precision: 2}).encode()}
 	for _, test := range []struct {
 		amount string
 		value  int64
@@ -271,7 +331,11 @@ func TestRGB11FractionalMint(t *testing.T) {
 		t.Fatal("RGB11 launch percentages discarded fractional tokens")
 	}
 	pool.MintAmtPerSat = 2
-	large, err := pool.rgb11LaunchMintAmount(math.MaxInt64)
+	accounting := pool.launchPoolAccounting()
+	if accounting == nil {
+		t.Fatal("RGB11 launch pool did not select protocol accounting")
+	}
+	large, err := accounting.launchPoolMintAmount(&pool.LaunchPoolContract, math.MaxInt64)
 	want := new(big.Int).Mul(big.NewInt(math.MaxInt64), big.NewInt(200))
 	if err != nil || large.Value.Cmp(want) != 0 {
 		t.Fatalf("RGB11 payment conversion overflowed before quota checks: %v", err)

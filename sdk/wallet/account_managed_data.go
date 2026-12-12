@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/sat20-labs/sat20wallet/sdk/account"
+	"github.com/sat20-labs/sat20wallet/sdk/common"
 )
 
 const (
@@ -27,6 +28,14 @@ func (s AccountManagedDataScope) ID() string {
 	return strings.ToLower(strings.TrimSpace(s.Network)) + "/" +
 		strings.ToLower(strings.TrimSpace(s.WalletFingerprint)) + "/" +
 		strconv.FormatUint(uint64(s.AccountIndex), 10)
+}
+
+func (p *Manager) localAccountScopeForWallet(w common.Wallet) AccountManagedDataScope {
+	network := _chain
+	if p.cfg != nil {
+		network = p.cfg.Chain
+	}
+	return AccountManagedDataScope{Network: network, WalletFingerprint: walletFingerprint(w), AccountIndex: w.GetSubAccount()}
 }
 
 type AccountManagedDataCatalog struct {

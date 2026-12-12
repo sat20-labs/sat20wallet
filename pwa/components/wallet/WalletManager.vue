@@ -305,6 +305,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { useToast } from '@/components/ui/toast-new'
 import { useApproveStore, useWalletStore } from '@/store'
 import { withWalletPassword } from '@/lib/walletPasswordPrompt'
+import { localWalletError } from '@/lib/walletPersistence'
 import { storeToRefs } from 'pinia'
 import { WalletData } from '@/types'
 import { Message } from '@/types/message'
@@ -521,7 +522,7 @@ const createWallet = async () => {
     toast({
       variant: 'destructive',
       title: t('walletComponents.error'),
-      description: error.message || t('walletComponents.walletCreateFailed')
+      description: localWalletError(t, error) || t('walletComponents.walletCreateFailed')
     })
   } finally {
     isCreating.value = false
@@ -578,11 +579,11 @@ const importWallet = async () => {
       toast({ title: t('walletComponents.walletImportedTitle'), description: t('walletComponents.walletReload'), variant: 'default' })
       return
     }
-    importError.value = error.message || t('walletComponents.walletImportFailed')
+    importError.value = localWalletError(t, error) || t('walletComponents.walletImportFailed')
     toast({
       variant: 'destructive',
       title: t('walletComponents.error'),
-      description: error.message
+      description: importError.value
     })
   } finally {
     mnemonic = ''

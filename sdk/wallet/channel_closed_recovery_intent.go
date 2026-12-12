@@ -253,7 +253,11 @@ func (p *Manager) persistClosedChannelIntentFunding(owner *LocalActionPerformDat
 					err = batch.Put([]byte(GetChannelKey(intent.ChannelID)), channelRaw)
 				}
 				if err == nil {
-					err = batch.Flush()
+					if saveChannel {
+						err = p.flushChannelInputClaims(batch, GetChannelKey(intent.ChannelID), &funding.Channel.ChannelInDB)
+					} else {
+						err = batch.Flush()
+					}
 				}
 				batch.Close()
 			}
@@ -549,7 +553,7 @@ func (p *Manager) funderClosedReopenForWallet(w common.Wallet, client NodeRPCCli
 	if freshOpen {
 		// This captured-wallet path replaces the public reopen branch. Preserve
 		// its exact old RGB proof before the fresh c- record can replace it.
-		if err := p.preserveSTPRGBClosedChannelSourceForWallet(intent.ChannelID, w); err != nil {
+		if err := p.preserveClosedSourceForWallet(intent.ChannelID, w); err != nil {
 			return "", err
 		}
 		if opts.NeedSendFundingTx && len(opts.Outpoints) == 0 {

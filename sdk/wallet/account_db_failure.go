@@ -39,6 +39,8 @@ func (p *Manager) stopAccountDB(err error) error {
 		return err
 	}
 	failure := fmt.Errorf("%w: %w", ErrAccountDBStopped, err)
-	p.accountDBFault.CompareAndSwap(nil, &failure)
+	if p.accountDBFault.CompareAndSwap(nil, &failure) {
+		p.signalAccountBackupChange()
+	}
 	return p.accountDBFailure()
 }

@@ -3,17 +3,25 @@ package wallet
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
+	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
+	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
+	swire "github.com/sat20-labs/satoshinet/wire"
 )
 
 type controlledRGB11BroadcastEvidence struct {
@@ -86,97 +94,104 @@ func setRGB11BroadcastTestStore(t testing.TB, manager *Manager, db indexer.KVDB)
 	if err := store.SetScope(rgb11StorageScope(manager.status.CurrentWallet, manager.status.CurrentAccount)); err != nil {
 		t.Fatal(err)
 	}
+	// Swap only the local DB transport. Each mutation must still publish
+	// the private journal and its common reservation in the same batch.
+	store.SetReservationPersistence(manager.rgbManager)
 	manager.rgbManager.projectionStore = store
 	return store
 }
 
-// Broadcast-response tests begin after authorization and signing, using a real
-// Bitcoin signature. The expired-cancel fixture itself remains unsigned.
-func newRGB11BroadcastFixture(t *testing.T) *expiredCancelFixture {
-	t.Helper()
-	return signRGBBroadcastFixture(t, newExpiredCancelFixture(t, 1))
+type rgb11BroadcastFixture struct {
+	manager     *Manager
+	evidence    *rgb11AddressEvidence
+	transferIDs []string
+	witnessTxID string
 }
 
-// Only these broadcast-response groups establish an account baseline. The
-// original fixture remains unchanged for callers testing another boundary.
-func newRGBBroadcastGroup(t *testing.T, state accountGroupState) *expiredCancelFixture {
+// Exercise production preparation and durable Direct delivery. In contrast
+// to the local cancellation fixtures, the PSBT commits the exact official
+// input assignments to a real RGB witness and is still unsigned.
+func newRGB11DeliveredBroadcastFixture(t *testing.T) *rgb11BroadcastFixture {
 	t.Helper()
-	oldChain := _chain
-	_chain = "testnet"
-	t.Cleanup(func() { _chain = oldChain })
-	fixture, seeds := buildExpiredCancelFixture(t, 1)
-	if state == accountGroupReady {
-		info := fixture.manager.walletInfoMap[fixture.manager.status.CurrentWallet]
-		if info == nil {
-			t.Fatal("active broadcast group has no original wallet metadata")
-		}
-		if info.Name == "" {
-			info.Name = "RGB broadcast"
-		}
-		prepareRGBGroup(t, fixture.manager, state,
-			"inflict resource march liquid pigeon salad ankle miracle badge twelve smart wire", "password")
-	} else {
-		prepareRGBGroup(t, fixture.manager, state)
+	// Direct recipient discovery requires an authenticated, advertised
+	// capability. The local maintenance fixture deliberately lacks it.
+	sender, recipient, asset, evidence, _ := newRGB11GenericSendFixture(t)
+	runtime := sender.rgbManager
+	runtime.scopeStates.stopReconciliations()
+	prepared, err := runtime.prepareRGB11AddressBatch(context.Background(), []RGB11AddressSendRequest{{
+		ReceiverAddress: recipient.wallet.GetAddress(), AssetName: asset.AssetName,
+		AmountRaw: "10000", FeeRate: 2, MinConfirmations: 1,
+	}}, dkvsindexer.RecordVerificationOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	seedExpiredCancelFixture(t, fixture, seeds)
-	return signRGBBroadcastFixture(t, fixture)
+	transferID := prepared.State.TransferID
+	before := assertRGB11UnsignedPending(t, runtime, transferID)
+	packet, err := psbt.NewFromRawBytes(bytes.NewReader(before.SignedPSBT), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings, err := readRGB11SpendBindings(packet)
+	if err != nil {
+		t.Fatalf("broadcast fixture has no exact RGB commitment: %v", err)
+	}
+	carrying := 0
+	for _, binding := range bindings {
+		carrying += len(binding.opouts)
+	}
+	if carrying != 1 {
+		t.Fatalf("broadcast fixture commits %d assignments, want one", carrying)
+	}
+	result, err := runtime.deliverRGBAddress(transferID)
+	if err != nil || result == nil || result.Broadcast || result.RecordKey == "" || result.RecordHash == "" {
+		t.Fatalf("persist genuine Direct mailbox receipt: result=%+v err=%v", result, err)
+	}
+	delivered := assertRGB11UnsignedPending(t, runtime, transferID)
+	if delivered.State.Status != "delivered" || !rgbDeliveryReady(delivered) ||
+		delivered.State.DeliveryRecordKey != result.RecordKey || delivered.State.DeliveryRecordHash != result.RecordHash ||
+		!bytes.Equal(delivered.SignedPSBT, before.SignedPSBT) {
+		t.Fatal("mailbox did not preserve the exact unsigned preparation")
+	}
+	evidence.mu.Lock()
+	broadcasts := evidence.broadcastCount
+	evidence.mu.Unlock()
+	if broadcasts != 0 {
+		t.Fatal("preparation or delivery unexpectedly broadcast")
+	}
+	return &rgb11BroadcastFixture{manager: sender, evidence: evidence, transferIDs: []string{transferID}, witnessTxID: prepared.TxID}
 }
 
-func signRGBBroadcastFixture(t *testing.T, fixture *expiredCancelFixture) *expiredCancelFixture {
+// Only the observed-witness fixture needs a signed transaction before it
+// enters the recovery code. Use the production signer without a backend call.
+func newRGB11BroadcastFixture(t *testing.T) *rgb11BroadcastFixture {
 	t.Helper()
+	fixture := newRGB11DeliveredBroadcastFixture(t)
 	runtime := fixture.manager.rgbManager
-	pending, err := runtime.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	packet, err := psbt.NewFromRawBytes(bytes.NewReader(pending.SignedPSBT), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script, err := AddrToPkScript(fixture.manager.wallet.GetAddress(), &chaincfg.TestNet4Params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	packet.Inputs[0].WitnessUtxo = wire.NewTxOut(100_000, script)
-	var prepared bytes.Buffer
-	if err := packet.Serialize(&prepared); err != nil {
-		t.Fatal(err)
-	}
-	if err := fixture.manager.wallet.SignPsbt(packet); err != nil {
-		t.Fatal(err)
-	}
-	if err := psbt.MaybeFinalizeAll(packet); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := psbt.Extract(packet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var signed bytes.Buffer
-	if err := tx.Serialize(&signed); err != nil {
-		t.Fatal(err)
-	}
-	pending.SignedTx, pending.SignedPSBT = signed.Bytes(), prepared.Bytes()
-	pending.State.Status, pending.State.AckStatus = "delivered", "mailbox-committed"
-	pending.State.DeliveryAcknowledged = false
-	pending.State.RelayDurability = rgbMailboxCommitted
-	pending.State.DeliveryMode = "direct"
-	pending.State.DeliveryRecordKey, pending.State.DeliveryRecordHash = "/mail/test/msg", "durable-record-hash"
+	pending := assertRGB11UnsignedPending(t, runtime, fixture.transferIDs[0])
+	pending.State.Status = rgb11StatusBroadcastAttempted
 	if err := runtime.projectionStore.SavePendingTransferState(pending); err != nil {
 		t.Fatal(err)
+	}
+	unsigned := cloneRGB11BroadcastIntent(pending)
+	if err := runtime.signRGB11OrdinaryBatch([]*rgb11wallet.PendingTransfer{pending}); err != nil {
+		t.Fatalf("create authentic signed witness without broadcasting: %v", err)
+	}
+	signed, err := runtime.projectionStore.LoadPendingTransfer(pending.State.TransferID)
+	if err != nil || !validRGB11SigningTransition(unsigned, signed) {
+		t.Fatalf("fixture did not retain an authentic signed witness: %v", err)
 	}
 	return fixture
 }
 
 func TestRGB11BroadcastUnknownPersistsIrreversibleIntent(t *testing.T) {
-	fixture := newRGBBroadcastGroup(t, accountGroupInactive)
+	fixture := newRGB11DeliveredBroadcastFixture(t)
 	evidence := &controlledRGB11BroadcastEvidence{
 		BitcoinEvidenceProvider: fixture.evidence,
 		err:                     context.DeadlineExceeded,
 	}
 	runtime := fixture.manager.rgbManager
 	runtime.evidence = evidence
-	runtime.scopeStates = nil // keep the test deterministic; reconciliation is inspected explicitly below.
+	runtime.scopeStates.stopReconciliations() // keep the real registry; inspect reconciliation eligibility below.
 	pending, err := runtime.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])
 	if err != nil {
 		t.Fatal(err)
@@ -207,7 +222,7 @@ func TestRGB11BroadcastUnknownPersistsIrreversibleIntent(t *testing.T) {
 }
 
 func TestRGB11BroadcastEmptyBackendTxIDRemainsUnknown(t *testing.T) {
-	fixture := newRGBBroadcastGroup(t, accountGroupInactive)
+	fixture := newRGB11DeliveredBroadcastFixture(t)
 	evidence := &controlledRGB11BroadcastEvidence{
 		BitcoinEvidenceProvider: fixture.evidence,
 		// A successful response without the expected txid is not proof that
@@ -216,7 +231,7 @@ func TestRGB11BroadcastEmptyBackendTxIDRemainsUnknown(t *testing.T) {
 	}
 	runtime := fixture.manager.rgbManager
 	runtime.evidence = evidence
-	runtime.scopeStates = nil
+	runtime.scopeStates.stopReconciliations()
 	pending, err := runtime.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])
 	if err != nil {
 		t.Fatal(err)
@@ -369,7 +384,7 @@ func TestRGB11BroadcastPersistenceFailureRecoversFromBitcoinEvidence(t *testing.
 }
 
 func TestRGB11AddressBroadcastUsesDurableIntent(t *testing.T) {
-	fixture := newRGBBroadcastGroup(t, accountGroupInactive)
+	fixture := newRGB11DeliveredBroadcastFixture(t)
 	evidence := &controlledRGB11BroadcastEvidence{
 		BitcoinEvidenceProvider: fixture.evidence,
 		err:                     context.DeadlineExceeded,
@@ -377,20 +392,7 @@ func TestRGB11AddressBroadcastUsesDurableIntent(t *testing.T) {
 	runtime := fixture.manager.rgbManager
 	runtime.evidence = evidence
 	runtime.scopeStates.stopReconciliations()
-	pending, err := runtime.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	pending.State.Status = "delivered"
-	pending.State.AckStatus = "mailbox-committed"
-	pending.State.DeliveryAcknowledged = false
-	pending.State.RelayDurability = rgbMailboxCommitted
-	pending.State.DeliveryMode = "direct"
-	pending.State.DeliveryRecordHash = "durable-record-hash"
-	pending.State.DeliveryRecordKey = "/mail/test/msg"
-	if err := runtime.projectionStore.SavePendingTransferState(pending); err != nil {
-		t.Fatal(err)
-	}
+	pending := assertRGB11UnsignedPending(t, runtime, fixture.transferIDs[0])
 	txID, err := runtime.BroadcastRGB11AddressTransfer(fixture.transferIDs[0])
 	if !errors.Is(err, ErrRGB11BroadcastResultUnknown) || txID != fixture.witnessTxID {
 		t.Fatalf("address broadcast did not preserve ambiguous txid: txid=%s err=%v", txID, err)
@@ -399,8 +401,8 @@ func TestRGB11AddressBroadcastUsesDurableIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.State.Status != rgb11StatusBroadcastAttempted {
-		t.Fatalf("address broadcast status=%s", stored.State.Status)
+	if stored.State.Status != rgb11StatusBroadcastAttempted || !validRGB11SigningTransition(pending, stored) || evidence.calls() != 1 {
+		t.Fatalf("address broadcast did not send exactly one signed, durable intent: status=%s calls=%d", stored.State.Status, evidence.calls())
 	}
 }
 
@@ -411,11 +413,11 @@ func TestRGB11BroadcastResultPreservesNewerLocalState(t *testing.T) {
 			name = "newer-settled-state"
 		}
 		t.Run(name, func(t *testing.T) {
-			fixture := newRGBBroadcastGroup(t, accountGroupInactive)
+			fixture := newRGB11DeliveredBroadcastFixture(t)
 			manager := fixture.manager.rgbManager
 			evidence := &controlledRGB11BroadcastEvidence{BitcoinEvidenceProvider: fixture.evidence, txID: fixture.witnessTxID}
 			manager.evidence = evidence
-			manager.scopeStates = nil
+			manager.scopeStates.stopReconciliations()
 			pending, err := manager.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])
 			if err != nil {
 				t.Fatal(err)
@@ -457,4 +459,275 @@ func TestRGB11BroadcastResultPreservesNewerLocalState(t *testing.T) {
 // Preserve the real atomic backend while retaining this fixture's fault hook.
 func (db *failNthFlushDB) NewAtomicWriteBatch() indexer.WriteBatch {
 	return &failNthFlushBatch{WriteBatch: db.KVDB.(indexer.AtomicWriteBatchDB).NewAtomicWriteBatch(), owner: db}
+}
+
+func TestRGB11StartupPreservesRewoundCarrierAgainstOldSettlement(t *testing.T) {
+	// This test replays local startup history only; it never signs or broadcasts.
+	fixture := newExpiredCancelFixture(t, 1)
+	manager := fixture.manager
+	manager.rgbManager.scopeStates.stopReconciliations()
+	pending, err := manager.rgbManager.projectionStore.LoadPendingTransfer(fixture.transferIDs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending.State.Status = "settled"
+	if err := manager.rgbManager.projectionStore.SavePendingTransferState(pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.utxoLockerL1.ConsumeReservation([]string{fixture.input}, pending.ReservationID); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := NewAtomicWriteBatch(manager.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer batch.Close()
+	if err := manager.utxoLockerL1.stageRGB11CarrierSpend(batch, fixture.input, 210); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.utxoLockerL1.rewindRGB11CarrierSpends(209); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.restoreLocalRGB11CarrierLocks(manager.localRGB11Accounts()); err != nil {
+		t.Fatalf("startup rejected an input already protected by a rewind: %v", err)
+	}
+	row := manager.utxoLockerL1.GetLockedUtxoList()[fixture.input]
+	if !isRGB11CarrierLock(row) || row.ReservationID != "" {
+		t.Fatalf("old settlement consumed or reassigned restored protection: %+v", row)
+	}
+}
+
+type rgb11PairedBroadcastRPC struct {
+	IndexerRPCClient
+	t          *testing.T
+	bitcoin    string
+	acceptedL2 string
+	l2ID       string
+	l2Attempts int
+}
+
+// At the second attempt the L2 backend accepts the exact descend but loses the reply.
+func (r *rgb11PairedBroadcastRPC) BroadCastTx_SatsNet(tx *swire.MsgTx) (string, error) {
+	r.l2Attempts++
+	if tx.TxID() != r.l2ID {
+		r.t.Fatal("retry dispatched a different L2 transaction")
+	}
+	if r.l2Attempts == 2 {
+		var err error
+		r.acceptedL2, err = EncodeMsgTx_SatsNet(tx)
+		if err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	return "", context.DeadlineExceeded
+}
+
+func (r *rgb11PairedBroadcastRPC) GetRawTx(txid string) (string, error) {
+	if txid != r.l2ID {
+		r.t.Fatal("unexpected transaction query")
+	}
+	return r.acceptedL2, nil
+}
+
+func (r *rgb11PairedBroadcastRPC) TestRawTx_Bitcoin(raw []string) error {
+	if len(raw) != 1 || raw[0] != r.bitcoin {
+		r.t.Fatal("acceptance check used a different Bitcoin witness")
+	}
+	return nil
+}
+
+func TestRGB11PairedBroadcastRetriesExactL2BeforeBitcoin(t *testing.T) {
+	f := newRGB11BroadcastFixture(t)
+	runtime := f.manager.rgbManager
+	pending, err := runtime.projectionStore.LoadPendingTransfer(f.transferIDs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	const contract = "paired-retry"
+	dependencies, err := rgbSignToWire(rgb11SigningDependency{PairedDescend: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := json.Marshal(wwire.RemoteSignMoreData_Contract{ContractURL: contract, AssetDependencies: dependencies})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending.ChannelSend = &rgb11wallet.ChannelSendData{Reason: "contract", MoreData: envelope, Signed: true}
+	if err := runtime.projectionStore.SavePendingTransferState(pending); err != nil {
+		t.Fatal(err)
+	}
+	btc, err := decodeRGB11BroadcastTx(pending.SignedTx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2 := swire.NewMsgTx(2)
+	l2.AddTxIn(swire.NewTxIn(&swire.OutPoint{Index: 5}, nil, nil))
+	commitment, err := sindexer.NullDataScript(sindexer.CONTENT_TYPE_DESCENDING, []byte(btc.TxID()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2.AddTxOut(swire.NewTxOut(0, nil, commitment))
+	msg := &swire.DirectMessage{SenderAccount: pending.State.SenderAccountID, RecipientAccount: pending.State.ReceiverAccountID,
+		MessageID: strings.Repeat("01", 16), SenderMsgID: 1, Ciphertext: []byte("test envelope archived with the paired withdrawal")}
+	digest, err := swire.DirectMessageSigningHash(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg.SenderSignature, err = runtime.wallet.(*InternalWallet).SignSchnorrMessage(digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	mail, err := swire.SerializeDirectMessage(msg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := &RGB11SigningProof{Consignment: pending.LocalConsignment, RecipientMail: [][]byte{mail}}
+	proof.RecipientMailSignature, err = signRGB11WithdrawalMail(runtime.wallet, contract, btc.TxID(), proof.RecipientMail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.manager.RecordRGB11ContractBroadcast(contract, []*wire.MsgTx{btc}, []*swire.MsgTx{l2}, proof, runtime.wallet.GetPaymentPubKey()); err != nil {
+		t.Fatal(err)
+	}
+	rpc := &rgb11PairedBroadcastRPC{t: t, bitcoin: hex.EncodeToString(pending.SignedTx), l2ID: l2.TxID()}
+	manager := NewIndexerRPCClientMgr()
+	manager.Set(rpc)
+	f.manager.l1IndexerClient, f.manager.l2IndexerClient = manager, manager
+	evidence := &controlledRGB11BroadcastEvidence{BitcoinEvidenceProvider: f.evidence, txID: btc.TxID(), onAccepted: func(raw []byte, id string) error {
+		if !bytes.Equal(raw, pending.SignedTx) || id != btc.TxID() || rpc.acceptedL2 == "" {
+			return errors.New("Bitcoin witness broadcast before the fixed L2 was known")
+		}
+		return nil
+	}}
+	runtime.evidence = evidence
+	for attempt := 1; attempt <= 2; attempt++ {
+		id, err := runtime.BroadcastRGB11AddressTransfer(pending.State.TransferID)
+		if id != btc.TxID() || !errors.Is(err, ErrRGB11BroadcastResultUnknown) ||
+			!errors.Is(err, context.DeadlineExceeded) || evidence.calls() != 0 || rpc.l2Attempts != attempt {
+			t.Fatalf("L2 attempt %d proceeded to BTC or changed the plan: id=%s err=%v btc=%d l2=%d",
+				attempt, id, err, evidence.calls(), rpc.l2Attempts)
+		}
+	}
+	// A damaged dependency cannot downgrade the durable pair to plain BTC.
+	pending.ChannelSend.MoreData = []byte("{}")
+	if err := runtime.projectionStore.SavePendingTransferState(pending); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.BroadcastRGB11AddressTransfer(pending.State.TransferID); !errors.Is(err, ErrRGB11Inconsistent) ||
+		rpc.l2Attempts != 2 || evidence.calls() != 0 {
+		t.Fatalf("corrupt paired journal escaped to a broadcaster: %v", err)
+	}
+	pending.ChannelSend.MoreData = envelope
+	if err := runtime.projectionStore.SavePendingTransferState(pending); err != nil {
+		t.Fatal(err)
+	}
+	// A deployed Core has no second wallet cursor. Its real paired-send
+	// retry must nevertheless stop on the branch recorded by Core.
+	originalCfg := f.manager.cfg
+	coreCfg := sdkcommon.Config{Chain: "testnet"}
+	if originalCfg != nil {
+		coreCfg = *originalCfg
+	}
+	coreCfg.Mode = BOOTSTRAP_NODE
+	f.manager.cfg = &coreCfg
+	t.Cleanup(func() { f.manager.cfg = originalCfg })
+	anchor := l1CarrierFixturePoint(99, "paired ancestor")
+	old := l1CarrierFixturePoint(100, "paired old branch")
+	next := l1CarrierFixturePoint(100, "paired replacement")
+	for _, point := range []l1CarrierPoint{anchor, old} {
+		if err := f.manager.SaveBlockMonitorProgress(true, int(point.Height), point.Hash, 7); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.manager.BeginL1BranchRecovery(int(old.Height), old.Hash, next.Hash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.BroadcastRGB11AddressTransfer(pending.State.TransferID); !errors.Is(err, errL1BranchRecoveryInProgress) ||
+		rpc.l2Attempts != 2 || evidence.calls() != 0 {
+		t.Fatalf("core fork did not defer the exact unobserved Bitcoin replay: %v", err)
+	}
+	if err := f.manager.SaveL1BranchRollback(int(anchor.Height), anchor.Hash, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.manager.SaveBlockMonitorProgress(true, int(next.Height), next.Hash, 7); err != nil {
+		t.Fatal(err)
+	}
+	fork, tip := f.manager.coreL1BranchState()
+	if err := f.manager.acknowledgeCoreL1Branch(fork, tip); err != nil {
+		t.Fatal(err)
+	}
+	id, err := runtime.BroadcastRGB11AddressTransfer(pending.State.TransferID)
+	if id != btc.TxID() || err != nil || evidence.calls() != 1 || rpc.l2Attempts != 2 {
+		t.Fatalf("exact observed L2 did not resume one BTC submission: id=%s err=%v btc=%d l2=%d",
+			id, err, evidence.calls(), rpc.l2Attempts)
+	}
+}
+
+func TestRGB11RuntimeDisputedReservationNeverDispatches(t *testing.T) {
+	fixture := newRGB11BroadcastFixture(t)
+	runtime := fixture.manager.rgbManager
+	id := fixture.transferIDs[0]
+	pending, err := runtime.projectionStore.LoadPendingTransfer(id)
+	if err != nil || pending.State.Status != rgb11StatusBroadcastAttempted || !rgb11PendingHasWitness(pending) {
+		t.Fatalf("fixture needs a durable attempted signed witness: %v", err)
+	}
+	tweak := *pending
+	tweak.State.Status = "rejected"
+	current, err := runtime.projectionStore.ReadLocalRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := rgb11wallet.UpsertLocalPending(current, &tweak)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, key := runtime.rgb11ScopeKey(), "pending-"+id
+	var private []byte
+	for _, row := range candidate {
+		if row.Key == key {
+			private = row.Value
+			break
+		}
+	}
+	privateKey := []byte("rgb11-" + scope + "-" + key)
+	if len(private) == 0 {
+		t.Fatal("fixture did not construct the contradictory private pending record")
+	}
+	if err := runtime.db.Write(privateKey, private); err != nil {
+		t.Fatal(err)
+	}
+	if conflicts := runtime.rgb11ScopeState().ReservationConflicts; len(conflicts) != 0 {
+		t.Fatal("fixture must discover the conflict in the actual fresh dispatch, not through cold RAM")
+	}
+	commonKey := []byte(GetResvKey(RESV_TYPE_RGB11, rgb11TransferResvID(scope, "send:"+id)))
+	common, err := runtime.db.Read(commonKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks := runtime.utxoLockerL1.GetLockedUtxoList()
+	probe := &controlledRGB11BroadcastEvidence{BitcoinEvidenceProvider: fixture.evidence, txID: fixture.witnessTxID}
+	runtime.evidence = probe
+	if _, visible := runtime.expectedRGB11TransactionStatus(pending); visible {
+		t.Fatal("fixture must attempt the actual backend, not merely recover an observed witness")
+	}
+	if txid, err := runtime.broadcastRGB11PendingBatch([]*rgb11wallet.PendingTransfer{pending}, nil); txid != fixture.witnessTxID ||
+		!errors.Is(err, ErrRGB11ConflictNeedsReview) || probe.calls() != 0 {
+		t.Fatalf("a contradictory durable reservation reached dispatch: txid=%s err=%v backend=%d", txid, err, probe.calls())
+	}
+	candidate, err = runtime.projectionStore.ReadLocalRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCommon, err := runtime.db.Read(commonKey)
+	if err != nil || !bytes.Equal(common, gotCommon) {
+		t.Fatalf("dispatch changed the common witness: %v", err)
+	}
+	gotPrivate, err := runtime.db.Read(privateKey)
+	if err != nil || !bytes.Equal(private, gotPrivate) ||
+		!reflect.DeepEqual(locks, runtime.utxoLockerL1.GetLockedUtxoList()) {
+		t.Fatalf("dispatch changed the private witness or its exact locks: %v (%d rows)", err, len(candidate))
+	}
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { expect } from '@playwright/test'
+import { Transaction } from 'bitcoinjs-lib'
 import { loadEnv } from 'vite'
 import { setupAccount } from './account-fixture-e2e.mjs'
 import { waitForAccountWrite } from './account-management-usage-e2e.mjs'
@@ -10,10 +11,23 @@ const messages = JSON.parse(readFileSync(new URL('../../locales/en.json', import
 const tr = messages.rgb11Transfer
 const inv = messages.rgb11Invoice
 const pwaRoot = fileURLToPath(new URL('../../', import.meta.url))
+const offlineBalanceCase = 'RGB PWA: local NIA balance survives an unavailable public Bitcoin summary'
+export const rgbOfficialOutCase = 'RGB PWA: original CLI no-expiry invoice is rejected before a transfer is saved'
+export const rgbOfficialAcceptCase = 'RGB PWA: official CLI accepts the confirmed no-expiry invoice transfer'
+import { rgbChildInvoiceCase, runRgbChildInvoice } from './rgb-child-invoice-e2e.mjs'
+export const rgbColdCheckpointCase = 'RGB PWA: first Witness receive settles after a same-backup cold reopen with a canonical local checkpoint'
+export const rgbColdProbeCases = Object.freeze([
+  'RGB PWA: first Witness receive settles after a same-backup cold reopen without a prior checkpoint',
+  'RGB PWA: two independently relayed Witness invoices survive one sender cold reopen and each broadcast once',
+])
+
+export const rgbScopeCase = 'RGB PWA: NIA Direct between roots keeps the created subaccount separate'
+export const rgbPriBackupCase = 'RGB PWA: account backup restores exact RGB holdings and history in a clean browser'
 export const requiredPwaRgbCases = [
   'RGB PWA: NIA manual batch review receipt cancellation and pending resume',
   'RGB PWA: IFA issue and inflation through actual forms',
   'RGB PWA: UDA direct transfer pending status and confirmed receipt',
+  offlineBalanceCase,
 ]
 const poll = { timeout: 180000, intervals: [500, 1000, 2000] }
 
@@ -23,7 +37,7 @@ export async function runPwaRgbCases(t, fixture) {
   const explorerBase = network === 'testnet'
     ? 'https://mempool.space/testnet4'
     : loadEnv('regtest', pwaRoot, 'VITE_').VITE_SAT20_REGTEST_L1_MEMPOOL_URL
-  const { walletCall, accountCall } = t
+  const { walletCall, accountCall, ready, unlock } = t
   const actors = fixture.rgbWallets || { sender: fixture.basicWallet, recipient: fixture.recipient }
   const pages = []
   const button = (scope, name) => scope.getByRole('button', { name, exact: true })
@@ -32,9 +46,9 @@ export async function runPwaRgbCases(t, fixture) {
   const assetNameKey = name => `${name.Protocol}:${name.Type}:${name.Ticker}`
   const assetDisplay = async (page, key, expectedName) => {
     const info = JSON.parse((await walletCall(page, 'getTickerInfo', key)).ticker)
-    assert.equal(assetNameKey(info.name), key, 'RGB ticker info must preserve the full asset identity')
+    assert.equal(assetNameKey(info.name), key, 'RGB ticker info must preserve the canonical asset name')
     assert.equal(info.displayname, expectedName, 'RGB display name must match the normalized ticker and contract suffix')
-    return `${expectedName} (${key})`
+    return expectedName
   }
   const checkBitcoinReference = async (scope, reference) => {
     await expect(scope.getByText(reference, { exact: true })).toBeVisible()
@@ -61,6 +75,7 @@ export async function runPwaRgbCases(t, fixture) {
     await action()
     await page.waitForFunction(() => window.__rgbPageResult !== null, undefined, { timeout: 180000 })
     const result = await page.evaluate(() => { const result = window.__rgbPageResult; delete window.__rgbPageResult; return result })
+    if (success === null) return result
     if (success) assert.equal(result.code, 0, `${method}: ${result.msg}`)
     else assert.notEqual(result.code, 0, `${method} must reject invalid input`)
     return result.data
@@ -103,6 +118,165 @@ export async function runPwaRgbCases(t, fixture) {
       return (await view(page)).assets.find(item => item.asset === asset.asset)?.available
     }, poll).toBe(expected)
   }
+  // A real NIA asset is already saved in the WASM wallet. Remove only the
+  // active account's Bitcoin display cache, reload the page (losing JS memory),
+  // and make the public address summary unavailable without touching SDK DB.
+  const assertOfflineSharedAssetView = async (page, actor, asset, amount) => {
+    const summaryURLs = new Set([fixture.config.IndexerL1, fixture.config.SlaveIndexerL1].filter(indexer => indexer?.Host).map(indexer => {
+      const base = `${indexer.Scheme}://${indexer.Host}/${String(indexer.Proxy || '').replace(/^\/+|\/+$/g, '')}`.replace(/\/$/, '')
+      return `${base}/v3/address/summary/${encodeURIComponent(actor.address)}`
+    }))
+    assert.ok(summaryURLs.size, 'fixture must supply a public Bitcoin summary endpoint')
+    const cacheKey = await page.evaluate(async () => {
+      const { useGlobalStore } = await import('/store/global.ts')
+      const { assetContextKey } = await import('/lib/assetContext.ts')
+      const { address, network, walletId, accountIndex } = window.__SAT20_PWA_VERIFY__.useWalletStore()
+      return `local:wallet_asset_snapshot:${assetContextKey({ env: useGlobalStore().env, network, chain: 'btc', walletId, accountIndex, address })}`
+    })
+    const sharedAmount = () => page.evaluate(async key => {
+      const { useL1Store } = await import('/store/l1.ts')
+      const row = useL1Store().rgb11List.find(item => item.key === key)
+      return row ? String(row.amount) : null
+    }, asset.asset)
+    await expect.poll(sharedAmount, { timeout: 30000, message: 'issued NIA must be present in the shared online L1 view' }).toBe(amount)
+    let requests = 0
+    let failures = 0
+    let releaseSummary
+    const holdSummary = new Promise(resolve => { releaseSummary = resolve })
+    const rejectSummary = async route => {
+      if (route.request().method() !== 'GET') return route.continue()
+      requests++
+      await holdSummary
+      failures++
+      await route.fulfill({
+        status: 503,
+        headers: { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' },
+        json: { code: 503, msg: 'test: public Bitcoin address summary unavailable' },
+      })
+    }
+    try {
+      await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().lockWallet())
+      await page.evaluate(async key => {
+        const { Storage } = await import('/lib/storage-adapter.ts')
+        await Storage.remove({ key })
+        if ((await Storage.get({ key })).value !== null) throw new Error('PWA display cache survived deletion')
+      }, cacheKey)
+      for (const url of summaryURLs) await page.route(url, rejectSummary)
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await ready(page)
+      await unlock(page, actor.password)
+      await page.evaluate(() => { location.hash = '#/wallet' })
+      await expect.poll(() => page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().address)).toBe(actor.address)
+      await expect.poll(() => requests, { timeout: 30000, message: 'the exact current-account summary must still be pending' }).toBeGreaterThan(0)
+      const bitcoin = page.getByRole('tabpanel', { name: 'Bitcoin', exact: true })
+      await button(bitcoin, 'RGB').click()
+      const localQuantity = () => page.evaluate(async key => {
+        const { useL1Store } = await import('/store/l1.ts')
+        const row = useL1Store().rgb11List.find(item => item.key === key)
+        if (!row) return null
+        return String(Number(row.available_amount ?? row.amount) + Number(row.locked_amount ?? 0))
+      }, asset.asset)
+      await expect.poll(localQuantity, { timeout: 30000, message: 'SDK local RGB must be visible without waiting for a hanging public request' }).toBe(amount)
+      await expect(card(bitcoin, asset)).toBeVisible()
+      assert.equal(failures, 0, 'the SDK must supply the local card before the public request finishes')
+      const publicBalance = page.getByTestId('wallet-balance-total')
+      await expect(publicBalance).toHaveText('—')
+      releaseSummary()
+      await expect.poll(() => failures, { timeout: 30000, message: 'the same public request must now fail with 503' }).toBeGreaterThan(0)
+      await expect.poll(localQuantity).toBe(amount)
+      await expect(publicBalance).toHaveText('—')
+    } finally {
+      releaseSummary()
+      for (const url of summaryURLs) await page.unroute(url, rejectSummary)
+    }
+  }
+
+  const isUtxoLocked = async (page, address, outpoint) => {
+    const result = await page.evaluate(([address, outpoint]) =>
+      window.sat20wallet_wasm.isUtxoLocked(address, outpoint), [address, outpoint])
+    assert.equal(result.code, 0, `isUtxoLocked: ${result.msg}`)
+    assert.equal(typeof result.data, 'boolean', 'isUtxoLocked must return a boolean')
+    return result.data
+  }
+  const assertWalletSettingsRelease = async (page, actor, asset, retained) => {
+    const initial = await view(page)
+    const findLock = asset => initial.locks.find(row => row.chain === 'btc' && row.scope === 'current' &&
+      row.assets?.some(item => item.asset === asset.asset))
+    const locked = findLock(asset)
+    const otherLock = findLock(retained)
+    assert.ok(locked, 'the healthy issued RGB carrier must have an actual Settings row')
+    assert.ok(otherLock, 'the independent RGB carrier must have an actual Settings row')
+    const point = locked.outpoint
+    assert.notEqual(point, otherLock.outpoint)
+    const holding = (state, asset) => state.assets.find(row => row.asset === asset.asset)
+    const assertHoldings = async (amount, cold = false) => {
+      const state = await view(page)
+      const released = holding(state, asset)
+      const sibling = holding(state, retained)
+      assert.equal(released?.available ?? '0', amount)
+      assert.equal(released?.pending ?? '0', '0')
+      assert.ok(sibling, 'the independent RGB holding must still be visible')
+      if (cold) {
+        assert.equal(BigInt(sibling.available) + BigInt(sibling.pending), 100n,
+          'cold reopen must retain the full independent RGB holding')
+      } else {
+        assert.equal(sibling.available, '100')
+      }
+      assert.equal(await isUtxoLocked(page, actor.address, otherLock.outpoint), true)
+    }
+    await observe(page, 'unlockUtxo', async () => {
+      await page.evaluate(([address, point]) => window.sat20wallet_wasm.unlockUtxo(address, point), [actor.address, point])
+    }, false)
+    await page.evaluate(() => { location.hash = '#/wallet/setting/utxo' })
+    await page.getByRole('tab', { name: 'RGB', exact: true }).click()
+    const row = page.locator(`tr[data-outpoint=${JSON.stringify(point)}]`)
+    await expect(row).toBeVisible()
+    const release = button(row, messages.utxoManager.reviewRelease)
+    let warning
+    const clickWithConfirmation = async confirmed => {
+      const response = page.waitForEvent('dialog').then(async dialog => {
+        warning = dialog.message()
+        if (confirmed) await dialog.accept()
+        else await dialog.dismiss()
+      })
+      await Promise.all([response, release.click()])
+      assert.ok(warning.includes(point), 'Settings must identify the reviewed physical output')
+      assert.ok(warning.includes(messages.utxoManager.releaseRGBRisk), 'Settings must disclose that confirmation removes the RGB holding')
+    }
+    await clickWithConfirmation(false)
+    await expect(row).toBeVisible()
+    assert.equal(await isUtxoLocked(page, actor.address, point), true)
+    await assertHoldings('100')
+    await clickWithConfirmation(true)
+    await expect(row).toHaveCount(0)
+    assert.equal(await isUtxoLocked(page, actor.address, point), false)
+    await assertHoldings('0')
+    await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().lockWallet())
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await ready(page)
+    await unlock(page, actor.password)
+    assert.equal(await isUtxoLocked(page, actor.address, point), false,
+      'cold reopen must not re-enable the same released lock')
+    await assertHoldings('0', true)
+    let lastView
+    try {
+      await expect.poll(async () => {
+        try {
+          const state = await view(page)
+          const sibling = holding(state, retained)
+          lastView = { available: sibling?.available, pending: sibling?.pending,
+            syncing: state.syncing, errorCode: state.error_code }
+          return sibling?.available === '100' && sibling.pending === '0'
+        } catch (error) {
+          lastView = { error: error.message }
+          return false
+        }
+      }, { ...poll, timeout: 30000 }).toBe(true)
+    } catch (error) {
+      throw new Error(`Independent RGB balance did not settle after cold reopen: ${JSON.stringify(lastView)}`, { cause: error })
+    }
+    await assertHoldings('0')
+  }
   const issue = async (page, kind, ticker, description = '') => {
     await button(page, tr.issue).click()
     const form = dialog(page, tr.issueTitle)
@@ -115,9 +289,15 @@ export async function runPwaRgbCases(t, fixture) {
     if (kind === 'IFA') await form.getByPlaceholder('9000', { exact: true }).fill('20')
     const asset = await observe(page, 'issueRGB11Asset', () => button(form, tr.issue).click())
     await expect(form.getByText(asset.contract_id, { exact: true })).toBeVisible()
-    const [protocol, type, contractId] = asset.asset.split(':')
-    assert.match(contractId || '', /^[0-9a-f]{64}$/i, 'issued RGB key must contain the full contract ID')
-    const displayName = `${protocol}:${type}:${ticker.toLowerCase()}@${contractId.slice(-4).toLowerCase()}`
+    const [protocol, type] = asset.asset.split(':')
+    assert.match(asset.contract_id ?? '', /^rgb:/)
+    const exported = JSON.parse((await walletCall(page, 'exportPublicRGB11Contract', asset.contract_id)).result)
+    assert.match(exported.contract_id, /^[0-9a-f]{64}$/)
+    const displayName = `${ticker.toLowerCase()}@${exported.contract_id.slice(-4)}`
+    const canonicalName = `rgb11:${kind === 'UDA' ? 'o' : 'f'}:${displayName}`
+    assert.equal(asset.asset, canonicalName, 'the issued asset name must retain its protocol and type prefix')
+    assert.equal(protocol, 'rgb11')
+    assert.equal(type, kind === 'UDA' ? 'o' : 'f')
     const pending = page.waitForEvent('download')
     await button(form, tr.downloadContract).click()
     const download = await pending
@@ -127,12 +307,14 @@ export async function runPwaRgbCases(t, fixture) {
     await expect(card(page, asset)).toBeVisible()
     return { asset, contract, displayName }
   }
-  const importContract = async (page, issued) => {
+  const importContract = async (page, issued, normalOnly = false) => {
     await button(page, tr.import).click()
     const form = dialog(page, tr.importTitle)
-    await form.locator('textarea').fill('invalid contract')
-    await observe(page, 'importRGB11Contract', () => button(form, tr.import).click(), false)
-    await expect(form.locator('p.text-red-400')).toBeVisible()
+    if (!normalOnly) {
+      await form.locator('textarea').fill('invalid contract')
+      await observe(page, 'importRGB11Contract', () => button(form, tr.import).click(), false)
+      await expect(form.locator('p.text-red-400')).toBeVisible()
+    }
     await form.locator('#rgb11-contract-file').setInputFiles({ name: 'pwa-contract.rgb', mimeType: 'application/octet-stream', buffer: issued.contract })
     const asset = await observe(page, 'importRGB11Contract', () => button(form, tr.import).click())
     assert.equal(asset.contract_id, issued.asset.contract_id)
@@ -141,7 +323,7 @@ export async function runPwaRgbCases(t, fixture) {
     await close(form)
     await expect(card(page, asset)).toBeVisible()
   }
-  const receive = async (page, asset, amount, mode = 'witness', transport = 'manual') => {
+  const receive = async (page, asset, amount, mode = 'witness', transport = 'manual', normalOnly = false) => {
     await button(card(page, asset), messages.l1AssetsTabs.receive).click()
     const form = dialog(page, inv.title)
     await form.locator('input').first().fill(amount)
@@ -150,9 +332,11 @@ export async function runPwaRgbCases(t, fixture) {
     if (transport === 'proxy') {
       assert.ok(fixture.rgbProxy, 'the real RGB relay must be provided')
       await expect(form.locator('input').nth(1)).toBeVisible()
-      await form.locator('input').nth(1).fill('')
-      await observe(page, 'createRGB11Invoice', () => button(form, inv.generate).click(), false)
-      await expect(form.getByRole('alert')).toBeVisible()
+      if (!normalOnly) {
+        await form.locator('input').nth(1).fill('')
+        await observe(page, 'createRGB11Invoice', () => button(form, inv.generate).click(), false)
+        await expect(form.getByRole('alert')).toBeVisible()
+      }
       await form.locator('input').nth(1).fill(fixture.rgbProxy)
     } else await expect(form.locator('input')).toHaveCount(1)
     const result = await observe(page, 'createRGB11Invoice', () => button(form, inv.generate).click())
@@ -184,15 +368,15 @@ export async function runPwaRgbCases(t, fixture) {
     for (const [index, recipient] of prepared.recipients.entries()) {
       const row = form.getByRole('listitem').nth(index)
       await expect(row.getByText(recipient.amount.amount, { exact: true })).toBeVisible()
-      await expect(row.getByText(await assetDisplay(page, recipient.amount.asset, displayName), { exact: true })).toBeVisible()
+      await assetDisplay(page, recipient.amount.asset, displayName)
+      await expect(row.getByText(recipient.amount.asset, { exact: true })).toBeVisible()
       await expect(row.getByText(recipient.destination, { exact: true })).toBeVisible()
     }
   }
   const prepare = async (owner, asset, requests, inflate = false, displayName) => {
-    await button(card(owner, asset), inflate ? tr.inflate : messages.l1AssetsTabs.send).click()
+    await button(card(owner, asset), inflate ? tr.inflate : tr.invoiceMode).click()
     const form = dialog(owner, inflate ? tr.inflate : tr.sendTitle)
     if (!inflate) {
-      await form.locator('select').selectOption('invoice')
       const guide = form.getByText(inv.guide.title, { exact: true })
       await guide.click()
       await expect(form.getByText(inv.guide.step3, { exact: true })).toBeVisible()
@@ -269,15 +453,704 @@ export async function runPwaRgbCases(t, fixture) {
     }
     return broadcast
   }
+  const priorityBackup = async () => {
+    const { rgbPriClick, rgbPriImport } = t
+    const pair = fixture.rgbPriorityBackup
+    assert.ok(fixture.rgbPriority && network === 'regtest' && fixture.realBitcoinControl && pair?.owner && pair?.peer)
+    assert.notEqual(pair.owner.address, pair.peer.address)
+    const controller = new URL(fixture.control_url)
+    assert.ok(controller.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(controller.hostname) &&
+      controller.port && !controller.username && !controller.password)
+    const ep = fixture.config.IndexerL1
+    const base = new URL(ep.Scheme + '://' + ep.Host + '/' + ep.Proxy.replace(/^\/+|\/+$/g, ''))
+    assert.ok(base.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(base.hostname) &&
+      base.port && !base.username && !base.password)
+    const query = async (path, body) => {
+      const response = await fetch(new URL(base.pathname + path, base), {
+        ...(body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+        redirect: 'error', signal: AbortSignal.timeout(10000),
+      })
+      assert.ok(response.ok)
+      const result = await response.json()
+      assert.equal(result.code, 0)
+      return result.data
+    }
+    const observeChain = async (path = 'snapshot') => {
+      const response = await fetch(new URL('/' + path, controller), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(path === 'confirm-l1' ? { wait_anchors: false, empty_blocks: 1 } : {}),
+        redirect: 'error', signal: AbortSignal.timeout(240000),
+      })
+      assert.ok(response.ok)
+      const result = await response.json()
+      assert.ok(result.l1 && !result.error)
+      return result.l1
+    }
+    const readTx = async txid => {
+      const tx = Transaction.fromHex(await query('/btc/rawtx/' + txid))
+      assert.equal(tx.getId(), txid)
+      return tx
+    }
+    const outpointStatus = async outpoint => {
+      const statuses = await query('/v3/bitcoin/utxos/status', { outpoints: [outpoint] })
+      assert.equal(statuses.length, 1)
+      assert.equal(statuses[0].outpoint, outpoint)
+      return statuses[0]
+    }
+    const walletAndAssets = async (target) => {
+      const panel = target.getByRole('tabpanel', { name: 'Bitcoin', exact: true })
+      await target.getByRole('tab', { name: 'Bitcoin', exact: true }).click()
+      await button(panel, 'RGB').click()
+      return panel
+    }
+    const imported = async (actor, stage, requireBackedUp = false) => {
+      const target = await t.device()
+      pages.push(target)
+      await rgbPriImport(target, actor, stage, requireBackedUp)
+      await walletAndAssets(target)
+      return target
+    }
+    const owner = await imported(pair.owner, 'backup-source-import')
+    const peer = await imported(pair.peer, 'backup-partner-import')
+    const ownerView = await accountCall(owner, 'getAccountView')
+    assert.equal(ownerView.state, 'local', 'the backup owner must have no prior cloud account')
+    assert.equal(ownerView.backup_state, 'none')
+    const issued = await issue(peer, 'NIA', 'PWAPRBK')
+    const { asset } = issued
+    // Import a valid contract once, using the original Import form. This is
+    // preparation, not a rerun of the existing contract-import verdict.
+    await button(owner, tr.import).click()
+    const importForm = dialog(owner, tr.importTitle)
+    await importForm.locator('#rgb11-contract-file').setInputFiles({ name: 'priority-contract.rgb',
+      mimeType: 'application/octet-stream', buffer: issued.contract })
+    const initial = await observe(owner, 'importRGB11Contract', () => button(importForm, tr.import).click())
+    assert.equal(initial.contract_id, asset.contract_id)
+    assert.equal(initial.available, '0')
+    await close(importForm)
+
+    // Reuse the normal invoice/consignment helpers to create the two history
+    // entries. No cancellation, fake response or SDK business write.
+    const exchange = async (source, destination, quantity, phase) => {
+      const request = await receive(destination, asset, quantity)
+      const { form, prepared } = await prepare(source, asset, [request], false, issued.displayName)
+      assert.equal(prepared.recipients.length, 1)
+      assert.equal(prepared.recipients[0].amount.amount, quantity)
+      const files = await observe(source, 'exportRGB11Transfer', () => button(form, tr.downloadConsignment).click())
+      const consignment = files.find(item => item.recipient_index === 0 && item.file.name.endsWith('.asc'))
+      assert.ok(consignment, 'one actual recipient consignment is needed')
+      const receipt = (await receivePackage(destination, asset, request, consignment.file.data, true)).receipt
+      try {
+        await form.getByPlaceholder(tr.pasteRecipientSummary, { exact: true }).fill(receipt)
+      } catch { throw new Error('The transfer receipt input was not usable') }
+      const before = await observeChain()
+      assert.deepEqual(before.pending_txids, [], 'do not confirm an unrelated Bitcoin transaction')
+      const confirmation = observe(source, 'confirmRGB11Transfer', () =>
+        rgbPriClick(button(form, inv.confirmAndBroadcast), phase, () => expect(form.getByRole('status')
+          .filter({ hasText: messages.walletComponents.states_pending_chain })).toBeVisible({ timeout: 30000 })))
+      const broadcast = await confirmation
+      assert.equal(broadcast.id, prepared.id)
+      assert.match(broadcast.tx_id, /^[0-9a-f]{64}$/)
+      await close(form)
+      const started = performance.now()
+      await expect.poll(async () => (await observeChain()).pending_txids, poll).toEqual([broadcast.tx_id])
+      const confirmed = await observeChain('confirm-l1')
+      assert.deepEqual(confirmed.pending_txids, [])
+      assert.deepEqual(confirmed.confirmed_txids.filter(txid => !before.confirmed_txids.includes(txid)), [broadcast.tx_id])
+      const tx = await readTx(broadcast.tx_id)
+      const elapsed = Math.round(performance.now() - started)
+      console.log(JSON.stringify({ event: 'rgb-priority-confirmation', phase, txid: broadcast.tx_id, confirmation_ms: elapsed }))
+      const receiveForm = dialog(destination, inv.title)
+      await expect(receiveForm.getByRole('status').filter({ hasText: messages.walletComponents.states_completed }))
+        .toBeVisible({ timeout: poll.timeout })
+      await close(receiveForm)
+      return { request, broadcast, tx }
+    }
+
+    const incoming = await exchange(peer, owner, '30', 'backup-send-to-owner')
+    const outgoing = await exchange(owner, peer, '10', 'backup-send-from-owner')
+    const expected = { asset: asset.asset, contract: asset.contract_id,
+      inflow: { id: incoming.request.id, tx: incoming.broadcast.tx_id, amount: '30', status: 'completed' },
+      outflow: { id: outgoing.broadcast.id, tx: outgoing.broadcast.tx_id, amount: '10', status: 'completed' }, available: '20', pending: '0' }
+    const business = async target => {
+      const state = await view(target)
+      const own = state.assets.filter(item => item.asset === asset.asset && item.contract_id === asset.contract_id)
+      const receipts = state.receives.filter(item => item.amount.asset === asset.asset)
+      const transfers = state.transfers.filter(item => item.recipients.some(row => row.amount.asset === asset.asset))
+      if (own.length !== 1 || receipts.length !== 1 || transfers.length !== 1 || transfers[0].recipients.length !== 1) return null
+      const [holding] = own, [receipt] = receipts, [transfer] = transfers
+      return { asset: holding.asset, contract: holding.contract_id,
+        inflow: { id: receipt.id, tx: receipt.tx_id, amount: receipt.amount.amount, status: receipt.status },
+        outflow: { id: transfer.id, tx: transfer.tx_id, amount: transfer.recipients[0].amount.amount, status: transfer.status },
+        available: holding.available, pending: holding.pending }
+    }
+    const carrier = async target => {
+      const state = await view(target)
+      const matching = state.locks.filter(lock => lock.scope === 'current' && lock.chain === 'btc' && lock.reason === 'rgb' &&
+        !lock.damaged && !lock.verification_pending && lock.assets?.some(row => row.asset === asset.asset && row.amount === '20'))
+      return matching.map(lock => lock.outpoint).sort()
+    }
+    await expect.poll(() => business(owner), poll).toEqual(expected)
+    let beforeCarrier
+    await expect.poll(async () => { beforeCarrier = await carrier(owner); return beforeCarrier.length }, poll).toBe(1)
+    const point = beforeCarrier[0]
+    const [changeTx, changeIndex] = point.split(':')
+    assert.equal(changeTx, outgoing.broadcast.tx_id, 'the carrier must be the exact 20-unit change from the prior send')
+    assert.match(changeIndex, /^\d+$/)
+    const script = outgoing.tx.outs[Number(changeIndex)]?.script.toString('hex')
+    assert.equal(script, pair.owner.pk_script)
+    const unspent = await outpointStatus(point)
+    assert.ok(unspent.exists && unspent.unspent && unspent.confirmations >= 1 && unspent.pk_script === script)
+
+    // Activate the actual account backup only after the newer RGB records
+    // are settled. The source never exports/imports its local browser state.
+    const ui = messages.accountManagement.ui
+    const backupStatus = messages.accountManagement.backupState.backed_up
+    const accountPage = owner.locator('a[href="#/wallet/setting/account-management"]').filter({ visible: true })
+    await rgbPriClick(accountPage, 'open-backup-settings', () =>
+      expect(owner.getByRole('heading', { name: ui.managementTitle, exact: true })).toBeVisible())
+    const passwordBox = owner.getByRole('dialog', { name: messages.walletPasswordPrompt.title, exact: true })
+    await rgbPriClick(button(owner, ui.startBackupSetup), 'start-backup-setup', () => expect(passwordBox).toBeVisible())
+    try { await passwordBox.locator('input[type=password]').fill(pair.owner.password) }
+    catch { throw new Error('The existing backup password dialog was not usable') }
+    const enable = button(owner, ui.enableBackup)
+    await rgbPriClick(passwordBox.locator('button[type=submit]'), 'confirm-backup-password', () => expect(enable).toBeEnabled({ timeout: 30000 }))
+    const status = owner.getByText(ui.backupStatusLabel, { exact: true }).locator('+ dd')
+    await rgbPriClick(enable, 'enable-backup', () => expect(status).toHaveText(backupStatus, { timeout: poll.timeout }))
+    let saved
+    await expect.poll(async () => {
+      saved = await accountCall(owner, 'getAccountView')
+      return saved.state === 'ready' && saved.backup_state === 'backed_up' && saved.active
+    }, poll).toBe(true)
+    assert.ok(saved.account_id, 'the original backup must have an authenticated root account')
+    assert.equal(saved.locator, '', 'restore through the original root phrase, not a recovery file')
+    await expect(owner.getByText(ui.rootRestoreHint, { exact: true })).toBeVisible()
+    await expect.poll(() => business(owner), poll).toEqual(expected)
+    await owner.context().close()
+
+    const restored = await imported(pair.owner, 'restore-empty-browser', true)
+    assert.notEqual(restored.context(), peer.context())
+    await expect.poll(async () => {
+      const recovered = await accountCall(restored, 'getAccountView')
+      return { id: recovered.account_id, backedUp: recovered.backup_state, state: recovered.state, active: recovered.active }
+    }, poll).toEqual({ id: saved.account_id, backedUp: 'backed_up', state: 'ready', active: true })
+    await expect.poll(() => business(restored), poll).toEqual(expected)
+    await expect.poll(() => carrier(restored), poll).toEqual([point])
+    await expect(card(restored, asset)).toBeVisible()
+    const available = tr.availableAmount.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    await expect(card(restored, asset).getByText(new RegExp(`^${available}: 20(?:\\.0+)?$`))).toBeVisible()
+    await button(card(restored, asset), messages.l1AssetsTabs.receive).click()
+    const receiveForm = dialog(restored, inv.title)
+    await receiveForm.locator('select:has(option[value=' + JSON.stringify(incoming.request.id) + '])').selectOption(incoming.request.id)
+    await expect(receiveForm.getByRole('status').filter({ hasText: messages.walletComponents.states_completed })).toBeVisible()
+    await close(receiveForm)
+
+    // The cold browser must actually sign and send from that one restored
+    // carrier. Another output with the same ticker is not sufficient.
+    const spend = await exchange(restored, peer, '5', 'spend-restored-carrier')
+    const inputs = spend.tx.ins.map(input => Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index)
+    assert.ok(inputs.includes(point), 'on-chain spend did not use the precise recovered output')
+    assert.equal((await outpointStatus(point)).unspent, false)
+    const holding = async target => {
+      const item = (await view(target)).assets.find(item => item.asset === asset.asset && item.contract_id === asset.contract_id)
+      return [item?.available, item?.pending]
+    }
+    await expect.poll(() => holding(restored), poll).toEqual(['15', '0'])
+    await expect.poll(() => holding(peer), poll).toEqual(['85', '0'])
+    return { metrics: { asset: asset.asset, contract_id: asset.contract_id, received: incoming.broadcast.tx_id,
+      sent: outgoing.broadcast.tx_id, recovered_carrier: point, spent: spend.broadcast.tx_id,
+      recovered: '20', final_owner: '15', final_peer: '85' } }
+  }
   let sender, receiver
   try {
+    const selected = t.selectedCases || requiredPwaRgbCases
+    if (t.rgbColdProbe) {
+      const withCheckpoint = fixture.rgbColdCheckpoint === true
+      const permitted = withCheckpoint ? [rgbColdCheckpointCase] : rgbColdProbeCases
+      assert.ok(fixture.rgbColdProbe === true && fixture.realBitcoinControl === true && network === 'regtest' &&
+        selected.length === 1 && permitted.includes(selected[0]) && !t.accountProxy,
+      'cold probe requires exactly one selected leaf in the dedicated owned fixture')
+      const [name] = selected
+      if (name === rgbColdProbeCases[0] || name === rgbColdCheckpointCase) {
+        const { rgbFirstReceiveCase, rgbCheckpointReceiveCase, runRgbFirstReceive } = await import('./rgb-first-receive-e2e.mjs')
+        assert.equal(name, withCheckpoint ? rgbCheckpointReceiveCase : rgbFirstReceiveCase)
+        await t.check(name, async () => {
+          const result = await runRgbFirstReceive({ t, fixture, issue, importContract, receive, prepare, observe, receivePackage, withCheckpoint })
+          const preimages = withCheckpoint ? ['prior_checkpoint_canonical', 'reopen_checkpoint_canonical'] : ['no_prior_checkpoint']
+          assert.ok([...preimages, 'same_backup_at_reopen', 'original_confirmed', 'original_carrier',
+            'checkpoint', 'write', 'available'].every(key => result?.metrics?.[key] === true),
+          'first Witness receive did not attest its exact completion')
+          return result
+        })
+      } else {
+        const { rgbTwoRelayedCase, runRgbTwoRelayed, RgbTwoRelayedResult } = await import('./rgb-proxy-two-relayed-e2e.mjs')
+        assert.equal(name, rgbTwoRelayedCase)
+        await t.check(name, async () => {
+          const pair = fixture.rgbProxyWallets[0]
+          const open = async (actor, role) => {
+            const page = await t.device()
+            pages.push(page)
+            await t.rgbPriImport(page, actor, `rgb-cold-proxy-${role}`)
+            await setupAccount(t, page, actor.password)
+            return { page, password: actor.password }
+          }
+          try {
+            const result = await runRgbTwoRelayed(
+              { sender: await open(pair.sender, 'sender'), receiver: await open(pair.receiver, 'receiver') }, fixture,
+              { button, card, dialog, close, issue, importContract, receive, observe, view, device: t.device,
+                waitForWrite: page => waitForAccountWrite(page, accountCall),
+                accountView: page => accountCall(page, 'getAccountView') })
+            assert.equal(result?.outcome, 'two-originals-confirmed-once')
+            return { metrics: result }
+          } catch (error) {
+            if (typeof RgbTwoRelayedResult === 'function' && error instanceof RgbTwoRelayedResult &&
+              ['NOT_HIT', 'INVALID', 'FAIL'].includes(error.status)) {
+              throw Object.assign(new Error('Cold Relay Probe Result'), { coldRelayStatus: error.status, coldRelayReason: error.reason })
+            }
+            throw error
+          }
+        })
+      }
+      return
+    }
+    if (t.accountProxy) {
+      const { rgbAccountSyncCase, rgbProxyInvoiceCases, rgbBlindColdCase, rgbBlindPreparedCase, rgbWitnessBatchCase, rgbBlindAssetCase, runRgbAccountSync, runRgbProxyInvoice } = t.accountProxy
+      assert.equal(selected.length, 1)
+      const [name] = selected
+      if (t.rgbManualCold) {
+        await t.check(name, () => t.accountProxy.runRgbManualCold(name, t, fixture,
+          { button, card, dialog, close, issue, importContract, receive, prepare, receivePackage, observe, view }))
+      } else if (name === rgbAccountSyncCase) {
+        await t.check(name, () => runRgbAccountSync({ t, fixture, issue, importContract, receive, prepare, observe, receivePackage }))
+      } else {
+        const index = rgbProxyInvoiceCases.indexOf(name)
+        assert.ok(index >= 0 || [rgbBlindColdCase, rgbBlindPreparedCase, rgbWitnessBatchCase, rgbBlindAssetCase].includes(name),
+          'unknown RGB Proxy Invoice case')
+        await t.check(name, async () => {
+          const run = async (leaf, pair, isolated = false) => {
+            assert.ok(pair?.sender && pair.receiver)
+            const own = []
+            const originalOwner = !isolated && rgbProxyInvoiceCases.includes(leaf)
+            const open = async (actor, role) => {
+              const page = await t.device()
+              if (originalOwner) pages.push(page)
+              else own.push(page.context())
+              await t.rgbPriImport(page, actor, `rgb-proxy-${role}`)
+              await setupAccount(t, page, actor.password)
+              return { page, password: actor.password }
+            }
+            try {
+              const result = await runRgbProxyInvoice(leaf, {
+                sender: await open(pair.sender, 'sender'), receiver: await open(pair.receiver, 'receiver'),
+                ...(leaf === rgbWitnessBatchCase ? { secondReceiver: await open(pair.secondReceiver, 'second-receiver') } : {}),
+                ...(isolated ? { alternateReceiver: await open(pair.alternateReceiver, 'alternate-receiver') } : {}),
+              }, originalOwner ? fixture : { ...fixture, rgbProxyWallets: [pair, { receiver: pair.secondReceiver }] },
+              { button, card, dialog, close, issue, importContract, receive, observe, view, device: t.device,
+                accountView: page => accountCall(page, 'getAccountView'), walletCatalog: page => walletCall(page, 'getWalletCatalog'),
+                waitForWrite: page => waitForAccountWrite(page, accountCall) })
+              return result
+            } finally {
+              await Promise.all(own.map(context => context.close()))
+            }
+          }
+          if (name === rgbBlindAssetCase) {
+            const selections = [
+              [rgbBlindPreparedCase, 'isolation-prepared'],
+              [rgbBlindColdCase, 'isolation-relayed'],
+              [rgbWitnessBatchCase, 'isolation-batch'],
+            ]
+            const isolationPhases = selections.map(([, key]) => ({ phase: key, status: 'not-run' }))
+            let priorFailure
+            for (const [index, [leaf, key]] of selections.entries()) {
+              const phase = isolationPhases[index]
+              try {
+                const result = await run(leaf, fixture.rgbBlindWallets?.[key], true)
+                assert.ok(result.outcome === 'other-confirmed-original-held' && result.otherAssetSettledWhileOriginalHeld)
+                phase.status = 'pass'
+              } catch (error) {
+                const reason = error?.message
+                if (reason === 'PROXY_OTHER_CONFIRMED_ASSET_READ_ONLY') {
+                  phase.status = 'fail'
+                  priorFailure ??= reason
+                  // These actors are independent, but do not start another
+                  // case if a genuinely quiet owned chain cannot be proven.
+                  let quiet = false
+                  try {
+                    const tip = await t.accountProxy.rgbProxyEvidence.chainSnapshot(fixture.control_url)
+                    quiet = tip.pending_txids.length === 0
+                  } catch {}
+                  if (quiet) continue
+                } else {
+                  phase.status = reason === 'BLIND_COLD_NOT_HIT' ? 'not-hit' : 'invalid'
+                  priorFailure ??= reason === 'BLIND_COLD_NOT_HIT' ? reason : 'PROXY_ISOLATION_PHASE_UNVERIFIED'
+                }
+                break
+              }
+            }
+            if (priorFailure) throw Object.assign(new Error(priorFailure), { isolationPhases })
+            assert.ok(isolationPhases.every(phase => phase.status === 'pass'))
+            return { metrics: { isolationPhases } }
+          }
+          const extra = name === rgbBlindColdCase ? 'blind-cold' : name === rgbBlindPreparedCase ? 'blind-prepared' :
+            name === rgbWitnessBatchCase ? 'witness-batch' : null
+          const pair = extra ? fixture.rgbBlindWallets?.[extra] : fixture.rgbProxyWallets[index]
+          return { metrics: await run(name, pair) }
+        })
+      }
+      return
+    }
+    if (selected.includes(rgbPriBackupCase)) {
+      assert.deepEqual(selected, [rgbPriBackupCase])
+      await t.check(rgbPriBackupCase, priorityBackup)
+      return
+    }
+    if (selected.includes(rgbChildInvoiceCase)) {
+      assert.deepEqual(selected, [rgbChildInvoiceCase])
+      assert.equal(network, 'regtest')
+      const pair = fixture.childInvoiceWallets
+      assert.ok(fixture.realBitcoinControl === true && pair?.sender?.address && pair?.recipient?.address)
+      await t.check(rgbChildInvoiceCase, async () => {
+        sender = await fresh(pair.sender); receiver = await fresh(pair.recipient)
+        for (const [page, actor] of [[sender, pair.sender], [receiver, pair.recipient]]) {
+          await setupAccount(t, page, actor.password)
+        }
+        return runRgbChildInvoice({ sender, receiver, fixture, actors: pair, walletCall, accountCall, ready,
+          issue, importContract, receive, prepare, observe, receivePackage })
+      })
+      return
+    }
+    if (selected.includes(rgbScopeCase)) {
+      assert.deepEqual(selected, [rgbScopeCase])
+      assert.equal(network, 'regtest')
+      assert.equal(fixture.rgbAccountScope, true)
+      await t.check(rgbScopeCase, async () => {
+        const pair = fixture.directWallets
+        assert.ok(pair?.sender?.address && pair?.recipient?.address && pair.sender.address !== pair.recipient.address)
+        sender = await fresh(pair.sender); receiver = await fresh(pair.recipient)
+        for (const [page, actor] of [[sender, pair.sender], [receiver, pair.recipient]]) {
+          // Recovery enrollment and prefunding prepare the synthetic roots; neither is UI recovery acceptance.
+          await setupAccount(t, page, actor.password)
+        }
+        await receiver.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(receiver.url()).origin })
+        const account = messages.subWalletManager
+        const accountButton = button(receiver, account.title)
+        const selectedIndex = async () => (await walletCall(receiver, 'getWalletCatalog')).current_account_index
+        const copyAddress = async expected => {
+          await button(receiver, 'Receive').click()
+          const heading = receiver.getByRole('heading', { name: messages.receiveQRcode.title, exact: true })
+          await expect(heading).toBeVisible()
+          const clipboard = () => receiver.evaluate(() => navigator.clipboard.readText())
+          const sentinel = await receiver.evaluate(async () => {
+            const marker = `SAT20 test sentinel (not an address): ${crypto.randomUUID()}`
+            await navigator.clipboard.writeText(marker)
+            return marker
+          })
+          assert.notEqual(expected, sentinel)
+          await expect.poll(clipboard, poll).toBe(sentinel)
+          await button(receiver, messages.receiveQRcode.copyAddress).click()
+          await expect.poll(clipboard, poll).toBe(expected)
+          const address = await clipboard()
+          await button(receiver, '✕').click()
+          await expect(heading).toBeHidden()
+          return address
+        }
+        const switchAccount = async index => {
+          await accountButton.click()
+          const row = receiver.locator('div.rounded-xl').filter({ has: receiver.getByText(new RegExp(`^#${index} · `)) })
+          await button(row, account.switch).click()
+          await expect(accountButton).toBeVisible({ timeout: poll.timeout })
+          await expect.poll(selectedIndex, poll).toBe(index)
+          await waitForAccountWrite(receiver, accountCall)
+        }
+        assert.equal(await selectedIndex(), 0)
+        const rootAddress = await copyAddress(pair.recipient.address)
+        await accountButton.click()
+        await button(receiver, account.createNewAccount).click()
+        const create = dialog(receiver, account.createNewAccount)
+        await create.getByLabel(account.name, { exact: true }).fill('NIA acceptance child')
+        await button(create, account.createAccount).click()
+        await expect(accountButton).toBeVisible({ timeout: poll.timeout })
+        await expect.poll(selectedIndex, poll).toBe(1)
+        await waitForAccountWrite(receiver, accountCall)
+        const childAddress = await copyAddress((await walletCall(receiver, 'getWalletAddress', 1)).address)
+        assert.notEqual(childAddress, rootAddress)
+        assert.notEqual(childAddress, pair.sender.address)
+        await switchAccount(0)
+        assert.equal(await copyAddress(rootAddress), rootAddress)
+        await refreshed(receiver) // Original Direct endpoint registration, not a transfer.
+
+        const issued = await issue(sender, 'NIA', 'PWASCOPE')
+        const asset = issued.asset
+        const holdings = async page => {
+          const row = (await view(page)).assets.find(item => item.asset === asset.asset)
+          return [row?.available ?? '0', row?.pending ?? '0']
+        }
+        await expect.poll(() => holdings(sender), poll).toEqual(['100', '0'])
+        const review = messages.assetOperationDialog
+        const reviewDialog = dialog(sender, review.pleaseConfirm)
+        const openSend = async address => {
+          await button(card(sender, asset), messages.l1AssetsTabs.send).click()
+          const form = sender.getByRole('dialog')
+          await form.getByPlaceholder(review.enterAddress, { exact: true }).fill(address)
+          await form.getByPlaceholder(review.enterAmount, { exact: true }).fill('25')
+          return form
+        }
+        const core = async (path, body = {}) => {
+          const response = await fetch(new URL(path, fixture.control_url), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(240000),
+          })
+          assert.ok(response.ok, 'the existing Bitcoin Core oracle must answer')
+          const result = await response.json()
+          assert.ifError(result.error)
+          return result.l1
+        }
+        const prior = await view(sender)
+        const beforeLocks = await walletCall(sender, 'getAllLockedUtxo', pair.sender.address)
+        const coreBefore = await core('/snapshot')
+        const childForm = await openSend(childAddress)
+        await observe(sender, 'previewAssetSend', () => button(childForm, review.confirm).click(), false)
+        await expect(childForm.getByRole('alert')).toHaveText(/use a traditional RGB invoice/i)
+        await expect(reviewDialog).toHaveCount(0)
+        await childForm.press('Escape')
+        await expect(childForm).toHaveCount(0)
+        assert.deepEqual((await view(sender)).transfers, prior.transfers)
+        assert.deepEqual(await walletCall(sender, 'getAllLockedUtxo', pair.sender.address), beforeLocks,
+          'child address rejection must not reserve or release any sender input')
+        assert.deepEqual(await holdings(sender), ['100', '0'])
+        assert.deepEqual(await core('/snapshot'), coreBefore, 'child address rejection must not submit a Bitcoin transaction')
+
+        const form = await openSend(rootAddress)
+        const reviewButton = button(form, review.confirm)
+        await expect(reviewButton).toBeEnabled()
+        let reviewStart, reviewFeedback
+        const preview = await observe(sender, 'previewAssetSend', async () => {
+          reviewStart = Date.now()
+          await reviewButton.click()
+          await Promise.any([expect(reviewButton).toBeDisabled({ timeout: poll.timeout }),
+            expect(reviewDialog).toBeVisible({ timeout: poll.timeout })])
+          reviewFeedback = Date.now() - reviewStart
+        })
+        assert.ok(preview.previewId && Number(preview.feeSats) > 0)
+        await expect(reviewDialog.getByText(rootAddress, { exact: true })).toBeVisible()
+        await expect(reviewDialog.getByText(review.amount, { exact: true }).locator('+ dd')).toHaveText(/^25\s+PWASCOPE(?:@[A-F0-9]{4})?$/)
+        await expect(reviewDialog.getByText(`${preview.feeSats} sats`, { exact: true })).toBeVisible()
+        const confirm = button(reviewDialog, review.confirm)
+        await expect(confirm).toBeEnabled()
+        const reviewReady = Date.now() - reviewStart
+        let sendStart, confirmDialogClosed
+        const submitted = await observe(sender, 'sendAssets', async () => {
+          sendStart = Date.now()
+          await confirm.click()
+          await expect(reviewDialog).not.toBeVisible({ timeout: poll.timeout })
+          confirmDialogClosed = Date.now() - sendStart
+        }, null)
+        assert.ok(submitted.code === 0 || submitted.data?.code === 'ASSET_SEND_PENDING', `unexpected Direct submit: ${submitted.msg}`)
+        const sendResultWait = Date.now() - sendStart
+        const args = await sender.evaluate(() => window.__rgbPageArgs)
+        assert.deepEqual([args[0], args[1], args[2], args[4]], [rootAddress, asset.asset, '25', preview.previewId])
+        const id = preview.previewId.split('/').at(-1)
+        const transfer = async () => (await view(sender)).transfers.find(row => row.id === id)
+        await expect.poll(async () => (await transfer())?.status, poll).toBe('pending_chain')
+        const { tx_id: txid, recipients } = await transfer()
+        assert.match(txid, /^[0-9a-f]{64}$/)
+        assert.deepEqual(recipients.map(row => [row.destination, row.amount.asset, row.amount.amount]), [[rootAddress, asset.asset, '25']])
+        if (submitted.code === 0) assert.equal(submitted.data.txId, txid)
+        const pending = await core('/snapshot')
+        assert.ok(pending.pending_txids.includes(txid) && !pending.confirmed_txids.includes(txid), 'exact UI transfer must be in the real mempool before mining')
+        await button(sender.getByRole('navigation'), messages.navigation.setting).click()
+        await button(sender, messages.pwaUi.settings.logs).click()
+        const operation = sender.locator(`details[data-transfer-id=${JSON.stringify(id)}]`)
+        await expect(operation).toHaveCount(1, { timeout: poll.timeout })
+        if (await operation.getAttribute('open') === null) await operation.locator('summary').click()
+        await expect(operation.locator('summary')).toContainText(messages.walletComponents.states_pending_chain, { timeout: poll.timeout })
+        await checkBitcoinReference(operation, txid)
+        await expect.poll(() => holdings(receiver), poll).toEqual(['0', '25'])
+        const preMiningEvidence = Date.now() - sendStart
+        const confirmStart = Date.now()
+        const confirmed = await core('/confirm-l1', { wait_anchors: false, empty_blocks: 1 })
+        assert.ok(confirmed.confirmed_txids.includes(txid) && !confirmed.pending_txids.includes(txid))
+        const confirmationWait = Date.now() - confirmStart
+        await expect.poll(async () => (await transfer())?.status, poll).toBe('completed')
+        assert.equal((await transfer()).tx_id, txid)
+        await button(sender, messages.common.refresh).click()
+        await expect(operation.locator('summary')).toContainText(messages.walletComponents.states_completed, { timeout: poll.timeout })
+        await button(sender.getByRole('navigation'), messages.navigation.home).click()
+        await button(sender, 'RGB').click()
+        await expect.poll(() => holdings(sender), poll).toEqual(['75', '0'])
+        await expect.poll(() => holdings(receiver), poll).toEqual(['25', '0'])
+        await expect(card(sender, asset).getByText(`${tr.availableAmount}: 75`, { exact: true })).toBeVisible()
+        await button(receiver, 'RGB').click()
+        await expect(card(receiver, asset).getByText(`${tr.availableAmount}: 25`, { exact: true })).toBeVisible()
+        const credited = await view(receiver)
+        const carrier = row => row.scope === 'current' && row.chain === 'btc' && row.outpoint.startsWith(`${txid}:`) &&
+          row.assets?.some(item => item.asset === asset.asset && item.amount === '25')
+        assert.equal(credited.lock_scope.account_index, 0)
+        assert.ok(credited.locks.some(row => carrier(row) && !row.damaged && !row.verification_pending),
+          'the credited root must have the same confirmed transaction’s protected RGB carrier')
+        await switchAccount(1)
+        assert.equal(await copyAddress(childAddress), childAddress)
+        const checkChild = async () => {
+          assert.deepEqual(await holdings(receiver), ['0', '0'])
+          const child = await view(receiver)
+          assert.equal(child.lock_scope.account_index, 1)
+          assert.ok(!child.locks.some(carrier), 'the root’s protected carrier must not appear in the child scope')
+        }
+        await checkChild()
+        const reloadStart = Date.now()
+        await receiver.reload()
+        await ready(receiver)
+        const password = receiver.locator('form input[type="password"]')
+        await expect(password).toBeVisible({ timeout: poll.timeout })
+        const reloadUnlockForm = Date.now() - reloadStart
+        await password.fill(pair.recipient.password)
+        const unlockButton = receiver.locator('form button[type="submit"]')
+        await expect(unlockButton).toBeEnabled()
+        const unlockStart = Date.now()
+        await unlockButton.click()
+        await expect(accountButton).toBeVisible({ timeout: poll.timeout })
+        const unlockHomeVisible = Date.now() - unlockStart
+        await expect.poll(selectedIndex, poll).toBe(1)
+        await waitForAccountWrite(receiver, accountCall)
+        await expect(button(receiver, 'Receive')).toBeEnabled()
+        const unlockAccountReady = Date.now() - unlockStart
+        assert.equal(await copyAddress(childAddress), childAddress)
+        await checkChild()
+        return { metrics: { issued: '100', sent: '25', sender: '75', recipientRoot: '25', child: '0',
+          childAddressRejected: true, sameTxConfirmedAndCredited: true, persistedUiSelection: true,
+          review_first_feedback_ms: reviewFeedback, review_actionable_ms: reviewReady, confirm_dialog_closed_ms: confirmDialogClosed,
+          send_submit_result_ms: sendResultWait, pre_mining_evidence_elapsed_ms: preMiningEvidence, chain_controller_ms: confirmationWait,
+          reload_to_unlock_form_ms: reloadUnlockForm, unlock_home_visible_ms: unlockHomeVisible, unlock_account_actionable_ms: unlockAccountReady } }
+      })
+      return
+    }
+    if (fixture.officialInvoiceOutPath) {
+      assert.ok(selected.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase].includes(selected[0]))
+      const accept = selected[0] === rgbOfficialAcceptCase
+      if (accept) assert.ok(!process.env.DEBUG && !process.env.PWDEBUG && !process.env.SAT20_PWA_DIAGNOSTIC,
+        'official invoice-out requires browser debugging and diagnostics to be disabled')
+      await t.check(selected[0], async () => {
+        const { runOfficialOut } = await import('./rgb-official-invoice-out-e2e.mjs')
+        sender = await fresh(actors.sender)
+        const issued = await issue(sender, 'NIA', 'PWACLOUT')
+        const coldReopen = async page => {
+          const timeOrigin = await page.evaluate(async () => {
+            if (typeof window.sat20wallet_wasm?.getRGB11View !== 'function') throw new Error('old wallet WASM is missing')
+            window.__rgbOfficialOldRuntime = true
+            // Prepare the normal locked state; reloading replaces the document runtime.
+            await window.__SAT20_PWA_VERIFY__.useWalletStore().lockWallet()
+            return performance.timeOrigin
+          })
+          await page.reload({ waitUntil: 'domcontentloaded' })
+          await ready(page)
+          assert.ok(await page.evaluate(previous => !window.__rgbOfficialOldRuntime && performance.timeOrigin !== previous &&
+            typeof window.sat20wallet_wasm?.getRGB11View === 'function' &&
+            window.__SAT20_PWA_VERIFY__.useWalletStore().locked, timeOrigin), 'expected a new locked wallet WASM runtime')
+          const password = page.locator('form input[type="password"]')
+          const submit = page.locator('form button[type="submit"]')
+          await expect(password).toBeVisible({ timeout: poll.timeout })
+          await page.evaluate(() => {
+            const wasm = window.sat20wallet_wasm
+            const original = wasm.unlockWallet
+            wasm.unlockWallet = async (...args) => {
+              wasm.unlockWallet = original
+              const reply = await original(...args)
+              window.__rgbOfficialUnlockOK = reply.code === 0
+              return reply
+            }
+          })
+          try { await password.fill(actors.sender.password) }
+          catch { throw new Error('could not fill the wallet unlock password field') }
+          await expect(submit).toBeEnabled()
+          try { await submit.click() }
+          catch { throw new Error('could not submit the wallet unlock form') }
+          await expect.poll(() => page.evaluate(() => window.__rgbOfficialUnlockOK === true), poll).toBe(true)
+          await expect.poll(() => new URL(page.url()).hash, poll).toBe('#/wallet')
+          await waitForAccountWrite(page, accountCall)
+          assert.ok(await page.evaluate(address => window.__SAT20_PWA_VERIFY__.useWalletStore().address === address, actors.sender.address),
+            'cold reopen must restore the same sender')
+          await button(page, 'RGB').click()
+          await expect(card(page, issued.asset)).toBeVisible()
+        }
+        return runOfficialOut(fixture, sender, issued, { button, card, close, coldReopen, dialog, labels: tr, observe, view,
+          invoiceLabels: inv, refresh: messages.common.refresh }, accept)
+      })
+      return
+    }
+    if (fixture.officialInvoicePath) {
+      assert.equal(network, 'regtest')
+      assert.equal(selected.length, 1)
+      await t.check(selected[0], async () => {
+        const { openOfficialInvoice } = await import('./rgb-official-invoice-e2e.mjs')
+        const official = await openOfficialInvoice(fixture.officialInvoicePath)
+        receiver = await fresh(actors.recipient)
+        await button(receiver, tr.import).click()
+        const importer = dialog(receiver, tr.importTitle)
+        await importer.locator('#rgb11-contract-file').setInputFiles({ name: 'official-contract.rgb',
+          mimeType: 'application/octet-stream', buffer: official.contract })
+        const asset = await observe(receiver, 'importRGB11Contract', () => button(importer, tr.import).click())
+        assert.ok(asset.contract_id === official.contractID && asset.kind === 'NIA' && asset.precision === 2 &&
+          asset.available === '0' && asset.pending === '0', 'official NIA contract import must start without a balance')
+        await expect(importer.getByRole('status').filter({ hasText: tr.imported })).toBeVisible()
+        await close(importer)
+        const ticker = JSON.parse((await walletCall(receiver, 'getTickerInfo', asset.asset)).ticker)
+        const { schema_id: schemaID } = JSON.parse(Buffer.from(ticker.content, 'base64').toString())
+
+        const request = await receive(receiver, asset, '10')
+        const transfer = await official.prepare(request.invoice)
+        await button(card(receiver, asset), messages.l1AssetsTabs.receive).click()
+        const form = dialog(receiver, inv.title)
+        await form.locator('select:has(option[value=' + JSON.stringify(request.id) + '])').selectOption(request.id)
+        await expect(form.locator('textarea[readonly]').first()).toHaveValue(request.invoice)
+        await expect(form.getByText(inv.validateFilesHelp, { exact: true })).toBeVisible()
+        await form.locator('input[type=file]').setInputFiles({ name: 'official-transfer.rgb',
+          mimeType: 'application/octet-stream', buffer: transfer.proof })
+        const prepared = await observe(receiver, 'prepareRGB11Consignment', () => button(form, tr.prepareReceive).click())
+        assert.ok(prepared.id === request.id && prepared.tx_id === transfer.txid && prepared.status === 'awaiting_confirmation' &&
+          prepared.amount.asset === asset.asset && prepared.amount.amount === '10' && prepared.receipt,
+        'PWA validation must preserve the exact invoice while awaiting the official broadcast')
+        await expect(form.locator('textarea[readonly]').last()).toHaveValue(prepared.receipt)
+        const held = (await view(receiver)).assets.find(item => item.asset === asset.asset)
+        assert.equal(held?.available, '0', 'validated unbroadcast asset must not be spendable')
+
+        const confirmed = await transfer.publish(prepared.receipt, schemaID)
+        const completed = messages.walletComponents.states_completed
+        await expect(form.getByRole('status').filter({ hasText: completed })).toBeVisible({ timeout: poll.timeout })
+        await expect(form.locator('textarea[readonly]').first()).toHaveValue(request.invoice)
+        const settled = (await view(receiver)).receives.find(item => item.id === request.id)
+        assert.ok(settled?.status === 'completed' && settled.tx_id === confirmed.txid && settled.invoice === request.invoice,
+          'the same saved invoice must auto-complete on the confirmed Bitcoin witness')
+        let credited
+        await expect.poll(async () => {
+          const state = await view(receiver)
+          credited = state.assets.find(item => item.asset === asset.asset)
+          const lock = state.locks.find(row => row.outpoint === confirmed.outpoint && row.scope === 'current' && row.chain === 'btc')
+          return { available: credited?.available, pending: credited?.pending, carrierProtected: Boolean(lock &&
+            !lock.damaged && !lock.verification_pending && lock.assets?.some(item =>
+              item.asset === asset.asset && item.amount === '10' && item.precision === 2)) }
+        }, { ...poll, message: 'the confirmed invoice must credit 10 and protect its exact derived carrier' })
+          .toEqual({ available: '10', pending: '0', carrierProtected: true })
+        await close(form)
+        return { metrics: { issued: '100', senderChange: '90', received: credited.available,
+          validatedBeforeBroadcast: true, confirmedOnCoreAndEsplora: true, sameInvoiceAutoCompleted: true } }
+      })
+      return
+    }
+    if (selected.includes(offlineBalanceCase)) {
+      await t.check(offlineBalanceCase, async () => {
+        const page = await fresh(actors.sender)
+        const issued = await issue(page, 'NIA', 'PWAOFFLN')
+        const retained = await issue(page, 'NIA', 'PWAKKEEP')
+        await assertOfflineSharedAssetView(page, actors.sender, issued.asset, '100')
+        await assertWalletSettingsRelease(page, actors.sender, issued.asset, retained.asset)
+      })
+      if (selected.every(name => name === offlineBalanceCase)) return
+    }
     sender = await fresh(actors.sender); receiver = await fresh(actors.recipient)
     const cases = [async () => {
       const description = 'Issued for the PWA contract import check.'
       const issued = await issue(sender, 'NIA', 'PWANIA', description)
       const details = dialog(sender, messages.rgb11Contract.title)
       const metadata = await observe(sender, 'getTickerInfo', () =>
-        button(card(sender, issued.asset), `${tr.contractId}: ${issued.asset.contract_id}`).click())
+        button(card(sender, issued.asset), issued.asset.contract_id).click())
       const { genesis_outpoint: outpoint } = JSON.parse(Buffer.from(JSON.parse(metadata.ticker).content, 'base64').toString())
       assert.match(outpoint, /^[0-9a-f]{64}:\d+$/)
       await expect(details.getByText(messages.rgb11Contract.genesisOutput, { exact: true })).toBeVisible()
@@ -285,7 +1158,7 @@ export async function runPwaRgbCases(t, fixture) {
       await expect(details.getByText(description, { exact: true })).toBeVisible()
       await close(details)
       await importContract(receiver, issued)
-      await button(card(receiver, issued.asset), `${tr.contractId}: ${issued.asset.contract_id}`).click()
+      await button(card(receiver, issued.asset), issued.asset.contract_id).click()
       const importedDetails = dialog(receiver, messages.rgb11Contract.title)
       await expect(importedDetails.getByText(description, { exact: true })).toBeVisible()
       await close(importedDetails)
@@ -301,7 +1174,8 @@ export async function runPwaRgbCases(t, fixture) {
       await balance(receiver, issued.asset, '3')
       await balance(sender, issued.asset, '97')
       await sender.evaluate(() => { location.hash = '#/wallet/setting/operation-logs' })
-      const logRow = sender.locator('details').filter({ has: sender.getByText(sent.id, { exact: true }) })
+      const logRow = sender.locator(`details[data-transfer-id=${JSON.stringify(sent.id)}]`)
+      if (await logRow.getAttribute('open') === null) await logRow.locator('summary').click()
       await expect(logRow.locator('summary')).toContainText(messages.walletComponents.states_completed)
       const deleteAll = messages.pwaUi.logs.deleteAll
       await button(sender, deleteAll).click()
@@ -332,52 +1206,52 @@ export async function runPwaRgbCases(t, fixture) {
       }
       const issued = await issue(sender, 'UDA', 'PWAUDA')
       await importContract(receiver, issued)
-      await button(card(receiver, issued.asset), `${tr.contractId}: ${issued.asset.contract_id}`).click()
+      await button(card(receiver, issued.asset), issued.asset.contract_id).click()
       const uniqueDetails = dialog(receiver, messages.rgb11Contract.title)
       for (const label of [tr.initialSupply, tr.fixedSupply]) {
         await expect(uniqueDetails.getByText(label, { exact: true }).locator('+ dd')).toHaveText('1')
       }
       await close(uniqueDetails)
       await refreshed(receiver) // SDK registers its own Direct receive endpoint.
-      await button(card(sender, issued.asset), messages.l1AssetsTabs.send).click()
-      const form = dialog(sender, tr.sendTitle)
-      await form.locator('textarea').fill(pair.recipient.address)
-      await form.locator('input').fill('1')
+      const review = messages.assetOperationDialog
+      const reviewDirect = async () => {
+        await button(card(sender, issued.asset), messages.l1AssetsTabs.send).click()
+        const form = sender.getByRole('dialog')
+        await form.getByPlaceholder(review.enterAddress, { exact: true }).fill(pair.recipient.address)
+        await form.getByPlaceholder(review.enterAmount, { exact: true }).fill('1')
+        const preview = await observe(sender, 'previewAssetSend', () => button(form, review.confirm).click())
+        assert.ok(preview.previewId && Number(preview.feeSats) > 0)
+        const confirmation = dialog(sender, review.pleaseConfirm)
+        await expect(confirmation.getByText(pair.recipient.address, { exact: true })).toBeVisible()
+        await expect(confirmation.getByText(preview.feeSats + ' sats', { exact: true })).toBeVisible()
+        return { confirmation, preview }
+      }
       await receiver.context().setOffline(true)
-      const locksBeforePreview = await walletCall(sender, 'getAllLockedUtxo', pair.sender.address)
-      const abandoned = await observe(sender, 'prepareRGB11Transfer', () => button(form, tr.prepare).click())
-      assert.equal(abandoned.status, 'preview')
-      assert.equal((await view(sender)).transfers.some(item => item.id === abandoned.id), false, 'Direct preview must not create a saved transfer')
-      assert.deepEqual(await walletCall(sender, 'getAllLockedUtxo', pair.sender.address), locksBeforePreview, 'Direct preview must not reserve inputs')
-      await observe(sender, 'cancelRGB11Transfer', () => close(form))
-      assert.equal((await view(sender)).transfers.some(item => item.id === abandoned.id), false, 'Closing a preview must not save a cancelled transfer')
-      assert.deepEqual(await walletCall(sender, 'getAllLockedUtxo', pair.sender.address), locksBeforePreview)
-      await button(card(sender, issued.asset), messages.l1AssetsTabs.send).click()
-      await form.locator('textarea').fill(pair.recipient.address)
-      await form.locator('input').fill('1')
-      const prepared = await observe(sender, 'prepareRGB11Transfer', () => button(form, tr.prepare).click())
-      assert.equal(prepared.status, 'preview')
-      // A normal delivery outage can happen after confirmation saved the exact
-      // candidate. Observe the real SDK and only interrupt this page's transport.
+      const before = (await view(sender)).transfers.map(item => item.id)
+      const locksBeforeReview = await walletCall(sender, 'getAllLockedUtxo', pair.sender.address)
+      const abandoned = await reviewDirect()
+      await observe(sender, 'discardAssetSendPreview', () => close(abandoned.confirmation))
+      assert.deepEqual((await view(sender)).transfers.map(item => item.id), before, 'review must not save a transfer')
+      assert.deepEqual(await walletCall(sender, 'getAllLockedUtxo', pair.sender.address), locksBeforeReview, 'review must not reserve inputs')
+
+      const { confirmation: confirmed, preview } = await reviewDirect()
       let deliveryFailures = 0
       const unavailable = route => { deliveryFailures++; return route.abort('failed') }
       await sender.route('**/message/service', unavailable)
       try {
-        await observe(sender, 'confirmRGB11Transfer', () => button(form, messages.common.confirm).click(), false)
+        await observe(sender, 'sendAssets', () => button(confirmed, review.confirm).click(), false)
+        assert.equal(await sender.evaluate(() => window.__rgbPageArgs[4]), preview.previewId)
         assert.ok(deliveryFailures > 0, 'the actual Direct delivery request must hit the outage')
-        const saved = (await view(sender)).transfers.find(item => item.id === prepared.id)
-        assert.ok(saved && saved.status !== 'preview', 'the failed confirmation must already have saved this candidate')
-        assert.equal(saved.can_cancel, false)
-        assert.equal(saved.can_confirm, true)
-        await expect(form.getByText(tr.preview, { exact: true })).toHaveCount(0)
-        await form.getByText(tr.transferDetails, { exact: true }).click()
-        await expect(form.getByText(prepared.id, { exact: true })).toBeVisible()
-        await expect(button(form, messages.common.cancel)).toHaveCount(0)
-        await expect(button(form, messages.common.confirm)).toBeEnabled()
-        await expect(form.getByRole('alert')).toBeVisible()
+        await expect(sender.getByText(review.sendPending, { exact: true })).toBeVisible()
       } finally { await sender.unroute('**/message/service', unavailable) }
-      // Once the mailbox saves the proof, Direct may broadcast without an
-      // ACK from the offline recipient. Isolate the broadcast failure here.
+      const prepared = (await view(sender)).transfers.find(item => !before.includes(item.id) &&
+        item.recipients.some(recipient => recipient.amount.asset === issued.asset.asset))
+      assert.ok(prepared && prepared.status !== 'preview', 'failed delivery must retain the approved candidate')
+      assert.equal(prepared.id, preview.previewId.split('/').at(-1), 'the saved send must be the exact candidate the user reviewed')
+      assert.equal(prepared.can_cancel, false)
+      assert.equal(prepared.can_confirm, true)
+
+      // Continue the original transfer from the log. Do not open a second send.
       const broadcastRoute = '**/v3/bitcoin/tx/broadcast'
       let broadcastRejected = false
       const denyBroadcast = async route => {
@@ -385,6 +1259,11 @@ export async function runPwaRgbCases(t, fixture) {
         await route.fulfill({ status: 503, body: 'Bitcoin broadcast unavailable' })
       }
       await sender.route(broadcastRoute, denyBroadcast)
+      await sender.evaluate(() => { location.hash = '#/wallet/setting/operation-logs' })
+      const pending = sender.locator(`details[data-transfer-id=${JSON.stringify(prepared.id)}]`)
+      await pending.locator('summary').click()
+      await button(pending, tr.viewTransfer).click()
+      const form = dialog(sender, tr.sendTitle)
       await observe(sender, 'confirmRGB11Transfer', () => button(form, messages.common.confirm).click(), false)
       await expect.poll(() => broadcastRejected, poll).toBe(true)
       const attempted = (await view(sender)).transfers.find(item => item.id === prepared.id)
@@ -394,8 +1273,8 @@ export async function runPwaRgbCases(t, fixture) {
       assert.equal((await view(receiver)).assets.find(a => a.asset === issued.asset.asset).available, '0')
       await close(form)
       // Do not trigger a retry while the broadcast outage is still active.
-      // Inspect the real pending transaction's protection locks. The RGB page
-      // is read-only; visiting it must not release a carrier or fee input.
+      // Inspect the real pending transaction's protection locks. Merely
+      // visiting Settings must not release a carrier or fee input.
       const pendingLocks = await walletCall(sender, 'getAllLockedUtxo', pair.sender.address)
       const rgbLocks = Object.entries(pendingLocks).filter(([, raw]) => {
         const lock = JSON.parse(raw)
@@ -422,9 +1301,9 @@ export async function runPwaRgbCases(t, fixture) {
       const task = sender.locator('div.rounded.border.border-zinc-700').filter({ has: sender.getByText(prepared.id, { exact: true }) })
       await expect(task).toHaveCount(0)
       await sender.evaluate(() => { location.hash = '#/wallet/setting/operation-logs' })
-      const operation = sender.locator('details').filter({ has: sender.getByText(prepared.id, { exact: true }) })
+      const operation = sender.locator(`details[data-transfer-id=${JSON.stringify(prepared.id)}]`)
+      if (await operation.getAttribute('open') === null) await operation.locator('summary').click()
       await expect(operation.locator('summary')).toContainText(messages.walletComponents.states_broadcast_attempted)
-      await operation.locator('summary').click()
       await expect(operation.getByText(prepared.id, { exact: true })).toBeVisible()
       await expect(button(operation, messages.common.confirm)).toHaveCount(0)
       await button(operation, tr.viewTransfer).click()
@@ -445,8 +1324,8 @@ export async function runPwaRgbCases(t, fixture) {
       assert.equal(transfer.tx_id, prepared.tx_id)
       await button(sender, messages.common.refresh).click()
       await expect(operation).toHaveCount(1)
-      await expect(operation.locator('summary')).toContainText(messages.walletComponents.states_pending_chain)
       if (await operation.getAttribute('open') === null) await operation.locator('summary').click()
+      await expect(operation.locator('summary')).toContainText(messages.walletComponents.states_pending_chain)
       await expect(operation.getByText(tr.taskChainHint, { exact: true })).toBeVisible()
       await checkBitcoinReference(operation, prepared.tx_id)
       await receiver.context().setOffline(false)
@@ -467,6 +1346,11 @@ export async function runPwaRgbCases(t, fixture) {
       if (t.selectedCases && !t.selectedCases.includes(requiredPwaRgbCases[index])) continue
       await t.check(requiredPwaRgbCases[index], run)
     }
-  } catch (error) { await t.preserveBrowserFailureState?.(); throw error }
-  finally { for (const page of pages) if (!page.isClosed()) await page.context().close() }
+  } catch (error) { if (!t.rgbColdProbe && !t.rgbManualCold) await t.preserveBrowserFailureState?.(); throw error }
+  finally {
+    if (t.accountProxy || t.rgbColdProbe) {
+      // A Proxy sender may have closed and reopened its tab in the same context.
+      for (const page of pages) await page.context().close()
+    } else for (const page of pages) if (!page.isClosed()) await page.context().close()
+  }
 }

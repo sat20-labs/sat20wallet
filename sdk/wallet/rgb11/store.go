@@ -8,12 +8,17 @@ import (
 	"errors"
 	"fmt"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	indexer "github.com/sat20-labs/indexer/common"
+	"github.com/sat20-labs/rgb11/consensus"
+	coreconsignment "github.com/sat20-labs/rgb11/consignment"
 	"github.com/sat20-labs/rgb11/schemas"
+	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
 var (
@@ -33,12 +38,27 @@ type ProjectionStore struct {
 	locker       Locker
 	mu           sync.RWMutex
 	scope        string
+	assetChange  func(string)
 }
 
 type ProjectionReplacement struct {
 	Output *indexer.TxOutput
 	Asset  *indexer.AssetInfo
 	Proof  *AllocationProof
+}
+
+// SetAssetChangeHook is installed before the store is exposed to other users.
+// Snapshot imports staged in an external batch notify at that batch's commit.
+func (s *ProjectionStore) SetAssetChangeHook(notify func(string)) { s.assetChange = notify }
+
+func (s *ProjectionStore) notifyAssetChange(err *error) {
+	if *err != nil || s.assetChange == nil {
+		return
+	}
+	s.mu.RLock()
+	scope := s.scope
+	s.mu.RUnlock()
+	s.assetChange(scope)
 }
 
 func (s *ProjectionStore) SetScope(scope string) error {
@@ -271,16 +291,29 @@ func (s *ProjectionStore) StageDeleteLocalMetadata(batch indexer.WriteBatch) err
 }
 
 func (s *ProjectionStore) SaveLocalMetadata(name string, value []byte) error {
-	if s == nil || s.db == nil || len(value) == 0 {
-		return ErrWalletScope
-	}
-	key, err := s.localMetadataKey(name)
+	key, err := s.localMetadataWriteKey(name, value)
 	if err != nil {
 		return err
 	}
 	// Local cursors never enter the portable RGB recovery snapshot. A single
 	// KVDB.Write is atomic and must not advance its backup generation.
 	return s.db.Write(key, append([]byte(nil), value...))
+}
+
+// StageLocalMetadata stores a device-local cursor in the caller's atomic batch.
+func (s *ProjectionStore) StageLocalMetadata(batch indexer.WriteBatch, name string, value []byte) error {
+	key, err := s.localMetadataWriteKey(name, value)
+	if err != nil {
+		return err
+	}
+	return batch.Put(key, append([]byte(nil), value...))
+}
+
+func (s *ProjectionStore) localMetadataWriteKey(name string, value []byte) ([]byte, error) {
+	if s == nil || s.db == nil || len(value) == 0 {
+		return nil, ErrWalletScope
+	}
+	return s.localMetadataKey(name)
 }
 
 func (s *ProjectionStore) LoadLocalMetadata(name string) ([]byte, error) {
@@ -376,20 +409,175 @@ func (s *ProjectionStore) LoadValidationReceipt(consignmentHash string) (*Valida
 	return &receipt, nil
 }
 
-// ListKnownAssetNames derives the active scope's contract catalog from its
-// existing validation receipts, including contracts with no owned outputs.
-func (s *ProjectionStore) ListKnownAssetNames() ([]indexer.AssetName, error) {
-	prefix, err := s.scopedPrefix("validation-")
-	if err != nil {
-		return nil, err
+// withKnownContracts enumerates immutable contract references and validated
+// consignment receipts from the current scope. It never reads the ticker cache
+// or a network service. Resolving an immutable object verifies its content hash.
+func (s *ProjectionStore) withKnownContracts(match func(indexer.AssetName, string, []byte) error) error {
+	if s == nil || s.db == nil {
+		return ErrWalletScope
 	}
-	names := make(map[string]indexer.AssetName)
-	err = s.db.BatchRead(prefix, false, func(key, value []byte) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.scope == "" {
+		return ErrWalletScope
+	}
+	prefix := "rgb11-" + s.scope + "-"
+	seen := make(map[string]bool)
+	var ids = make(map[indexer.AssetName]string)
+	visit := func(raw []byte, container *coreconsignment.Container) error {
+		id, err := RGB11ContractIDHex(container.ContractID)
+		if err != nil {
+			return err
+		}
+		name, err := ContractAssetKeyFromContainer(container, "")
+		if err != nil {
+			return err
+		}
+		if previous := ids[name]; previous != "" && previous != id {
+			return dkvsindexer.ErrWriteConflict
+		}
+		ids[name] = id
+		if already := seen[id]; already {
+			return nil
+		}
+		seen[id] = true
+		return match(name, container.ContractID, raw)
+	}
+	load := func(hash string) ([]byte, *coreconsignment.Container, error) {
+		if !isHashHex(hash) {
+			return nil, nil, ErrValidationReceipt
+		}
+		raw, err := s.db.Read([]byte(prefix + "object-" + hash))
+		if err != nil {
+			return nil, nil, err
+		}
+		digest := sha256.Sum256(raw)
+		if hex.EncodeToString(digest[:]) != hash {
+			return nil, nil, ErrValidationReceipt
+		}
+		container, err := coreconsignment.Decode(raw)
+		if err != nil || !container.GenesisValid {
+			return nil, nil, ErrValidationReceipt
+		}
+		return raw, container, nil
+	}
+	// Prefer an existing full contract over reconstructing from a transfer.
+	contractPrefix := []byte(prefix + "contract-object-")
+	if err := s.db.BatchRead(contractPrefix, false, func(key, value []byte) error {
+		raw, container, err := load(string(value))
+		if err != nil {
+			return err
+		}
+		digest := sha256.Sum256([]byte(container.ContractID))
+		if container.Armor == nil || container.Armor.Type != "contract" ||
+			string(key[len(contractPrefix):]) != hex.EncodeToString(digest[:]) {
+			return ErrValidationReceipt
+		}
+		return visit(raw, container)
+	}); err != nil {
+		return err
+	}
+	validationPrefix := []byte(prefix + "validation-")
+	return s.db.BatchRead(validationPrefix, false, func(key, value []byte) error {
+		hash := string(key[len(validationPrefix):])
 		var receipt ValidationReceipt
 		if err := decode(value, &receipt); err != nil {
 			return err
 		}
-		if err := receipt.validate(string(key[len(prefix):])); err != nil {
+		if err := receipt.validate(hash); err != nil {
+			return err
+		}
+		id, err := RGB11ContractIDHex(receipt.ContractID)
+		if err != nil {
+			return err
+		}
+		if seen[id] {
+			return nil
+		}
+		raw, container, err := load(hash)
+		if err != nil {
+			return err
+		}
+		if receipt.ContractID != container.ContractID || receipt.SchemaID != container.SchemaID {
+			return ErrValidationReceipt
+		}
+		for _, allocation := range receipt.Allocations {
+			expected, err := ContractAssetKeyFromContainer(container, allocation.AssetName.Type)
+			if err != nil || expected != allocation.AssetName {
+				return ErrValidationReceipt
+			}
+		}
+		return visit(raw, container)
+	})
+}
+
+func isHashHex(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == sha256.Size && hex.EncodeToString(b) == s
+}
+
+// FindValidatedContractByAssetName resolves a canonical name to the standalone
+// contract ID and local consignment. It fails rather than choosing between
+// distinct full IDs that share the same short name.
+func (s *ProjectionStore) FindValidatedContractByAssetName(name indexer.AssetName) (string, []byte, error) {
+	if !IsCanonicalAssetName(name) {
+		return "", nil, ErrInvalidRGB11Asset
+	}
+	var contractID string
+	var raw []byte
+	err := s.withKnownContracts(func(candidate indexer.AssetName, id string, material []byte) error {
+		if name.Type == "control" && candidate.Type == indexer.ASSET_TYPE_FT {
+			candidate.Type = name.Type
+		}
+		if candidate == name {
+			contractID, raw = id, material
+		}
+		return nil
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	if raw == nil {
+		return "", nil, indexer.ErrKeyNotFound
+	}
+	return contractID, raw, nil
+}
+
+// ListKnownAssetNames lists the short names recorded in validated receipts,
+// including contracts without owned outputs. Unlike a cold ticker rebuild it
+// does not decode each nonempty receipt’s full consignment on a wallet refresh.
+func (s *ProjectionStore) ListKnownAssetNames() ([]indexer.AssetName, error) {
+	identities, err := s.ListKnownAssetIdentities()
+	if err != nil {
+		return nil, err
+	}
+	result := make([]indexer.AssetName, 0, len(identities))
+	for _, identity := range identities {
+		result = append(result, identity.Name)
+	}
+	return result, nil
+}
+
+type KnownAssetIdentity struct {
+	Name       indexer.AssetName
+	ContractID consensus.ContractID
+}
+
+// ListKnownAssetIdentities returns only identity metadata from this scope's
+// validated receipt index. It never loads balance, lock or transfer state.
+func (s *ProjectionStore) ListKnownAssetIdentities() ([]KnownAssetIdentity, error) {
+	prefix, err := s.scopedPrefix("validation-")
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[indexer.AssetName]consensus.ContractID)
+	err = s.db.BatchRead(prefix, false, func(key, raw []byte) error {
+		hash := string(key[len(prefix):])
+		var receipt ValidationReceipt
+		if err := decode(raw, &receipt); err != nil {
+			return err
+		}
+		if err := receipt.validate(hash); err != nil {
 			return err
 		}
 		descriptor, err := schemas.ByID(receipt.SchemaID)
@@ -400,21 +588,47 @@ func (s *ProjectionStore) ListKnownAssetNames() ([]indexer.AssetName, error) {
 		if !descriptor.Fungible {
 			assetType = indexer.ASSET_TYPE_NFT
 		}
-		name, err := NewContractAssetKey(receipt.ContractID, assetType)
-		if err != nil {
-			return err
+		var name indexer.AssetName
+		if len(receipt.Allocations) != 0 {
+			name = receipt.Allocations[0].AssetName
+			name.Type = assetType
+		} else {
+			// Derive the name from the validated genesis even if no seal is ours.
+			object, err := s.db.Read([]byte(strings.TrimSuffix(string(prefix), "validation-") + "object-" + hash))
+			if err != nil {
+				return err
+			}
+			digest := sha256.Sum256(object)
+			if hex.EncodeToString(digest[:]) != hash {
+				return ErrValidationReceipt
+			}
+			name, err = snapshotPrimaryAssetFromGenesis(object, &receipt)
+			if err != nil {
+				return err
+			}
 		}
-		names[name.String()] = name
+		id, err := consensus.ParseContractID(receipt.ContractID)
+		if err != nil {
+			hexID, err := consensus.IDFromHex(receipt.ContractID)
+			if err != nil {
+				return err
+			}
+			id = consensus.ContractID(hexID)
+		}
+		if previous, exists := names[name]; exists && previous != id {
+			return dkvsindexer.ErrWriteConflict
+		}
+		names[name] = id
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	result := make([]indexer.AssetName, 0, len(names))
-	for _, name := range names {
-		result = append(result, name)
+	result := make([]KnownAssetIdentity, 0, len(names))
+	for name, id := range names {
+		result = append(result, KnownAssetIdentity{Name: name, ContractID: id})
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].String() < result[j].String() })
+	sort.Slice(result, func(i, j int) bool { return result[i].Name.String() < result[j].Name.String() })
 	return result, nil
 }
 
@@ -556,7 +770,8 @@ func (s *ProjectionStore) SavePendingTransfer(pending *PendingTransfer) error {
 
 // SavePendingTransfers atomically persists every recipient state belonging to
 // one Bitcoin batch before any relay record can be published.
-func (s *ProjectionStore) SavePendingTransfers(pendingList []*PendingTransfer) error {
+func (s *ProjectionStore) SavePendingTransfers(pendingList []*PendingTransfer) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if len(pendingList) == 0 {
 		return ErrValidationReceipt
 	}
@@ -624,7 +839,10 @@ func (s *ProjectionStore) SavePendingTransfers(pendingList []*PendingTransfer) e
 	return batch.Flush()
 }
 
-func (s *ProjectionStore) LoadPendingTransfer(transferID string) (*PendingTransfer, error) {
+// ReadPendingTransferRecord is the private journal, without a common
+// reservation overlay or object reads. Use it under the outer reservation
+// read gate to compare the two stores before an irreversible action.
+func (s *ProjectionStore) ReadPendingTransferRecord(transferID string) (*PendingTransfer, error) {
 	key, err := s.pendingKey(transferID)
 	if err != nil {
 		return nil, err
@@ -637,6 +855,17 @@ func (s *ProjectionStore) LoadPendingTransfer(transferID string) (*PendingTransf
 	if err := decode(raw, &pending); err != nil {
 		return nil, err
 	}
+	if pending.State.TransferID != transferID {
+		return nil, ErrInvalidProof
+	}
+	return &pending, nil
+}
+
+func (s *ProjectionStore) LoadPendingTransfer(transferID string) (*PendingTransfer, error) {
+	pending, err := s.ReadPendingTransferRecord(transferID)
+	if err != nil {
+		return nil, err
+	}
 	if err := pending.LoadPreservedChanges(s.LoadObject); err != nil {
 		return nil, err
 	}
@@ -645,7 +874,32 @@ func (s *ProjectionStore) LoadPendingTransfer(transferID string) (*PendingTransf
 		return nil, err
 	}
 	pending.State = *state
-	return &pending, nil
+	return pending, nil
+}
+
+// CompareReservationState compares the private and common DB encodings by
+// normalizing both with the RGB codec. Phase-only disagreements do not change
+// the immutable witness identity; neither phase can then authorize a spend.
+func CompareReservationState(observed, common *TransferState) (identical, phaseOnly bool, err error) {
+	if observed == nil || common == nil {
+		return false, false, ErrRGB11Inconsistent
+	}
+	want, err := encode(observed)
+	if err != nil {
+		return false, false, err
+	}
+	got, err := encode(common)
+	if err != nil {
+		return false, false, err
+	}
+	if bytes.Equal(want, got) {
+		return true, false, nil
+	}
+	phase := *common
+	phase.Status, phase.AckStatus = observed.Status, observed.AckStatus
+	phase.RejectReason, phase.RejectedOpouts = observed.RejectReason, observed.RejectedOpouts
+	got, err = encode(&phase)
+	return false, err == nil && bytes.Equal(want, got), err
 }
 
 func (s *ProjectionStore) SavePendingTransferState(pending *PendingTransfer) error {
@@ -658,16 +912,185 @@ func (s *ProjectionStore) SavePendingTransferStates(pendingList []*PendingTransf
 	return s.savePendingTransferStates(pendingList, nil)
 }
 
-// CompareAndSavePendingTransferStates advances an observed batch only if its
-// exact persisted records are still current. No baseline is stored on disk.
+// CompareAndSavePendingTransferStates compares the exact local records. Signed
+// Direct batch signing and broadcast completion also permit a concurrent
+// forward delivery ACK.
 func (s *ProjectionStore) CompareAndSavePendingTransferStates(expected, pendingList []*PendingTransfer) error {
 	if len(expected) != len(pendingList) || len(expected) == 0 {
 		return ErrValidationReceipt
 	}
+	if _, hasCommitGate := s.reservations.(ReservationCommitLocker); hasCommitGate {
+		if completion := directBroadcastRows(expected, pendingList); completion != nil {
+			return s.saveDirectBroadcast(completion)
+		}
+	}
 	return s.savePendingTransferStates(pendingList, expected)
 }
 
-func (s *ProjectionStore) savePendingTransferStates(pendingList, expected []*PendingTransfer) error {
+type directBroadcastRow struct {
+	before, after *PendingTransfer
+	mergeACK      bool
+}
+
+func directBroadcastRows(expected, desired []*PendingTransfer) []directBroadcastRow {
+	first := expected[0]
+	if first == nil || len(first.SignedPSBT) == 0 {
+		return nil
+	}
+
+	signing := len(expected) > 1 && first.State.BatchID != "" && desired[0] != nil &&
+		desired[0].State.Status == "broadcast-attempted"
+	rows := make([]directBroadcastRow, len(expected))
+	hasMerge := false
+	for i, before := range expected {
+		after := desired[i]
+		if before == nil || after == nil || before.State.WitnessTxID != first.State.WitnessTxID ||
+			before.State.BatchID != first.State.BatchID || before.State.SenderAccountID != first.State.SenderAccountID ||
+			before.ReservationID != first.ReservationID || !slices.Equal(before.State.BatchTransferIDs, first.State.BatchTransferIDs) ||
+			!slices.Equal(before.State.InputOutPoints, first.State.InputOutPoints) ||
+			!bytes.Equal(before.SignedTx, first.SignedTx) || !bytes.Equal(before.SignedPSBT, first.SignedPSBT) {
+			return nil
+		}
+		merge := mayMergeDirectBroadcastACK(before, after, signing)
+		if signing && !bytes.Equal(after.SignedTx, desired[0].SignedTx) {
+			return nil
+		}
+		rows[i] = directBroadcastRow{before: before, after: after, mergeACK: merge}
+		hasMerge = hasMerge || merge
+	}
+	if !hasMerge {
+		return nil
+	}
+
+	signedBytes := first.SignedTx
+	if signing {
+		signedBytes = desired[0].SignedTx
+	}
+	tx, ok := recoveryWitnessTx(signedBytes, first.State.WitnessTxID)
+	if !ok || !tx.HasWitness() {
+		return nil
+	}
+	for _, input := range tx.TxIn {
+		if len(input.Witness) == 0 {
+			return nil
+		}
+	}
+	if signing {
+		// Only witness bytes may have been added; the signer has already
+		// verified them before saving the batch.
+		var unsigned bytes.Buffer
+		if tx.SerializeNoWitness(&unsigned) != nil || !bytes.Equal(unsigned.Bytes(), first.SignedTx) {
+			return nil
+		}
+	}
+	return rows
+}
+
+func mayMergeDirectBroadcastACK(before, after *PendingTransfer, signing bool) bool {
+	state := &before.State
+	if state.Status != "broadcast-attempted" ||
+		!state.AddressMode || state.Direction != "send" || state.TransportMode != "address-dkvs" ||
+		before.ChannelSend != nil || state.DeliveryMode != "direct" || state.RelayDurability != "MAILBOX_COMMITTED" ||
+		state.DeliveryRecordKey == "" || state.DeliveryRecordHash == "" ||
+		state.AckStatus != "mailbox-committed" || state.DeliveryAcknowledged {
+		return false
+	}
+	unchanged := *after
+	if signing {
+		if after.State.Status != state.Status {
+			return false
+		}
+		unchanged.SignedTx = before.SignedTx
+	} else {
+		if after.State.Status != "broadcast" {
+			return false
+		}
+		unchanged.State.Status = state.Status
+	}
+	baseline, err := encode(before)
+	proposed, encodeErr := encode(&unchanged)
+	return err == nil && encodeErr == nil && bytes.Equal(baseline, proposed)
+}
+
+func (s *ProjectionStore) saveDirectBroadcast(rows []directBroadcastRow) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
+	wb, err := s.newWriteBatch()
+	if err != nil {
+		return err
+	}
+	defer wb.Close()
+	batch, ok := wb.(*reservationBatch)
+	if !ok {
+		return ErrAtomicPersistenceUnavailable
+	}
+	prefix := "rgb11-" + batch.scope + "-pending-"
+	keys := make([][]byte, len(rows))
+	baselines := make([][]byte, len(rows))
+	seen := make(map[string]bool, len(rows))
+	for i, row := range rows {
+		id := row.before.State.TransferID
+		if id == "" || id != row.after.State.TransferID || seen[id] {
+			return ErrValidationReceipt
+		}
+		seen[id] = true
+		key, err := s.pendingKey(id)
+		if err != nil {
+			return err
+		}
+		if string(key) != prefix+id {
+			return ErrWalletScope
+		}
+		keys[i] = key
+		baselines[i], err = encode(row.before)
+		if err != nil {
+			return err
+		}
+	}
+
+	return batch.flushWith(func() error {
+		next := make([]*PendingTransfer, len(rows))
+		for i, row := range rows {
+			raw, err := s.db.Read(keys[i])
+			if err != nil {
+				return err
+			}
+			if bytes.Equal(raw, baselines[i]) {
+				next[i] = row.after
+				continue
+			}
+			if !row.mergeACK {
+				return ErrLocalSnapshotChanged
+			}
+			acknowledged := *row.before
+			acknowledged.State.AckStatus = "accepted"
+			acknowledged.State.DeliveryAcknowledged = true
+			accepted, err := encode(&acknowledged)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(raw, accepted) {
+				return ErrLocalSnapshotChanged
+			}
+			updated := *row.after
+			updated.State.AckStatus = acknowledged.State.AckStatus
+			updated.State.DeliveryAcknowledged = acknowledged.State.DeliveryAcknowledged
+			next[i] = &updated
+		}
+		for i, pending := range next {
+			encoded, err := encode(pending)
+			if err != nil {
+				return err
+			}
+			if err := batch.Put(keys[i], encoded); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, nil)
+}
+
+func (s *ProjectionStore) savePendingTransferStates(pendingList, expected []*PendingTransfer) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if len(pendingList) == 0 {
 		return ErrValidationReceipt
 	}
@@ -751,7 +1174,8 @@ func (s *ProjectionStore) flushCompared(batch indexer.WriteBatch, expected map[s
 // bytes after every recipient sharing the Bitcoin transaction has settled.
 // The content-addressed object remains immutable history and may be the only
 // validated consumer or exact retry body available after recovery.
-func (s *ProjectionStore) CompactSettledRecipientConsignments(transferIDs []string) error {
+func (s *ProjectionStore) CompactSettledRecipientConsignments(transferIDs []string) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if len(transferIDs) == 0 {
 		return ErrValidationReceipt
 	}
@@ -797,7 +1221,8 @@ func (s *ProjectionStore) CompactSettledRecipientConsignments(transferIDs []stri
 // CompactRejectedTransfers drops unbroadcast transaction and consignment
 // payloads after a terminal batch refusal while retaining the small lifecycle
 // record for UI/history. RGB carrier history is never deleted by this method.
-func (s *ProjectionStore) CompactRejectedTransfers(transferIDs []string) error {
+func (s *ProjectionStore) CompactRejectedTransfers(transferIDs []string) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if len(transferIDs) == 0 {
 		return ErrValidationReceipt
 	}
@@ -960,7 +1385,8 @@ func (s *ProjectionStore) objectReferences() (map[string]struct{}, error) {
 
 // SaveTransferState persists lifecycle history which has no sender-side
 // private PSBT payload, such as an incoming transfer accepted by this wallet.
-func (s *ProjectionStore) SaveTransferState(state *TransferState) error {
+func (s *ProjectionStore) SaveTransferState(state *TransferState) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if state == nil || state.TransferID == "" || state.Direction == "" || state.Status == "" {
 		return ErrValidationReceipt
 	}
@@ -977,7 +1403,8 @@ func (s *ProjectionStore) SaveTransferState(state *TransferState) error {
 
 // CompareAndSaveTransferState applies a network result only to the receive
 // record observed before the request. It does not change the record encoding.
-func (s *ProjectionStore) CompareAndSaveTransferState(expected, state *TransferState) error {
+func (s *ProjectionStore) CompareAndSaveTransferState(expected, state *TransferState) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if expected == nil || state == nil || expected.TransferID != state.TransferID {
 		return ErrValidationReceipt
 	}
@@ -1097,7 +1524,8 @@ func (s *ProjectionStore) ListTransfers() ([]*TransferState, error) {
 // one KVDB batch. The outpoint is locked first, so any storage failure is
 // fail-safe: it may leave an extra lock but can never expose an unlocked RGB
 // carrier without its proof.
-func (s *ProjectionStore) CommitProjection(output *indexer.TxOutput, asset *indexer.AssetInfo, proof *AllocationProof) error {
+func (s *ProjectionStore) CommitProjection(output *indexer.TxOutput, asset *indexer.AssetInfo, proof *AllocationProof) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if s == nil || s.db == nil || s.locker == nil || output == nil || asset == nil || proof == nil {
 		return ErrProjectionMismatch
 	}
@@ -1213,19 +1641,37 @@ func (s *ProjectionStore) LoadProof(outpoint string, name indexer.AssetName) (*A
 	return &proof, nil
 }
 
+// ListProofsAtOutpoint observes only this carrier's sidecars. Callers that
+// also inspect its output/receipts must hold their reservation read gate.
+func (s *ProjectionStore) ListProofsAtOutpoint(outpoint string) (map[indexer.AssetName]*AllocationProof, error) {
+	if outpoint == "" {
+		return nil, ErrInvalidProof
+	}
+	prefix, err := s.scopedPrefix("proof-" + outpoint + "-")
+	if err != nil {
+		return nil, err
+	}
+	proofs := make(map[indexer.AssetName]*AllocationProof)
+	err = s.db.BatchRead(prefix, false, func(key, raw []byte) error {
+		proof := new(AllocationProof)
+		if err := decode(raw, proof); err != nil {
+			return err
+		}
+		if proof.OutPoint != outpoint || !IsCanonicalAssetName(proof.AssetName) ||
+			string(key) != string(prefix)+proof.AssetName.String() || proofs[proof.AssetName] != nil {
+			return ErrInvalidProof
+		}
+		proofs[proof.AssetName] = proof
+		return nil
+	})
+	return proofs, err
+}
+
 // SaveProofState updates chain-derived lifecycle fields only. Consensus-bound
 // proof identity is checked against the currently stored sidecar.
-func (s *ProjectionStore) SaveProofState(proof *AllocationProof) error {
+func (s *ProjectionStore) SaveProofState(proof *AllocationProof) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if proof == nil {
-		return ErrInvalidProof
-	}
-	current, err := s.LoadProof(proof.OutPoint, proof.AssetName)
-	if err != nil {
-		return err
-	}
-	if current.OperationID != proof.OperationID || current.AssignmentType != proof.AssignmentType ||
-		current.AssignmentIndex != proof.AssignmentIndex || current.ConsignmentHash != proof.ConsignmentHash ||
-		current.ValidationHash != proof.ValidationHash || !bytes.Equal(current.SealDisclosure, proof.SealDisclosure) {
 		return ErrInvalidProof
 	}
 	encoded, err := encode(proof)
@@ -1242,6 +1688,28 @@ func (s *ProjectionStore) SaveProofState(proof *AllocationProof) error {
 	}
 	defer batch.Close()
 	if err := batch.Put(key, encoded); err != nil {
+		return err
+	}
+	check := func(indexer.WriteBatch) (func(bool), error) {
+		current, err := s.LoadProof(proof.OutPoint, proof.AssetName)
+		if err != nil {
+			return nil, err
+		}
+		if current.OutPoint != proof.OutPoint || current.AssetName != proof.AssetName ||
+			current.OperationID != proof.OperationID || current.AssignmentType != proof.AssignmentType ||
+			current.AssignmentIndex != proof.AssignmentIndex || current.ConsignmentHash != proof.ConsignmentHash ||
+			current.ValidationHash != proof.ValidationHash || current.StateClass != proof.StateClass ||
+			!bytes.Equal(current.StateData, proof.StateData) || current.SealCommitment != proof.SealCommitment ||
+			!bytes.Equal(current.SealDisclosure, proof.SealDisclosure) || current.WitnessTxID != proof.WitnessTxID ||
+			!reflect.DeepEqual(current.CarrierBinding, proof.CarrierBinding) {
+			return nil, ErrInvalidProof
+		}
+		return nil, nil
+	}
+	if committer, ok := batch.(ReservationCommitBatch); ok {
+		return committer.FlushWith(check)
+	}
+	if _, err := check(batch); err != nil {
 		return err
 	}
 	return batch.Flush()
@@ -1318,7 +1786,8 @@ func (s *ProjectionStore) prepareProjectionReplacements(replacements []Projectio
 // StageProjections stores locally validated transaction outputs without
 // deleting the consumed carriers. The consumed proofs remain as rollback data
 // until Bitcoin evidence confirms which transaction state is active.
-func (s *ProjectionStore) StageProjections(replacements []ProjectionReplacement) error {
+func (s *ProjectionStore) StageProjections(replacements []ProjectionReplacement) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	outputs, proofs, err := s.prepareProjectionReplacements(replacements)
 	if err != nil {
 		return err
@@ -1357,10 +1826,45 @@ func (s *ProjectionStore) StageProjections(replacements []ProjectionReplacement)
 	return batch.Flush()
 }
 
+// StageDeleteCarrierProjection removes a fully validated carrier's output and
+// its exact sidecars. Settled change records arrive with the carrier's private
+// disclosures removed. The caller validates and commits them with the lock.
+func (s *ProjectionStore) StageDeleteCarrierProjection(batch indexer.WriteBatch, output *indexer.TxOutput,
+	changes []*PendingTransfer) error {
+	key, err := s.outputKey(output.OutPointStr)
+	if err != nil {
+		return err
+	}
+	for _, asset := range output.Assets {
+		key, err := s.proofKey(output.OutPointStr, asset.Name)
+		if err != nil {
+			return err
+		}
+		if err := batch.Delete(key); err != nil {
+			return err
+		}
+	}
+	for _, pending := range changes {
+		pendingKey, err := s.pendingKey(pending.State.TransferID)
+		if err != nil {
+			return err
+		}
+		raw, err := encode(pending)
+		if err != nil {
+			return err
+		}
+		if err := batch.Put(pendingKey, raw); err != nil {
+			return err
+		}
+	}
+	return batch.Delete(key)
+}
+
 // DeleteProjections removes derived outputs while retaining validation
 // history. It is used to roll a staged mempool transition back after eviction
 // or a chain reorganization.
-func (s *ProjectionStore) DeleteProjections(outpoints []string) error {
+func (s *ProjectionStore) DeleteProjections(outpoints []string) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if s == nil || s.db == nil {
 		return ErrProjectionMismatch
 	}
@@ -1409,7 +1913,8 @@ func (s *ProjectionStore) DeleteProjections(outpoints []string) error {
 // ReplaceProjections atomically switches consumed carriers to locally
 // validated change allocations. Every replacement is locked and receipt-
 // checked before the write batch can delete any old projection.
-func (s *ProjectionStore) ReplaceProjections(consumedOutpoints []string, replacements []ProjectionReplacement) error {
+func (s *ProjectionStore) ReplaceProjections(consumedOutpoints []string, replacements []ProjectionReplacement) (errRet error) {
+	defer s.notifyAssetChange(&errRet)
 	if s == nil || s.db == nil || s.locker == nil || len(consumedOutpoints) == 0 {
 		return ErrProjectionMismatch
 	}

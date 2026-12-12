@@ -1,6 +1,7 @@
 package dkvs
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -263,7 +264,20 @@ func (s *ReplicaStore) LoadLocalKeyState(namespace, key string) (*LocalKeyState,
 	return &state, err
 }
 func (s *ReplicaStore) ListSubscriptionRecords(namespace string) ([]*swire.DKVSRecord, error) {
-	prefix := dkvsNamespacedPrefix(dkvsSubscriptionRecordPrefix, namespace)
+	return s.listSubscriptionRecords(dkvsNamespacedPrefix(dkvsSubscriptionRecordPrefix, namespace))
+}
+
+// ListSubscriptionRecordsUnder scans only descendants of directory. The
+// trailing slash prevents a sibling with the same initial bytes from matching.
+func (s *ReplicaStore) ListSubscriptionRecordsUnder(namespace, directory string) ([]*swire.DKVSRecord, error) {
+	directory = strings.TrimSuffix(strings.TrimSpace(directory), "/")
+	if _, err := dkvsindexer.ParsePrefix(directory); err != nil {
+		return nil, err
+	}
+	return s.listSubscriptionRecords(dkvsSubscriptionRecordKey(namespace, directory+"/"))
+}
+
+func (s *ReplicaStore) listSubscriptionRecords(prefix []byte) ([]*swire.DKVSRecord, error) {
 	var records []*swire.DKVSRecord
 	err := s.db.BatchRead(prefix, false, func(_, value []byte) error {
 		record, err := dkvsindexer.UnmarshalRecord(value)
@@ -354,6 +368,8 @@ func (s *ReplicaStore) writeOutboxEntry(entry *BatchOutboxEntry) error {
 	if err != nil {
 		return err
 	}
+	finish := beginOutboxMutation(entry.Namespace)
+	defer finish()
 	return s.db.Write(dkvsOutboxKey(entry.Namespace, entry.RequestID), encoded)
 }
 func (s *ReplicaStore) QueueOutbox(entry *BatchOutboxEntry) error {
@@ -413,6 +429,8 @@ func (s *ReplicaStore) ReplaceOutbox(entry *BatchOutboxEntry, mutations []dkvsin
 	if err := batch.Delete(dkvsOutboxKey(entry.Namespace, entry.RequestID)); err != nil {
 		return err
 	}
+	finish := beginOutboxMutation(entry.Namespace)
+	defer finish()
 	if err := batch.Flush(); err != nil {
 		return err
 	}
@@ -475,12 +493,83 @@ func traceAccountOutbox(entry *BatchOutboxEntry, before, after string) {
 		time.Now().UnixNano(), requestTag[:6], keyTag[:6], before, after, entry.Attempts, entry.LastErrorCode, entry.OriginGeneration)
 }
 
+// RetireSupersededAccountTombstone ends dispatch for this exact frozen
+// request. Unknown delivery retains its original signed bytes in local
+// evidence, outside the active outbox and its dependency checks. An
+// independent later generation still has to pass its own service CAS.
+func (s *ReplicaStore) RetireSupersededAccountTombstone(entry *BatchOutboxEntry, unsubmitted bool) error {
+	if s == nil || s.db == nil || entry == nil || entry.RequestID == "" || entry.Namespace == "" ||
+		entry.OriginDomain != "account" || entry.OriginGeneration == 0 {
+		return dkvsindexer.ErrInvalidRecord
+	}
+	switch entry.State {
+	case DKVSOutboxPending, DKVSOutboxInflight:
+	case DKVSOutboxConflict, DKVSOutboxTerminal:
+		// The legacy label alone cannot establish non-delivery.
+		if unsubmitted {
+			return dkvsindexer.ErrInvalidRecord
+		}
+	default:
+		return dkvsindexer.ErrInvalidRecord
+	}
+	mutations, err := entry.DecodeMutations()
+	if err != nil || len(mutations) != 1 || mutations[0].Record.Key != entry.OriginKey ||
+		!dkvsindexer.IsTombstone(mutations[0].Record.Flags) {
+		return dkvsindexer.ErrInvalidRecord
+	}
+	// Callers serialize with the existing account/outbox transport commit.
+	// Recheck the durable preimage nevertheless; never retire an ACK or
+	// different signed operation just because a pointer still names its key.
+	current := dkvsOutboxKey(entry.Namespace, entry.RequestID)
+	raw, err := s.db.Read(current)
+	if err != nil {
+		return err
+	}
+	expected, err := encodeDKVSOutboxEntry(entry)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(raw, expected) {
+		return dkvsindexer.ErrWriteConflict
+	}
+	atomic, ok := s.db.(indexercommon.AtomicWriteBatchDB)
+	if !ok {
+		return errors.New("DKVS requires atomic write transactions")
+	}
+	batch := atomic.NewAtomicWriteBatch()
+	if batch == nil {
+		return ErrReplicaNotReady
+	}
+	defer batch.Close()
+	if !unsubmitted {
+		key := append(dkvsNamespacedPrefix([]byte("dkvs:superseded-account-tombstone:"), entry.Namespace), entry.RequestID...)
+		old, err := s.db.Read(key)
+		if err != nil && !errors.Is(err, indexercommon.ErrKeyNotFound) {
+			return err
+		}
+		if err == nil && !bytes.Equal(old, raw) {
+			return dkvsindexer.ErrWriteConflict
+		}
+		if err := batch.Put(key, raw); err != nil {
+			return err
+		}
+	}
+	if err := batch.Delete(current); err != nil {
+		return err
+	}
+	finish := beginOutboxMutation(entry.Namespace)
+	defer finish()
+	return batch.Flush()
+}
+
 // A rejected request can be discarded. Unknown delivery retains its signed
 // authorization; reconnect never creates a fresh authorization for it.
 func (s *ReplicaStore) DiscardOutbox(entry *BatchOutboxEntry) error {
 	if s == nil || s.db == nil || entry == nil || entry.Namespace == "" || entry.RequestID == "" {
 		return dkvsindexer.ErrInvalidRecord
 	}
+	finish := beginOutboxMutation(entry.Namespace)
+	defer finish()
 	err := s.db.Delete(dkvsOutboxKey(entry.Namespace, entry.RequestID))
 	if err == nil {
 		traceAccountOutbox(entry, entry.State, "discarded")
@@ -545,6 +634,7 @@ func (s *ReplicaStore) ApplyWriteResultAndAck(entry *BatchOutboxEntry, result *d
 		}
 		generations[prefix] = item.Generation
 	}
+	var state *SubscriptionState
 	for prefix := range expectedPrefixes {
 		if !KeyCoveredByPrefixes(prefix, registered) {
 			continue
@@ -552,8 +642,15 @@ func (s *ReplicaStore) ApplyWriteResultAndAck(entry *BatchOutboxEntry, result *d
 		if _, exists := generations[prefix]; !exists {
 			return dkvsindexer.ErrInvalidRecord
 		}
-		state, err := s.LoadSubscriptionState(entry.Namespace)
-		if err != nil || state.EndpointID != result.EndpointID || !KeyCoveredByPrefixes(prefix, state.Prefixes) {
+		// Reuse one subscription view for every registered prefix in the ACK.
+		// An entirely unmanaged ACK still does not require a subscription.
+		if state == nil {
+			state, err = s.LoadSubscriptionState(entry.Namespace)
+			if err != nil || state.EndpointID != result.EndpointID {
+				return dkvsindexer.ErrEndpointMismatch
+			}
+		}
+		if !KeyCoveredByPrefixes(prefix, state.Prefixes) {
 			return dkvsindexer.ErrEndpointMismatch
 		}
 	}
@@ -586,6 +683,8 @@ func (s *ReplicaStore) ApplyWriteResultAndAck(entry *BatchOutboxEntry, result *d
 	if err := batch.Put(dkvsOutboxKey(entry.Namespace, entry.RequestID), encoded); err != nil {
 		return err
 	}
+	finish := beginOutboxMutation(entry.Namespace)
+	defer finish()
 	if err := batch.Flush(); err != nil {
 		return err
 	}

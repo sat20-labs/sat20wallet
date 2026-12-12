@@ -32,23 +32,50 @@ func (p *Manager) ForcelyCloseChannel(channel *Channel, feeRate int64) (string, 
 	if recovered == nil && (channel.CommitHeight != stored.CommitHeight || stored.LocalCommitment == nil || stored.LocalCommitment.CommitTx == nil || channel.LocalCommitment == nil || channel.LocalCommitment.CommitTx == nil || channel.LocalCommitment.CommitTx.TxHash() != stored.LocalCommitment.CommitTx.TxHash()) {
 		return "", "", fmt.Errorf("local exit differs from durable channel commitment")
 	}
+	proofSource := stored
 	if recovered != nil {
-		previous := channel.ChannelInDB
+		proofSource = recovered
+		previous, previousRef := channel.ChannelInDB, channel.rgbOwnerRef.Load()
 		channel.ChannelInDB = *recovered
+		channel.setRGBOwnerRef([32]byte{})
 		defer func() {
 			if channel.Status == CS_COMMIT_RECOVERY {
 				channel.ChannelInDB = previous
+				channel.rgbOwnerRef.Store(previousRef)
 			}
 		}()
 	}
-	if err := p.SaveBackupChannelToDB(&channel.ChannelInDB); err != nil {
+	// This local backup follows the exact candidate selected above. The
+	// external peer/DKVS encoding is unchanged by the owner-local codec.
+	if err := savePayChannelBackup(p.db, proofSource, canStoreRGBChan(proofSource)); err != nil {
 		return "", "", err
 	}
 	commitTx := channel.LocalCommitment.CommitTx
 	if commitTx == nil {
 		return "", "", fmt.Errorf("can't find lastest commitment TX")
 	}
-	if err := p.verifySTPChannelProofs(channel, commitTx, channel.LocalCommitment.AssetProofs, STPOpForceClose); err != nil {
+	if ref := channel.rgbOwnerRef.Load(); ref != nil && missingLiveRGBBranch(channel, ref) {
+		// VerifyTxWithChannel installs the peer witness. The force-close
+		// package owns that witness; leave the committed owner graph intact.
+		commitTx = commitTx.Copy()
+	}
+	if proofSource.LocalCommitment == nil || proofSource.LocalCommitment.CommitTx == nil ||
+		proofSource.LocalCommitment.CommitTx.TxID() != commitTx.TxID() {
+		return "", "", fmt.Errorf("local exit proof differs from exact durable commitment")
+	}
+	proofChannel := &Channel{ChannelInDB: *proofSource, manager: p, localWallet: channel.LocalWallet(), PeerRPC: channel.PeerRPC}
+	closeProofs := proofSource.LocalCommitment.AssetProofs
+	var ownerView stpAssetEvidenceView
+	if recovered == nil {
+		ownerView = p.rgbForceProofView(channel, commitTx, closeProofs)
+	}
+	err = p.verifySTPChannelProofsWithView(proofChannel, commitTx, closeProofs, STPOpForceClose, ownerView)
+	if err != nil && ownerView != nil && ownerView.complete() != nil {
+		// A concurrent RGB rewind must not add a readiness prerequisite to
+		// emergency exit. Let the owner use its existing validation instead.
+		err = p.verifySTPChannelProofs(proofChannel, commitTx, closeProofs, STPOpForceClose)
+	}
+	if err != nil {
 		return "", "", err
 	}
 
@@ -93,7 +120,7 @@ func (p *Manager) ForcelyCloseChannel(channel *Channel, feeRate int64) (string, 
 			ChannelId:       channel.ChannelId,
 			FeeRate:         feeRate,
 			CloseTx:         commitTx,
-			AssetProofs:     cloneSTPAssetProofs(channel.LocalCommitment.AssetProofs),
+			AssetProofs:     cloneSTPAssetProofs(closeProofs),
 			DeAnchorTx:      deAnchorTx,
 		},
 		Channel: channel,
@@ -271,7 +298,11 @@ func (p *Manager) HandleChannelForceCloseConfirmed(resv *ClosingReservation) err
 		defer resv.Unlock()
 		resv.Channel.Mutex.Lock()
 		defer resv.Channel.Mutex.Unlock()
-		return p.forceCloseConfirmedLocked(resv)
+		height, confirmed := p.forceCloseConfirmationHeight(resv)
+		if !confirmed {
+			return fmt.Errorf("channel force-close transaction is awaiting confirmation")
+		}
+		return p.forceCloseConfirmedLocked(resv, height)
 	}
 	if err := p.ImportSTPChannelSettlement(resv.Channel.ClosingTx, resv.AssetProofs); err != nil {
 		return err

@@ -8,13 +8,14 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
+	"github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet/utils"
 )
 
 // An L1 indexer sees an issued RGB carrier as ordinary BTC. Exercise real
 // issuance and the shared selectors rather than putting RGB in the indexer.
-func TestSendSelectorsProtectIssuedRGBWithoutDerivedLock(t *testing.T) {
+func TestRGB11StartupRestoresCarrierBeforeSendSelectors(t *testing.T) {
 	local := NewInternalWalletWithMnemonic("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", "", &chaincfg.TestNet4Params)
 	script, err := AddrToPkScript(local.GetAddress(), &chaincfg.TestNet4Params)
 	if err != nil {
@@ -43,6 +44,20 @@ func TestSendSelectorsProtectIssuedRGBWithoutDerivedLock(t *testing.T) {
 	}
 	if manager.utxoLockerL1.IsLocked(carrier) {
 		t.Fatal("test requires a missing derived lock")
+	}
+	// A manual lock already held at startup must remain manual, but releasing
+	// it after the check must not expose the recovered carrier as white sats.
+	if err := manager.utxoLockerL1.LockUtxo(carrier, common.UtxoLockManual); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.restoreLocalRGB11CarrierLocks(manager.localRGB11Accounts()); err != nil {
+		t.Fatal(err)
+	}
+	if row := manager.utxoLockerL1.GetLockedUtxoList()[carrier]; row == nil || row.Reason != common.UtxoLockManual {
+		t.Fatalf("reconciliation changed the manual lock: %+v", row)
+	}
+	if err := manager.utxoLockerL1.unlockManualL1Utxo(carrier); err != nil {
+		t.Fatal(err)
 	}
 	if !manager.isL1SendInputProtected(carrier) {
 		t.Fatal("RGB carrier became spendable as BTC")

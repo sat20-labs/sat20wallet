@@ -34,14 +34,21 @@ type PingResp struct {
 	*PingResponse
 }
 
+const (
+	ContractDepositPrepare     = "contract-deposit-prepare"
+	ContractDepositPeerPrepare = "contract-deposit-peer-prepare"
+)
+
 type ActionResultNotify struct {
 	MsgHeader
 	Id     int64  `json:"id"`
-	Action string `json:"action"` // resv type
+	Action string `json:"action"` // resv type or operation stage
 	Result int    `json:"result"`
 	Reason string `json:"reason"`
-	PubKey []byte `json:"pubKey,omitempty"`
-	Sig    []byte `json:"msgSig,omitempty"`
+	// Signed protocol material for operations that need it.
+	AssetDependencies map[string][]byte `json:"assetDependencies,omitempty"`
+	PubKey            []byte            `json:"pubKey,omitempty"`
+	Sig               []byte            `json:"msgSig,omitempty"`
 }
 
 type ActionResultResp struct {

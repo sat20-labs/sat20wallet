@@ -35,6 +35,7 @@ class AccountManagementSDK {
     return this.request<AccountView>('activateRootAccount', { password, wallet_ids: walletIDs })
   }
   cancelStorageSetup() { return this.request<void>('cancelStorageSetup') }
+  refreshAccountAutopay() { return this.request<PaymentView | null>('refreshAccountAutopay') }
   fundAutopay(confirmed: PaymentQuote) { return this.request<PaymentView>('fundAutopay', confirmed) }
   createRecovery(input: RecoverySetup) { return this.request<RecoverySetupView>('createRecovery', input) }
   activateRecovery(sessionID: string, input: ActivationInput) {

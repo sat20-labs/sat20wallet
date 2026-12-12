@@ -9,6 +9,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/txscript"
+
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
@@ -57,14 +60,19 @@ func (p *rgb11Manager) setRGB11AddressSendState(state *rgb11wallet.TransferState
 }
 
 // prepareRGB11AddressBatch reuses the RGB11 one-transaction batch builder.
-// Each output has its own persistence ACK, including repeated addresses.
+// Only ordinary Direct batches group repeated outputs to a verified root.
 func (p *rgb11Manager) prepareRGB11AddressBatch(ctx context.Context, requests []RGB11AddressSendRequest,
-	verify dkvsindexer.RecordVerificationOptions) (*RGB11PreparedTransfer, error) {
+	verify dkvsindexer.RecordVerificationOptions, groupDirect ...bool) (*RGB11PreparedTransfer, error) {
 	if len(requests) == 0 || len(requests) > 32 {
 		return nil, fmt.Errorf("RGB11 send requires 1 to 32 outputs")
 	}
 	endpoints := make([]*RGB11AddressEndpoint, len(requests))
 	invoices := make([]string, len(requests))
+	type bindingID struct{ account, mailbox, core string }
+	member := make(map[bindingID][]uint32)
+	capable := make(map[bindingID]bool)
+	bindings := make(map[string]bindingID)
+	mayGroup := len(groupDirect) != 0 && groupDirect[0] && p.channelSend == nil
 	if err := p.accountManagementOwner().watchAccountMailbox(p.wallet); err != nil {
 		return nil, err
 	}
@@ -72,7 +80,7 @@ func (p *rgb11Manager) prepareRGB11AddressBatch(ctx context.Context, requests []
 		if request.AssetName != requests[0].AssetName || request.FeeRate != requests[0].FeeRate {
 			return nil, fmt.Errorf("RGB11 batch must send one asset at one fee rate")
 		}
-		endpoint, err := p.ResolveConfiguredRGB11AddressEndpoint(request.ReceiverAddress, verify)
+		endpoint, binding, err := p.accountManagementOwner().resolveRGBGroupBinding(request.ReceiverAddress, verify)
 		if err != nil {
 			return nil, err
 		}
@@ -92,10 +100,48 @@ func (p *rgb11Manager) prepareRGB11AddressBatch(ctx context.Context, requests []
 			return nil, err
 		}
 		endpoints[i], invoices[i] = endpoint, invoice
+		if mayGroup {
+			key := bindingID{endpoint.AccountID, endpoint.MailboxID, binding.CoreNodeID}
+			if previous, exists := bindings[endpoint.AccountID]; exists && previous != key {
+				return nil, fmt.Errorf("%w: recipient binding changed during RGB Direct preparation", ErrRGB11AddressMailbox)
+			}
+			bindings[endpoint.AccountID] = key
+			if len(member[key]) == 0 {
+				capable[key] = binding.Capabilities&rgbGroupService != 0 && binding.CoreNodeID != ""
+			}
+			member[key] = append(member[key], uint32(i+1))
+			capable[key] = capable[key] && binding.Capabilities&rgbGroupService != 0
+		}
 	}
-	return p.prepareRGB11TransferForEndpoints(ctx, RGB11SendRequest{
+	var groups [][]uint32
+	for key, vouts := range member {
+		if len(vouts) < 2 {
+			continue
+		}
+		if !capable[key] {
+			return nil, fmt.Errorf("%w: recipient does not support grouped RGB Direct", ErrRGB11AddressMailbox)
+		}
+		first := endpoints[vouts[0]-1]
+		pubkey, err := btcec.ParsePubKey(first.CompressedPubKey)
+		if err != nil {
+			return nil, ErrRGB11AddressMailbox
+		}
+		rootScript, err := txscript.PayToTaprootScript(txscript.ComputeTaprootKeyNoScript(pubkey))
+		if err != nil || !bytes.Equal(rootScript, first.PkScript) {
+			return nil, ErrRGB11AddressMailbox
+		}
+		for _, vout := range vouts[1:] {
+			endpoint := endpoints[vout-1]
+			if endpoint.Address != first.Address || endpoint.CapabilityRecordKey != first.CapabilityRecordKey ||
+				endpoint.CapabilityRecordHash != first.CapabilityRecordHash || !bytes.Equal(endpoint.PkScript, rootScript) {
+				return nil, ErrRGB11AddressMailbox
+			}
+		}
+		groups = append(groups, vouts)
+	}
+	return p.prepareRGB11TransferForEndpointsMode(ctx, RGB11SendRequest{
 		Invoices: invoices, FeeRate: requests[0].FeeRate, MinConfirmations: requests[0].MinConfirmations,
-	}, true, endpoints)
+	}, true, endpoints, false, groups...)
 }
 
 // Read only local records under the existing commit gate; release it before
@@ -145,13 +191,34 @@ func (p *rgb11Manager) loadRGB11AddressBatch(first *rgb11wallet.PendingTransfer)
 			return nil, ErrRGB11Inconsistent
 		}
 		messageID, err := rgb11AddressMessageID(id)
-		if len(ids) > 1 && (err != nil || messageID != pending.State.AddressMessageID) {
+		if len(ids) > 1 && pending.State.TransportMode != rgbGroupTransport && (err != nil || messageID != pending.State.AddressMessageID) {
 			return nil, ErrRGB11Inconsistent
 		}
 		list = append(list, pending)
 	}
 	if !seen[first.State.TransferID] {
 		return nil, ErrRGB11Inconsistent
+	}
+	checked := make(map[string]bool)
+	for _, item := range list {
+		state := &item.State
+		if state.TransportMode != rgbGroupTransport || checked[state.ReceiverAccountID] {
+			continue
+		}
+		checked[state.ReceiverAccountID] = true
+		_, _, group, err := rgbGroupSendMembers(list, item)
+		if err != nil {
+			return nil, err
+		}
+		for _, member := range group {
+			if rgb11BroadcastCompleteStatus(member.State.Status) || rgb11BroadcastCompleteStatus(state.Status) {
+				continue
+			}
+			if rgbDeliveryReady(member) != rgbDeliveryReady(item) || member.State.DeliveryRecordKey != state.DeliveryRecordKey ||
+				member.State.DeliveryRecordHash != state.DeliveryRecordHash {
+				return nil, ErrRGB11Inconsistent
+			}
+		}
 	}
 	return list, nil
 }

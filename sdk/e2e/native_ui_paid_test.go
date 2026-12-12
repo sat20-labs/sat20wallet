@@ -102,9 +102,14 @@ func runNativePaidUI(t *testing.T) {
 	view, err := owner.mgr.GetAccountView(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "paid", view.Storage.Option.ID)
-	require.True(t, view.Autopay.CanFund)
-	require.NotNil(t, view.Autopay.Quote)
-	renewalQuote := *view.Autopay.Quote
+	require.NotNil(t, view.Autopay)
+	require.Nil(t, view.Autopay.Quote, "passive status does not fetch a fresh funding quote")
+	payment, err := owner.mgr.RefreshAccountAutopay(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, payment)
+	require.True(t, payment.CanFund)
+	require.NotNil(t, payment.Quote)
+	renewalQuote := *payment.Quote
 	badQuote := renewalQuote
 	badQuote.Amount.Amount = "1"
 	_, err = owner.mgr.FundAutopay(ctx, badQuote)
@@ -118,8 +123,8 @@ func runNativePaidUI(t *testing.T) {
 	owner.reopen(t)
 	nativeUIReady(t, owner.mgr)
 	require.Eventually(t, func() bool {
-		v, e := owner.mgr.RefreshAccount(ctx)
-		return e == nil && v.Autopay != nil && v.Autopay.Status == "ready"
+		v, e := owner.mgr.RefreshAccountAutopay(ctx)
+		return e == nil && v != nil && v.Status == "ready" && v.TxID == renewal.TxID
 	}, 60*time.Second, 200*time.Millisecond)
 	rehearsal, err := owner.mgr.LoadRecovery(ctx, nativeUIRecoveryFile(t, created), true)
 	require.NoError(t, err)
@@ -143,7 +148,11 @@ func runNativePaidUI(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, identity, view.AccountID)
 	require.NotNil(t, view.Autopay)
-	require.Equal(t, "ready", view.Autopay.Status)
+	require.Nil(t, view.Autopay.Quote)
+	payment, err = restored.mgr.RefreshAccountAutopay(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, payment)
+	require.Equal(t, "ready", payment.Status)
 	final, err := client.GetRecordDirect(key)
 	require.NoError(t, err)
 	require.NoError(t, dkvs.VerifySignature(final))

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	swire "github.com/sat20-labs/satoshinet/wire"
@@ -17,6 +18,7 @@ type Channel struct {
 	manager     *Manager
 	localWallet common.Wallet
 	Mutex       sync.RWMutex
+	rgbOwnerRef atomic.Pointer[rgbChanOwnerRef]
 }
 
 func newPeerSnapshotChannel(c *ChannelInDB, mgr *Manager, localWallet common.Wallet) *Channel {

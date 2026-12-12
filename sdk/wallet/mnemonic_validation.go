@@ -20,21 +20,29 @@ type MnemonicValidation struct {
 	Address     string `json:"address"`
 }
 
-func ValidateMnemonicForCurrentNetwork(raw, password string) (*MnemonicValidation, error) {
+func normalizeEnglishMnemonic(raw string) (string, error) {
 	normalizedUnicode := norm.NFKD.String(raw)
 	for _, value := range normalizedUnicode {
 		if unicode.IsSpace(value) || (value >= 'a' && value <= 'z') {
 			continue
 		}
-		return nil, fmt.Errorf("mnemonic contains an unsupported character")
+		return "", fmt.Errorf("mnemonic contains an unsupported character")
 	}
 	words := strings.Fields(normalizedUnicode)
 	if len(words) != 12 {
-		return nil, fmt.Errorf("only 12-word English mnemonics are supported")
+		return "", fmt.Errorf("only 12-word English mnemonics are supported")
 	}
 	normalized := strings.Join(words, " ")
 	if !bip39.IsMnemonicValid(normalized) {
-		return nil, fmt.Errorf("mnemonic has an unknown word or invalid checksum")
+		return "", fmt.Errorf("mnemonic has an unknown word or invalid checksum")
+	}
+	return normalized, nil
+}
+
+func ValidateMnemonicForCurrentNetwork(raw, password string) (*MnemonicValidation, error) {
+	normalized, err := normalizeEnglishMnemonic(raw)
+	if err != nil {
+		return nil, err
 	}
 	temporary := NewInternalWalletWithMnemonic(normalized, password, GetChainParam())
 	if temporary == nil || temporary.GetPaymentPubKey() == nil {

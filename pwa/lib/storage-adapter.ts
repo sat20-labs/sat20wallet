@@ -109,6 +109,28 @@ const clearIndexedDb = async (): Promise<void> => {
   })
 }
 
+// Exercise the real PWA store without leaving a record or touching any wallet key.
+export const probeWalletStorage = async (): Promise<void> => {
+  const db = await openDatabase()
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORE_NAME, 'readwrite')
+    const store = transaction.objectStore(STORE_NAME)
+    const key = ['wallet-storage-probe'] // Wallet keys are strings.
+    const value = 'probe'
+    transaction.oncomplete = () => resolve()
+    transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB storage check aborted'))
+    store.put(value, key)
+    const read = store.get(key)
+    read.onsuccess = () => {
+      if (read.result !== value) {
+        transaction.abort()
+        return
+      }
+      store.delete(key)
+    }
+  })
+}
+
 /**
  * PWA preferences, DApp authorization and biometric bindings use IndexedDB.
  * Wallet catalog, selection and identity are persisted by the SDK. Other

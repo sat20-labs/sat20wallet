@@ -68,7 +68,7 @@ export function useUtxoManager(tab: Ref<UtxoTab>) {
         if (!view || !Array.isArray(view.locks) || !view.lock_scope) throw new Error(t('utxoManager.updateRuntime'))
         rows = view.locks.map(lock => ({
           utxo: lock.outpoint, txid: lock.outpoint.split(':')[0], vout: lock.outpoint.split(':')[1],
-          category: 'rgb', chain: lock.chain, scope: lock.scope, reason: lock.reason,
+          category: 'rgb', chain: lock.chain, scope: lock.scope, reason: lock.reason, damaged: lock.damaged, verificationPending: lock.verification_pending,
           lockedTime: lock.locked_time, value: lock.value, assets: lock.assets, transferIDs: lock.transfer_ids,
         }))
         if (current()) lockNetwork.value = view.lock_scope.network
@@ -95,7 +95,7 @@ export function useUtxoManager(tab: Ref<UtxoTab>) {
   }
 
   watch([tab, identityKey], () => { void fetchLockedUtxos(tab.value) }, { immediate: true, flush: 'sync' })
-  onScopeDispose(() => { generation++ })
+  onScopeDispose(() => { generation++; walletManager.clearSettingsUTXORelease() })
 
   const lockUtxo = async (utxoInput: string, tab: 'btc' | 'satsnet') => {
     if (!utxoInput) {
@@ -122,24 +122,53 @@ export function useUtxoManager(tab: Ref<UtxoTab>) {
     }
   }
 
-  const unlockUtxo = async (idx: number, utxo: LockedUtxoInfo, tab: 'btc' | 'satsnet') => {
-    if (utxo.category === 'rgb') return
+  const unlockUtxo = async (idx: number, utxo: LockedUtxoInfo, requested: 'btc' | 'satsnet' | 'rgb') => {
+    if (unlockingIdx.value !== -1) return
+    const identity = identityKey.value
+    const current = () => identity === identityKey.value && requested === tab.value && !walletStore.locked
     unlockingIdx.value = idx
-    let err
-
-    if (tab === 'btc') {
-      [err] = await walletManager.unlockUtxo(addressStr.value, utxo.utxo)
-    } else {
-      [err] = await walletManager.unlockUtxo_SatsNet(addressStr.value, utxo.utxo)
-    }
-
-    unlockingIdx.value = -1
-
-    if (err) {
-      toast({ title: t('approvalUi.error'), description: t('settingsUi.unlockFailed'), variant: 'destructive' })
-    } else {
-      toast({ title: t('approvalUi.success'), description: t('settingsUi.unlockSuccess'), variant: 'success' })
-      await fetchLockedUtxos(tab)
+    try {
+      if (requested !== 'rgb' && utxo.category === 'manual') {
+        const [err] = requested === 'btc'
+          ? await walletManager.unlockUtxo(addressStr.value, utxo.utxo)
+          : await walletManager.unlockUtxo_SatsNet(addressStr.value, utxo.utxo)
+        if (err) throw err
+        if (!current()) return
+        toast({ title: t('approvalUi.success'), description: t('settingsUi.unlockSuccess'), variant: 'success' })
+      } else {
+        const chain = requested === 'rgb' ? utxo.chain : requested
+        if (!chain) throw new Error(t('utxoManager.loadFailed'))
+        const [err, review] = await walletManager.prepareSettingsUTXORelease(chain, utxo.utxo)
+        if (!current()) return
+        if (err || !review) throw err || new Error(t('utxoManager.loadFailed'))
+        const discardRGB = review.discard_rgb === true
+        if (review.rgb !== discardRGB) {
+          walletManager.clearSettingsUTXORelease()
+          throw new Error(t('settingsUi.unlockFailed'))
+        }
+        const details = t('utxoManager.releaseDetails', {
+          chain: review.chain === 'btc' ? 'BTC' : 'SatoshiNet',
+          point: review.outpoint, reason: review.reason, account: review.account_index,
+        })
+        const risk = discardRGB ? t('utxoManager.releaseRGBRisk') : t('utxoManager.releaseRisk')
+        const independent = review.independent_guard ? t('utxoManager.releaseIndependent') : ''
+        if (!window.confirm([details, risk, review.damaged ? t('utxoManager.damaged') : '', independent].filter(Boolean).join('\n\n')) ||
+          !current()) {
+          walletManager.clearSettingsUTXORelease()
+          return
+        }
+        const [confirmErr] = await walletManager.confirmSettingsUTXORelease(review.token, discardRGB)
+        if (confirmErr) throw confirmErr
+        if (!current()) return
+        toast({ title: t('approvalUi.success'),
+          description: review.independent_guard ? t('utxoManager.releaseIndependent') : t('utxoManager.releaseSuccess'), variant: 'success' })
+      }
+      if (current()) await fetchLockedUtxos(requested)
+    } catch (error) {
+      if (current()) toast({ title: t('approvalUi.error'),
+        description: error instanceof Error ? error.message : t('settingsUi.unlockFailed'), variant: 'destructive' })
+    } finally {
+      unlockingIdx.value = -1
     }
   }
 

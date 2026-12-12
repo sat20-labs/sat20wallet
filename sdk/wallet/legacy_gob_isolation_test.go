@@ -84,6 +84,16 @@ func legacyGobReadFixture(t *testing.T, name string) ([]byte, legacyGobFixtureEn
 		}
 		for i := 0; i < typ.NumField(); i++ {
 			f := typ.Field(i)
+			if typ == reflect.TypeOf(ClosingDataInDB{}) && f.Name == "RGBProofRef" {
+				if f.Type != reflect.TypeOf([32]byte{}) || f.Tag.Get("json") != "-" {
+					t.Fatal("closing RGB owner reference must be a local-only SHA-256 identity")
+				}
+			}
+			if typ == reflect.TypeOf(SplicingDataInDB{}) && f.Name == "SettlementRef" {
+				if f.Type != reflect.TypeOf([32]byte{}) || f.Tag.Get("json") != "-" {
+					t.Fatal("splice settlement identity must remain a local-only SHA-256 reference")
+				}
+			}
 			if f.PkgPath == "" && !legacyFixtureRGB11Field(typ.Name(), f.Name) {
 				if _, ok := fields[f.Name]; !ok {
 					t.Fatalf("unreviewed legacy field %s.%s", typ.Name(), f.Name)
@@ -420,12 +430,15 @@ func assertLegacyReservationFields(t *testing.T, resv Reservation) {
 	t.Helper()
 	switch r := resv.(type) {
 	case *ClosingReservation:
-		if len(r.AssetProofs) != 0 {
-			t.Fatal("old closing reservation acquired asset proofs")
+		if len(r.AssetProofs) != 0 || r.RGBProofRef != ([32]byte{}) {
+			t.Fatal("old closing reservation acquired asset proofs or a local owner reference")
 		}
 	case *SplicingReservation:
-		if len(r.AssetFunding) != 0 || len(r.AssetProofs) != 0 || r.AssetEntropy != ([32]byte{}) || len(r.RGB11AnchorProof) != 0 {
+		if len(r.AssetFunding) != 0 || len(r.AssetProofs) != 0 || r.AssetEntropy != ([32]byte{}) || len(r.AnchorAssetProof) != 0 {
 			t.Fatal("old splicing reservation acquired asset proof or funding state")
+		}
+		if r.AssetRecipientBound || r.SettlementRef != ([32]byte{}) {
+			t.Fatal("old splicing reservation acquired an asset recipient binding or local settlement reference")
 		}
 	default:
 		t.Fatalf("unexpected old reservation type %T", resv)

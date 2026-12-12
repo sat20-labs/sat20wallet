@@ -36,7 +36,7 @@ let fetchGeneration = 0
 export function useAppVersion() {
   const { t } = useI18n()
   const { toast } = useToast()
-  const { isUpdating, notifyUpdateAvailable, reloadApp } = usePwaUpdate()
+  const { isUpdating, isWaitingForOperations, notifyUpdateAvailable, reloadApp } = usePwaUpdate()
 
   // 检查是否已经提醒过当前版本（避免重复提醒）
   const releaseKey = (info: RemoteVersionInfo) => info.buildId ? `${info.version}+${info.buildId}` : info.version
@@ -196,6 +196,7 @@ export function useAppVersion() {
   return {
     isChecking,
     isUpdating,
+    isWaitingForOperations,
     hasUpdate,
     remoteVersion,
     isForceUpdate,

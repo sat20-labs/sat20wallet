@@ -50,7 +50,10 @@ func (p *Manager) XAPPrepareBTCTarget(ctx context.Context, config XAPConfig, min
 	if err != nil {
 		return zero, err
 	}
-	locked := plan.locker.GetLockedUtxoListV2()
+	locked, err := plan.locker.GetLockedUtxoListV2()
+	if err != nil {
+		return zero, err
+	}
 	candidates := make([]string, 0, len(coins))
 	for point, out := range coins {
 		if out != nil && out.Value >= minSats && !locked[point] && !excluded[point] {

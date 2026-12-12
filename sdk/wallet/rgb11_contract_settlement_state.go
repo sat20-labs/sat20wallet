@@ -11,7 +11,7 @@ import (
 )
 
 type rgb11ContractStateAppender interface {
-	AppendRGB11ContractState(indexer.WriteBatch, ContractDeployResvIF, ContractRuntime) error
+	AppendContractState(indexer.WriteBatch, ContractDeployResvIF, ContractRuntime) error
 }
 
 func rgb11SettlementSwap(runtime ContractRuntime) (*SwapContractRuntime, error) {
@@ -280,7 +280,7 @@ func (p *SwapContractRuntime) applyRGB11WithdrawalAtomic(deal *DealInfo, pending
 	if err := putValue(GetContractRuntimeKey(p.URL()), candidate); err != nil {
 		return err
 	}
-	if err := appender.AppendRGB11ContractState(batch, p.resv, candidate); err != nil {
+	if err := appender.AppendContractState(batch, p.resv, candidate); err != nil {
 		return err
 	}
 	if err := batch.Put(resultKey, []byte(INVOKE_RESULT_WITHDRAW)); err != nil {

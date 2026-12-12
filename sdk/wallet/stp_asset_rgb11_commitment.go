@@ -3,12 +3,14 @@ package wallet
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"sort"
 
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/rgb11/anchors"
+	coreconsignment "github.com/sat20-labs/rgb11/consignment"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet/utils"
 )
@@ -47,15 +49,21 @@ func (rgb11STPProtocol) PrepareLayout(_ *Manager, req STPAssetCommitmentRequest)
 	return nil
 }
 
-func (rgb11STPProtocol) BuildCommitment(_ *Manager, req STPAssetCommitmentRequest) (*STPAssetPlan, error) {
+func (protocol rgb11STPProtocol) BuildCommitment(_ *Manager, req STPAssetCommitmentRequest) (*STPAssetPlan, error) {
 	plan := &STPAssetPlan{Tx: req.Tx}
 	if req.Channel == nil || req.Tx == nil || req.Weight == nil {
 		return nil, fmt.Errorf("missing RGB11 commitment context")
 	}
 	funding := stpRGB11ActiveFunding(req.Channel)
-	inventory, err := stpRGB11Inventory(req.Channel)
-	if err != nil {
-		return nil, err
+	var inventory *rgb11wallet.ChannelInventory
+	if root := protocol.publishedPayRoot(); root != nil {
+		inventory = &rgb11wallet.ChannelInventory{Sources: root.sources}
+	} else {
+		var err error
+		inventory, err = stpRGB11Inventory(req.Channel)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(funding) == 0 {
 		if len(inventory.Sources) != 0 {
@@ -180,12 +188,12 @@ func (protocol rgb11STPProtocol) CompleteRecovery(p *Manager, req STPAssetCommit
 		allocation.Index = index
 		assignments = append(assignments, rgb11wallet.ChannelAssignment{OutputIndex: uint32(index), Amount: *allocation.Amt.Clone()})
 	}
-	step, err := rgb11wallet.BuildChannelStep(context.Background(), state.Sources, req.Tx, uint32(dbc), assignments, state.Context, evidence)
+	step, err := protocol.buildCandidate(context.Background(), state.Sources, req.Tx, uint32(dbc), assignments, state.Context, evidence)
 	if err != nil {
 		return fmt.Errorf("build RGB11 commitment: %w", err)
 	}
 	pkg := &rgb11wallet.ChannelPackage{Version: 1, Funding: state.Sources, Steps: []rgb11wallet.ChannelStep{*step}}
-	raw, err := protocol.validateConstructedPackage(pkg, req.Tx, evidence)
+	raw, err := protocol.validateConstructedPackage(pkg, req.Tx, evidence, protocol.publishedPayRoot() != nil)
 	if err != nil {
 		return err
 	}
@@ -228,7 +236,7 @@ func (protocol rgb11STPProtocol) BindSplice(p *Manager, req STPAssetSpliceReques
 	if err != nil {
 		return err
 	}
-	inventory, err := stpRGB11Inventory(resv.Channel)
+	inventory, err := stpRGB11Inventory(resv.Channel, protocol.view)
 	if err != nil {
 		return err
 	}
@@ -281,7 +289,7 @@ func (protocol rgb11STPProtocol) BindSplice(p *Manager, req STPAssetSpliceReques
 	}
 	channelContext := rgb11wallet.ChannelContext{ChannelID: resv.Channel.ChannelId, Operation: string(req.Operation),
 		Height: uint64(resv.Channel.CommitHeight) + 1, Branch: "funding", Entropy: resv.Channel.AssetEntropy, BitcoinNetwork: GetChainParam().Name}
-	step, err := rgb11wallet.BuildChannelStep(context.Background(), sources, req.Tx, uint32(dbcIndex), assignments, channelContext, evidence)
+	step, err := protocol.buildCandidate(context.Background(), sources, req.Tx, uint32(dbcIndex), assignments, channelContext, evidence)
 	if err != nil {
 		return err
 	}
@@ -303,7 +311,11 @@ func (protocol rgb11STPProtocol) BindSplice(p *Manager, req STPAssetSpliceReques
 		if err != nil {
 			return err
 		}
-		resv.RGB11AnchorProof, err = protocol.view.namedFundingProof(p, resv.AssetName.AssetName, funding.AssetName.Ticker, proof)
+		contract, err := coreconsignment.Decode(funding.Consignment)
+		if err != nil {
+			return err
+		}
+		resv.AnchorAssetProof, err = protocol.view.namedFundingProof(p, resv.AssetName.AssetName, contract.ContractID, proof)
 		if err != nil {
 			return err
 		}
@@ -334,14 +346,27 @@ func (protocol rgb11STPProtocol) BindSplice(p *Manager, req STPAssetSpliceReques
 	return nil
 }
 
-func (protocol rgb11STPProtocol) VerifyChannelProof(p *Manager, channel *Channel, tx *wire.MsgTx, raw []byte, operation STPAssetOperation) ([]*TxOutput, error) {
+func (protocol rgb11STPProtocol) VerifyChannelProof(p *Manager, channel *Channel, tx *wire.MsgTx, raw []byte, _ STPAssetOperation) ([]*TxOutput, error) {
+	return protocol.verifyChannelProof(p, channel, tx, raw, nil)
+}
+
+func (protocol rgb11STPProtocol) verifyChannelProof(p *Manager, channel *Channel, tx *wire.MsgTx, raw []byte,
+	evidence rgb11wallet.BitcoinEvidenceProvider, details ...*[]rgb11wallet.ValidatedAllocation) ([]*TxOutput, error) {
+	if view, ok, err := protocol.readBuiltRGBMain(channel, tx, raw); ok || err != nil {
+		return view, err
+	}
+	if protocol.publishedPayRoot() != nil {
+		return nil, fmt.Errorf("%w: RGB proof has not been published by the local index", errSTPRGBEvidenceMissing)
+	}
 	pkg, err := rgb11wallet.DecodeChannelPackage(raw)
 	if err != nil {
 		return nil, err
 	}
-	evidence, err := protocol.evidence(p)
-	if err != nil {
-		return nil, err
+	if evidence == nil {
+		evidence, err = protocol.evidence(p)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if channel != nil {
 		if err := verifySTPRGB11PackageContext(channel, pkg); err != nil {
@@ -378,11 +403,11 @@ func (protocol rgb11STPProtocol) VerifyChannelProof(p *Manager, channel *Channel
 			return nil, err
 		}
 	}
-	report, err := rgb11wallet.ValidateChannelPackage(context.Background(), pkg, tx, evidence)
+	report, err := protocol.checkSpliceCandidate(pkg, tx, raw, evidence, false)
 	if err != nil {
 		return nil, err
 	}
-	if err := completeSTPRGBView(protocol.view); err != nil {
+	if err := completeSTPAssetView(protocol.view); err != nil {
 		return nil, err
 	}
 	outputs := make([]*TxOutput, len(tx.TxOut))
@@ -397,6 +422,9 @@ func (protocol rgb11STPProtocol) VerifyChannelProof(p *Manager, channel *Channel
 		if err := outputs[point.Index].Assets.Add(&indexer.AssetInfo{Name: allocation.AssetName, Amount: *allocation.Amount.Clone(), BindingSat: 0}); err != nil {
 			return nil, err
 		}
+	}
+	if len(details) != 0 && details[0] != nil {
+		*details[0] = report.TerminalAllocations
 	}
 	return outputs, nil
 }
@@ -415,7 +443,7 @@ func verifySTPRGB11PackageContext(channel *Channel, pkg *rgb11wallet.ChannelPack
 }
 
 func (protocol rgb11STPProtocol) VerifyChannelJournalContext(p *Manager, channel *Channel) error {
-	inventory, err := stpRGB11Inventory(channel)
+	inventory, err := rgbJournalInventory(channel, protocol.publishedPayRoot())
 	if err != nil {
 		return err
 	}
@@ -484,32 +512,6 @@ func (protocol rgb11STPProtocol) VerifyChannelJournalContext(p *Manager, channel
 	return nil
 }
 
-func (rgb11STPProtocol) VerifyUndisclosedChannelInputs(p *Manager, tx *wire.MsgTx) error {
-	if p == nil || tx == nil {
-		return fmt.Errorf("missing RGB11 input verification context")
-	}
-	inputs := make(map[string]bool)
-	for _, input := range tx.TxIn {
-		inputs[input.PreviousOutPoint.String()] = true
-	}
-	for _, account := range p.localRGB11Accounts() {
-		manager, err := p.newScopedRGB11Manager(account)
-		if err != nil {
-			return err
-		}
-		proofs, err := manager.projectionStore.ListProofs()
-		if err != nil {
-			return err
-		}
-		for _, proof := range proofs {
-			if proof != nil && inputs[proof.OutPoint] {
-				return fmt.Errorf("known RGB11 carrier %s has no RGB11 channel proof", proof.OutPoint)
-			}
-		}
-	}
-	return nil
-}
-
 func sortedSTPRGB11Indexes(indexes []int) ([]int, error) {
 	result := append([]int(nil), indexes...)
 	sort.Ints(result)
@@ -528,8 +530,19 @@ func sortedSTPRGB11Indexes(indexes []int) ([]int, error) {
 // server sidecar advances with its replacement, preserving local Prepared
 // provenance instead of retaining an obsolete unbroadcast commitment forever.
 // The caller publishes this result only after all protocol/layout checks pass.
-func initialSTPRGBChannelJournal(channel *Channel, raw []byte) ([]byte, error) {
-	inventory, err := stpRGB11Inventory(channel)
+func rgbJournalInventory(channel *Channel, root *rgbSTPIndexRoot) (*rgb11wallet.ChannelInventory, error) {
+	if root != nil && channel != nil && root.inventory == rgbLiveInventoryDigest(channel) {
+		return &rgb11wallet.ChannelInventory{Version: 1, Sources: root.sources, LastPackage: root.lastPackage}, nil
+	}
+	return stpRGB11Inventory(channel)
+}
+
+func initialSTPRGBChannelJournal(channel *Channel, raw []byte, published ...*rgbSTPIndexRoot) ([]byte, error) {
+	var root *rgbSTPIndexRoot
+	if len(published) != 0 {
+		root = published[0]
+	}
+	inventory, err := rgbJournalInventory(channel, root)
 	if err != nil {
 		return nil, err
 	}
@@ -542,11 +555,12 @@ func initialSTPRGBChannelJournal(channel *Channel, raw []byte) ([]byte, error) {
 		if last.Context.Branch != "server" || last.Context.Operation != string(STPOpCommit) {
 			return nil, nil // Preserve the actual funding/splice lifecycle.
 		}
-		current := channel.LocalCommitment
+		current, ordinal := channel.LocalCommitment, 1
 		if channel.IsInitiator {
-			current = channel.RemoteCommitment
+			current, ordinal = channel.RemoteCommitment, 2
 		}
-		if current == nil || !bytes.Equal(inventory.LastPackage, current.AssetProofs[rgb11wallet.Protocol]) {
+		if current == nil || sha256.Sum256(inventory.LastPackage) !=
+			rgbLiveProofDigest(channel, ordinal, current.AssetProofs[rgb11wallet.Protocol]) {
 			return nil, fmt.Errorf("RGB commitment journal differs from its current server sidecar")
 		}
 		if err := verifySTPRGB11PackageContext(channel, previous); err != nil {
@@ -624,5 +638,5 @@ func (protocol rgb11STPProtocol) validateSTPRGBCommitmentJournal(channel *Channe
 	if err != nil || !bytes.Equal(roots, active) {
 		return fmt.Errorf("RGB commitment journal changed its active funding roots")
 	}
-	return completeSTPRGBView(protocol.view)
+	return completeSTPAssetView(protocol.view)
 }

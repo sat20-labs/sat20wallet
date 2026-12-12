@@ -71,6 +71,7 @@ func (p *Manager) accountSyncResult(labels ...string) func(error) {
 	}
 	p.mutex.RUnlock()
 	return func(err error) {
+		defer p.signalAccountBackupChange()
 		outcome := "skip-capture"
 		sameScope, sameClient, sameRun := false, false, false
 		grantBefore, grantAfter := false, false
@@ -132,6 +133,8 @@ func (p *Manager) accountSyncResult(labels ...string) func(error) {
 }
 
 func (p *Manager) finishLocalAccountACKs(client *SatsNetDKVSClient) error {
+	p.rgbReservationMu.RLock()
+	defer p.rgbReservationMu.RUnlock()
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	return p.finishReadyAccountACKsLocked()

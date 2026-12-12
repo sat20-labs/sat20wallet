@@ -659,6 +659,7 @@ func TestDKVSAccountKeyACKIsolation(t *testing.T) {
 func TestDKVSAccountBackupJobCoalescesWithinBoundedDeadline(t *testing.T) {
 	m := &dkvsManager{jobs: make(map[string]func(*dkvsStore) error),
 		jobDue: make(map[string]time.Time), jobDeadline: make(map[string]time.Time)}
+	m.wake = make(chan struct{}, 1)
 	runs := 0
 	job := func(*dkvsStore) error { runs++; return nil }
 	m.scheduleCoalesced(accountManagedStateJobID, accountManagedBackupQuiet, accountManagedBackupMaximum, job)
@@ -666,8 +667,11 @@ func TestDKVSAccountBackupJobCoalescesWithinBoundedDeadline(t *testing.T) {
 	require.False(t, firstDue.IsZero())
 	require.False(t, deadline.IsZero())
 	require.True(t, firstDue.Before(deadline))
+	require.Len(t, m.wake, 1, "first edit updates the watch deadline")
+	<-m.wake
 	m.scheduleCoalesced(accountManagedStateJobID, accountManagedBackupQuiet, accountManagedBackupMaximum, job)
 	require.Equal(t, deadline, m.jobDeadline[accountManagedStateJobID], "new edits must not extend the maximum delay")
+	require.Empty(t, m.wake, "an unchanged or postponed deadline must not cancel the active watch")
 	require.False(t, m.jobDue[accountManagedStateJobID].Before(firstDue))
 	require.False(t, m.jobDue[accountManagedStateJobID].After(deadline))
 	require.NoError(t, m.runPendingJobs(&dkvsStore{}))

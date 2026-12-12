@@ -6,15 +6,17 @@
       {{ $t('index.subtitle') }}
     </p>
     <div class="space-y-4 w-full p-2 max-w-md">
-      <Button size="lg" as-child class="w-full">
-        <RouterLink to="/create"> {{ $t('index.createWallet') }} </RouterLink>
-      </Button>
-      <Button size="lg" variant="secondary" class="w-full" as-child>
-        <RouterLink to="/import"> {{ $t('index.importWallet') }} </RouterLink>
-      </Button>
-      <Button size="lg" variant="outline" class="w-full" as-child>
-        <RouterLink to="/restore-account">{{ $t('pwaUi.onboarding.restoreAccount') }}</RouterLink>
-      </Button>
+      <slot>
+        <Button size="lg" as-child class="w-full">
+          <RouterLink to="/create"> {{ $t('index.createWallet') }} </RouterLink>
+        </Button>
+        <Button size="lg" variant="secondary" class="w-full" as-child>
+          <RouterLink to="/import"> {{ $t('index.importWallet') }} </RouterLink>
+        </Button>
+        <Button size="lg" variant="outline" class="w-full" as-child>
+          <RouterLink to="/restore-account">{{ $t('pwaUi.onboarding.restoreAccount') }}</RouterLink>
+        </Button>
+      </slot>
     </div>
     <p class="text-center text-sm text-muted-foreground/80 mt-6">
       {{ $t('index.agreement') }}

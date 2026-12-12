@@ -190,7 +190,7 @@ export async function runPwaSilentPayCases(t, fixture) {
     async () => {
       const page = await importActor(spec.receiver)
       const before = await identity(page)
-      const openReceive = () => page.getByText('TOTAL BALANCE', { exact: true }).locator('..').getByRole('button', { name: 'Receive', exact: true }).click()
+      const openReceive = () => page.getByRole('button', { name: 'Receive', exact: true }).click()
       await openReceive()
       await expect(page.getByRole('button', { name: 'Private · SP', exact: true }),
         'the actual home receive entry must expose SP without a direct URL').toBeVisible(poll)

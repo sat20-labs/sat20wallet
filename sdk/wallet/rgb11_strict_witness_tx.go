@@ -6,8 +6,29 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
+	coreconsignment "github.com/sat20-labs/rgb11/consignment"
 	"github.com/sat20-labs/rgb11/strict_types"
 )
+
+// rgb11DecodeEmbeddedWitness reads the Bitcoin transaction in the last bundle.
+func rgb11DecodeEmbeddedWitness(raw []byte) (*coreconsignment.Container, *wire.MsgTx, error) {
+	container, err := coreconsignment.Decode(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	bundles, ok := container.Value.Field("bundles")
+	bundles = bundles.Unwrap()
+	if !ok || len(bundles.Items) == 0 {
+		return nil, nil, errors.New("consignment has no witness bundle")
+	}
+	witness, ok := bundles.Items[len(bundles.Items)-1].Unwrap().Field("tx")
+	witness = witness.Unwrap()
+	if !ok || witness.Kind != strict_types.ValueStruct {
+		return nil, nil, errors.New("latest witness is not embedded")
+	}
+	tx, err := rgb11DiscardStrictTx(witness)
+	return container, tx, err
+}
 
 // rgb11DiscardStrictTx reconstructs the Bitcoin transaction fields represented
 // by a strictly decoded RGB witness. Witness data is omitted because Bitcoin

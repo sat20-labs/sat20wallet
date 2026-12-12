@@ -19,57 +19,23 @@
       <BtcFeeSelect @change="walletStore.setBtcFeeRate" />
       <SatsnetFeeSelect @change="walletStore.setSatsnetFeeRate" />
       <NetworkSelect />
-      <Button
-        size="sm"
-        variant="outline"
-        class="min-h-10 min-w-10 gap-1 px-2"
-        :aria-label="$t('pwaUi.design.transcendMode')"
-        @click="showTranscendingMode = true"
-      >
-        <Icon :icon="currentIcon" class="h-4 w-4" />
-        <ChevronDown class="h-4 w-4" />
-      </Button>
-    </div>
-
-    <div
-      v-if="showTranscendingMode"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
-    >
-      <div class="relative w-[calc(100%_-_2rem)] max-w-sm rounded-xl border border-border bg-card p-4 shadow-lg">
-        <button
-          type="button" :aria-label="$t('pwaUi.common.close')"
-          class="absolute right-2 top-2 grid size-10 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-          @click="showTranscendingMode = false"
-        >
-          <Icon icon="lucide:x" class="h-5 w-5" />
-        </button>
-        <TranscendingMode @close="showTranscendingMode = false" />
-      </div>
     </div>
   </header>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { storeToRefs } from 'pinia'
-import { Icon } from '@iconify/vue'
+import { computed } from 'vue'
 import BtcFeeSelect from '@/components/common/BtcFeeSelect.vue'
 import SatsnetFeeSelect from '@/components/common/SatsnetFeeSelect.vue'
 import NetworkSelect from '@/components/common/NetworkSelect.vue'
 import WalletSelector from './WalletSelector.vue'
-import TranscendingMode from '@/components/wallet/TranscendingMode.vue'
-import { ChevronDown } from 'lucide-vue-next'
-import { Button } from '@/components/ui/button'
-import { useTranscendingModeStore, useWalletStore } from '@/store'
+import { useWalletStore } from '@/store'
 import { useAccountManagementStore } from '@/store/accountManagement'
 
 // 状态管理
 defineProps<{ showSyncStatus?: boolean }>()
 const walletStore = useWalletStore()
 const account = useAccountManagementStore()
-const transcendingModeStore = useTranscendingModeStore()
-const { selectedTranscendingMode } = storeToRefs(transcendingModeStore)
-const showTranscendingMode = ref(false)
 const syncStatus = computed(() => {
   if (!account.sessionReady) return ''
   const state = account.status?.state
@@ -79,12 +45,6 @@ const syncStatus = computed(() => {
   if (state === 'ready' && backup === 'backed_up') return 'synced'
   if (state || account.loading) return 'syncing'
   return ''
-})
-
-const currentIcon = computed(() => {
-  return selectedTranscendingMode.value === 'poolswap'
-    ? 'material-icon-theme:hurl'
-    : 'material-icon-theme:supabase'
 })
 
 // 事件处理

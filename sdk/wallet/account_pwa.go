@@ -405,12 +405,14 @@ func (p *Manager) buildStorageOptions(read func() (*AccountFreeLocalPolicy, uint
 	if !defaults.Enabled || defaults.AutopayContract == "" {
 		return options, nil
 	}
+	if !quotePaid {
+		// A configured network can offer an upgrade entry point. Only the
+		// explicit quote checks whether AUTOPAY is live and can accept funding.
+		return append(options, AccountStorageOption{ID: AccountStoragePaid, Mode: AccountStoragePaid, Available: true}), nil
+	}
 	state, err := p.accountAutopayState(defaults)
 	if err != nil || !accountAutopayOffer(state, defaults) {
 		return options, nil
-	}
-	if !quotePaid {
-		return append(options, AccountStorageOption{ID: AccountStoragePaid, Mode: AccountStoragePaid, Available: true}), nil
 	}
 	paid, err := p.buildPaidStorageQuote(defaults, state, recordCount)
 	if err != nil {
@@ -459,6 +461,10 @@ func (p *Manager) buildPaidStorageQuote(defaults dkvsindexer.NetworkDefaults, st
 }
 
 func (p *Manager) GetAccountAutopayFundingStatus() (*AccountAutopayFundingStatus, error) {
+	return p.accountAutopayFundingStatus(false, p.reconcileAccountAutopayReceipt)
+}
+
+func (p *Manager) accountAutopayFundingStatus(forView bool, reconcile func(*OperationLogRecord) (bool, error)) (*AccountAutopayFundingStatus, error) {
 	if p == nil {
 		return nil, fmt.Errorf("wallet manager is unavailable")
 	}
@@ -486,7 +492,12 @@ func (p *Manager) GetAccountAutopayFundingStatus() (*AccountAutopayFundingStatus
 	}
 	defaults := dkvsindexer.NetworkDefaultsForParams(GetChainParam_SatsNet())
 	payer := PublicKeyToP2TRAddress_SatsNet(root.GetPubKey())
-	record, err := p.accountAutopayFundingRecord(defaults, payer)
+	var record *OperationLogRecord
+	if forView {
+		record, err = p.findAutopayLogForView(defaults.AutopayContract, payer)
+	} else {
+		record, err = p.accountAutopayFundingRecord(defaults, payer)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -509,7 +520,7 @@ func (p *Manager) GetAccountAutopayFundingStatus() (*AccountAutopayFundingStatus
 		}
 	}
 	state, queryErr := p.accountAutopayState(defaults)
-	if queryErr != nil && record == nil {
+	if queryErr != nil && !pending {
 		return nil, queryErr
 	}
 	requiredBlobs, err := p.accountBlobRequirements()
@@ -529,7 +540,7 @@ func (p *Manager) GetAccountAutopayFundingStatus() (*AccountAutopayFundingStatus
 		if limitErr != nil {
 			return nil, limitErr
 		}
-		waiting, receiptErr := p.reconcileAccountAutopayReceipt(record)
+		waiting, receiptErr := reconcile(record)
 		if receiptErr != nil && waiting {
 			return nil, receiptErr
 		}
@@ -622,7 +633,7 @@ func (p *Manager) confirmAccountStorage(optionID string, recordCount uint64, sel
 	var authorization *AccountStorageAuthorization
 	switch mode {
 	case AccountStorageTemporary:
-		policy, currentHeight, _, err := store.ConfigWithVerificationHeight()
+		policy, currentHeight, _, err := store.configWithVerificationHeight(selectedTTL != nil)
 		if err != nil {
 			return nil, err
 		}
@@ -1138,11 +1149,12 @@ func clearAccountBackup(value *account.Backup) {
 }
 
 type preparedAccountRestore struct {
-	copies     []*accountLocalKV
-	wallets    map[int64]*WalletInfo
-	status     *Status
-	results    []RestoredWalletResult
-	generation uint64
+	copies            []*accountLocalKV
+	wallets           map[int64]*WalletInfo
+	status            *Status
+	results           []RestoredWalletResult
+	generation        uint64
+	l1PublicationBase uint64
 }
 
 func cloneStatusForAccountRestore(value *Status) *Status {
@@ -1156,12 +1168,37 @@ func cloneStatusForAccountRestore(value *Status) *Status {
 		TotalWallet: value.TotalWallet, CurrentWallet: value.CurrentWallet,
 		CurrentAccount: value.CurrentAccount, CurrentChain: value.CurrentChain,
 		SyncHeight: value.SyncHeight, SyncHeightL1: value.SyncHeightL1,
-		SyncHeightL2:   value.SyncHeightL2,
-		BlockHashMapL1: cloneIntStringMap(value.BlockHashMapL1),
-		BlockHashMapL2: cloneIntStringMap(value.BlockHashMapL2),
-		MaxFeeRateL1:   value.MaxFeeRateL1, HasStaked: value.HasStaked,
+		SyncHeightL2:     value.SyncHeightL2,
+		BlockHashMapL1:   cloneIntStringMap(value.BlockHashMapL1),
+		BlockHashMapL2:   cloneIntStringMap(value.BlockHashMapL2),
+		L1BranchRecovery: cloneL1BranchRecovery(value.L1BranchRecovery),
+		L1PendingEffects: cloneL1ApplyObligation(value.L1PendingEffects),
+		MaxFeeRateL1:     value.MaxFeeRateL1, HasStaked: value.HasStaked,
 		ContractSubAccountIndex: value.ContractSubAccountIndex,
 	}
+}
+
+// Restore can prepare wallet metadata before the L1 consumer publishes or
+// acknowledges an RGB effect. The prepared catalog is not permission to
+// overwrite that consumer's local checkpoint. Caller owns Manager.mutex.
+func (p *Manager) preserveCoreL1RestoreStatus(next *Status, publicationBase uint64) {
+	if !p.IsServerMode() || p.status == nil || next == nil || p.status == next {
+		return
+	}
+	p.status.RLock()
+	defer p.status.RUnlock()
+	if next.CurrentChain != p.status.CurrentChain {
+		return
+	}
+	if p.status.L1PendingEffects == nil && next.L1PendingEffects == nil &&
+		p.status.L1BranchRecovery == nil && next.L1BranchRecovery == nil &&
+		publicationBase == p.l1CarrierPublicationGeneration.Load() {
+		return
+	}
+	next.SyncHeightL1 = p.status.SyncHeightL1
+	next.BlockHashMapL1 = cloneIntStringMap(p.status.BlockHashMapL1)
+	next.L1PendingEffects = cloneL1ApplyObligation(p.status.L1PendingEffects)
+	next.L1BranchRecovery = cloneL1BranchRecovery(p.status.L1BranchRecovery)
 }
 
 // prepareAccountRestoreLocked captures the live precondition under a short
@@ -1196,11 +1233,12 @@ func (p *Manager) prepareAccountRestoreWithRootLocked(value account.Backup, pass
 	}
 	status := cloneStatusForAccountRestore(p.status)
 	generation := p.accountGeneration
+	publication := p.l1CarrierPublicationGeneration.Load()
 	p.mutex.Unlock()
 	prepared := &preparedAccountRestore{
 		wallets: make(map[int64]*WalletInfo, len(backup.Wallets)),
 		results: make([]RestoredWalletResult, 0, len(backup.Wallets)),
-		status:  status, generation: generation,
+		status:  status, generation: generation, l1PublicationBase: publication,
 	}
 	fingerprints := make(map[string]struct{}, len(backup.Wallets))
 	for _, item := range backup.Wallets {
@@ -1356,6 +1394,7 @@ func (p *Manager) persistPreparedAccountRestoreLocked(prepared *preparedAccountR
 			return p.stopAccountDB(accountDBWriteError(err))
 		}
 	}
+	p.preserveCoreL1RestoreStatus(prepared.status, prepared.l1PublicationBase)
 	statusBytes, err := encodeStatusToBytes(prepared.status)
 	if err != nil {
 		return err

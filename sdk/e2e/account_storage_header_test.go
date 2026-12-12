@@ -133,7 +133,7 @@ func TestSDKStorageHeaderLoss(t *testing.T) {
 			}
 			awaitStoreEvent(t, q.done, "storage preview completed")
 			actual := awaitStoreEvent(t, g.seen, "same SDK height read returned")
-			require.Greater(t, configs.Load(), before, "fresh policy came from the real current core")
+			require.Equal(t, before, configs.Load(), "the warm wallet reuses the current core policy")
 			storeNoReadEffects(t, d, wallet.ErrAccountStorageAuthorizationMissing)
 			switch m {
 			case beforeHeaders, clientTimer:

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	indexer "github.com/sat20-labs/indexer/common"
@@ -46,27 +47,27 @@ func closedAssetDriverAPI(t *testing.T, manager *Manager) closedAssetRestoreDriv
 	return api
 }
 
-func TestClosedAssetRestoreInventorySkipsLuckyAndSelectsOrdinary(t *testing.T) {
+func TestClosedAssetRestoreInventorySelectsWithoutRawLookup(t *testing.T) {
 	manager, channel, asset, output, peer, base := closedAssetPipelineFixture(t, true)
-	lucky := output.Clone()
-	lucky.Assets = indexer.TxAssets{{Name: asset.AssetName, Amount: *indexer.NewDefaultDecimal(50), BindingSat: 1}}
-	addClosedAssetPipelineOutput(t, base, lucky, 4, true)
+	// The exact indexed output is available even when raw Bitcoin parents are
+	// not. Private restore must not depend on Lucky provenance.
+	base.raw = nil
 	rpc := &closedAssetInventoryIndexer{
 		closedAssetPipelineIndexer: base,
-		summary:                    &indexerwire.AssetSummary{Data: []*indexer.AssetInfo{{Name: asset.AssetName, Amount: *indexer.NewDefaultDecimal(150)}}},
-		byAsset:                    map[string][]*indexerwire.TxOutputInfo{asset.String(): {lucky.ToAssetsInUtxo(), output.ToAssetsInUtxo()}},
+		summary:                    &indexerwire.AssetSummary{Data: []*indexer.AssetInfo{{Name: asset.AssetName, Amount: *indexer.NewDefaultDecimal(100)}}},
+		byAsset:                    map[string][]*indexerwire.TxOutputInfo{asset.String(): {output.ToAssetsInUtxo()}},
 	}
 	manager.l1IndexerClient.SetMaster(rpc)
 	name, point, err := closedAssetDriverAPI(t, manager).nextClosedChannelAssetRestoreSource(context.Background(), peer.captured, channel.ChannelId)
-	if err != nil || name != asset.String() || point != output.OutPointStr || point == lucky.OutPointStr {
-		t.Fatalf("Lucky source blocked ordinary restoration candidate: asset=%s point=%s err=%v", name, point, err)
+	if err != nil || name != asset.String() || point != output.OutPointStr {
+		t.Fatalf("ordinary restoration candidate needs only indexed data: asset=%s point=%s err=%v", name, point, err)
 	}
 	if peer.requests != 0 || base.walletQueries != 0 || base.broadcasts != 0 {
 		t.Fatal("source discovery performed a signing or funding action")
 	}
 }
 
-func TestClosedAssetRestoreInventoryCompletesWhenOnlyLuckyRemains(t *testing.T) {
+func TestClosedAssetRestoreInventoryCompletesWhenAllOutputsAreControlled(t *testing.T) {
 	manager, channel, asset, output, peer, base := closedAssetPipelineFixture(t, true)
 	channel.SetCommitLocalValue(asset, indexer.NewDefaultDecimal(100))
 	if err := channel.AddFundingOutput(output, asset); err != nil {
@@ -79,26 +80,6 @@ func TestClosedAssetRestoreInventoryCompletesWhenOnlyLuckyRemains(t *testing.T) 
 	if err := manager.SaveChannelToDB(channel); err != nil {
 		t.Fatal(err)
 	}
-	lucky := output.Clone()
-	lucky.Assets = indexer.TxAssets{{Name: asset.AssetName, Amount: *indexer.NewDefaultDecimal(50), BindingSat: 1}}
-	addClosedAssetPipelineOutput(t, base, lucky, 5, true)
-	rpc := &closedAssetInventoryIndexer{
-		closedAssetPipelineIndexer: base,
-		summary:                    &indexerwire.AssetSummary{Data: []*indexer.AssetInfo{{Name: asset.AssetName, Amount: *indexer.NewDefaultDecimal(150)}}},
-		byAsset:                    map[string][]*indexerwire.TxOutputInfo{asset.String(): {lucky.ToAssetsInUtxo()}},
-	}
-	manager.l1IndexerClient.SetMaster(rpc)
-	done, err := closedAssetDriverAPI(t, manager).driveClosedChannelAssetRestoreForWallet(context.Background(), peer.captured, peer, channel.ChannelId)
-	if err != nil || !done {
-		t.Fatalf("Lucky-only residual blocked terminal inventory: done=%t err=%v", done, err)
-	}
-	if peer.requests != 0 || base.walletQueries != 0 || base.broadcasts != 0 {
-		t.Fatal("terminal inventory performed a signing or funding action")
-	}
-}
-
-func TestClosedAssetRestoreInventoryRejectsUnreadableSource(t *testing.T) {
-	manager, channel, asset, output, peer, base := closedAssetPipelineFixture(t, true)
 	base.raw = nil
 	rpc := &closedAssetInventoryIndexer{
 		closedAssetPipelineIndexer: base,
@@ -106,9 +87,29 @@ func TestClosedAssetRestoreInventoryRejectsUnreadableSource(t *testing.T) {
 		byAsset:                    map[string][]*indexerwire.TxOutputInfo{asset.String(): {output.ToAssetsInUtxo()}},
 	}
 	manager.l1IndexerClient.SetMaster(rpc)
-	name, point, err := closedAssetDriverAPI(t, manager).nextClosedChannelAssetRestoreSource(context.Background(), peer.captured, channel.ChannelId)
-	if err == nil || name != "" || point != "" {
-		t.Fatalf("unreadable L1 source was treated as ordinary or complete: asset=%s point=%s err=%v", name, point, err)
+	done, err := closedAssetDriverAPI(t, manager).driveClosedChannelAssetRestoreForWallet(context.Background(), peer.captured, peer, channel.ChannelId)
+	if err != nil || !done {
+		t.Fatalf("already controlled output blocked terminal inventory: done=%t err=%v", done, err)
+	}
+	if peer.requests != 0 || base.walletQueries != 0 || base.broadcasts != 0 {
+		t.Fatal("terminal inventory performed a signing or funding action")
+	}
+}
+
+func TestClosedAssetRestoreRejectsMissingIndexedSourceBeforeSigning(t *testing.T) {
+	manager, channel, asset, output, peer, base := closedAssetPipelineFixture(t, true)
+	rpc := &closedAssetInventoryIndexer{
+		closedAssetPipelineIndexer: base,
+		summary:                    &indexerwire.AssetSummary{Data: []*indexer.AssetInfo{{Name: asset.AssetName, Amount: *indexer.NewDefaultDecimal(100)}}},
+		byAsset:                    map[string][]*indexerwire.TxOutputInfo{asset.String(): {output.ToAssetsInUtxo()}},
+	}
+	// The listing can discover a candidate; signing must still require its
+	// exact indexed output instead of trusting stale listing data.
+	delete(base.outputs, output.OutPointStr)
+	manager.l1IndexerClient.SetMaster(rpc)
+	done, err := closedAssetDriverAPI(t, manager).driveClosedChannelAssetRestoreForWallet(context.Background(), peer.captured, peer, channel.ChannelId)
+	if done || err == nil || !strings.Contains(err.Error(), "unknown output "+output.OutPointStr) {
+		t.Fatalf("missing indexed output was treated as ordinary or complete: done=%t err=%v", done, err)
 	}
 	if peer.requests != 0 || base.walletQueries != 0 || base.broadcasts != 0 {
 		t.Fatal("source read failure performed a signing or funding action")

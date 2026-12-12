@@ -156,12 +156,12 @@ func TestRGB11DirectLifecycleAuthorityIsSDKOwned(t *testing.T) {
 	requireSteps("confirm facade", facade, "async confirmRGB11Transfer(", "this._handleRequest('confirmRGB11Transfer'")
 	requireSteps("refresh bridge", wasm, "func refreshRGB11State(", "_mgr.RefreshRGBState(")
 	requireSteps("confirm bridge", wasm, "func confirmRGB11Transfer(", "_mgr.ConfirmRGBTransfer(")
-	requireSteps("SDK refresh", view, "func (p *Manager) RefreshRGBState(", "p.SyncConfiguredRGB11AddressMailbox(")
+	requireSteps("SDK refresh", view, "func (p *Manager) RefreshRGBState(", "p.syncConfiguredRGB11AddressMailbox(", "mailboxPreferReplica")
 	requireSteps("SDK confirmation", view, "func (p *Manager) ConfirmRGBTransfer(", "case first.AddressMode:", "p.DeliverAndBroadcastConfiguredRGB11AddressTransfer(first.TransferID)")
 	requireSteps("account mailbox", readRepoTextForTest(t, "account_rgb_messages.go"), "mailboxSubscriptionTarget(id)", "p.ensureOwnedDKVSPrefix(target)", "p.watchAccountMailbox(wallet)", "store.ListMailboxVerified(id, verify)")
 	requireSteps("mailbox registration", readRepoTextForTest(t, "dkvs_registry.go"), "func (p *Manager) ensureOwnedDKVSPrefix(", "p.SubscribeDKVSPrefix(prefix)")
 	requireSteps("SDK Direct recovery", readRepoTextForTest(t, "rgb11_dkvs.go"),
-		"readAccountMessages(p.wallet, verify)", "p.resumeReadyRGB11AddressTransfers()", "p.continueRGB11AddressSend(state.TransferID)",
+		"readAccountMailbox(p.wallet, verify, mode)", "p.resumeReadyRGB11AddressTransfers()", "p.continueRGB11AddressSend(state.TransferID)",
 		"p.scopeStates.sendFlights.Do(key,", "p.readRGB11AddressBatch(transferID)", "for _, item := range batch", "!rgbDeliveryReady(item)",
 		"p.broadcastRGB11PendingBatch(batch, nil)", "result, err := p.continueRGB11AddressSend(transferID)")
 	requireSteps("Direct delivery", readRepoTextForTest(t, "rgb11_dkvs.go"), "func rgbDeliveryReady(", "item.State.TransportMode == RGB11AddressTransport", "item.State.RelayDurability == rgbMailboxCommitted")
@@ -172,12 +172,26 @@ func TestRGB11DirectLifecycleAuthorityIsSDKOwned(t *testing.T) {
 
 func TestRGB11GenericReservationWASMViewDoesNotExposeInternalJSON(t *testing.T) {
 	wasm := readRepoTextForTest(t, "../wasm/main.go")
-	for _, want := range []string{
-		"resv.GetType() != wallet.RESV_TYPE_RGB11",
-		"RGB11 reservation details are exposed only through the redacted RGB11 state API",
-	} {
-		if !strings.Contains(wasm, want) {
-			t.Fatalf("generic reservation WASM view is not RGB11-redacted: missing %q", want)
+	_, bridge, found := strings.Cut(wasm, "func reservationStatus(")
+	if !found {
+		t.Fatal("missing generic WASM reservation status bridge")
+	}
+	bridge, _, found = strings.Cut(bridge, "func resumeLockWithExpandFromL1Tx(")
+	if !found || !strings.Contains(bridge, "wallet.PublicReservationPayload(resv)") ||
+		!strings.Contains(bridge, "if len(buf) != 0") || !strings.Contains(bridge, `data["json"] = string(buf)`) {
+		t.Fatal("WASM must only expose the SDK's nonempty public reservation payload")
+	}
+	for _, raw := range []string{"GetStructInDB", "json.Marshal", "RESV_TYPE_RGB11"} {
+		if strings.Contains(bridge, raw) {
+			t.Fatalf("WASM must not inspect or marshal private reservation data: %q", raw)
 		}
+	}
+	reservation := &RGB11TransferReservation{
+		ReservationBase: ReservationBase{Id: 37},
+		RequestID:       "private-request", Invoice: "private-invoice", LockOwner: "private-owner",
+	}
+	payload, err := PublicReservationPayload(reservation)
+	if err != nil || len(payload) != 0 {
+		t.Fatalf("generic reservation status exposed the actual RGB11 record: bytes=%d err=%v", len(payload), err)
 	}
 }

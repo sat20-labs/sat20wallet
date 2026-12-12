@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { setImmediate } from 'node:timers/promises'
 import { parse, compileScript } from '@vue/compiler-sfc'
 import * as V from 'vue'
 import ts from 'typescript'
+import { onlineManager } from '@tanstack/vue-query'
 const root = new URL('../../', import.meta.url), require = createRequire(import.meta.url)
 const load = p => readFileSync(new URL(p, root), 'utf8')
 const evaluate = (source, mocks) => {
@@ -21,9 +23,13 @@ const target = 'tb1p' + 'q'.repeat(58) // synthetic public fixture; resolver is 
 async function fixture(direct = false, chain = 'bitcoin') {
   const wallet = V.reactive({ network: 'testnet', btcFeeRate: 1, address: 'source', walletId: 'wb', accountIndex: 0, rootAccountId: 'root' })
   const global = V.reactive({ env: 'test', hideBalance: false })
-  const store = V.reactive({ totalSats: 1000, plainList: [{ id: '::', key: '::', protocol: '', type: '*', label: 'sats', amount: '1000' }] })
-  const data = V.ref(), calls = [], errors = []
+  const store = V.reactive({ totalSats: 1000, plainList: [{ id: '::', key: '::', protocol: '', type: chain === 'bitcoin' ? '' : '*', label: 'sats', amount: '1000' }] })
+  const data = V.ref(), calls = [], errors = [], previews = []
+  let signalDispatch
+  const dispatched = new Promise(resolve => { signalDispatch = resolve })
+  const recordDispatch = async params => { calls.push(params); signalDispatch() }
   let query, resolve = async a => ({ isDomain: false, resolvedAddress: a, originalInput: a, domainName: null })
+  let previewError
   const element = tag => ({ setup(_, { attrs, slots }) { return () => V.h(tag, { ...attrs }, slots.default?.()) } })
   const english = JSON.parse(load('locales/en.json'))
   const t = key => key.split('.').reduce((o, k) => o?.[k], english) || key
@@ -33,18 +39,24 @@ async function fixture(direct = false, chain = 'bitcoin') {
       useChannelStore: () => V.reactive({ channel: null }), useTranscendingModeStore: () => V.reactive({ selectedTranscendingMode: 'poolswap' }) },
     '@/store/global': { useGlobalStore: () => global },
     '@/utils/sendAmount': evaluate(load('utils/sendAmount.ts'), {}),
+    '@/utils/channelAction': evaluate(load('utils/channelAction.ts'), {}),
     '@/lib/assetContext': evaluate(load('lib/assetContext.ts'), {}),
     '@/utils': { validateAndResolveAddress: (...args) => resolve(...args), hideAddress: a => a.slice(0, 8), generateMempoolUrl: () => '' },
-    '@/utils/browser': { openLink() {} }, '@/types/index': { Chain: {} }, '@/utils/sat20': { default: {} },
+    '@/utils/browser': { openLink() {} }, '@/types/index': { Chain: {} },
+    '@/utils/sat20': { default: { previewAssetSend: async (...args) => {
+      previews.push(args); return previewError ? [previewError] : [undefined, { mode: 'basic' }]
+    } } },
     '@/components/ui/button': { Button: element('button') }, '@/components/ui/input': { Input: element('input') },
     '@/components/ui/label': { Label: element('label') }, '@/components/ui/separator': { Separator: element('hr') },
+    // Keep the actual button's accessible label without loading the leaf's icons.
+    '@/components/asset/ChannelActionLabel.vue': { default: { props: ['label'], setup: props => () => V.h('span', props.label) } },
     '@/components/ui/dialog': Object.fromEntries(['Dialog', 'DialogContent', 'DialogDescription', 'DialogFooter', 'DialogHeader', 'DialogTitle'].map(k => [k, element('div')])),
     '@iconify/vue': { Icon: () => null }, '@/entrypoints/popup/pages/wallet/split.vue': { default: () => null },
     '@/components/wallet/LockWithExpandConfirmDialog.vue': { default: () => null }, '@/components/wallet/ReceiveQRCode.vue': { default: () => null },
     '@/components/ui/toast-new': { useToast: () => ({ toast: e => errors.push(e) }) },
     'vue-i18n': { useI18n: () => ({ t }) },
-    '@tanstack/vue-query': { useQuery: q => { query = q; return { data, isError: V.ref(false), refetch: async () => ({ data: data.value }) } } },
-    '@/composables/useAssetActions': { useAssetActions: () => ({ loading: V.ref(false), handleError: e => errors.push(e), l1Send: async p => calls.push(p), l2Send: async p => calls.push(p) }) },
+    '@tanstack/vue-query': { onlineManager, useQuery: q => { query = V.unref(q); return { data, isError: V.ref(false), isFetching: V.ref(false), isPaused: V.ref(false), refetch: async () => ({ data: data.value }) } } },
+    '@/composables/useAssetActions': { useAssetActions: () => ({ loading: V.ref(false), handleError: e => errors.push(e), l1Send: recordDispatch, l2Send: recordDispatch }) },
   }
   const dialog = evaluate(compile('components/wallet/AssetOperationDialog.vue'), mocks).default
   mocks['@/components/wallet/AssetOperationDialog.vue'] = { default: dialog }
@@ -71,23 +83,34 @@ async function fixture(direct = false, chain = 'bitcoin') {
     const inputs = nodes(container).filter(n => n.tag === 'input')
     inputs[0].props['onUpdate:modelValue']('330'); inputs[1].props['onUpdate:modelValue'](target); await tick()
   }
-  return { wallet, props, calls, click, button, t, get reviewText() { return nodes(container).filter(n => n.tag === 'dl').map(text).join(' ') },
+  return { wallet, props, calls, previews, dispatched, click, button, t, setPreviewError: error => { previewError = error }, get reviewText() { return nodes(container).filter(n => n.tag === 'dl').map(text).join(' ') },
     setResolver: fn => { resolve = fn }, close: () => app.unmount() }
 }
 const f = await fixture()
+f.setPreviewError(new Error('strict Bitcoin preview unavailable'))
 await f.click(f.t('assetOperationDialog.confirm'))
+assert.equal(f.reviewText, '', 'an SDK preview failure never reaches the send confirmation')
+assert.equal(f.calls.length, 0)
+f.setPreviewError(undefined)
+await f.click(f.t('assetOperationDialog.confirm'))
+assert.deepEqual(f.previews, [[target, '::', '330', '1'], [target, '::', '330', '1']])
 for (const expected of ['330 sats', target, 'Bitcoin', 'testnet', '1 sats/vB']) assert.ok(f.reviewText.includes(expected), `review displays ${expected}`)
 assert.equal(f.calls.length, 0)
 await f.click(f.t('assetOperationDialog.cancel')); assert.equal(f.calls.length, 0)
 await f.click(f.t('assetOperationDialog.confirm'))
 const finalClick = f.button(f.t('assetOperationDialog.confirm')).props.onClick
-finalClick(); finalClick(); await tick()
+finalClick(); finalClick()
+// Vue emit does not propagate the async parent's return. The fake reads resolve
+// immediately, so one event-loop turn bounds both clicks and drains their microtasks.
+const settled = setImmediate()
+assert.equal(await Promise.race([f.dispatched.then(() => true), settled.then(() => false)]), true, 'final confirmation reaches SDK dispatch')
+await settled; await tick()
 assert.deepEqual(f.calls, [{ toAddress: target, asset_name: '::', amt: '330' }])
 f.close()
 const l2 = await fixture(false, 'satoshinet')
 await l2.click(l2.t('assetOperationDialog.confirm'))
 for (const expected of ['330 sats', target, 'SatoshiNet', 'testnet', '10 sats', '340 sats']) assert.ok(l2.reviewText.includes(expected), `L2 review displays ${expected}`)
-assert.equal(l2.calls.length, 0); l2.close()
+assert.equal(l2.calls.length, 0); assert.deepEqual(l2.previews, []); l2.close()
 for (const change of [f => { f.props.amount = '331' }, f => { f.props.address = target + 'x' }, f => { f.wallet.network = 'mainnet' }, f => { f.wallet.accountIndex++ }, f => { f.wallet.btcFeeRate = 2 }]) {
   const f = await fixture(true); await f.click(f.t('assetOperationDialog.confirm'))
   change(f); await tick(); assert.equal(f.reviewText, '', 'change returns to form'); assert.equal(f.calls.length, 0); f.close()

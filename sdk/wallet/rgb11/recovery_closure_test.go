@@ -117,6 +117,9 @@ func TestStableRecoveryContainsInvoiceAndPendingOperationClosure(t *testing.T) {
 		t.Fatalf("reported raw recovery bytes=%d, encoded raw=%d, limit=%d",
 			rawBytes, len(encodedRaw), rgb11RecoveryMaxRawSize)
 	}
+	if !bytes.HasPrefix(encoded, []byte("R11K\x02")) || !bytes.HasPrefix(encodedRaw, []byte("R11K\x01")) {
+		t.Fatal("default compression tag or inner recovery format changed unexpectedly")
+	}
 	decoded, err := DecodeRecoveryPackage(encoded)
 	if err != nil {
 		t.Fatal(err)
@@ -124,6 +127,31 @@ func TestStableRecoveryContainsInvoiceAndPendingOperationClosure(t *testing.T) {
 	reencoded, err := EncodeRecoveryPackage(decoded)
 	if err != nil || !bytes.Equal(encoded, reencoded) {
 		t.Fatalf("stable recovery codec is not deterministic after decode: err=%v", err)
+	}
+	legacy, err := compressRecovery(encodedRaw, rgb11RecoveryDeflate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(legacy, []byte("R11K\x01")) {
+		t.Fatal("legacy compression tag changed")
+	}
+	legacyPackage, err := DecodeRecoveryPackage(legacy)
+	if err != nil {
+		t.Fatalf("decode legacy recovery package: %v", err)
+	}
+	legacyRaw, err := encodeRecoveryRaw(legacyPackage)
+	if err != nil || !bytes.Equal(encodedRaw, legacyRaw) {
+		t.Fatal("legacy compression changed the canonical recovery body")
+	}
+	for _, pack := range [][]byte{legacy, encoded} {
+		if _, err := DecodeRecoveryPackage(append(bytes.Clone(pack), 0)); err == nil {
+			t.Fatal("recovery package accepted trailing compressed bytes")
+		}
+	}
+	unknown := bytes.Clone(encoded)
+	unknown[4] = 3
+	if _, err := DecodeRecoveryPackage(unknown); err == nil {
+		t.Fatal("recovery package accepted an unknown compression tag")
 	}
 
 	restoredSnapshot, err := decoded.WalletSnapshot()
@@ -205,7 +233,7 @@ func TestRecoveryPreservesZeroBalanceContractAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	const contractID = "rgb:Ar4ouaLv-b7f7Dc_-z5EMvtu-FA5KNh1-nlae~jk-8xMBo7E"
-	name, err := NewContractAssetKey(contractID, indexer.ASSET_TYPE_FT)
+	name, err := NewContractAssetKey(contractID, indexer.ASSET_TYPE_FT, "TEST")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,8 +276,12 @@ func TestRecoveryPreservesZeroBalanceContractAlias(t *testing.T) {
 	for _, record := range recovery.ProjectionRecords {
 		seen[record.Key] = true
 	}
+	id, err := RGB11ContractIDHex(contractID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, key := range []string{
-		"local-name-" + name.Ticker,
+		"local-name-" + id,
 		"validation-" + consignmentHash,
 		"object-" + consignmentHash,
 	} {
@@ -388,7 +420,10 @@ func TestRecoveryKeepsReferencedContractValidationWhenAnotherReceiptSortsFirst(t
 }
 
 func TestMergeSelectedRecoveryAdoptsCleanTransferPhase(t *testing.T) {
-	assetName := indexer.AssetName{Protocol: Protocol, Type: indexer.ASSET_TYPE_FT, Ticker: "phase"}
+	assetName, err := NewContractAssetKey("rgb:Ar4ouaLv-b7f7Dc_-z5EMvtu-FA5KNh1-nlae~jk-8xMBo7E", indexer.ASSET_TYPE_FT, "phase")
+	if err != nil {
+		t.Fatal(err)
+	}
 	raw := []byte("selected transfer immutable consignment")
 	digest := sha256.Sum256(raw)
 	consignmentHash := hex.EncodeToString(digest[:])

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
@@ -31,9 +32,12 @@ func coreRGB11NamingE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 		"human-readable name leaked into immutable asset key")
 	coreAssert(t, before.NamingStatus == "local-address",
 		"issued RGB11 asset did not resolve genesis address")
-	coreAssert(t, strings.HasPrefix(before.Ticker, "e2en@"),
+	coreAssert(t, strings.HasPrefix(before.DisplayTicker, "e2en@"),
 		"default local RGB11 name is not ticker@address-suffix")
-	id := issued.AssetName.Ticker
+	id, err := rgb11wallet.RGB11ContractIDHex(issued.ContractID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	canonical := "rgb11:f:e2en@" + id[len(id)-4:]
 	coreAssert(t, before.CanonicalName == canonical && !before.Verified,
 		"issued RGB11 asset must show its computed name as unverified")
@@ -52,7 +56,7 @@ func coreRGB11NamingE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 			break
 		}
 	}
-	coreAssert(t, renamed != nil && renamed.Ticker == "my-local-rgb-name",
+	coreAssert(t, renamed != nil && renamed.DisplayTicker == "my-local-rgb-name",
 		"SDK local RGB11 rename not visible")
 	coreAssert(t, renamed.AssetKey == issued.AssetName.String(),
 		"SDK local rename changed immutable asset key")
@@ -101,14 +105,19 @@ func coreRGB11NamingE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 		manager.SetRGB11LocalAssetName(issued.ContractID, "still-local-before-stp"))
 	state, err = manager.GetRGB11State()
 	coreRequire(t, "read RGB11 state after primary DID replacement", err)
+	var afterDID *RGB11TickerInfo
 	for _, info := range state.TickerInfos {
 		if info != nil && info.ContractID == issued.ContractID {
-			coreAssert(t, info.Ticker == "still-local-before-stp",
-				"primary DID change incorrectly froze local RGB11 name")
-			coreAssert(t, info.CanonicalName == canonical && !info.Verified,
-				"primary DID change affected the computed name or verification")
+			afterDID = info
+			break
 		}
 	}
+	coreAssert(t, afterDID != nil, "issued RGB11 ticker missing after primary DID replacement")
+	coreAssert(t, afterDID.DisplayTicker == "still-local-before-stp",
+		"primary DID change incorrectly froze local RGB11 name")
+	coreAssert(t, afterDID.Ticker == issued.AssetName.Ticker && afterDID.AssetKey == canonical &&
+		afterDID.CanonicalName == canonical && !afterDID.Verified,
+		"primary DID change affected the asset identity or verification")
 
 	// Ordinary wallets cannot register /contract/rgb11 records. The selected
 	// CoreNode registration service uses the SDK registrar after bridge

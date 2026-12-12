@@ -1,7 +1,10 @@
 import { setupAccount, waitAccountBackup } from './account-fixture-e2e.mjs'
 import { waitForAccountWrite } from './account-management-usage-e2e.mjs'
 import { assertSnapshotTransactionDelta } from './l1-snapshot-assertions.mjs'
+import { runRgbMarketLimit } from './rgb-market-limit-e2e.mjs'
+import { rgbOfflineCloseCase, runRgbOfflineClose } from './rgb-offline-recovery-e2e.mjs'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { expect } from '@playwright/test'
 import { address as bitcoinAddress, networks, Transaction, initEccLib } from 'bitcoinjs-lib'
@@ -39,6 +42,16 @@ export const requiredPwaPosCases = [
   'Funds PWA: Bitcoin advanced ORDX Send creates two reviewed asset outputs',
   'POS PWA: existing READY channel survives page reload without a new funding',
 ]
+export const mainWalletORDXSendCase = 'Funds PWA: ordinary SatoshiNet ORDX Send confirms the payout and survives reload'
+// Only the exact main-wallet stage certifies these lanes together. Their
+// browsers may be reopened, but all settlement uses the same owned chains.
+export const mainWalletLanes = Object.freeze([
+  Object.freeze([3, 15, 17].map(index => requiredPwaPosCases[index])),
+  Object.freeze([5, 18].map(index => requiredPwaPosCases[index])),
+  Object.freeze([requiredPwaPosCases[4], requiredPwaPosCases[19], mainWalletORDXSendCase]),
+])
+export const mainWalletCases = Object.freeze(mainWalletLanes.flat())
+
 // Destructive channel closure uses the same fixture in a separate selected
 // run, since cooperative-close and force-close cannot share one channel.
 export const optionalPwaEscapeCases = [
@@ -46,16 +59,25 @@ export const optionalPwaEscapeCases = [
 ]
 
 export const requiredPwaRgbCrossLayerCases = [
-  'RGB PWA: register and deploy the public Transcend, then deposit and withdraw the same amount',
+  'RGB PWA: first Deposit registers and deploys Transcend after fee approval, then round trips',
   'RGB PWA: splice the fungible RGB asset into and out of the READY private channel',
 ]
 
-export const optionalPwaRgbContinuationCases = [
-  'RGB PWA: continue the confirmed deposit Anchor and withdraw without another deposit',
+export const optionalPwaRgbMarketCases = [
+  'RGB PWA: Match two Limit orders through Market and verify confirmed settlement',
 ]
+export const rgbMarketLimitPartialCase = 'RGB PWA: Partial Limit fill and seller cancellation release the confirmed remainder'
+
+export const optionalRgbLaunchCase = 'RGB PWA: Join the Market Launchpool and verify automatic distribution and AMM'
+
+export const optionalRgbAmmCase = 'RGB PWA: Buy and sell the same RGB through Market AMM and verify both confirmed payouts'
+export const rgbMarketAmmLiquidityCase = 'RGB PWA: Add and remove Market AMM liquidity and verify the confirmed LP payout'
+export const rgbPriL2Case = 'RGB PWA: ordinary SatoshiNet Send settles the exact RGB with no Bitcoin transfer'
 
 const pollOptions = { timeout: 180000, intervals: [250, 500, 1000, 2000] }
+const privateChannelTab = 'Private Channel'
 const txidPattern = /^[0-9a-f]{64}$/
+const rgbNamePattern = /^rgb11:f:[a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4}$/
 const asInteger = value => {
   assert.ok(typeof value === 'string' || typeof value === 'number', 'expected an exact integer amount')
   if (typeof value === 'number') assert.ok(Number.isSafeInteger(value), 'unsafe numeric amount')
@@ -77,18 +99,63 @@ const deanchorInputs = channel => Object.fromEntries(['localDeAnchorTx', 'remote
 
 export async function runPwaPosCases(t, fixture) {
   const { check, device, ready, walletCall, accountCall } = t
-  const rgbCrossLayer = fixture.rgbCrossLayer === true
-  const continuation = fixture.resumeConfirmedRGBDeposit
-  if (continuation) {
-    assert.equal(rgbCrossLayer, true)
-    assert.deepEqual(t.selectedCases, optionalPwaRgbContinuationCases, 'restored state must never enter issue/deploy/deposit cases')
-    assert.equal(continuation.asset_key, fixture.asset.key)
-    assert.equal(continuation.amount, '100')
-    assert.equal(continuation.carrier_value, 330)
-    assert.equal(continuation.funding_height, 1139)
+  const crossBusinessEqual = (channel, actual, expected, message) => {
+    try { assert.equal(actual, expected, message) }
+    catch (error) {
+      if (error instanceof assert.AssertionError) t.crossAssertion?.(error, channel)
+      throw error
+    }
   }
+  const rgbPriority = t.selectedCases?.includes(rgbPriL2Case) === true
+  if (rgbPriority) {
+    assert.deepEqual(t.selectedCases, [rgbPriL2Case])
+    assert.ok(fixture.rgbPriority === true && fixture.config.Chain === 'regtest' &&
+      fixture.realSatoshiNetFunds && fixture.realBitcoinControl && fixture.node_count === 2)
+  }
+  const rgbCrossLayer = fixture.rgbCrossLayer === true || rgbPriority
+  const offlineClose = t.selectedCases?.includes(rgbOfflineCloseCase) === true
+  if (offlineClose || fixture.rgbOfflineClose) {
+    assert.deepEqual(t.selectedCases, [rgbOfflineCloseCase])
+    assert.ok(offlineClose && fixture.rgbOfflineClose && rgbCrossLayer && fixture.config.Chain === 'regtest' &&
+      fixture.node_count === 2 && fixture.realBitcoinControl && fixture.realSatoshiNetFunds && fixture.rgbPrivateCoreReady)
+  }
+  const marketCase = optionalPwaRgbMarketCases[0]
+  const marketSelected = t.selectedCases?.includes(marketCase) === true
+  const marketPartial = t.selectedCases?.includes(rgbMarketLimitPartialCase) === true
+  const launchSelected = t.selectedCases?.includes(optionalRgbLaunchCase) === true
+  const ammSelected = t.selectedCases?.includes(optionalRgbAmmCase) === true
+  const ammLiquidity = t.selectedCases?.includes(rgbMarketAmmLiquidityCase) === true
+  const marketOnly = (marketSelected || marketPartial || launchSelected || ammSelected) &&
+    !requiredPwaRgbCrossLayerCases.some(name => t.selectedCases.includes(name))
   assert.ok(['testnet', 'regtest'].includes(fixture.config.Chain))
   const network = fixture.config.Chain
+  const crossCoreReady = fixture.rgbCrossCoreReady === true
+  if (crossCoreReady) {
+    assert.deepEqual(t.selectedCases, requiredPwaRgbCrossLayerCases)
+    assert.ok(rgbCrossLayer && !rgbPriority && !offlineClose && !fixture.rgbSharedJourney &&
+      !fixture.rgbSharedSpliceRecheck && network === 'regtest' && fixture.node_count === 2 &&
+      fixture.realBitcoinControl === true && fixture.realSatoshiNetFunds === true &&
+      fixture.realChannel === true && fixture.resumePrivateChannel === true &&
+      fixture.rgbPrivateCoreReady === true && fixture.crossExpand?.probe === false &&
+      /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(fixture.crossExpand.token),
+    'CrossLayer Core readiness needs its exact owned non-probe observer scope')
+  }
+  if (marketPartial || ammLiquidity) {
+    assert.equal(fixture.rgbMarketShared, true, 'Market follow-up leaves require the runner-owned shared Market')
+    assert.ok(!ammLiquidity || ammSelected, 'AMM LP must use the original funded trader after both swaps')
+  }
+  if (marketSelected || marketPartial) {
+    assert.ok(network === 'regtest' && rgbCrossLayer && fixture.realSatoshiNetFunds === true && fixture.rgbMarketLimit,
+      'the selected Market case requires its funded, local RGB Regtest fixture')
+  }
+  if (launchSelected) {
+    assert.ok(network === 'regtest' && rgbCrossLayer && fixture.realSatoshiNetFunds === true && fixture.rgbMarketLaunchpool,
+      'the selected Launchpool case requires its funded, local RGB Regtest fixture')
+  }
+  if (ammSelected) {
+    assert.ok(network === 'regtest' && rgbCrossLayer && fixture.realSatoshiNetFunds === true && fixture.rgbMarketAmm,
+      'the selected AMM case requires its funded, local RGB Regtest fixture')
+  }
   const bitcoinNetwork = network === 'regtest' ? networks.regtest : networks.testnet
   const btcText = sats => `${(Number(sats) / 1e8).toFixed(8)} ${network === 'regtest' ? 'rBTC' : 'tBTC'}`
   const controller = new URL(fixture.control_url)
@@ -96,13 +163,13 @@ export async function runPwaPosCases(t, fixture) {
   assert.ok(['127.0.0.1', 'localhost'].includes(controller.hostname), 'controller must be loopback')
   if (rgbCrossLayer) {
     assert.equal(fixture.asset.type, 'RGB')
-    if (fixture.asset.key) assert.match(fixture.asset.key, /^rgb11:f:[0-9a-f]{64}$/)
+    if (fixture.asset.key) assert.match(fixture.asset.key, rgbNamePattern)
   } else {
     assert.equal(fixture.asset.key, `ordx:f:${fixture.asset.ticker}`)
     assert.equal(fixture.asset.type, 'ORDX')
   }
   const amounts = fixture.amounts
-  for (const name of rgbCrossLayer
+  for (const name of rgbPriority ? [] : rgbCrossLayer
     ? ['splicing_asset', 'deposit_asset', 'withdraw_asset', 'splicing_out_asset']
     : ['opening', 'splicing_btc', 'splicing_asset', 'deposit_btc', 'deposit_asset']) {
     assert.ok(asInteger(amounts[name]) > 0n, `${name} must be positive`)
@@ -111,9 +178,16 @@ export async function runPwaPosCases(t, fixture) {
   assert.notEqual(fixture.recipient.address, fixture.address, 'transfers require an independent recipient')
   const recipientScript = bitcoinAddress.toOutputScript(fixture.recipient.address, bitcoinNetwork).toString('hex')
   assert.equal(recipientScript, fixture.recipient.pk_script)
-  let page = await device(undefined, true, undefined, 'rgb-continuation', continuation?.storage_state)
+  let page = await device()
   const context = page.context()
+  let buyerMarketContext
+  let buyerMarketPage
+  let ammMarketContext
+  let ammMarketPage
   let channelId
+  const closeAfterSplice = network === 'regtest' && fixture.pos_v2_active === true && t.selectedCases?.length === 2 &&
+    t.selectedCases.includes(requiredPwaPosCases[3]) && t.selectedCases.includes(requiredPwaPosCases[23])
+  let spliceCloseHandoff
   let publicRGBContractURL
   let publicRGBKey
   let latestDeposit = fixture.resumeDeposit ? {
@@ -174,18 +248,13 @@ export async function runPwaPosCases(t, fixture) {
     return totals.length ? asInteger(totals[0].Amount) : 0n
   }
   const activePanel = () => page.locator('[role="tabpanel"][data-state="active"]')
-  const balancePanel = () => page.getByText('TOTAL BALANCE', { exact: true }).locator('..')
+  const balancePanel = () => page.getByText(/^(TOTAL BALANCE|Your share \/ Channel total)$/)
+    .filter({ visible: true }).first().locator('..')
   const showTab = async name => {
     const tab = page.getByRole('tab', { name, exact: true })
     await tab.click()
     await expect(tab).toHaveAttribute('aria-selected', 'true')
     await expect(activePanel()).toHaveCount(1)
-  }
-  const selectMode = async mode => {
-    await page.getByRole('button', { name: 'Transcending mode', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Transcending Mode', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: mode === 'lightning' ? 'Lightning' : 'Poolswap', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Transcending Mode', exact: true })).toBeHidden()
   }
   const assetRow = async () => {
     const rows = activePanel().locator('div.bg-muted.border')
@@ -194,20 +263,17 @@ export async function runPwaPosCases(t, fixture) {
       label: fixture.asset.ticker,
     }
     const tab = (await page.getByRole('tab', { selected: true }).innerText()).trim()
-    assert.ok(['Bitcoin', 'SatoshiNet', 'Channel'].includes(tab), 'RGB asset selection requires a known source layer')
+    assert.ok(['Bitcoin', 'SatoshiNet', privateChannelTab].includes(tab), 'RGB asset selection requires a known source layer')
     const expectedKey = tab === 'Bitcoin' ? fixture.asset.key : (publicRGBKey || fixture.asset.chainKey)
-    let channelLabel
-    if (tab === 'Channel') {
-      // Channel rows start with the canonical ticker, then metadata updates
-      // their label. Wait for that known final label before fixing a locator.
+    const expectedTicker = expectedKey.split(':').at(-1)
+    if (tab === privateChannelTab) {
       const ticker = JSON.parse((await walletCall(page, 'getTickerInfo', expectedKey)).ticker)
       assert.equal(assetKey(ticker.name), expectedKey)
-      channelLabel = ticker.displayname || ticker.name.Ticker
-      assert.ok(typeof channelLabel === 'string' && channelLabel.trim())
+      assert.equal(ticker.displayname, expectedTicker)
       await expect.poll(() => page.evaluate(async key => {
         const store = (await import('/store/channel.ts')).useChannelStore()
         return store.rgb11List.filter(asset => asset.key === key).map(asset => asset.label)
-      }, expectedKey), pollOptions).toEqual([channelLabel])
+      }, expectedKey), pollOptions).toEqual([expectedTicker])
     }
     const matches = await page.evaluate(async ({ key, tab }) => {
       const store = tab === 'Bitcoin' ? (await import('/store/l1.ts')).useL1Store()
@@ -219,14 +285,18 @@ export async function runPwaPosCases(t, fixture) {
     assert.equal(matches.length, 1, 'the source layer must contain exactly the issued RGB asset key')
     const asset = matches[0]
     assert.equal(asset.key, expectedKey)
-    assert.equal(asset.ticker, expectedKey.split(':').at(-1))
-    const canonical = fixture.asset.genesisTicker
-      ? `rgb11:f:${fixture.asset.genesisTicker.toLowerCase()}@${fixture.asset.ticker.slice(-4)}`
-      : publicRGBKey
-    if (canonical) assert.equal(asset.label, canonical)
-    const label = tab === 'Channel' ? channelLabel : asset.label
+    assert.equal(asset.ticker, expectedTicker)
+    const label = tab === 'SatoshiNet' ? expectedKey : expectedTicker
+    if (tab === 'Bitcoin') {
+      const state = await rgbState()
+      const owned = state.assets.filter(item =>
+        item.asset === expectedKey && item.contract_id === fixture.asset.contractId)
+      assert.equal(owned.length, 1, 'wallet RGB view must identify the exact issued contract and asset key')
+      assert.equal(owned[0].display_ticker, expectedTicker)
+    }
+    assert.equal(asset.label, label, 'asset row must present its source layer display label')
     assert.ok(typeof label === 'string' && label.trim(), 'the selected RGB asset must have a display label')
-    const visibleLabel = tab === 'SatoshiNet' ? label.split(':').at(-1) : label
+    const visibleLabel = expectedTicker
     const row = tab === 'Bitcoin'
       ? rows.and(page.locator(`[data-asset-key=${JSON.stringify(asset.key)}]`))
       : rows.filter({ has: page.getByText(visibleLabel, { exact: true }) })
@@ -234,13 +304,52 @@ export async function runPwaPosCases(t, fixture) {
     await expect(row.locator('div.font-medium.text-zinc-400').first()).toHaveText(visibleLabel)
     return { row, label }
   }
-  const assertAssetVisible = async amount => {
-    await activePanel().getByRole('button', { name: fixture.asset.type, exact: true }).click()
+  const assertAssetVisible = async (amount, markLock, lockDisplay) => {
+    markLock?.('wallet-asset-tab')
+    const tabButton = activePanel().getByRole('button', { name: fixture.asset.type, exact: true })
+    await tabButton.click()
+    markLock?.('wallet-asset-row-count')
     const { row } = await assetRow()
+    const absentORDX = lockDisplay?.absentORDX
+    if (absentORDX !== undefined) {
+      // Prove the actual ORDX category before accepting an absent target.
+      markLock?.('wallet-ordx-category')
+      await expect(tabButton).toHaveClass(/(?:^|\s)text-foreground\/90(?:\s|$)/)
+      markLock?.('wallet-ordx-population')
+      if (absentORDX.length === 0) {
+        await expect(activePanel().getByTestId('asset-empty-state').filter({ visible: true })).toHaveText(
+          `No ORDX assets for this wallet account on SatoshiNet (${network}).`)
+      } else {
+        const { Name } = absentORDX[0]
+        const label = (Name.Type === 'e' ? `${Name.Ticker}（raresats）` : Name.Ticker).toLocaleUpperCase()
+        const otherRow = activePanel().locator('div.font-medium.text-zinc-400')
+          .and(page.getByText(label, { exact: true })).filter({ visible: true })
+        await expect(otherRow).not.toHaveCount(0)
+      }
+      markLock?.('wallet-asset-row-count')
+      await expect(row).toHaveCount(0)
+      markLock?.('wallet-asset-absence-verified', { asset_row_absence_verified: true })
+      return
+    }
     await expect(row).toHaveCount(1)
+    if (lockDisplay?.explicitZero) await expect(row).toBeVisible()
+    markLock?.('wallet-asset-row-amount', { asset_row_count_verified: true })
     // Fixture quantities stay below 1000 so this is an exact visible amount,
     // rather than only a rounded K/M suffix. SDK and chain amounts are exact.
-    if (amount < 1000n) await expect(row.locator('div.text-sm.font-semibold').first()).toHaveText(String(amount))
+    if (amount < 1000n) {
+      let shown = String(amount)
+      const tab = (await page.getByRole('tab', { selected: true }).innerText()).trim()
+      if (tab === privateChannelTab) {
+        const channel = await readChannel()
+        const local = channelAmount(channel, fixture.asset.key)
+        const remote = (channel.remotebalanceL1 || [])
+          .filter(asset => assetKey(asset.Name) === fixture.asset.key)
+          .reduce((sum, asset) => sum + asInteger(asset.Amount), 0n)
+        assert.equal(local, amount, 'channel asset row must show the exact local share')
+        shown = `${local} / ${local + remote}`
+      }
+      await expect(row.locator('div.text-sm.font-semibold').first()).toHaveText(shown)
+    }
   }
   const assertNodes = (snapshot, expected = fixture.node_count ?? 3) => {
     assert.match(snapshot.hash, txidPattern)
@@ -293,12 +402,12 @@ export async function runPwaPosCases(t, fixture) {
       'enabled Transcend must expose its real enable transaction ID')
     return runtime
   }
-  const assertIdentity = async () => {
-    const identity = await page.evaluate(() => {
+  const assertIdentity = async (target = page, address = fixture.address) => {
+    const identity = await target.evaluate(() => {
       const wallet = window.__SAT20_PWA_VERIFY__.useWalletStore()
       return { address: wallet.address, network: wallet.network, locked: wallet.locked }
     })
-    assert.deepEqual(identity, { address: fixture.address, network, locked: false })
+    assert.deepEqual(identity, { address, network, locked: false })
   }
   const unlockThroughUI = async () => {
     await expect.poll(() => new URL(page.url()).hash.startsWith('#/unlock'), pollOptions).toBe(true)
@@ -330,7 +439,7 @@ export async function runPwaPosCases(t, fixture) {
     }, pollOptions).toBe(16)
     const channel = await readChannel()
     assert.equal(channel.channelId, channelId)
-    await showTab('Channel')
+    await showTab(privateChannelTab)
     await expect.poll(() => page.evaluate(async () => {
       const store = (await import('/store/channel.ts')).useChannelStore()
       return store.channel?.status
@@ -341,15 +450,29 @@ export async function runPwaPosCases(t, fixture) {
     }), pollOptions).toBeUndefined()
     await expect(activePanel().getByText('Channel is opening', { exact: true })).toBeHidden()
     await expect(activePanel().getByText('Splicing in', { exact: true })).toBeHidden()
-    await expect(balancePanel().getByRole('heading', { level: 2 })).toHaveText(btcText(channelAmount(channel, '::')))
+    await expect(balancePanel().getByRole('heading', { level: 2 })).toHaveText(new RegExp('^' + btcText(channelAmount(channel, '::')).split(' ')[0].replace('.', '\\.') + ' / '))
     return channel
   }
-  const observeAssetCall = (method, stp = false) => page.evaluateHandle(async ({ method, stp }) => {
+  const observeAssetCall = (method, stp = false, expected = null) => page.evaluateHandle(async ({ method, stp, expected }) => {
     const manager = (stp ? await import('/utils/stp.ts') : await import('/utils/sat20.ts')).default
     const original = manager[method]
-    const state = { called: false, settled: false, error: '', txid: null, restore: () => { manager[method] = original } }
+    const state = { called: false, calls: 0, settled: false, error: '', txid: null, exactArgs: false,
+      restore: () => { manager[method] = original } }
     const record = error => {
-      state.error = String(error?.message ?? error)
+      const message = String(error?.message ?? error)
+      if (stp && method === 'closeChannel') {
+        // Allow only known diagnostics; never transfer arbitrary SDK/Core text out of the page.
+        const known = ['wallet is not created/unlocked', 'not ready', 'peer is offline', 'peer rpc is not initialized',
+          'channel open is already in progress', 'channel close is already in progress', 'channel payment is already in progress',
+          'channel splicing is already in progress', 'closed-channel recovery is already in progress',
+          'channel lock-with-expand is already in progress', "can't close core channel rightnow"].find(text => text === message)
+        if (known) state.error = known
+        else if (/^channel is busy(?: bcrt1[0-9a-z]{1,85})?$/.test(message)) state.error = 'channel is busy'
+        else if (/^commit height different\. local \d+, remote \d+$/.test(message)) state.error = 'commit height different'
+        else state.error = 'unrecognized rejection (details redacted)'
+        return
+      }
+      state.error = message
         .replace(/\b(?:[a-z]{2,}\s+){11,23}[a-z]{2,}\b/gi, '[redacted mnemonic]')
         .replace(/\b(mnemonic|seed|password|passphrase|private\s*key|raw\s*tx|signed\s*tx)\b\s*[:=]\s*[^,;\n]+/gi, '$1=[redacted]')
         .replace(/\b(?:0x)?[0-9a-f]{128,}\b/gi, '[redacted hex]')
@@ -357,6 +480,9 @@ export async function runPwaPosCases(t, fixture) {
     }
     manager[method] = async function (...args) {
       state.called = true
+      state.calls += 1
+      if (expected) state.exactArgs = args[0] === expected.address && args[1] === expected.asset &&
+        String(args[2]) === expected.amount && String(args[5]) === expected.feeRate
       try {
         const result = await original.apply(this, args)
         if (result?.[0]) record(result[0])
@@ -370,7 +496,7 @@ export async function runPwaPosCases(t, fixture) {
       }
     }
     return state
-  }, { method, stp })
+  }, { method, stp, expected })
 
   const pendingFunding = async (before, submissionError) => {
     let snapshot
@@ -393,8 +519,11 @@ export async function runPwaPosCases(t, fixture) {
     assert.deepEqual([...snapshot.l1.pending_txids].sort(), [funding.txid], 'page recovery changed or duplicated funding')
     assert.deepEqual([...snapshot.l1.confirmed_txids].sort(), funding.confirmed)
   }
-  const confirmFunding = async (funding, expectedNodes = fixture.node_count ?? 3, v2 = fixture.pos_v2_active === true, rgbContract) => {
-    const snapshot = await control('confirm-l1', rgbContract ? { rgb_contract: rgbContract, funding: funding.txid } : {})
+  const confirmFunding = async (funding, expectedNodes = fixture.node_count ?? 3, v2 = fixture.pos_v2_active === true,
+    rgbContract, privateRGBSplice = false) => {
+    const request = rgbContract ? { rgb_contract: rgbContract, funding: funding.txid }
+      : privateRGBSplice ? { private_splice_funding: funding.txid } : {}
+    const snapshot = await control('confirm-l1', request)
     assertNodes(snapshot, expectedNodes)
     assert.deepEqual(snapshot.l1.pending_txids, [])
     const added = snapshot.l1.confirmed_txids.filter(txid => !funding.confirmed.includes(txid))
@@ -429,11 +558,14 @@ export async function runPwaPosCases(t, fixture) {
     if (operation === 'Splicing in' && !token && tab === 'Bitcoin') {
       // A focused channel case starts with the L1 query disabled. Switching
       // tabs shows its action buttons before the native asset query completes.
-      await expect.poll(() => page.evaluate(async () => {
+      await expect.poll(() => page.evaluate(async minSats => {
         const store = (await import('/store/l1.ts')).useL1Store()
-        const native = store.plainList?.[0]
-        return native?.protocol === '' && native.id === '::' && native.key === '::' && native.type === '*'
-      }), pollOptions).toBe(true)
+        const native = store.plainList.find(row => row.protocol === '' && row.id === '::' && row.key === '::')
+        const available = String(native?.available_amount ?? native?.amount ?? '')
+        return /^\d+$/.test(available) && BigInt(available) >= BigInt(minSats)
+      }, String(amounts.splicing_btc)), {
+        ...pollOptions, message: 'Bitcoin balance must cover the splice-in amount before opening the dialog',
+      }).toBe(true)
     }
     let displayLabel
     if (token) {
@@ -442,7 +574,10 @@ export async function runPwaPosCases(t, fixture) {
       await expect(row).toHaveCount(1)
       displayLabel = label.toUpperCase()
       await row.getByRole('button', { name: operation, exact: true }).click()
-    } else await balancePanel().getByRole('button', { name: operation, exact: true }).click()
+    } else {
+      // ChannelActionLabel appends the channel caption to channel action names.
+      await balancePanel().getByRole('button', { name: new RegExp(`^${operation}(?:\\s|$)`) }).click()
+    }
     const dialog = page.getByRole('dialog')
     const titles = {
       Deposit: 'Deposit Asset', Withdraw: 'Withdraw Asset', Send: 'Send Asset',
@@ -489,8 +624,10 @@ export async function runPwaPosCases(t, fixture) {
       }
     })
   }
-  const clickAssetOperation = async (operation, amount, token, tab = 'Bitcoin') => {
+  const clickAssetOperation = async (operation, amount, token, tab = 'Bitcoin', markLock) => {
+    markLock?.('lock-dialog')
     const { dialog, displayLabel } = await openAssetOperation(operation, token, tab)
+    markLock?.('lock-review')
     if (operation === 'Send') await dialog.getByRole('button', { name: 'Normal', exact: true }).click()
     await dialog.getByPlaceholder('Enter amount', { exact: true }).fill(String(amount))
     await expect(dialog.getByPlaceholder('Enter amount', { exact: true })).toHaveValue(String(amount))
@@ -505,12 +642,94 @@ export async function runPwaPosCases(t, fixture) {
       await expect(review.getByText(tab, { exact: true })).toBeVisible()
       await expect(review.getByText(network, { exact: true })).toBeVisible()
     }
+    markLock?.('lock-final-submit')
+    if (fixture.mainWalletFunds === true) t.markMainWalletSubmit()
     await dialog.getByRole('button', { name: 'Confirm', exact: true }).click()
+    markLock?.('lock-dialog-close')
     await expect(dialog).toBeHidden()
   }
+  const readMainWalletReceipt = async (observation, expectedTx) => {
+    await expect.poll(() => observation.evaluate(state => state.settled), pollOptions).toBe(true)
+    const seen = await observation.evaluate(({ calls, error, txid, exactArgs }) =>
+      ({ calls, rejected: error !== '', txid, exactArgs }))
+    assert.equal(seen.calls, 1, 'the approved wallet action must call the native method once')
+    assert.equal(seen.rejected, false, 'the original wallet action must succeed without SDK error')
+    assert.equal(seen.exactArgs, true, 'the original PWA call must use the exact wallet, asset, amount and fee rate')
+    assert.match(seen.txid, txidPattern, 'the original PWA call must return a transaction ID')
+    if (expectedTx !== undefined) assert.equal(seen.txid, expectedTx, 'Deposit must return the exact original Bitcoin funding')
+    return seen.txid
+  }
+  const wholeBridgeAmount = data => {
+    if (typeof data !== 'object' || data === null) return asInteger(data)
+    assert.ok(Number.isInteger(data.Precision) && data.Precision >= 0 && data.Precision <= 18)
+    const factor = 10n ** BigInt(data.Precision)
+    const exact = asInteger(data.Value)
+    assert.equal(exact % factor, 0n, 'bridge amount must represent exact whole units')
+    return exact / factor
+  }
+  const assertMainWalletPayout = async ({ route, asset, amount, quote, feeRate, invoke, payout, token }) => {
+    const peers = fixture.config.Peers
+    assert.equal(peers.length, 2)
+    const bases = new Map(peers.map(item => {
+      const [role, key, raw, ...extra] = item.split('@')
+      assert.ok(['b', 's'].includes(role) && /^[0-9a-f]{66}$/.test(key) && extra.length === 0)
+      const base = new URL(raw)
+      assert.ok(base.protocol === 'http:' && base.hostname === '127.0.0.1' && base.port &&
+        base.pathname === '/regtest' && !base.username && !base.password && !base.search && !base.hash)
+      return [role, base]
+    }))
+    assert.equal(bases.size, 2, 'read the original same-round STP histories independently')
+    assert.notEqual(bases.get('b').origin, bases.get('s').origin)
+    let matching
+    await expect.poll(async () => {
+      matching = await Promise.all([...bases.values()].map(async base => {
+        const url = new URL('/regtest/info/contract/history/' + encodeURIComponent(route), base)
+        url.search = 'start=0&limit=32'
+        const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10000) })
+        assert.ok(response.ok, 'original public bridge history is unavailable')
+        const body = await response.json()
+        assert.equal(body.code, 0, 'original public bridge history returned an error')
+        const status = typeof body.status === 'string' ? JSON.parse(body.status) : body.status
+        if (status?.total === 0 && (status.data === null || status.data?.length === 0)) return null
+        assert.ok(Array.isArray(status?.data) && status.data.length <= 32, 'invalid bounded history')
+        const exact = status.data.filter(row => typeof row.InUtxo === 'string' &&
+          row.InUtxo.startsWith(invoke.txid + ':'))
+        assert.ok(exact.length <= 1, 'the original invoke must create exactly one matching bridge order')
+        const [item] = exact
+        if (!item || item.Done === 0) return null
+        const [, indexText, ...rest] = item.InUtxo.split(':')
+        assert.ok(rest.length === 0 && /^\d+$/.test(indexText) && Number.isSafeInteger(Number(indexText)) &&
+          invoke.vout.some(output => output.n === Number(indexText)), 'bridge history must name the original real invoke output')
+        assert.equal(item.Done, 1, 'the original public withdrawal did not settle normally')
+        assert.equal(item.Reason, '', 'the original withdrawal must not be rejected or refunded')
+        assert.equal(item.OrderType, 7)
+        assert.equal(item.Address, fixture.address)
+        assert.equal(item.AssetName, asset)
+        assert.equal(item.FromL1, false)
+        assert.equal(item.ToL1, true)
+        assert.equal(wholeBridgeAmount(item.ExpectedAmt), amount)
+        assert.equal(wholeBridgeAmount(item.UnitPrice), feeRate)
+        assert.equal(asInteger(item.ServiceFee), quote)
+        assert.equal(asInteger(item.InValue), quote + (token ? 0n : amount))
+        if (token) assert.equal(wholeBridgeAmount(item.OutAmt), amount)
+        else assert.equal(asInteger(item.OutValue), amount)
+        assert.equal(item.OutTxId, payout, 'bridge history must bind the original L2 invoke to this exact confirmed BTC payment')
+        return item.InUtxo
+      }))
+      return matching.every(Boolean)
+    }, pollOptions).toBe(true)
+    assert.equal(matching[0], matching[1], 'both real public bridge peers must attest the same invoke output')
+  }
+  const requireMainWalletRoute = async key => {
+    if (fixture.mainWalletFunds !== true) return
+    const expected = fixture.publicContracts[key]
+    const { url } = await walletCall(page, 'getCrossLayerContractURL', key)
+    assert.equal(url, expected, 'the real browser must select the exact native-owned public bridge route')
+    return url
+  }
   const deposit = async (token, expectedNodes = 3) => {
-    await selectMode('poolswap')
     const key = token ? (publicRGBKey || fixture.asset.key) : '::'
+    await requireMainWalletRoute(key)
     const beforeAmount = publicRGBKey && token
       ? await addressAmount('SatoshiNet', fixture.address, key)
       : await readL2Amount(key)
@@ -520,11 +739,17 @@ export async function runPwaPosCases(t, fixture) {
     // Observe the real call without changing its arguments, result, or errors.
     // A rejected deposit must fail immediately instead of waiting for funding
     // that was correctly never broadcast after a failed durable ACK.
-    const observation = await observeAssetCall('deposit')
+    const mainFeeRate = fixture.mainWalletFunds === true
+      ? await page.evaluate(() => String(window.__SAT20_PWA_VERIFY__.useWalletStore().btcFeeRate)) : null
+    const observation = await observeAssetCall('deposit', false, mainFeeRate === null ? null : {
+      address: fixture.address, asset: key, amount: String(token ? amounts.deposit_asset : amounts.deposit_btc),
+      feeRate: mainFeeRate,
+    })
     let funding
     try {
       await clickAssetOperation('Deposit', token ? amounts.deposit_asset : amounts.deposit_btc, token)
       funding = await pendingFunding(before, () => observation.evaluate(state => state.error))
+      if (fixture.mainWalletFunds === true) await readMainWalletReceipt(observation, funding.txid)
     } finally {
       await observation.evaluate(state => state.restore())
       await observation.dispose()
@@ -576,12 +801,20 @@ export async function runPwaPosCases(t, fixture) {
     return confirmed
   }
 
-  const readSummary = async (chain, address) => {
-    const response = await page.evaluate(async ({ chain, address, network }) => {
+  const readSummary = async (chain, address, firstOfflineL2 = false) => {
+    const response = await page.evaluate(async ({ chain, address, network, firstOfflineL2 }) => {
       const api = chain === 'Bitcoin'
         ? (await import('/apis/ordx.ts')).default : (await import('/apis/satnet.ts')).default
+      if (firstOfflineL2) {
+        // Same SatoshiNet address summary as getAddressSummary, but a failing
+        // HTTP status must never certify that the newly issued asset is absent.
+        const url = api.generatePath(`v3/address/summary/${encodeURIComponent(address)}`, network)
+        const reply = await fetch(url, { redirect: 'error' })
+        if (!reply.ok) throw new Error('initial SatoshiNet address summary HTTP failure')
+        return reply.json()
+      }
       return api.getAddressSummary({ address, network })
-    }, { chain, address, network })
+    }, { chain, address, network, firstOfflineL2 })
     assert.equal(response.code, 0, response.msg)
     assert.ok(Array.isArray(response.data))
     return response.data
@@ -604,18 +837,56 @@ export async function runPwaPosCases(t, fixture) {
     assert.equal(asset.precision, 0)
     return [{ outpoint: lock.outpoint, amount: asInteger(asset.amount) }]
   })
-  const addressAmount = async (chain, address, key) => {
+  const addressAmount = async (chain, address, key, firstOfflineL2 = false) => {
     if (rgbCrossLayer && chain === 'Bitcoin' && address === fixture.address && key === fixture.asset.key) {
       return rgbStateAmount(await rgbState(), key)
     }
-    return summaryAmount(await readSummary(chain, address), key)
+    const rows = await readSummary(chain, address, firstOfflineL2)
+    if (firstOfflineL2) {
+      // GetAssetSummaryInAddressV3 always emits one all-sats row, even if
+      // the address has no UTXOs. An empty or partial-shaped reply is not zero.
+      const seen = new Set()
+      let nativeTotal = false
+      for (const row of rows) {
+        const name = row?.Name
+        assert.ok(name && [name.Protocol, name.Type, name.Ticker].every(v => typeof v === 'string'),
+          'initial SatoshiNet summary has an unidentified asset')
+        const id = JSON.stringify([name.Protocol, name.Type, name.Ticker])
+        assert.ok(!seen.has(id), 'initial SatoshiNet summary has duplicate asset rows')
+        seen.add(id)
+        assert.ok(typeof row.Amount === 'string' && /^\d+(?:\.\d+)?$/.test(row.Amount) &&
+          Number.isSafeInteger(row.Precision) && row.Precision >= 0 &&
+          (row.Amount.split('.')[1]?.length ?? 0) <= row.Precision &&
+          Number.isSafeInteger(row.BindingSat),
+        'initial SatoshiNet summary has a malformed asset row')
+        if (name.Protocol === '' && name.Type === '*' && name.Ticker === '') {
+          assert.equal(row.Precision, 0, 'the SatoshiNet all-sats total must have integer precision')
+          asInteger(row.Amount)
+          nativeTotal = true
+        }
+      }
+      assert.ok(nativeTotal, 'initial SatoshiNet summary lacks the all-sats total')
+    }
+    return summaryAmount(rows, key)
   }
-  const assertWalletBalanceUI = async (chain, token = false) => {
+  const assertWalletBalanceUI = async (chain, token = false, markLock, lockExpected) => {
+    markLock?.('wallet-summary')
     const summary = await readSummary(chain, fixture.address)
     const total = summaryAmount(summary, '::')
+    if (lockExpected !== undefined) {
+      assert.ok(chain === 'SatoshiNet' && token && fixture.asset.key === 'ordx:f:pwapos',
+        'expected a main-wallet private ORDX Lock readback')
+      const nativeRows = summary.filter(({ Name }) => Name.Protocol === '' && Name.Type === '*')
+      // The existing UI heading must show this funded, settled total, not a
+      // zero placeholder while the wallet's ORDX list has yet to populate.
+      assert.ok(nativeRows.length === 1 && lockExpected.native > 0n && total === lockExpected.native,
+        'indexed native total must equal the independently verified funded Lock balance')
+    }
     // Switching tabs triggers the same refresh as a returning wallet user.
+    markLock?.('wallet-navigation')
     await showTab(chain === 'Bitcoin' ? 'SatoshiNet' : 'Bitcoin')
     await showTab(chain)
+    markLock?.('wallet-native-heading')
     await expect(balancePanel().getByRole('heading', { level: 2 })).toHaveText(btcText(total), { timeout: 90000 })
     if (token) {
       if (rgbCrossLayer && chain === 'Bitcoin') {
@@ -623,7 +894,22 @@ export async function runPwaPosCases(t, fixture) {
       } else if (rgbCrossLayer && chain === 'SatoshiNet') {
         const amount = await readL2Amount(publicRGBKey || fixture.asset.chainKey)
         if (amount > 0n) await assertAssetVisible(amount)
-      } else await assertAssetVisible(summaryAmount(summary, fixture.asset.key))
+      } else {
+        markLock?.('wallet-indexed-asset', { native_heading_verified: true })
+        const amount = summaryAmount(summary, fixture.asset.key)
+        let absentORDX
+        if (lockExpected !== undefined) {
+          const exact = summary.filter(asset => assetKey(asset.Name) === fixture.asset.key)
+          assert.ok(exact.length <= 1, 'duplicate exact ORDX entry in the indexed summary')
+          assert.ok(amount === lockExpected.asset && (exact.length === 1 || lockExpected.asset === 0n),
+            'indexed ORDX must match the independently verified Lock balance')
+          if (exact.length === 0) absentORDX = summary.filter(({ Name }) => Name.Protocol === 'ordx' && Name.Type !== 'n')
+          markLock?.('wallet-indexed-asset-verified', { indexed_token_present: exact.length === 1 })
+        }
+        markLock?.('wallet-asset-display', { indexed_token_zero: amount === 0n })
+        await assertAssetVisible(amount, markLock, lockExpected === undefined ? undefined :
+          { absentORDX, explicitZero: amount === 0n && absentORDX === undefined })
+      }
     }
   }
   const operationLogs = async () => {
@@ -664,16 +950,17 @@ export async function runPwaPosCases(t, fixture) {
     assert.deepEqual(snapshot.l1.confirmed_txids.filter(txid => !funding.confirmed.includes(txid)), [funding.txid])
     return readL1Transaction(funding.txid)
   }
-  const confirmedL2Transaction = async txid => {
+  const confirmedL2Transaction = async (txid, requireBoth = false) => {
     assert.match(txid, txidPattern)
+    const request = requireBoth ? { txid, require_both: true } : { txid }
     let tx
     await expect.poll(async () => {
-      tx = await control('transaction', { txid })
+      tx = await control('transaction', request)
       return tx !== null
     }, pollOptions).toBe(true)
     if (!tx.confirmations && !fixture.realSatoshiNetFunds) await control('mine')
     await expect.poll(async () => {
-      tx = await control('transaction', { txid })
+      tx = await control('transaction', request)
       return (tx?.confirmations || 0) >= 1
     }, pollOptions).toBe(true)
     assert.equal(tx.txid, txid)
@@ -758,7 +1045,7 @@ export async function runPwaPosCases(t, fixture) {
     if (split) await reopen(false)
     await assertWalletBalanceUI('Bitcoin', token)
   }
-  const sendL2 = async token => {
+  const sendL2 = async (token, verifyReload = false) => {
     const key = token ? fixture.asset.key : '::'
     const amount = token ? 50n : 2000n
     if (!token) {
@@ -786,10 +1073,21 @@ export async function runPwaPosCases(t, fixture) {
     const sourceSatsBefore = await readL2Total()
     const recipientBefore = await addressAmount('SatoshiNet', fixture.recipient.address, key)
     const recipientSatsBefore = await addressAmount('SatoshiNet', fixture.recipient.address, '::')
+    let before
+    if (verifyReload) {
+      assert.ok(token && network === 'regtest' && fixture.mainWalletFunds === true &&
+        fixture.realSatoshiNetFunds === true && fixture.node_count === 2 && key === 'ordx:f:pwapos',
+        'the reload leaf uses the original funded main-wallet private test network')
+      assert.ok(latestDeposit?.key === key && sourceBefore === latestDeposit.amount - 400n && sourceBefore > amount,
+        'the exact ordinary wallet asset must remain after the original public deposit and withdrawal')
+      before = await control('snapshot')
+      assert.deepEqual(before.l1.pending_txids, [])
+      assert.deepEqual(before.mempool_txids, [])
+    }
     const logs = await operationLogs()
     await clickAssetOperation('Send', amount, token, 'SatoshiNet')
     const txid = await newOperationTx('send_asset_l2', logs)
-    const tx = await confirmedL2Transaction(txid)
+    const tx = await confirmedL2Transaction(txid, verifyReload)
     const paid = rpcOutputs(tx).filter(output => output.script === recipientScript)
     assert.equal(paid.length, 1)
     const credit = token ? paid[0].assets.filter(asset => assetKey(asset.Name) === key)
@@ -799,11 +1097,174 @@ export async function runPwaPosCases(t, fixture) {
     await expect.poll(() => addressAmount('SatoshiNet', fixture.recipient.address, '::'), pollOptions).toBe(recipientSatsBefore + paid[0].value)
     await expect.poll(readL2Total, pollOptions).toBe(sourceSatsBefore - paid[0].value - 10n)
     if (token) assert.equal(await addressAmount('SatoshiNet', fixture.address, key), sourceBefore - amount)
-    console.log(JSON.stringify({ pwaTransfer: txid, chain: 'SatoshiNet', asset: key, amount: String(amount) }))
+    if (!verifyReload) console.log(JSON.stringify({ pwaTransfer: txid, chain: 'SatoshiNet', asset: key, amount: String(amount) }))
     await assertWalletBalanceUI('SatoshiNet', token)
+    if (verifyReload) {
+      const after = await control('snapshot')
+      assert.deepEqual(after.l1, before.l1, 'the ordinary L2 transfer must not change Bitcoin')
+      assert.deepEqual(after.mempool_txids, [])
+      const oldIDs = new Set(logs.map(log => log.id))
+      const sent = async () => (await operationLogs()).filter(log => log.kind === 'send_asset_l2' && !oldIDs.has(log.id))
+      const records = await sent()
+      assert.equal(records.length, 1, 'the single UI confirmation must leave one ordinary transfer receipt')
+      assert.equal(records[0].status, 'succeeded')
+      assert.deepEqual(records[0].tx_ids, [txid])
+      await reopen(false)
+      await showTab('SatoshiNet')
+      await expect.poll(() => readL2Amount(key), pollOptions).toBe(sourceBefore - amount)
+      await expect.poll(readL2Total, pollOptions).toBe(sourceSatsBefore - paid[0].value - 10n)
+      await expect.poll(() => addressAmount('SatoshiNet', fixture.recipient.address, key), pollOptions).toBe(recipientBefore + amount)
+      await expect.poll(() => addressAmount('SatoshiNet', fixture.recipient.address, '::'), pollOptions).toBe(recipientSatsBefore + paid[0].value)
+      await assertWalletBalanceUI('SatoshiNet', true)
+      const reloaded = await sent()
+      assert.deepEqual(reloaded.map(log => [log.id, log.status, log.tx_ids]),
+        [[records[0].id, 'succeeded', [txid]]], 'reload must retain the original receipt without a second send')
+      assert.deepEqual(await control('snapshot'), after, 'reloading the confirmed transfer must not change either test chain')
+      console.log(JSON.stringify({ event: 'main-wallet-ordinary-ordx', confirmation: 'same-on-both-nodes', reload: 'same-receipt' }))
+    }
   }
+  const rgbPrioritySend = async () => {
+    const { rgbPriClick, rgbPriImport } = t
+    const key = fixture.asset.key, amount = 5n
+    const messages = JSON.parse(readFileSync(new URL('../../locales/en.json', import.meta.url), 'utf8'))
+    assert.match(key, rgbNamePattern)
+    assert.equal(fixture.asset.chainKey, key)
+    const label = key.split(':').at(-1)
+    const peers = fixture.rgbPriorityL2Indexers.map(value => new URL(value))
+    assert.equal(peers.length, 2)
+    assert.notEqual(peers[0].origin, peers[1].origin)
+    for (const peer of peers) assert.ok(peer.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(peer.hostname) &&
+      peer.port && !peer.username && !peer.password && peer.pathname === '/regtest')
+    const readPeer = async (peer, path) => {
+      const response = await fetch(new URL(peer.pathname + path, peer), { redirect: 'error', signal: AbortSignal.timeout(10000) })
+      assert.ok(response.ok)
+      const body = await response.json()
+      assert.equal(body.code, 0)
+      return body.data
+    }
+    const byPeer = () => Promise.all(peers.map(async peer => {
+      const [src, dest] = await Promise.all([
+        readPeer(peer, '/v3/address/summary/' + fixture.address),
+        readPeer(peer, '/v3/address/summary/' + fixture.recipient.address),
+      ])
+      assert.ok(Array.isArray(src) && Array.isArray(dest))
+      return [summaryAmount(src, key), summaryAmount(dest, key), summaryAmount(src, '::'), summaryAmount(dest, '::')]
+    }))
+    const balance = async (target, address) => {
+      const value = await walletCall(target, 'getAssetAmount_SatsNet', address, key)
+      return [asInteger(value.availableAmt), asInteger(value.lockedAmt)]
+    }
+    const selectRGB = async target => {
+      const tab = target.getByRole('tab', { name: 'SatoshiNet', exact: true })
+      const panel = target.getByRole('tabpanel', { name: 'SatoshiNet', exact: true })
+      await rgbPriClick(tab, 'l2-open-satoshinet', () => expect(panel).toBeVisible())
+      await panel.getByRole('button', { name: 'RGB', exact: true }).click()
+      return panel
+    }
+    const pickRow = (panel, target) => panel.locator('div.bg-muted.border').filter({ has: target.getByText(label, { exact: true }) })
+    const shown = (row, qty) => expect(row.locator('div.text-sm.font-semibold.text-zinc-300')).toHaveText(String(qty), { timeout: 30000 })
+    const receiver = await device()
+    try {
+      await rgbPriImport(receiver, fixture.recipient, 'l2-import-recipient')
+      const recipientPanel = await selectRGB(receiver)
+      const panel = await selectRGB(page)
+      const sourceRow = pickRow(panel, page)
+      await expect(sourceRow).toHaveCount(1, { timeout: 30000 })
+      const { row } = await assetRow()
+      await shown(row, 40n)
+      await expect(pickRow(recipientPanel, receiver)).toHaveCount(0)
+      const ticker = JSON.parse((await walletCall(page, 'getTickerInfo', key)).ticker)
+      assert.equal(assetKey(ticker.name), key, 'confirmed input uses a different canonical RGB asset')
+      await expect.poll(() => balance(page, fixture.address), pollOptions).toEqual([40n, 0n])
+      await expect.poll(() => balance(receiver, fixture.recipient.address), pollOptions).toEqual([0n, 0n])
+      const baseline = await byPeer()
+      assert.deepEqual(baseline[1], baseline[0])
+      assert.deepEqual(baseline[0].slice(0, 2), [40n, 0n])
+      const before = await control('snapshot')
+      assert.deepEqual(before.l1.pending_txids, [])
+      assert.deepEqual(before.mempool_txids, [])
+      const l1Broadcasts = []
+      const l2BroadcastWatch = request => {
+        if (request.method() !== 'POST') return
+        const url = new URL(request.url())
+        const endpoint = fixture.config.IndexerL1
+        if (url.host === endpoint.Host && /\/(?:btc\/txs?|bitcoin\/tx\/broadcast)$/.test(url.pathname)) {
+          l1Broadcasts.push('bitcoin')
+        }
+      }
+      page.context().on('request', l2BroadcastWatch)
+      try {
+        const logs = await operationLogs()
+        const form = page.getByRole('dialog')
+        await rgbPriClick(row.getByRole('button', { name: 'Send', exact: true }), 'l2-open-send', () =>
+          expect(form.getByRole('heading', { name: 'Send Asset', exact: true })).toBeVisible({ timeout: 30000 }))
+        await form.getByRole('button', { name: 'Normal', exact: true }).click()
+        await expect(form.getByRole('button', { name: 'Advanced', exact: true })).toBeDisabled()
+        await form.getByPlaceholder('Enter amount', { exact: true }).fill(String(amount))
+        await form.getByPlaceholder('Enter address', { exact: true }).fill(fixture.recipient.address)
+        await rgbPriClick(form.getByRole('button', { name: 'Confirm', exact: true }), 'l2-preview-send', () =>
+          expect(form.getByRole('heading', { name: 'Please Confirm', exact: true })).toBeVisible({ timeout: 30000 }))
+        const review = form.locator('dl')
+        for (const field of [String(amount) + ' ' + key.toUpperCase(), fixture.recipient.address, 'SatoshiNet', 'regtest']) {
+          await expect(review.getByText(field, { exact: true })).toBeVisible()
+        }
+        const originalIDs = new Set(logs.map(log => log.id))
+        assert.ok((await operationLogs()).every(log => log.kind !== 'send_asset_l2' || originalIDs.has(log.id)),
+          'a preview must not submit the SatoshiNet transfer')
+        await rgbPriClick(form.getByRole('button', { name: 'Confirm', exact: true }), 'l2-submit-send', async () => {
+          await expect(form).toBeHidden()
+          await expect(page.getByText(messages.walletComponents.sendSuccess, { exact: true })).toBeVisible({ timeout: 30000 })
+        })
+        const txid = await newOperationTx('send_asset_l2', logs)
+        const submitted = performance.now()
+        const tx = await confirmedL2Transaction(txid)
+        let sameTx
+        await expect.poll(async () => {
+          try {
+            sameTx = await Promise.all(peers.map(async peer => {
+              const info = await readPeer(peer, '/btc/tx/simpleinfo/' + txid)
+              assert.equal(info.txid, txid)
+              assert.ok(info.block_height > before.height && info.confirmations >= 1)
+              const hash = await readPeer(peer, '/btc/block/blockhash/' + info.block_height)
+              assert.equal(hash, tx.blockhash)
+              const raw = await readPeer(peer, '/btc/rawtx/' + txid)
+              assert.match(raw, /^(?:[0-9a-f]{2})+$/i)
+              return { height: info.block_height, raw }
+            }))
+            assert.deepEqual(sameTx[0], sameTx[1], 'both live peers must index the identical actual signed transaction')
+            return sameTx[0].raw.toLowerCase() === tx.hex.toLowerCase()
+          } catch { return false }
+        }, { ...pollOptions, message: 'both live peers must confirm the exact signed L2 transaction in the same actual block' }).toBe(true)
+        const confirmationMs = Math.round(performance.now() - submitted)
+        const rgbAmount = output => output.assets.filter(asset => assetKey(asset.Name) === key)
+          .reduce((sum, asset) => sum + asInteger(asset.Amount), 0n)
+        const outputs = rpcOutputs(tx)
+        const paid = outputs.filter(output => output.script === recipientScript)
+        const returned = outputs.filter(output => output.script === walletScript).reduce((v, output) => v + rgbAmount(output), 0n)
+        assert.equal(paid.length, 1)
+        assert.equal(rgbAmount(paid[0]), amount)
+        assert.equal(returned, baseline[0][0] - amount, 'the rest of this exact RGB belongs to the sender change')
+        assert.equal(outputs.reduce((v, output) => v + rgbAmount(output), 0n), baseline[0][0])
+        const expected = [40n - amount, amount, baseline[0][2] - paid[0].value - 10n, baseline[0][3] + paid[0].value]
+        await expect.poll(byPeer, pollOptions).toEqual([expected, expected])
+        await expect.poll(() => balance(page, fixture.address), pollOptions).toEqual([35n, 0n])
+        await expect.poll(() => balance(receiver, fixture.recipient.address), pollOptions).toEqual([5n, 0n])
+        await showTab('Bitcoin')
+        await selectRGB(page)
+        await receiver.getByRole('tab', { name: 'Bitcoin', exact: true }).click()
+        await selectRGB(receiver)
+        await shown(pickRow(panel, page), 35n)
+        await shown(pickRow(recipientPanel, receiver), 5n)
+        const after = await control('snapshot')
+        assert.deepEqual(l1Broadcasts, [], 'ordinary SatoshiNet Send must not request Bitcoin broadcast')
+        assert.deepEqual(after.l1, before.l1, 'ordinary SatoshiNet Send must not change Bitcoin')
+        return { metrics: { asset: key, amount: String(amount), txid, confirmation_ms: confirmationMs,
+          l2_height: sameTx[0].height, sender: '35', recipient: '5', fee_sats: '10', l1_untouched: true } }
+      } finally { page.context().off('request', l2BroadcastWatch) }
+    } finally { await receiver.context().close() }
+  }
+
   const privateRoundTrip = async token => {
-    await selectMode('lightning')
     const rgb = token && rgbCrossLayer
     const key = token ? (rgb ? fixture.asset.chainKey : fixture.asset.key) : '::'
     const amount = rgb ? 1n : token ? 100n : 4000n
@@ -889,8 +1350,8 @@ export async function runPwaPosCases(t, fixture) {
     if (rgb) {
       assert.ok(await readL2Amount('::') >= asInteger(fixture.rgbCrossLayerFunding.channel_fee_budget),
         'ordinary-2 must keep enough plain sats to pay the two private SatoshiNet transaction fees')
-      unlockTxID = await submit('Unlock', 'Channel')
-    } else await clickAssetOperation('Unlock', amount, token, 'Channel')
+      unlockTxID = await submit('Unlock', privateChannelTab)
+    } else await clickAssetOperation('Unlock', amount, token, privateChannelTab)
     await expect.poll(async () => channelAmount(await readChannel(), key), pollOptions).toBe(channelAmount(before, key) - amount)
     const unlocked = await readyChannelUI()
     assert.notEqual(unlocked.lastPaymentId, before.lastPaymentId)
@@ -899,15 +1360,25 @@ export async function runPwaPosCases(t, fixture) {
     await expect.poll(() => readL2Amount(key), pollOptions).toBe(sourceBefore + amount - (token ? 0n : 10n))
     if (!rgb) await expect.poll(readL2Total, pollOptions).toBe(satsBefore + amount - 10n)
     await assertWalletBalanceUI('SatoshiNet', token)
+    // Only the original main-wallet ORDX return leg emits these checkpoints.
+    const mainORDXLock = fixture.mainWalletFunds === true && token && !rgb
+    const markLock = mainORDXLock ? t.markMainWalletLock : undefined
+    markLock?.('lock-submit', { token_before_zero: sourceBefore === 0n })
     let lockTxID
     if (rgb) lockTxID = await submit('Lock', 'SatoshiNet')
-    else await clickAssetOperation('Lock', amount, token, 'SatoshiNet')
+    else await clickAssetOperation('Lock', amount, token, 'SatoshiNet', markLock)
+    markLock?.('channel-amount')
     await expect.poll(async () => channelAmount(await readChannel(), key), pollOptions).toBe(channelAmount(before, key))
+    markLock?.('channel-ready', { channel_amount_verified: true })
     const locked = await readyChannelUI()
+    markLock?.('lock-payment', { channel_ready_verified: true })
     assert.notEqual(locked.lastPaymentId, unlocked.lastPaymentId)
     if (rgb) assert.equal(locked.lastPaymentId, lockTxID)
+    markLock?.('lock-confirmation')
     await confirmedL2Transaction(locked.lastPaymentId)
+    markLock?.('channel-balances', { lock_confirmation_verified: true })
     assert.deepEqual(channelBalances(locked), channelBalances(before))
+    markLock?.('wallet-token-balance', { channel_balances_verified: true })
     await expect.poll(() => readL2Amount(key), pollOptions).toBe(sourceBefore - (token ? 0n : 20n))
     if (rgb) {
       const afterBitcoin = (await control('snapshot')).l1
@@ -915,8 +1386,14 @@ export async function runPwaPosCases(t, fixture) {
       assert.deepEqual(afterBitcoin.confirmed_txids, beforeBitcoin.confirmed_txids)
       console.log(JSON.stringify({ rgbLockUnlock: { asset: key, amount: String(amount),
         unlock_txid: unlocked.lastPaymentId, lock_txid: locked.lastPaymentId } }))
-    } else await expect.poll(readL2Total, pollOptions).toBe(satsBefore - 20n)
-    await assertWalletBalanceUI('SatoshiNet', token)
+    } else {
+      markLock?.('wallet-native-balance', { wallet_token_balance_verified: true })
+      await expect.poll(readL2Total, pollOptions).toBe(satsBefore - 20n)
+    }
+    markLock?.('wallet-display', { wallet_native_balance_verified: true })
+    await assertWalletBalanceUI('SatoshiNet', token, markLock,
+      mainORDXLock ? { asset: sourceBefore, native: satsBefore - 20n } : undefined)
+    markLock?.('after-wallet-display', { wallet_display_verified: true })
     if (!token && fixture.realBitcoinControl) {
       console.log(JSON.stringify({ privateBTCBeforeReload: {
         payment: locked.lastPaymentId, commitHeight: locked.commitHeight,
@@ -944,14 +1421,13 @@ export async function runPwaPosCases(t, fixture) {
     }
   }
   const splicingOut = async token => {
-    await selectMode('lightning')
     const key = token ? fixture.asset.key : '::'
     const channelKey = token && rgbCrossLayer ? fixture.asset.chainKey : key
     const amount = token ? (rgbCrossLayer ? asInteger(amounts.splicing_out_asset) : 400n) : 10000n
     const prior = await readChannel()
     const before = await control('snapshot')
     const l1Before = await addressAmount('Bitcoin', fixture.address, key)
-    await clickAssetOperation('Splicing out', amount, token, 'Channel')
+    await clickAssetOperation('Splicing out', amount, token, privateChannelTab)
     const funding = await pendingFunding(before)
     const tx = await confirmL1Payment(funding)
     if (!(token && rgbCrossLayer)) {
@@ -984,15 +1460,28 @@ export async function runPwaPosCases(t, fixture) {
     await assertWalletBalanceUI('Bitcoin', token)
   }
   const withdraw = async token => {
-    await selectMode('poolswap')
     const key = token ? fixture.asset.key : '::'
     const l2Key = token ? (publicRGBKey || key) : key
+    const mainRoute = await requireMainWalletRoute(key)
     const amount = token ? (rgbCrossLayer ? asInteger(amounts.withdraw_asset) : 400n) : 4000n
     const before = await control('snapshot')
     const l1Before = await addressAmount('Bitcoin', fixture.address, key)
     const l1SatsBefore = await addressAmount('Bitcoin', fixture.address, '::')
     const l2Before = await readL2Amount(l2Key)
     const feeRate = asInteger(await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().btcFeeRate))
+    let mainQuote, mainPlainBefore
+    if (mainRoute) {
+      const invoke = JSON.stringify({
+        action: 'withdraw',
+        param: JSON.stringify({ orderType: 7, assetName: l2Key, amt: String(amount),
+          feeRate: Number(feeRate), destAddr: fixture.address }),
+      })
+      mainQuote = asInteger((await walletCall(page, 'getFeeForInvokeContract', mainRoute, invoke)).fee)
+      assert.ok(mainQuote > 0n, 'the live route must quote a positive withdrawal fee')
+      mainPlainBefore = await readL2Amount('::')
+      assert.ok(mainPlainBefore >= mainQuote + 10n + (token ? 0n : amount),
+        'the same real PWA actor must hold the full quoted fee before approval')
+    }
     let rgbPlainBeforeWithdraw
     let rgbWithdrawFee
     if (rgbCrossLayer && token) {
@@ -1018,17 +1507,22 @@ export async function runPwaPosCases(t, fixture) {
     }
     // Closing the confirmation dialog precedes the asynchronous contract
     // check. Observe dispatch until funding arrives or the SDK returns an error.
-    const observation = await observeAssetCall('withdraw')
-    let funding
+    const observation = await observeAssetCall('withdraw', false, mainRoute ? {
+      address: fixture.address, asset: l2Key, amount: String(amount), feeRate: String(feeRate),
+    } : null)
+    let funding, confirmedInvoke
     try {
       await clickAssetOperation('Withdraw', amount, token, 'SatoshiNet')
       funding = await pendingFunding(before, () => observation.evaluate(state => state.error))
+      if (mainRoute) confirmedInvoke = await confirmedL2Transaction(await readMainWalletReceipt(observation), true)
     } finally {
       const call = await observation.evaluate(state => {
         state.restore()
         return { called: state.called, error: state.error, txid: state.txid }
       })
-      console.log(JSON.stringify({ withdrawSubmission: { token, call } }))
+      console.log(JSON.stringify({ withdrawSubmission: { token,
+        call: fixture.mainWalletFunds === true ? { called: call.called, rejected: Boolean(call.error) } : call,
+      } }))
       await observation.dispose()
     }
     const tx = await confirmL1Payment(funding)
@@ -1059,8 +1553,17 @@ export async function runPwaPosCases(t, fixture) {
       // The published withdrawal quote reserves a 3-input/5-output 2-of-2
       // transaction: ceil((4*(10+3*41+5*43)+2+3*222)/4) = 515 vbytes.
       // It is charged in addition to 2000 service sats and 10 L2 network sats.
-      const expectedDebit = amount + 2000n + 515n * feeRate + 10n
+      const expectedDebit = amount + (mainQuote ?? (2000n + 515n * feeRate)) + 10n
       await expect.poll(() => readL2Amount(key), pollOptions).toBe(l2Before - expectedDebit)
+    }
+    if (mainRoute && token) {
+      await expect.poll(() => readL2Amount('::'), pollOptions).toBe(mainPlainBefore - mainQuote - 10n)
+    }
+    if (mainRoute) {
+      await assertMainWalletPayout({ route: mainRoute, asset: l2Key, amount, quote: mainQuote, feeRate,
+        invoke: confirmedInvoke, payout: funding.txid, token })
+      console.log(JSON.stringify({ event: 'main-wallet-withdrawal-settled',
+        asset: token ? 'ordx' : 'btc', quote: 'matched-real-plain-debit', bridge: 'original-l2-to-confirmed-btc' }))
     }
     await assertWalletBalanceUI('Bitcoin', token)
     await assertWalletBalanceUI('SatoshiNet', token)
@@ -1069,7 +1572,6 @@ export async function runPwaPosCases(t, fixture) {
   const openEscape = async () => {
     await page.evaluate(() => { location.hash = '#/wallet' })
     await expect(page.getByRole('tab', { name: 'Bitcoin', exact: true })).toBeVisible()
-    await selectMode('lightning')
     await page.evaluate(() => { location.hash = '#/wallet/setting' })
     const heading = page.getByRole('heading', { name: 'Unilateral Withdrawal', exact: true })
     await expect(heading).toBeVisible()
@@ -1141,8 +1643,8 @@ export async function runPwaPosCases(t, fixture) {
     return result.data
   }
 
-  const assertRGBProofs = async (key, expectedAmount) => {
-    const current = await rgbState()
+  const assertRGBProofs = async (key, expectedAmount, observed) => {
+    const current = observed === undefined ? await rgbState() : observed
     assert.equal(current.error_code, '')
     assert.equal(rgbStateAmount(current, key), expectedAmount)
     const carriers = rgbCarriers(key, current)
@@ -1189,133 +1691,78 @@ export async function runPwaPosCases(t, fixture) {
     assert.match(contractId, /^rgb:/)
     const issued = await rgbState()
     const key = issued.assets.find(asset => asset.contract_id === contractId)?.asset
-    assert.match(key, /^rgb11:f:[0-9a-f]{64}$/)
-    assert.equal(displayedName, `rgb11:f:${ticker.toLowerCase()}@${key.slice(-4)}`)
+    assert.match(key, rgbNamePattern)
+    assert.equal(displayedName, key)
+    const exported = JSON.parse((await walletCall(page, 'exportPublicRGB11Contract', contractId)).result)
+    assert.match(exported.contract_id, txidPattern)
+    assert.equal(key, `rgb11:f:${ticker.toLowerCase()}@${exported.contract_id.slice(-4)}`)
     assert.equal(issued.error_code, '')
     assert.equal(rgbStateAmount(issued, key), 1000n)
     await assertRGBProofs(key, 1000n)
-    fixture.asset = { key, chainKey: displayedName, type: 'RGB', ticker: key.split(':').at(-1), genesisTicker: ticker }
+    fixture.asset = { key, chainKey: key, type: 'RGB', ticker: key.split(':').at(-1), contractId, contractHex: exported.contract_id }
     await form.getByRole('button', { name: 'Close', exact: true }).first().click()
     await expect(form).toBeHidden()
     return key
   }
 
   const deployPublicRGBTranscend = async key => {
-    assert.ok(fixture.marketURL && fixture.marketOrigin, 'RGB public route requires the isolated real Market fixture')
-    const registrations = []
-    let marketFrame
-    const onResponse = async response => {
-      const request = response.request()
-      if (!marketFrame || request.method() !== 'POST') return
-      let requestFrame
-      try { requestFrame = request.frame() } catch { return }
-      if (requestFrame !== marketFrame) return
-      const url = new URL(response.url())
-      if (!url.pathname.endsWith('/v3/rgb11/contracts/register')) return
-      let body
-      try { body = await response.json() } catch { body = null }
-      let requestBody
-      try { requestBody = request.postDataJSON() } catch { requestBody = null }
-      registrations.push({ status: response.status(), code: body?.code, contract_id: body?.registration?.contract_id,
-        schema_id: body?.registration?.schema_id,
-        hasConsignment: typeof requestBody?.contract_consignment_base64 === 'string' &&
-          requestBody.contract_consignment_base64.length > 0 })
-    }
+    assert.equal(key, fixture.asset.key)
+    const publicContract = JSON.parse((await walletCall(page, 'exportPublicRGB11Contract', fixture.asset.contractId)).result)
+    assert.equal(publicContract.contract_id, fixture.asset.contractHex)
+    let initialRegistration
     try {
-      await page.evaluate(() => { location.hash = '#/wallet/dapp' })
-      const embedded = page.frameLocator('iframe[title="SAT20 Market"]')
-      await expect(embedded.locator('body')).toBeVisible({ timeout: 90000 })
-      await expect.poll(() => page.frames().some(frame => frame.url().startsWith(fixture.marketOrigin)), pollOptions).toBe(true)
-      marketFrame = page.frames().find(frame => frame.url().startsWith(fixture.marketOrigin))
-      assert.ok(marketFrame, 'PWA must embed the configured local SatoshiNet Market')
-      page.context().on('response', onResponse)
-      await marketFrame.goto(`${fixture.marketOrigin}/transcend?network=regtest`)
-      await marketFrame.waitForLoadState('load', { timeout: 90000 })
-      await expect(marketFrame.getByRole('button', { name: /创建BTC穿越合约/ })).toBeVisible({ timeout: 90000 })
-      const createPageLoaded = marketFrame.waitForURL(url =>
-        url.origin === new URL(fixture.marketOrigin).origin && url.pathname === '/transcend/create/',
-      { waitUntil: 'load', timeout: 90000 })
-      await marketFrame.getByRole('button', { name: /创建BTC穿越合约/ }).click()
-      await createPageLoaded
-      await marketFrame.waitForLoadState('load', { timeout: 90000 })
-      const form = marketFrame.locator('form')
-      await expect(marketFrame.getByRole('heading', { name: /创建BTC穿越合约/ })).toBeVisible()
-      await expect(form).toBeVisible()
-      const connectedWallet = marketFrame.getByRole('button').filter({ hasText: fixture.address.slice(-4) })
-      await expect(connectedWallet).toHaveCount(1, { timeout: 90000 })
-      await expect(connectedWallet).toBeVisible()
-
-      const protocol = form.locator('button[data-slot="select-trigger"]').first()
-      await expect(protocol).toHaveAttribute('aria-expanded', 'false')
-      await protocol.click()
-      await expect(protocol).toHaveAttribute('aria-expanded', 'true')
-      const protocolList = marketFrame.getByRole('listbox')
-      const rgb11Protocol = protocolList.getByRole('option', { name: 'RGB11', exact: true })
-      await expect(rgb11Protocol).toBeVisible()
-      await rgb11Protocol.click()
-      await expect(protocol).toContainText('RGB11')
-      await expect(protocol).toHaveAttribute('aria-expanded', 'false')
-
-      assert.match(fixture.asset.ticker, /^[0-9a-f]{64}$/, 'RGB11 selection must use the full canonical ticker')
-      assert.equal(key, fixture.asset.key, 'Market form must select the exact issued RGB asset')
-      const tickerInfo = JSON.parse((await walletCall(page, 'getTickerInfo', key)).ticker)
-      assert.equal(tickerInfo.name.Protocol, 'rgb11')
-      assert.equal(tickerInfo.name.Type, 'f')
-      assert.equal(tickerInfo.name.Ticker, fixture.asset.ticker)
-      const tickerExt = JSON.parse(Buffer.from(tickerInfo.content, 'base64').toString('utf8'))
-      assert.equal(tickerExt.asset_name.Protocol, 'rgb11')
-      assert.equal(tickerExt.asset_name.Type, 'f')
-      assert.equal(tickerExt.asset_name.Ticker, fixture.asset.ticker)
-      const publicContract = JSON.parse((await walletCall(page, 'exportPublicRGB11Contract', tickerExt.contract_id)).result)
-      assert.match(publicContract.contract_id, /^[0-9a-f]{64}$/)
-      assert.equal(publicContract.contract_id, fixture.asset.ticker,
-        'canonical RGB11 contract identity must match the exact selected asset ticker')
-      assert.equal(publicContract.schema_id, tickerExt.schema_id,
-        'canonical RGB11 contract schema must match its ticker metadata')
-      const tickerPickers = form.locator('button[role="combobox"]:not([data-slot="select-trigger"])')
-      await expect(tickerPickers).toHaveCount(1)
-      const tickerPicker = tickerPickers.first()
-      await expect(tickerPicker).toBeVisible()
-      await tickerPicker.click()
-      const tickerSearch = marketFrame.getByPlaceholder('Search or type ticker...')
-      await expect(tickerSearch).toBeVisible()
-      await tickerSearch.fill(fixture.asset.ticker)
-      const exactTickerOption = marketFrame.locator(`[role="option"][data-value="${fixture.asset.ticker}"]`)
-      await expect(exactTickerOption).toBeVisible()
-      await expect(exactTickerOption).toHaveText(publicRGBKey)
-      assert.equal(await exactTickerOption.getAttribute('data-value'), fixture.asset.ticker,
-        'ticker option identity must match the complete RGB11 asset key suffix')
-      await exactTickerOption.click()
-      await expect(form.getByRole('button').last()).toBeEnabled()
-      await form.getByRole('button').last().click()
-      await expect.poll(() => registrations.length, pollOptions).toBe(1)
-      assert.equal(registrations[0].status, 200)
-      assert.equal(registrations[0].code, 0)
-      assert.equal(registrations[0].contract_id, publicContract.contract_id,
-        'Market frame POST must register the exact selected RGB11 contract')
-      assert.equal(registrations[0].schema_id, publicContract.schema_id,
-        'Market frame POST must register the exact selected RGB11 schema')
-      assert.equal(registrations[0].hasConsignment, true,
-        'Market frame must POST the RGB11 public contract consignment')
-
+      initialRegistration = JSON.parse((await walletCall(page, 'verifyRGB11PublicContract',
+        fixture.asset.contractId, publicContract.contract_consignment_base64)).result)
+    } catch (error) {
+      assert.match(String(error), /registration required|record not found/i)
+    }
+    // Account backup can publish the technical record after issuance. It
+    // cannot activate the short name needed to move assets into SatoshiNet.
+    assert.ok(!initialRegistration?.asset_name, 'fixture must start without a registered SatoshiNet name')
+    const deployment = await observeAssetCall('deployAssetMarket')
+    const feeQuery = await observeAssetCall('quoteAssetMarket')
+    try {
+      await showTab('Bitcoin')
+      await page.getByRole('button', { name: 'RGB', exact: true }).click()
+      const { row } = await assetRow()
+      const open = () => row.getByRole('button', { name: 'Deposit', exact: true }).click()
       const deployDialog = page.getByRole('dialog').filter({
-        has: page.getByRole('heading', { name: 'Deploy Contract', exact: true }),
+        has: page.getByRole('heading', { name: 'Deploy a Transcend contract', exact: true }),
       })
-      await expect(deployDialog).toBeVisible({ timeout: 90000 })
-      await expect(deployDialog.getByRole('heading', { name: 'Confirm remote contract deployment', exact: true }))
-        .toBeVisible()
-      const templateRow = deployDialog.locator('div').filter({ hasText: /^Contract template：/ }).last()
-      await expect(templateRow).toContainText('transcend.tc')
-      await deployDialog.getByRole('button', { name: 'View raw contract parameters', exact: true }).click()
-      const deploymentParameters = JSON.parse(await deployDialog.getByRole('alert').innerText())
-      assert.equal(deploymentParameters.contractType, 'transcend.tc',
-        'PWA deployment approval must target the Transcend template')
-      assert.deepEqual(deploymentParameters.assetName, {
-        Protocol: 'rgb11', Type: 'f', Ticker: fixture.asset.chainKey.split(':').at(-1),
-      }, 'PWA deployment approval must use the verified SatoshiNet asset name')
-      const deployLogsBefore = await operationLogs()
-      await deployDialog.getByRole('button', { name: 'Confirm', exact: true }).click()
-      const serviceFeeTxid = await newOperationTx('deploy_contract', deployLogsBefore)
+      const review = deployDialog.getByRole('button', { name: 'Review fee', exact: true })
+      const confirm = deployDialog.getByRole('button', { name: 'Confirm deployment', exact: true })
+      const cancel = deployDialog.getByRole('button', { name: 'Cancel', exact: true })
+      await open()
+      await expect(review).toBeVisible()
+      assert.equal(await feeQuery.evaluate(state => state.called), false)
+      await cancel.click()
+      await expect(deployDialog).toBeHidden()
+      assert.equal(await deployment.evaluate(state => state.called), false)
+
+      const feeRate = String(await page.evaluate(() => window.__SAT20_PWA_VERIFY__.useWalletStore().btcFeeRate))
+      const quote = await walletCall(page, 'quoteAssetMarket', publicRGBKey, feeRate)
+      const total = asInteger(quote.totalFee)
+      const showQuote = async () => {
+        await open()
+        await review.click()
+        await expect(confirm).toBeVisible()
+        await expect(deployDialog.getByText(
+          `Estimated deployment cost for ${publicRGBKey}: ${total} sats on SatoshiNet`,
+          { exact: false }
+        )).toBeVisible()
+        assert.equal(await deployment.evaluate(state => state.called), false)
+      }
+      await showQuote()
+      await cancel.click()
+      await expect(deployDialog).toBeHidden()
+      assert.equal(await deployment.evaluate(state => state.called), false)
+
+      await showQuote()
+      await confirm.click()
+      await expect.poll(() => deployment.evaluate(state => state.settled), pollOptions).toBe(true)
+      const payment = await deployment.evaluate(({ error, txid }) => ({ error, txid }))
+      assert.equal(payment.error, '')
+      const serviceFeeTxid = payment.txid
       await expect(deployDialog).toBeHidden({ timeout: 180000 })
 
       const findDeployed = async () => {
@@ -1340,7 +1787,7 @@ export async function runPwaPosCases(t, fixture) {
       const deployed = await findDeployed()
       assert.ok(deployed?.url)
       const registration = JSON.parse((await walletCall(page, 'verifyRGB11PublicContract',
-        tickerExt.contract_id, publicContract.contract_consignment_base64)).result)
+        fixture.asset.contractId, publicContract.contract_consignment_base64)).result)
       assert.equal(registration.contract_id, publicContract.contract_id)
       assert.equal(registration.asset_name, publicRGBKey)
       assert.equal(deployed.parsed.Contract.contractType, 'transcend.tc',
@@ -1351,10 +1798,21 @@ export async function runPwaPosCases(t, fixture) {
       const deployedRuntime = await readPublicRGBTranscendStatus(deployed.url)
       assert.match(serviceFeeTxid, txidPattern)
       await page.evaluate(() => { location.hash = '#/wallet' })
-      await selectMode('poolswap')
       await showTab('Bitcoin')
       await page.getByRole('button', { name: 'RGB', exact: true }).click()
       await expect((await assetRow()).row).toHaveCount(1)
+      await expect.poll(async () => {
+        try {
+          const runtime = await readPublicRGBTranscendStatus(deployed.url)
+          return runtime.enableBlockL1 > 0 && txidPattern.test(runtime.enableTxId || '')
+        } catch (error) {
+          if (/getDeployedContractStatus: contract .* not found/i.test(String(error))) return false
+          throw error
+        }
+      }, {
+        ...pollOptions,
+        message: 'Transcend enable height must be set before mining its L1 activation block',
+      }).toBe(true)
       const beforeActivationBlock = await control('snapshot')
       assert.deepEqual(beforeActivationBlock.l1.pending_txids, [],
         'L1 activation block must not confirm unrelated or pending transactions')
@@ -1370,6 +1828,16 @@ export async function runPwaPosCases(t, fixture) {
       assert.deepEqual([...activationBlock.l1.confirmed_txids].sort(), confirmedBeforeActivationBlock,
         'activation block must not confirm a transaction')
       const activatedRuntime = await waitForPublicRGBTranscendActivation(deployed.url, false)
+      // Wait for the actual second signing node, not just the PWA's serving core.
+      await expect.poll(async () => {
+        const peers = await control('rgb-contract-readiness', { contract: deployed.url })
+        return Object.fromEntries(Object.entries(peers).map(([role, state]) => [
+          role, [state.active, state.enable_l1, state.enable_txid],
+        ]))
+      }, { ...pollOptions, message: 'both RGB deposit owners must observe the same active L1 contract' }).toEqual({
+        core: [true, activatedRuntime.enableBlockL1, activatedRuntime.enableTxId],
+        bootstrap: [true, activatedRuntime.enableBlockL1, activatedRuntime.enableTxId],
+      })
       await expect((await assetRow()).row.getByRole('button', { name: 'Deposit', exact: true })).toBeEnabled({ timeout: 90000 })
       console.log(JSON.stringify({ rgbPublicTranscend: {
         contract_url: deployed.url,
@@ -1389,11 +1857,12 @@ export async function runPwaPosCases(t, fixture) {
         },
         pre_block_runtime_status: deployedRuntime.status,
         activation_block: { height: activationBlock.l1.height, hash: activationBlock.l1.hash },
-        registration: registrations[0],
+        registration,
       } }))
       return deployed.url
     } finally {
-      page.context().off('response', onResponse)
+      await deployment.evaluate(state => state.restore())
+      await feeQuery.evaluate(state => state.restore())
     }
   }
 
@@ -1404,23 +1873,138 @@ export async function runPwaPosCases(t, fixture) {
     return channel
   }
 
+  const waitPrivateRGBAnchor = async (anchor, chainKey, amount, original, afterIn, confirmedAt) => {
+    const point = anchor.txid + ':0'
+    const configuredCore = fixture.config.Peers.filter(entry => entry.startsWith('s@'))
+    assert.equal(configuredCore.length, 1, 'requires the runner’s one configured Core peer')
+    const coreKey = configuredCore[0].split('@')[1]
+    assert.ok(/^0[23][0-9a-f]{64}$/.test(coreKey) && original.peer === coreKey && original.initiator === true,
+      'the original private channel must be the local initiator to the configured Core')
+    const readState = async () => {
+      const channel = await readChannel()
+      assert.ok(channel?.channelId === fixture.privateChannelID && channel.channelId === original.channelId &&
+        channel.address === original.address && channel.peer === coreKey && channel.initiator === true,
+      'unexpected private channel identity while observing the confirmed Anchor')
+      assert.ok(Array.isArray(channel.UtxosL2) && Array.isArray(channel.pendingUtxosL2),
+        'invalid private channel output lists')
+      assert.equal(typeof channel.assetActionsReady, 'boolean', 'missing local channel action readiness')
+      const exact = rows => rows.filter(output => output?.OutPointStr === point)
+      const active = exact(channel.UtxosL2)
+      const pending = exact(channel.pendingUtxosL2)
+      assert.ok(active.length + pending.length <= 1, 'the exact Anchor has ambiguous channel ownership')
+      const observed = active[0] ?? pending[0]
+      if (observed) {
+        const output = observed.OutValue
+        assert.ok(output && Array.isArray(output.Assets) && output.Assets.length === 1,
+          'the exact private RGB Anchor must expose its single asset')
+        const [asset] = output.Assets
+        assert.ok(assetKey(asset.Name) === chainKey && asset.BindingSat === 0 &&
+          asset.Amount?.Precision === 0 && asInteger(asset.Amount.Value) === amount && asInteger(output.Value) === 0n,
+        'the exact private RGB Anchor asset, amount, or carrier value is different')
+      }
+      return { channel, pending: pending.length === 1,
+        promoted: active.length === 1 && channel.status === 16 && channel.assetActionsReady === true }
+    }
+
+    const trace = { pendingObserved: false, pendingUnlock: 'not-observed',
+      pendingUnlockMs: null, pendingBracketMs: null, anchorPromotedMs: null }
+    let sampled = false
+    const samplePendingUI = async before => {
+      trace.pendingObserved ||= before.pending
+      if (!before.pending || sampled) return before
+      sampled = true
+      const start = performance.now()
+      // The existing journey has already opened the managed channel/asset
+      // view. Do not navigate, select filters, or wait for a diagnostic row.
+      const row = page.locator('section[aria-labelledby="channel-managed"]')
+        .locator('[data-asset-key=' + JSON.stringify(chainKey) + ']').filter({ visible: true })
+      const unlock = row.getByRole('button', { name: 'Unlock', exact: true }).filter({ visible: true })
+      let ui = 'inconclusive'
+      try {
+        if (await row.count() === 1 && await unlock.count() === 1) {
+          ui = await unlock.isEnabled({ timeout: 200 }) ? 'enabled-actionability-unverified' : 'disabled'
+          if (ui === 'enabled-actionability-unverified') {
+            // Trial assesses the actual control; it does not dispatch a click.
+            await unlock.click({ trial: true, timeout: 450 })
+            ui = 'actionable'
+          }
+        }
+      } catch {
+        // Optional UI evidence is inconclusive if the control never settles.
+        // The integrity and promotion checks remain strict below.
+      }
+      const observed = performance.now()
+      const after = await readState()
+      if (after.pending) {
+        trace.pendingUnlock = ui
+        trace.pendingUnlockMs = Math.round(observed - confirmedAt)
+        trace.pendingBracketMs = Math.round(performance.now() - start)
+      } else {
+        trace.pendingUnlock = 'promotion-overlapped-probe'
+      }
+      return after
+    }
+
+    try {
+      let view = await samplePendingUI(await readState())
+      if (!view.promoted) {
+        // This is the local selector/read model, not a remote peer or locker
+        // certification. Only the existing real UI Unlock proves the path.
+        await expect.poll(async () => {
+          view = await samplePendingUI(await readState())
+          return view.promoted
+        }, { ...pollOptions, message: 'confirmed private RGB Anchor must reach the exact local active input list' }).toBe(true)
+      }
+      trace.anchorPromotedMs = Math.round(performance.now() - confirmedAt)
+      if (fixture.rgbPrivateCoreReady === true) {
+        const { commitHeight, chanPoint } = afterIn
+        assert.ok(Number.isSafeInteger(commitHeight) && commitHeight > 0 && /^[0-9a-f]{64}:\d+$/.test(chanPoint) &&
+          view.channel.commitHeight === commitHeight && view.channel.chanPoint === chanPoint,
+          'the active local channel must retain the previously verified splice generation')
+        const localReadyAt = performance.now()
+        const reply = await control('private-rgb-core-ready', { channel: original.channelId, anchor: point })
+        const coreObservedMs = Math.round(performance.now() - localReadyAt)
+        assert.equal(reply.ready, true, 'the exact splice must finish on Core before Unlock')
+        const current = await readState()
+        assert.ok(current.promoted && !current.pending && current.channel.commitHeight === commitHeight &&
+          current.channel.chanPoint === chanPoint, 'local channel generation changed while Core became ready')
+        console.log(JSON.stringify({ event: 'private-rgb-core-readiness', ready: true, localToCoreObservedMs: coreObservedMs }))
+      }
+    } finally {
+      console.log(JSON.stringify({ event: 'private-rgb-anchor-readiness', ...trace }))
+    }
+  }
+
   const privateRGBRoundTrip = async key => {
-    await selectMode('lightning')
     const chainKey = fixture.asset.chainKey
     const amount = asInteger(amounts.splicing_asset)
     const initial = await assertReadyChannel()
     const l1Before = await addressAmount('Bitcoin', fixture.address, key)
     const channelBefore = channelAmount(initial, chainKey)
-    const l2Before = await readL2Amount(chainKey)
+    // A freshly issued L1 asset has not entered L2. Read the owner's
+    // holdings, not ticker-based spending eligibility before the first splice.
+    const l2Before = offlineClose
+      ? await addressAmount('SatoshiNet', fixture.address, chainKey, true)
+      : await readL2Amount(chainKey)
+    if (offlineClose) assert.equal(l2Before, 0n, 'no other allocation of the newly issued asset may exist')
     const before = await control('snapshot')
     assert.deepEqual(before.l1.pending_txids, [], 'private RGB splicing requires a clean L1 mempool')
     assert.equal(l1Before + channelBefore + l2Before, 1000n,
       'the issued cross-layer fixture must account for its complete RGB supply before splicing')
     deanchorInputs(initial)
+    const waitCore = fixture.rgbPrivateCoreReady === true
+    if (waitCore) {
+      assert.ok((fixture.rgbSharedJourney === true || offlineClose || crossCoreReady) &&
+        fixture.rgbSharedSpliceRecheck !== true && network === 'regtest',
+        'Core readiness observation needs its exact owned private RGB Regtest')
+      const reply = await control('private-rgb-core-arm', { channel: initial.channelId })
+      assert.equal(reply.armed, true)
+    }
     await clickAssetOperation('Splicing in', amount, true, 'Bitcoin')
     const funding = await pendingFunding(before)
     const signed = deanchorInputs(await readChannel())
-    const { anchor } = await confirmFunding(funding, fixture.node_count, fixture.pos_v2_active === true)
+    const { anchor } = await confirmFunding(funding, fixture.node_count, fixture.pos_v2_active === true, undefined, waitCore)
+    const confirmedAt = performance.now()
     assert.equal(anchor.native_proof, true, 'confirmed private RGB Anchor must carry its committed proof')
     const mapped = anchor.outputs[0].assets
     assert.equal(mapped.length, 1)
@@ -1436,16 +2020,36 @@ export async function runPwaPosCases(t, fixture) {
     assert.equal(channelAmount(afterIn, chainKey) + await addressAmount('Bitcoin', fixture.address, key) + await readL2Amount(chainKey), 1000n)
     assertSignedAnchor(signed, anchor, afterIn)
     await assertAssetVisible(channelBefore + amount)
+    if (fixture.rgbSharedJourney || offlineClose || crossCoreReady) {
+      await waitPrivateRGBAnchor(anchor, chainKey, amount, initial, afterIn, confirmedAt)
+    }
+    if (offlineClose) {
+      assert.equal(channelBefore, 0n, 'offline recovery must start on the newly issued asset')
+      assert.equal(l2Before, 0n, 'no other allocation of the newly issued asset may exist')
+      const settled = await readChannel()
+      assert.equal(settled.chanPoint, afterIn.chanPoint)
+      assert.equal(settled.commitHeight, afterIn.commitHeight)
+      assert.equal(channelAmount(settled, chainKey), amount)
+      page = await runRgbOfflineClose({
+        fixture, page, channel: settled, anchor, key, amount, baselineAvailable: l1Before - amount, walletScript,
+        safety: await safetySnapshot(), control, reopenPage: async () => { await reopen(true); return page },
+        showPrivate: () => showTab(privateChannelTab), assertRGBProofs, rgbState,
+      })
+      return
+    }
     await privateRoundTrip(true)
 
     await splicingOut(true)
     const finalChannel = await readyChannelUI()
-    assert.equal(channelAmount(finalChannel, chainKey), channelBefore)
-    assert.equal(await addressAmount('Bitcoin', fixture.address, key), l1Before)
-    assert.equal(await readL2Amount(chainKey), l2Before)
+    crossBusinessEqual(finalChannel, channelAmount(finalChannel, chainKey), channelBefore)
+    crossBusinessEqual(finalChannel, await addressAmount('Bitcoin', fixture.address, key), l1Before)
+    crossBusinessEqual(finalChannel, await readL2Amount(chainKey), l2Before)
     assert.equal(channelAmount(finalChannel, chainKey) + await addressAmount('Bitcoin', fixture.address, key) + await readL2Amount(chainKey), 1000n)
     await assertRGBProofs(key, l1Before)
     await assertWalletBalanceUI('Bitcoin', true)
+    if (fixture.crossExpand?.probe) {
+      crossBusinessEqual(finalChannel, l1Before, -1n, 'intentional CrossLayer assertion after confirmed private splicing out')
+    }
     console.log(JSON.stringify({ rgbPrivateRoundTrip: { key, chain_key: chainKey, anchor: anchor.txid, amount: String(amount),
       l1_before: String(l1Before), channel_before: String(channelBefore), l2_before: String(l2Before),
       l1_final: String(await addressAmount('Bitcoin', fixture.address, key)),
@@ -1482,12 +2086,44 @@ export async function runPwaPosCases(t, fixture) {
     const depositAmount = asInteger(amounts.deposit_asset)
     const before = await control('snapshot')
     const deposited = await deposit(true)
-    assert.equal(await addressAmount('Bitcoin', fixture.address, key), l1Before - depositAmount)
+    const fundingID = deposited.anchor.funding_outpoint.split(':')[0]
+    // This single-Witness Deposit funds the Anchor at vout 1 and puts the
+    // RGB change at vout 2, before any plain BTC change.
+    const changePoint = `${fundingID}:2`
+    const expectedChange = l1Before - depositAmount
+    let firstChange, lastChange
+    try {
+      await expect.poll(async () => {
+        const state = await rgbState()
+        const sameScope = ['network', 'wallet_id', 'account_index']
+          .every(field => state.lock_scope[field] === initial.lock_scope[field])
+        const transfer = state.transfers.find(row => row.tx_id === fundingID)
+        const carrier = state.locks.find(row => row.chain === 'btc' && row.outpoint === changePoint)
+        const asset = carrier?.assets?.find(row => row.asset === key)
+        const available = rgbStateAmount(state, key)
+        const pending = state.assets.find(row => row.asset === key)?.pending ?? null
+        // The ordinary RGB carrier lock remains after the transaction settles.
+        const linked = Boolean(transfer && carrier?.transfer_ids?.includes(transfer.id))
+        lastChange = { sameScope, status: transfer?.status ?? null, scope: carrier?.scope ?? null,
+          reason: carrier?.reason ?? null, verifying: Boolean(carrier?.verification_pending),
+          damaged: Boolean(carrier?.damaged), linked, carrierAmount: asset?.amount ?? null,
+          available: String(available), pending }
+        firstChange ??= lastChange
+        return sameScope && transfer?.status === 'completed' && carrier?.scope === 'current' &&
+          carrier.reason === 'rgb' && !carrier.verification_pending && !carrier.damaged &&
+          linked && asset?.precision === 0 && asInteger(asset.amount) === expectedChange &&
+          available === expectedChange
+      }, { ...pollOptions, message: 'confirmed BTC Deposit RGB change must become available in the original account' }).toBe(true)
+    } catch (err) {
+      console.log(JSON.stringify({ rgbDepositChangeWait: { first: firstChange, last: lastChange } }))
+      throw err
+    }
+    assert.equal(await addressAmount('Bitcoin', fixture.address, key), expectedChange)
     assert.equal(await readL2Amount(publicRGBKey), l2Before + depositAmount)
     const tickerInfo = JSON.parse((await walletCall(page, 'getTickerInfo', publicRGBKey)).ticker)
     assert.equal(assetKey(tickerInfo.name), publicRGBKey)
-    assert.equal(tickerInfo.displayname, publicRGBKey)
-    assert.equal(tickerInfo.contract_id, fixture.asset.ticker)
+    assert.equal(tickerInfo.displayname, tickerInfo.name.Ticker)
+    assert.equal(tickerInfo.contract_id, fixture.asset.contractHex)
     assert.equal(channelAmount(await readChannel(), publicRGBKey), channelBefore)
     assert.equal(await addressAmount('Bitcoin', fixture.address, key) + await readL2Amount(publicRGBKey) + channelAmount(await readChannel(), publicRGBKey), 1000n)
     const afterDeposit = await control('snapshot')
@@ -1506,6 +2142,31 @@ export async function runPwaPosCases(t, fixture) {
       deposit_anchor: { txid: deposited.anchor.txid, height: deposited.anchor.height },
     } }))
 
+    // Simulate the SDK's no-bridge result for the current core channel while
+    // keeping an actual L2 RGB balance. Withdrawal must not offer deployment.
+    await showTab('SatoshiNet')
+    await activePanel().getByRole('button', { name: fixture.asset.type, exact: true }).click()
+    const withdrawal = await observeAssetCall('withdraw')
+    const hideBridge = await page.evaluateHandle(async asset => {
+      const manager = (await import('/utils/sat20.ts')).default
+      const original = manager.prepareAssetOperation
+      manager.prepareAssetOperation = async function (operation, network, requestedAsset, channelID) {
+        if (operation === 'withdraw' && requestedAsset === asset) return [new Error('no cross-layer market for this asset')]
+        return original.call(this, operation, network, requestedAsset, channelID)
+      }
+      return { restore: () => { manager.prepareAssetOperation = original } }
+    }, publicRGBKey)
+    try {
+      await (await assetRow()).row.getByRole('button', { name: 'Withdraw', exact: true }).click()
+      await expect(page.getByText('no cross-layer market for this asset',
+        { exact: true })).toBeVisible()
+      await expect(page.getByRole('heading', { name: 'Deploy a Transcend contract', exact: true })).toBeHidden()
+      assert.equal(await withdrawal.evaluate(state => state.called), false)
+    } finally {
+      await hideBridge.evaluate(state => state.restore())
+      await withdrawal.evaluate(state => state.restore())
+    }
+
     await withdraw(true)
     assert.equal(await addressAmount('Bitcoin', fixture.address, key), l1Before)
     assert.equal(await readL2Amount(publicRGBKey), l2Before)
@@ -1520,49 +2181,130 @@ export async function runPwaPosCases(t, fixture) {
     publicRGBKey = undefined
   }
 
-  const continueConfirmedRGBDeposit = async () => {
-    const key = fixture.asset.key
-    assert.equal(amounts.deposit_asset, continuation.amount)
-    assert.equal(amounts.withdraw_asset, continuation.amount)
-    publicRGBContractURL = continuation.contract_url
-    publicRGBKey = publicRGBContractURL.split('_')[1]
-    assert.equal(publicRGBContractURL, `${continuation.pool_address}_${publicRGBKey}_transcend.tc`)
-    const anchor = continuation.anchor
-    assert.equal(anchor.funding_outpoint, `${continuation.funding_txid}:1`)
-    const confirmed = await confirmedL2Transaction(anchor.txid)
-    assert.ok(confirmed.confirmations >= 1)
-    const original = await readL1Transaction(continuation.funding_txid)
-    assert.equal(asInteger(original.outs[1].value), 330n)
-    assert.equal(original.outs[1].script.toString('hex'),
-      bitcoinAddress.toOutputScript(continuation.pool_address, bitcoinNetwork).toString('hex'))
-    const snapshot = await control('snapshot')
-    assert.deepEqual(snapshot.l1.pending_txids, [])
-    await expect.poll(() => readL2Amount(publicRGBKey), pollOptions).toBe(100n)
-    await expect.poll(() => addressAmount('Bitcoin', fixture.address, key), pollOptions).toBe(900n)
-    await assertRGBProofs(key, 900n)
-    assert.equal(channelAmount(await readChannel(), key), 0n)
-    await waitForPublicRGBTranscendActivation(publicRGBContractURL, true)
-    const withdrawn = await withdraw(true)
-    assert.equal(await addressAmount('Bitcoin', fixture.address, key), 1000n)
-    assert.equal(await readL2Amount(publicRGBKey), 0n)
-    assert.equal(channelAmount(await readChannel(), key), 0n)
-    await assertRGBProofs(key, 1000n)
-    const consumed = withdrawn.tx.ins.map(input => `${Buffer.from(input.hash).reverse().toString('hex')}:${input.index}`)
-    assert.ok(consumed.includes(`${continuation.funding_txid}:1`), 'withdrawal must consume the original pool carrier')
-    const poolScript = original.outs[1].script.toString('hex')
-    assert.equal(withdrawn.tx.outs.filter(output => output.script.toString('hex') === poolScript)
-      .reduce((sum, output) => sum + asInteger(output.value), 0n), 330n, 'return the full pool carrier')
-    console.log(JSON.stringify({ rgbConfirmedContinuation: { asset: key, original_funding: continuation.funding_txid,
-      anchor: anchor.txid, withdrawal: withdrawn.txid, amount: '100', returned_pool_carrier: 330 } }))
+  const rgbLimitTrade = async (partial = false) => {
+    const limit = fixture.rgbMarketLimit
+    const peer = fixture.config.Peers.find(entry => entry.startsWith('s@'))
+    assert.ok(peer, 'the Market must use the existing SatoshiNet Core')
+    assert.equal(new URL(limit.stpURL).href, new URL(peer.split('@').at(-1)).href)
+    assert.equal(limit.sellerAddress, fixture.address)
+    assert.equal(limit.buyerAddress, fixture.recipient.address)
+    await assertIdentity(page, limit.sellerAddress)
+    if (!buyerMarketPage) {
+      buyerMarketPage = await device()
+      buyerMarketContext = buyerMarketPage.context()
+      assert.notEqual(buyerMarketContext, context)
+      assert.equal(new URL(buyerMarketPage.url()).origin, new URL(page.url()).origin)
+      // The actual Market interaction and every order signature remain UI actions.
+      await buyerMarketPage.evaluate(async ({ mnemonic, password }) => {
+        const [error] = await window.__SAT20_PWA_VERIFY__.useWalletStore().importWallet(mnemonic, password)
+        if (error) throw error
+        location.hash = '#/wallet'
+      }, { mnemonic: fixture.recipient.mnemonic, password: fixture.recipient.password })
+      await expect(buyerMarketPage.getByRole('tab', { name: 'Bitcoin', exact: true })).toBeVisible()
+      await assertIdentity(buyerMarketPage, limit.buyerAddress)
+      await waitForAccountWrite(buyerMarketPage, accountCall)
+    }
+    const buyer = buyerMarketPage
+    await assertIdentity(buyer, limit.buyerAddress)
+    const result = await runRgbMarketLimit({
+      ...limit,
+      partial,
+      marketURL: fixture.marketURL,
+      seller: { page, address: limit.sellerAddress },
+      buyer: { page: buyer, address: limit.buyerAddress },
+      walletCall: (target, method, address, asset) => {
+        assert.equal(method, 'getAssetAmount_SatsNet')
+        assert.ok(target === page || target === buyer)
+        assert.equal(address, target === page ? limit.sellerAddress : limit.buyerAddress)
+        assert.ok(asset === limit.asset || asset === '::')
+        return walletCall(target, method, address, asset)
+      },
+      confirmL2: confirmedL2Transaction,
+    })
+    return { metrics: result }
+  }
+
+  const rgbLaunchTrade = async () => {
+    const launch = fixture.rgbMarketLaunchpool
+    const peer = fixture.config.Peers.find(entry => entry.startsWith('s@'))
+    assert.ok(peer, 'the Launchpool must use the existing SatoshiNet Core')
+    assert.equal(new URL(launch.stpURL).href, new URL(peer.split('@').at(-1)).href)
+    assert.equal(launch.address, fixture.address)
+    assert.equal(launch.pkScript, fixture.pk_script)
+    assert.notEqual(launch.address, fixture.recipient.address, 'the native clock wallet is not a participant')
+    await assertIdentity(page, launch.address)
+    const { runRgbMarketLaunchpool } = await import('./rgb-market-launchpool-e2e.mjs')
+    const result = await runRgbMarketLaunchpool({
+      ...launch,
+      page,
+      marketURL: fixture.marketURL,
+      walletCall: (target, method, address, asset) => {
+        assert.equal(target, page)
+        assert.equal(method, 'getAssetAmount_SatsNet')
+        assert.equal(address, launch.address)
+        assert.ok(asset === launch.asset || asset === '::')
+        return walletCall(target, method, address, asset)
+      },
+      confirmL2: confirmedL2Transaction,
+    })
+    return { metrics: result }
+  }
+
+  const rgbAmmTrade = async (liquidity = false) => {
+    const amm = fixture.rgbMarketAmm
+    const peer = fixture.config.Peers.find(entry => entry.startsWith('s@'))
+    assert.ok(peer, 'the AMM must use the existing SatoshiNet Core')
+    assert.equal(new URL(amm.stpURL).href, new URL(peer.split('@').at(-1)).href)
+    assert.equal(amm.address, fixture.recipient.address)
+    assert.equal(amm.pkScript, fixture.recipient.pk_script)
+    assert.notEqual(amm.address, fixture.address, 'the trader must not be the liquidity provider')
+    if (!ammMarketPage) {
+      assert.equal(liquidity, false, 'LP provision must reuse the non-seed trader after both swaps')
+      ammMarketPage = await device()
+      ammMarketContext = ammMarketPage.context()
+      assert.notEqual(ammMarketContext, context)
+      assert.equal(new URL(ammMarketPage.url()).origin, new URL(page.url()).origin)
+      // The funded, independent A0 import is setup, not a Market operation.
+      await ammMarketPage.evaluate(async ({ mnemonic, password }) => {
+        const [error] = await window.__SAT20_PWA_VERIFY__.useWalletStore().importWallet(mnemonic, password)
+        if (error) throw error
+        location.hash = '#/wallet'
+      }, { mnemonic: fixture.recipient.mnemonic, password: fixture.recipient.password })
+      await expect(ammMarketPage.getByRole('tab', { name: 'Bitcoin', exact: true })).toBeVisible()
+      await assertIdentity(ammMarketPage, amm.address)
+      await waitForAccountWrite(ammMarketPage, accountCall)
+    }
+    const trader = ammMarketPage
+    await assertIdentity(trader, amm.address)
+    const { runRgbMarketAmm, runRgbMarketAmmLiquidity } = await import('./rgb-market-amm-e2e.mjs')
+    const result = await (liquidity ? runRgbMarketAmmLiquidity : runRgbMarketAmm)({
+      ...amm,
+      page: trader,
+      marketURL: fixture.marketURL,
+      walletCall: (target, method, address, asset) => {
+        assert.equal(target, trader)
+        assert.equal(method, 'getAssetAmount_SatsNet')
+        assert.equal(address, amm.address)
+        assert.ok(asset === amm.asset || asset === '::')
+        return walletCall(target, method, address, asset)
+      },
+      confirmL2: confirmedL2Transaction,
+    })
+    return { metrics: result }
   }
 
   try {
+    if (rgbPriority) {
+      await check(rgbPriL2Case, async () => {
+        await t.rgbPriImport(page, fixture, 'l2-import-sender')
+        await assertIdentity()
+        return rgbPrioritySend()
+      })
+      return
+    }
     // Test wallet import is fixture setup. Every movement of its funds below
     // goes through the same controls a PWA user operates.
-    if (continuation) {
-      await t.unlock(page, fixture.password)
-      await page.evaluate(() => { location.hash = '#/wallet' })
-    } else await page.evaluate(async ({ mnemonic, password }) => {
+    await page.evaluate(async ({ mnemonic, password }) => {
       const [error] = await window.__SAT20_PWA_VERIFY__.useWalletStore().importWallet(mnemonic, password)
       if (error) throw error
       location.hash = '#/wallet'
@@ -1570,9 +2312,8 @@ export async function runPwaPosCases(t, fixture) {
     await expect(page.getByRole('tab', { name: 'Bitcoin', exact: true })).toBeVisible()
     await assertIdentity()
     await waitForAccountWrite(page, accountCall)
-    await selectMode('lightning')
 
-    if (fixture.resumePrivateChannel) {
+    if (fixture.resumePrivateChannel && !marketOnly) {
       assert.ok(fixture.realChannel && fixture.privateChannelID, 'continuation must identify the existing real private channel')
       let restored
       await expect.poll(async () => {
@@ -1588,14 +2329,19 @@ export async function runPwaPosCases(t, fixture) {
       await readyChannelUI()
     }
 
+    if (offlineClose) {
+      await check(rgbOfflineCloseCase, async () => privateRGBRoundTrip(await issueCrossLayerRGB()))
+      return
+    }
     if (rgbCrossLayer) {
       try {
-        if (continuation) {
-          await check(optionalPwaRgbContinuationCases[0], continueConfirmedRGBDeposit)
-          return
-        }
         await check(requiredPwaRgbCrossLayerCases[0], publicRGBRoundTrip)
         await check(requiredPwaRgbCrossLayerCases[1], () => privateRGBRoundTrip(fixture.asset.key))
+        if (marketSelected) await check(marketCase, () => rgbLimitTrade())
+        if (marketPartial) await check(rgbMarketLimitPartialCase, () => rgbLimitTrade(true))
+        if (launchSelected) await check(optionalRgbLaunchCase, rgbLaunchTrade)
+        if (ammSelected) await check(optionalRgbAmmCase, () => rgbAmmTrade())
+        if (ammLiquidity) await check(rgbMarketAmmLiquidityCase, () => rgbAmmTrade(true))
       } catch (error) {
         await t.preserveBrowserFailureState?.()
         throw error
@@ -1606,14 +2352,14 @@ export async function runPwaPosCases(t, fixture) {
     await check(requiredPwaPosCases[0], async () => {
       const before = await control('snapshot')
       assert.deepEqual(before.l1.pending_txids, [])
-      await showTab('Channel')
+      await showTab(privateChannelTab)
       const current = await stpRead('getCurrentChannel').then(result => JSON.parse(result.json), error => {
         const firstLine = error.message.split(/\r?\n/, 1)[0]
         if (/getCurrentChannel: (not found|channel is nil|channel not found)$/.test(firstLine)) return null
         throw error
       })
       assert.equal(current, null, 'first channel opening requires a wallet without an existing private channel; preserve existing channels')
-      await activePanel().getByRole('button', { name: 'Open', exact: true }).click()
+      await activePanel().getByRole('button', { name: 'Open Channel', exact: true }).click()
       await activePanel().locator('input').fill(String(amounts.opening))
       await activePanel().getByRole('button', { name: 'Confirm', exact: true }).click()
       const dialog = page.getByRole('dialog')
@@ -1632,7 +2378,7 @@ export async function runPwaPosCases(t, fixture) {
       assert.ok(channelId)
       const signed = deanchorInputs(pending)
       await reopen(false)
-      await showTab('Channel')
+      await showTab(privateChannelTab)
       await expect(activePanel().getByText('Channel is opening', { exact: true })).toBeVisible()
       assert.equal((await readChannel()).channelId, channelId)
       assert.deepEqual(deanchorInputs(await readChannel()), signed)
@@ -1698,14 +2444,14 @@ export async function runPwaPosCases(t, fixture) {
         setStage('submitted')
         const funding = await pendingFunding(before)
         setStage('funding-pending')
-        await showTab('Channel')
+        await showTab(privateChannelTab)
         await expect(activePanel().getByText('Splicing in', { exact: true })).toBeVisible()
         setStage('pending-visible')
         const signed = deanchorInputs(await readChannel())
         setStage('reopen')
         await reopen(true)
         setStage('reopened')
-        await showTab('Channel')
+        await showTab(privateChannelTab)
         await expect(activePanel().getByText('Splicing in', { exact: true })).toBeVisible()
         assert.equal((await readChannel()).channelId, channelId)
         assert.deepEqual(deanchorInputs(await readChannel()), signed)
@@ -1818,17 +2564,20 @@ export async function runPwaPosCases(t, fixture) {
           /(?:_channel$|^respond_splice_|^splice_|^lock_with_expand$)/.test(log.kind) &&
           ['pending', 'running'].includes(log.status))
         assert.deepEqual(activeOps, [], 'diagnostic preflight must not inherit active channel operation receipts')
-        await observeSplicingIn()
       }
+      if (fixture.splicingInDiagnostic || closeAfterSplice) await observeSplicingIn()
       await clickAssetOperation('Splicing in', amounts.splicing_asset, true)
-      if (fixture.splicingInDiagnostic) {
+      let observed
+      if (fixture.splicingInDiagnostic || closeAfterSplice) {
         await expect.poll(() => page.evaluate(() => window.__SAT20_SPLICE_DIAGNOSTIC_SETTLED__), {
           timeout: 15000, intervals: [100, 250, 500],
         }).toBe(true)
-        const observed = await page.evaluate(() => ({
+        observed = await page.evaluate(() => ({
           calls: window.__SAT20_SPLICE_DIAGNOSTIC_CALLS__,
           ...window.__SAT20_SPLICE_DIAGNOSTIC__,
         }))
+      }
+      if (fixture.splicingInDiagnostic) {
         const fields = {
           channelId: observed.channelId,
           assetName: observed.assetName,
@@ -1845,31 +2594,92 @@ export async function runPwaPosCases(t, fixture) {
         assert.equal(fields.error, '', `splicingIn returned an error: ${JSON.stringify(fields)}`)
       }
       const funding = await pendingFunding(before)
+      if (closeAfterSplice) {
+        assert.ok(observed.calls === 1 && observed.error === '' && observed.channelId === prior.channelId &&
+          observed.assetName === fixture.asset.key && observed.amount === String(amounts.splicing_asset) &&
+          observed.txId === funding.txid && /^[1-9][0-9]*$/.test(observed.resvId) &&
+          Number.isSafeInteger(Number(observed.resvId)), 'splice submission did not identify the exact pending funding and Core reservation')
+        const request = { resv_id: observed.resvId, txid: funding.txid, channel: prior.channelId }
+        await expect.poll(() => control('splice-close-readiness', request), {
+          ...pollOptions, message: 'Core must report this exact splice reservation active before its funding is confirmed',
+        }).toEqual({ matched: true, active: true })
+        spliceCloseHandoff = request
+      }
       const signed = deanchorInputs(await readChannel())
       const { anchor } = await confirmFunding(funding, fixture.node_count, true)
-      const channel = await readyChannelUI()
+      const handoffEnd = closeAfterSplice ? performance.now() + pollOptions.timeout : 0
+      let channel = await readyChannelUI()
       const expected = channelAmount(prior, fixture.asset.key) + asInteger(amounts.splicing_asset)
+      if (closeAfterSplice) {
+        const anchorPoint = `${anchor.txid}:0`
+        // These two signed commitments predate confirmation; a mismatch cannot converge.
+        for (const side of ['localDeAnchorTx', 'remoteDeAnchorTx']) {
+          assert.ok(signed[side].includes(anchorPoint), `${side} was signed for a different Anchor txid`)
+        }
+        let flags = { localRead: false, coreRead: false }
+        try {
+          const timeout = Math.floor(handoffEnd - performance.now())
+          assert.ok(timeout > 0, 'splice handoff deadline elapsed in UI readiness')
+          // readyChannelUI snapshots the SDK before its UI waits. Never hand that old record to close.
+          // Share the existing Core-readiness budget, without refreshing, reopening or resubmitting.
+          await expect.poll(async () => {
+            flags = { localRead: false, coreRead: false }
+            const fresh = await readChannel()
+            const inputs = fresh.localDeAnchorTx?.TxIn?.length && fresh.remoteDeAnchorTx?.TxIn?.length
+              ? deanchorInputs(fresh) : {}
+            const local = {
+              ready: fresh.status === 16, sameChannel: fresh.channelId === prior.channelId,
+              heightAdvanced: Number.isSafeInteger(fresh.commitHeight) && fresh.commitHeight > prior.commitHeight,
+              pointChanged: fresh.chanPoint !== prior.chanPoint,
+              pointFromFunding: fresh.chanPoint?.startsWith(`${funding.txid}:`) === true,
+              l1Funding: fresh.fundingUtxos?.includes(anchor.funding_outpoint) === true,
+              l2Anchor: fresh.UtxosL2?.some(output => output.OutPointStr === anchorPoint) === true,
+              localSigned: inputs.localDeAnchorTx?.includes(anchorPoint) === true,
+              remoteSigned: inputs.remoteDeAnchorTx?.includes(anchorPoint) === true,
+              amountMatches: channelAmount(fresh, fixture.asset.key) === expected,
+              spliceCleared: fresh.pendingSplicing === undefined,
+              l1PendingCleared: fresh.pendingUtxos?.length === 0,
+              l2PendingCleared: fresh.pendingUtxosL2?.length === 0,
+            }
+            flags = { ...local, localRead: true, coreRead: false }
+            if (!Object.values(local).every(Boolean)) return false
+            const request = { ...spliceCloseHandoff, commit_height: fresh.commitHeight, channel_point: fresh.chanPoint,
+              funding: anchor.funding_outpoint, anchor: anchorPoint }
+            const peer = await control('splice-close-readiness', request)
+            Object.assign(flags, { coreRead: true, coreMatched: peer.matched === true, coreRetired: peer.active === false })
+            if (!flags.coreMatched || !flags.coreRetired) return false
+            assert.deepEqual(peer, { matched: true, active: false })
+            channel = fresh
+            spliceCloseHandoff = request
+            return true
+          }, { ...pollOptions, timeout, message: 'the same confirmed splice must converge on the local wallet and Core' }).toBe(true)
+        } catch (error) {
+          console.error(JSON.stringify({ event: 'splice-close-handoff', stage: 'after-confirmation', ...flags }))
+          throw error
+        }
+      }
       assert.equal(channelAmount(channel, fixture.asset.key), expected)
       assertSignedAnchor(signed, anchor, channel)
       await assertAssetVisible(expected)
     })
 
     await check(requiredPwaPosCases[4], async () => {
-      await deposit(true)
+      await deposit(true, fixture.mainWalletFunds === true ? fixture.node_count : undefined)
       // A returning user must see the same confirmed credit. Reopen uses the
       // normal PWA unlock and refresh paths, never an injected balance.
       const expected = latestDeposit.amount
       const total = await readL2Total()
       const broadcasts = (await control('snapshot')).l1.broadcast_count
       await reopen(true)
-      await selectMode('poolswap')
       await showTab('SatoshiNet')
       await expect.poll(() => readL2Amount(fixture.asset.key), pollOptions).toBe(expected)
       await expect.poll(readL2Total, pollOptions).toBe(total)
       await assertAssetVisible(expected)
       assert.deepEqual((await control('snapshot')).l1.broadcast_count, broadcasts, 'Deposit reload must not replay its L1 broadcast')
     })
-    await check(requiredPwaPosCases[5], async () => { await deposit(false) })
+    await check(requiredPwaPosCases[5], async () => {
+      await deposit(false, fixture.mainWalletFunds === true ? fixture.node_count : undefined)
+    })
 
     await check(requiredPwaPosCases[6], async () => {
       const before = await readL2Amount('::')
@@ -1906,7 +2716,6 @@ export async function runPwaPosCases(t, fixture) {
       assertNodes(restarted)
       await reopen(true)
       assert.equal(await readL2Amount('::'), beforeAmount)
-      await selectMode('lightning')
       const channel = await readyChannelUI()
       assert.equal(channel.capacity, beforeChannel.capacity)
       assert.deepEqual(channelBalances(channel), channelBalances(beforeChannel))
@@ -1955,6 +2764,7 @@ export async function runPwaPosCases(t, fixture) {
     await check(requiredPwaPosCases[17], async () => { await splicingOut(true) })
     await check(requiredPwaPosCases[18], async () => { await withdraw(false) })
     await check(requiredPwaPosCases[19], async () => { await withdraw(true) })
+    if (fixture.mainWalletFunds === true) await check(mainWalletORDXSendCase, async () => { await sendL2(true, true) })
 
     await check(requiredPwaPosCases[20], async () => {
       await openEscape()
@@ -2209,10 +3019,40 @@ export async function runPwaPosCases(t, fixture) {
       assert.ok(l2SatsBefore > 0n, 'the fixture must have a confirmed balance outside the private channel')
       const channelAsset = channelAmount(current, fixture.asset.key)
       assert.ok(channelAsset > 0n, 'the cooperative close fixture must hold real ORDX')
+      if (closeAfterSplice) {
+        assert.ok(spliceCloseHandoff?.commit_height > 0 && current.channelId === spliceCloseHandoff.channel &&
+          current.commitHeight === spliceCloseHandoff.commit_height && current.chanPoint === spliceCloseHandoff.channel_point &&
+          current.fundingUtxos?.includes(spliceCloseHandoff.funding) &&
+          current.UtxosL2?.some(output => output.OutPointStr === spliceCloseHandoff.anchor),
+        'the local channel changed between confirming the splice and requesting close')
+        // The joint handoff already waited for both sides. An intervening change before signing is a failure.
+        const peer = await control('splice-close-readiness', spliceCloseHandoff)
+        assert.deepEqual(peer, { matched: true, active: false }, 'Core no longer matches the confirmed splice before close')
+      }
       const dialog = await requestCooperativeClose(current)
-      await dialog.getByRole('button', { name: 'Confirm Close', exact: true }).click()
-      await expect(dialog).toBeHidden()
-      const closing = await pendingFunding(before)
+      const confirm = dialog.getByRole('button', { name: 'Confirm Close', exact: true })
+      await expect(confirm).toHaveCount(1)
+      const submission = closeAfterSplice ? await observeAssetCall('closeChannel', true) : undefined
+      const checkSubmission = async () => {
+        const { calls, settled, error } = await submission.evaluate(({ calls, settled, error }) => ({ calls, settled, error }))
+        assert.ok(calls <= 1, 'one Confirm Close click must not invoke closeChannel more than once')
+        if (error) throw new Error(`cooperative close rejected before funding: ${error}`)
+        return calls === 1 && settled
+      }
+      let closing
+      try {
+        await confirm.click()
+        if (submission) await expect.poll(checkSubmission, pollOptions).toBe(true)
+        await expect(dialog).toBeHidden()
+        if (submission) assert.equal(await checkSubmission(), true)
+        closing = await pendingFunding(before)
+        if (submission) assert.equal(await checkSubmission(), true)
+      } finally {
+        if (submission) {
+          await submission.evaluate(state => state.restore())
+          await submission.dispose()
+        }
+      }
       const tx = await confirmL1Payment(closing)
       const spent = new Set(tx.ins.map(input => Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index))
       assert.equal(spent.size, tx.ins.length, 'close transaction repeats an input')
@@ -2235,8 +3075,8 @@ export async function runPwaPosCases(t, fixture) {
       // Existing spendable L2 deposits are independent of the private channel.
       assert.equal(await readL2Total(), l2SatsBefore)
       await page.evaluate(() => { location.hash = '#/wallet' })
-      await showTab('Channel')
-      await expect(activePanel().getByRole('button', { name: 'Open', exact: true })).toBeVisible()
+      await showTab(privateChannelTab)
+      await expect(activePanel().getByRole('button', { name: 'Open Channel', exact: true })).toBeVisible()
       await assertWalletBalanceUI('Bitcoin', true)
       const confirmed = await control('snapshot')
       await reopen(false)
@@ -2256,6 +3096,7 @@ export async function runPwaPosCases(t, fixture) {
     await t.preserveBrowserFailureState?.()
     throw error
   } finally {
-    await context.close()
+    try { await ammMarketContext?.close() }
+    finally { try { await buyerMarketContext?.close() } finally { await context.close() } }
   }
 }

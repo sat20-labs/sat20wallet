@@ -33,12 +33,14 @@ type rgb11MemoryDKVSHTTP struct {
 	bestHeight        int64
 	bestHeightErr     error
 	statusCalls       int
+	configCalls       int
 	snapshotCalls     int
 	deltaCalls        int
 	snapshotsByPrefix map[string]int
 	deltasByPrefix    map[string]int
 	deltaUnavailable  bool
 	readCalls         int
+	recordGets        map[string]int
 }
 
 func newRGB11MemoryDKVSHTTP() *rgb11MemoryDKVSHTTP {
@@ -54,6 +56,7 @@ func newRGB11MemoryDKVSHTTP() *rgb11MemoryDKVSHTTP {
 func (h *rgb11MemoryDKVSHTTP) DKVSClientConfig() (*dkvsindexer.ClientConfig, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.configCalls++
 	return &dkvsindexer.ClientConfig{
 		FreeLocal: h.freeLocal, Blob: dkvsindexer.BlobPolicy{MaxValueSize: swire.MaxDKVSBlobValueSize, MaxFreeLocalKeysPerSigner: 1},
 		MaxBatchMutations: dkvsindexer.MaxBatchCASMutations, MaxBatchBytes: dkvsindexer.MaxBatchCASTotalSize,
@@ -104,6 +107,9 @@ func (h *rgb11MemoryDKVSHTTP) SendDKVSGet(path string, query map[string]string) 
 		}
 		return rgb11DKVSResponse(0, "ok", config, "", 0)
 	case "/v3/dkvs/record":
+		if h.recordGets != nil {
+			h.recordGets[query["key"]]++
+		}
 		record := h.records[query["key"]]
 		if record == nil {
 			return rgb11DKVSResponse(-1, "DKVS record not found", nil, string(dkvsindexer.ErrorCodeRecordNotFound), 0)

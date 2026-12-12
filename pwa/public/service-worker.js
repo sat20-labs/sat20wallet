@@ -259,10 +259,9 @@ const networkFirstNavigation = async (request) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return
   const requestUrl = new URL(event.request.url)
-  if (requestUrl.origin !== self.location.origin) {
-    event.respondWith(fetch(event.request))
-    return
-  }
+  // Let the browser fetch wallet APIs directly so their requests do not
+  // extend the old worker’s lifetime during an update.
+  if (requestUrl.origin !== self.location.origin) return
 
   if (event.request.mode === 'navigate') {
     event.respondWith((async () => {

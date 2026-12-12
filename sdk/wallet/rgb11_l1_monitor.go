@@ -1,12 +1,16 @@
 package wallet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	indexer "github.com/sat20-labs/indexer/common"
+	coreconsignment "github.com/sat20-labs/rgb11/consignment"
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
 const (
@@ -30,10 +34,45 @@ type RGB11L1ReorgEvent struct {
 	Deep           bool               `json:"deep"`
 }
 
+// A forced recovery is authorized by the block consumer's accepted hash,
+// not just by the endpoint URL. An endpoint can switch tips while it is
+// serving the revalidation and switch back before the monitor's final probe.
+type rgb11RecoveryAnchorKey struct{}
+
+type rgb11FirstAnchorKey struct{}
+
+var errRGB11FirstAnchorPending = errors.New("RGB11 first checkpoint awaits complete carrier evidence")
+
+type rgb11FirstAnchor struct {
+	auth       *accountSyncNotice
+	tip        *bitcoinMonitorTip
+	checkpoint *rgb11L1MonitorCheckpoint
+	scope      string
+	epoch      uint64
+	pending    bool // the ordinary monitor would already reconcile this scope
+	complete   bool
+	newCarrier bool
+}
+
+func rgb11FirstAnchorFrom(ctx context.Context) *rgb11FirstAnchor {
+	if ctx == nil {
+		return nil
+	}
+	first, _ := ctx.Value(rgb11FirstAnchorKey{}).(*rgb11FirstAnchor)
+	return first
+}
+
 type rgb11L1MonitorCheckpoint struct {
 	Version uint32              `json:"version"`
 	Tip     RGB11L1ChainPoint   `json:"tip"`
 	Blocks  []RGB11L1ChainPoint `json:"blocks"`
+}
+
+type rgb11ForkCommit struct {
+	before, after *rgb11L1MonitorCheckpoint
+	ancestor      int64
+	sendOwners    map[string]string
+	sendChanges   map[string]string
 }
 
 func validateRGB11L1MonitorCheckpoint(checkpoint *rgb11L1MonitorCheckpoint) error {
@@ -115,7 +154,7 @@ func buildRGB11L1MonitorCheckpoint(tip RGB11L1ChainPoint,
 }
 
 func detectRGB11L1Reorg(previous *rgb11L1MonitorCheckpoint, current RGB11L1ChainPoint,
-	hashAt func(int64) (string, error)) (*RGB11L1ReorgEvent, error) {
+	hashAt func(int64) (string, error), onConflict ...func()) (*RGB11L1ReorgEvent, error) {
 
 	if err := validateRGB11L1MonitorCheckpoint(previous); err != nil {
 		return nil, err
@@ -128,6 +167,7 @@ func detectRGB11L1Reorg(previous *rgb11L1MonitorCheckpoint, current RGB11L1Chain
 	}
 
 	var common *RGB11L1ChainPoint
+	marked := false
 	for index := len(previous.Blocks) - 1; index >= 0; index-- {
 		block := previous.Blocks[index]
 		if block.Height > current.Height {
@@ -137,10 +177,17 @@ func detectRGB11L1Reorg(previous *rgb11L1MonitorCheckpoint, current RGB11L1Chain
 		if err != nil {
 			return nil, fmt.Errorf("compare RGB11 L1 block hash %d: %w", block.Height, err)
 		}
+		if hash == "" && len(onConflict) != 0 {
+			return nil, fmt.Errorf("missing Bitcoin hash at %d", block.Height)
+		}
 		if hash == block.Hash {
 			copy := block
 			common = &copy
 			break
+		}
+		if len(onConflict) != 0 && !marked {
+			onConflict[0]()
+			marked = true
 		}
 	}
 	if common != nil && *common == previous.Tip {
@@ -197,7 +244,8 @@ func (p *rgb11Manager) handleL1Reorg(ctx context.Context,
 	}
 	p.setRGB11ReconciliationState("reorging")
 	result, err := p.RefreshRGB11State(ctx)
-	if err != nil {
+	var isolated *rgb11IsolatedProofDamage
+	if err != nil && !errors.As(err, &isolated) {
 		p.setRGB11ReconciliationState("error")
 		p.notifyRGB11ChainUpdate()
 		return result, err
@@ -208,30 +256,157 @@ func (p *rgb11Manager) handleL1Reorg(ctx context.Context,
 }
 
 func (p *Manager) handleRGB11L1MonitorTick(ctx context.Context) error {
+	tip, err := p.readBitcoinMonitorTip()
+	return errors.Join(err, p.reconcileRGB11AtTip(ctx, tip))
+}
+
+// The general Bitcoin evidence adapter can fail over for ordinary sends.
+// Cold carrier observations must instead use precisely the endpoint that
+// proved the wallet's frontier for this attempt.
+func (p *Manager) prepareL1CarrierColdCheck(ctx context.Context, knownTips ...RGB11L1ChainPoint) (func([]string) (rgb11CarrierObservation, error), error) {
+	tip, err := p.prepareL1CarrierColdFrontier(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if tip != nil && len(knownTips) != 0 {
+		known := knownTips[0]
+		if known.Hash != "" && (tip.point.Height < known.Height ||
+			(tip.point.Height == known.Height && tip.point.Hash != known.Hash)) {
+			return nil, fmt.Errorf("Bitcoin source has not reached the locally observed RGB tip")
+		}
+	}
+	return p.l1ColdObserver(ctx, tip)
+}
+
+func (p *Manager) l1ColdObserver(ctx context.Context, tip *bitcoinMonitorTip) (func([]string) (rgb11CarrierObservation, error), error) {
+	if tip == nil {
+		return p.rgbManager.observeRGB11Carriers, nil
+	}
+	evidence := p.rgbManager.evidence
+	if current, indexerBased := evidence.(*indexerBitcoinEvidenceProvider); indexerBased && current != nil {
+		evidence = &indexerBitcoinEvidenceProvider{client: tip.source, genesis: current.genesis}
+	} else if p.cfg != nil {
+		return nil, fmt.Errorf("cannot bind RGB11 cold evidence to its Bitcoin indexer")
+	}
+	batch, ok := evidence.(interface {
+		GetUTXOs([]string) (map[string]*rgb11wallet.BitcoinUTXO, error)
+	})
+	if !ok {
+		return nil, errRGB11BulkUnsupported
+	}
+	return func(points []string) (rgb11CarrierObservation, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var observed rgb11CarrierObservation
+		var err error
+		if source, ok := evidence.(*indexerBitcoinEvidenceProvider); ok {
+			observed, err = source.getUTXOsCtx(ctx, points)
+		} else {
+			observed, err = batch.GetUTXOs(points)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var requestErr *rgb11BatchRequestFailure
+		if errors.As(err, &requestErr) && shouldSwitchIndexer(requestErr.err) && p.l1IndexerClient.getActiveIndexer() == tip.source {
+			// It is safe to prepare a different source only for the next
+			// complete attempt, which rechecks its own height and branch.
+			p.l1IndexerClient.selector()
+		}
+		if len(observed) != 0 {
+			hash, checkErr := tip.hashAt(tip.point.Height)
+			if checkErr != nil {
+				return nil, checkErr
+			}
+			if hash != tip.point.Hash {
+				return nil, fmt.Errorf("RGB11 cold carrier source changed branch during the batch")
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return observed, err
+	}, nil
+}
+
+func (p *Manager) reconcileRGB11AtTip(ctx context.Context, tip *bitcoinMonitorTip, forkHint ...*l1CarrierFork) error {
+	forcedRecovery := len(forkHint) != 0 && forkHint[0] != nil
 	if p == nil || p.rgbManager == nil || p.l1IndexerClient == nil {
+		if forcedRecovery {
+			return ErrRGB11Inconsistent
+		}
 		return nil
 	}
-	// Capture the complete local RGB account catalog while account switching is
-	// excluded, then release the scope lock before any remote chain query. DKVS
-	// exposes only the root account, but every child RGB scope still owns its own
-	// projection/checkpoint state and must be reconciled independently.
+	// Probe only local work; a wallet with no projection or in-flight
+	// transfers neither builds a scoped monitor nor requests past hashes.
 	releaseRGB11Operation := p.beginRGB11Operation()
 	if p.wallet == nil {
 		releaseRGB11Operation()
+		if forcedRecovery {
+			return ErrRGB11WalletLocked
+		}
 		return nil
 	}
-	accounts := p.localRGB11Accounts()
-	if len(accounts) == 0 {
+	addresses := p.localL1AssetAddresses()
+	evidence := p.rgbManager.evidence
+	var standalone *localRGB11Account
+	if len(addresses) == 0 {
 		account, err := p.rgbManager.fixedRGB11ScopeAccount()
 		if err != nil {
 			releaseRGB11Operation()
 			return err
 		}
-		accounts = append(accounts, account)
+		standalone = &account
 	}
-	evidence := p.rgbManager.evidence
 	releaseRGB11Operation()
-	var monitorErr error
+
+	if tip != nil {
+		if forcedRecovery || !p.IsServerMode() {
+			// Do not clear a known-fork marker with proofs read from a
+			// different provider than the accepted replacement checkpoint.
+			if current, ok := evidence.(*indexerBitcoinEvidenceProvider); ok && current != nil && tip.source != nil {
+				evidence = &indexerBitcoinEvidenceProvider{client: tip.source, genesis: current.genesis}
+			} else if p.IsServerMode() {
+				return fmt.Errorf("cannot bind Core asset recovery to its Bitcoin indexer")
+			}
+		}
+		copy := *tip
+		copy.hashAt = shareRGB11HistoricalHashes(tip.point.Height, tip.hashAt)
+		tip = &copy
+		if !p.IsServerMode() && evidence != nil {
+			ctx = context.WithValue(ctx, rgb11CandidateFactsKey{}, newRGB11CandidateEvidence(evidence))
+		}
+	}
+	accounts := make([]localRGB11Account, 0, len(addresses))
+	if standalone != nil {
+		accounts = append(accounts, *standalone)
+	}
+	var workErr error
+	for _, address := range addresses {
+		view, err := p.localL1AssetView(address)
+		if err != nil {
+			workErr = errors.Join(workErr, fmt.Errorf("inspect local RGB11 monitor scope: %w", err))
+			continue
+		}
+		if view == nil && forcedRecovery {
+			workErr = errors.Join(workErr, ErrRGB11OperationScopeChanged)
+			continue
+		}
+		if !rgb11MonitorHasLocalWork(view) || (forcedRecovery && len(view.points) == 0 && !view.pendingChain) {
+			continue
+		}
+		if scope, ok := p.localRGB11ScopeForAddress(address); ok {
+			if account, current := p.materializeLocalRGB11Scope(scope); current {
+				accounts = append(accounts, account)
+				continue
+			}
+		}
+		if forcedRecovery {
+			workErr = errors.Join(workErr, ErrRGB11OperationScopeChanged)
+		}
+	}
+	monitorErr := workErr
 	for _, account := range accounts {
 		scoped, err := p.newScopedRGB11Manager(account)
 		if err != nil {
@@ -240,13 +415,43 @@ func (p *Manager) handleRGB11L1MonitorTick(ctx context.Context) error {
 			continue
 		}
 		scoped.evidence = evidence
-		_, err = runRGB11ManagedOperationWithManager(p, ctx, rgb11ManagedOperationRefresh,
-			func() (*rgb11Manager, error) { return scoped, nil },
-			func(manager *rgb11Manager) (struct{}, error) {
-				chainErr := manager.handleL1MonitorTick(ctx)
-				proxyErr := manager.followRGB11Proxy(ctx)
-				return struct{}{}, errors.Join(chainErr, proxyErr)
-			})
+		selectScope := func() (*rgb11Manager, error) { return scoped, nil }
+		var chainErr, proxyErr error
+		if tip != nil {
+			// Bitcoin confirmations of saved operations are local business
+			// commits, even when the backup transport is offline.
+			_, chainErr = runRGB11ManagedOperationWithManager(p, ctx, rgb11ManagedOperationReconcile, selectScope,
+				func(manager *rgb11Manager) (struct{}, error) {
+					view, err := manager.localL1AssetView()
+					if err != nil || view == nil || (len(view.points) == 0 && !view.pendingChain) {
+						return struct{}{}, err
+					}
+					var forced *RGB11L1ReorgEvent
+					if forcedRecovery {
+						hint := forkHint[0]
+						forced = &RGB11L1ReorgEvent{OldTip: RGB11L1ChainPoint(hint.OldTip), NewTip: tip.point}
+						if hint.Ancestor.valid() {
+							ancestor := RGB11L1ChainPoint(hint.Ancestor)
+							forced.CommonAncestor = &ancestor
+						}
+					}
+					return struct{}{}, manager.handleL1MonitorTick(ctx, tip.point, tip.hashAt, forced, tip)
+				})
+		}
+		// Proxy delivery can still sign, transmit or broadcast; it needs the
+		// original write authorization and is never part of fork recovery.
+		if !forcedRecovery {
+			view, viewErr := scoped.localL1AssetView()
+			proxyErr = viewErr
+			if viewErr == nil && view != nil && view.pendingProxy &&
+				scoped.rgb11ScopeState().coldStartup != rgb11ColdObservePending {
+				_, proxyErr = runRGB11ManagedOperationWithManager(p, ctx, rgb11ManagedOperationRefresh, selectScope,
+					func(manager *rgb11Manager) (struct{}, error) {
+						return struct{}{}, manager.followRGB11Proxy(ctx)
+					})
+			}
+		}
+		err = errors.Join(chainErr, proxyErr)
 		if err != nil {
 			monitorErr = errors.Join(monitorErr, fmt.Errorf("monitor RGB11 scope %d/%d: %w",
 				account.WalletID, account.AccountIndex, err))
@@ -255,36 +460,99 @@ func (p *Manager) handleRGB11L1MonitorTick(ctx context.Context) error {
 	return monitorErr
 }
 
-func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context) error {
-	if p == nil || p.Manager == nil || p.projectionStore == nil || p.l1IndexerClient == nil {
-		return nil
-	}
-	// Wallet services may start before L1 endpoints have been configured.
-	// The client manager otherwise assumes a default indexer already exists.
-	p.l1IndexerClient.mutex.RLock()
-	configured := p.l1IndexerClient.active != nil ||
-		(len(p.l1IndexerClient.indexers) > 0 && p.l1IndexerClient.indexers[0] != nil)
-	p.l1IndexerClient.mutex.RUnlock()
-	if !configured {
-		return nil
-	}
-	height := int64(p.l1IndexerClient.GetSyncHeight())
-	if height < 0 {
-		return nil
-	}
-	hashAt := func(height int64) (string, error) {
-		return p.l1IndexerClient.GetBlockHash(int(height))
-	}
-	tipHash, err := hashAt(height)
-	if err != nil {
-		return fmt.Errorf("get RGB11 L1 tip hash at %d: %w", height, err)
-	}
-	current := RGB11L1ChainPoint{Height: height, Hash: tipHash}
+func rgb11MonitorHasLocalWork(view *l1AssetView) bool {
+	// Historical carriers have a reorg obligation even when the current
+	// account balance is zero. Empty scopes do not have that obligation.
+	return view != nil && (len(view.points) != 0 || view.pendingChain || view.pendingProxy)
+}
 
+func shareRGB11HistoricalHashes(tipHeight int64, lookup func(int64) (string, error)) func(int64) (string, error) {
+	byHeight := make(map[int64]string)
+	return func(height int64) (string, error) {
+		if height >= tipHeight {
+			// A final tip read belongs to each checkpoint's verification,
+			// not to this pass's cached historical observations.
+			return lookup(height)
+		}
+		if hash := byHeight[height]; hash != "" {
+			return hash, nil
+		}
+		hash, err := lookup(height)
+		if err == nil && hash != "" {
+			byHeight[height] = hash
+		}
+		return hash, err
+	}
+}
+
+func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, current RGB11L1ChainPoint,
+	hashAt func(int64) (string, error), forced *RGB11L1ReorgEvent, accepted ...*bitcoinMonitorTip) error {
+	if p == nil || p.Manager == nil || p.projectionStore == nil {
+		return nil
+	}
+	client := !p.accountManagementOwner().IsServerMode()
+	state := p.rgb11ScopeState()
+	if forced != nil {
+		if client && (state.coldStartup == rgb11ColdAwaitAccount || state.coldAligned != nil) {
+			p.markRGB11ClientFork()
+			return errL1BranchRecoveryInProgress
+		}
+		// Bind the actual candidate resolver (including publication-time
+		// evidence checks) to the consumer's accepted branch. Building
+		// the later local monitor checkpoint is not enough.
+		ctx = context.WithValue(ctx, rgb11RecoveryAnchorKey{}, forced.NewTip)
+		if _, err := p.handleL1Reorg(ctx, forced); err != nil {
+			return err
+		}
+		checkpoint, err := buildRGB11L1MonitorCheckpoint(current, hashAt)
+		if err != nil {
+			return err
+		}
+		return p.saveRGB11L1MonitorCheckpoint(checkpoint)
+	}
+
+	healthy := ctx
+	if ctx != nil && client && len(accepted) == 1 && accepted[0] != nil && accepted[0].point == current {
+		healthy = context.WithValue(ctx, rgb11MonitorRefreshKey{}, true)
+	}
+	if client && (state.coldStartup == rgb11ColdAwaitAccount) {
+		// Keep the same former Await scope/checkpoint protected until either
+		// account import or its exact existing cold check has finished.
+		return nil
+	}
+	if state.coldAligned != nil {
+		woke := false
+		if state.coldRetry != nil && len(accepted) == 1 && accepted[0] != nil && accepted[0].point == current {
+			owner := p.accountManagementOwner()
+			owner.mutex.RLock()
+			owner.l1CarrierFrontierMu.Lock()
+			now, err := owner.l1PublicationViewLocked()
+			if ctx.Err() == nil && err == nil && !now.pending.valid() &&
+				owner.l1CarrierRewinds == 0 && owner.l1CarrierApplyActive == 0 &&
+				p.coldAlignedCurrent(state.coldAligned.notice) && owner.alignedNoticeCurrentLocked(state.coldAligned.notice) {
+				woke = p.scopeStates.wakeColdAlignedTip(p.rgb11ScopeKey(), state.coldAligned, current, now)
+			}
+			owner.l1CarrierFrontierMu.Unlock()
+			owner.mutex.RUnlock()
+		}
+		if woke {
+			// Any queued retry starts after the original monitor has released its gates.
+			defer p.accountManagementOwner().startReadyRGB11ColdCheck()
+		}
+	}
 	previous, err := p.loadRGB11L1MonitorCheckpoint()
 	if err != nil {
+		state := p.rgb11ScopeState()
+		if client && errors.Is(err, indexer.ErrKeyNotFound) && state.coldStartup == rgb11ColdObservePending &&
+			state.firstAnchor != nil && len(accepted) == 1 {
+			return p.verifyFirstRGB11Anchor(ctx, accepted[0], state.firstAnchor)
+		}
 		reconciled := false
 		if !errors.Is(err, indexer.ErrKeyNotFound) {
+			if client {
+				p.setRGB11ReconciliationState("error")
+				return err // corrupted metadata is not a fork or permission to replace it
+			}
 			// A corrupt device-local checkpoint cannot establish a common ancestor.
 			// Reconcile fail-closed, then replace it with a fresh chain window.
 			event := &RGB11L1ReorgEvent{OldTip: current, NewTip: current, Deep: true}
@@ -293,23 +561,59 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context) error {
 			}
 			reconciled = true
 		}
+		if state.coldAligned != nil {
+			return nil
+		}
 		if !reconciled {
-			if err := p.refreshRGB11OnHealthyTip(ctx); err != nil {
+			if err := p.refreshRGB11OnHealthyTip(healthy); err != nil {
 				return err
 			}
+		}
+		if client && p.coldCarrierCheckPending() {
+			return nil
 		}
 		checkpoint, buildErr := buildRGB11L1MonitorCheckpoint(current, hashAt)
 		if buildErr != nil {
 			return buildErr
 		}
-		return p.saveRGB11L1MonitorCheckpoint(checkpoint)
+		return p.saveRGB11MonitorTick(checkpoint, false)
 	}
 
-	event, err := detectRGB11L1Reorg(previous, current, hashAt)
+	if previous.Tip == current {
+		if state.coldAligned != nil {
+			return nil
+		}
+		// The block hashes are unchanged. Mempool state can still change.
+		if err := p.refreshRGB11OnHealthyTip(healthy); err != nil {
+			return err
+		}
+		return p.finishRGB11PendingStartup(ctx, nil)
+	}
+	if current.Height < previous.Tip.Height {
+		if client {
+			return nil // a lower client source cannot authorize a rewind
+		}
+		first := previous.Blocks[0].Height
+		if current.Height >= first && previous.Blocks[current.Height-first] == current {
+			// The provider is behind on the same branch, not reporting a fork.
+			return nil
+		}
+	}
+
+	var onConflict []func()
+	if client {
+		onConflict = append(onConflict, p.markRGB11ClientFork)
+	}
+	event, err := detectRGB11L1Reorg(previous, current, hashAt, onConflict...)
 	if err != nil {
 		return err
 	}
-	if event != nil {
+	if event != nil && client {
+		if state.coldAligned != nil && (len(accepted) != 1 || accepted[0] == nil || accepted[0].point != current) {
+			return errL1BranchRecoveryInProgress
+		}
+		return p.reconcileClientRGB11Fork(ctx, event, hashAt, previous, state.coldAligned)
+	} else if event != nil {
 		result, reconcileErr := p.handleL1Reorg(ctx, event)
 		if reconcileErr != nil {
 			return reconcileErr
@@ -317,16 +621,1005 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context) error {
 		Log.Warningf("RGB11 L1 reorg handled old=%d:%s new=%d:%s deep=%v reorged=%d conflicted=%d",
 			event.OldTip.Height, event.OldTip.Hash, event.NewTip.Height, event.NewTip.Hash,
 			event.Deep, result.Reorged, result.Conflicted)
-	} else if err := p.refreshRGB11OnHealthyTip(ctx); err != nil {
+	} else if state.coldAligned != nil {
+		return nil
+	} else if err := p.refreshRGB11OnHealthyTip(healthy); err != nil {
 		return err
 	}
-
-	checkpoint, err := buildRGB11L1MonitorCheckpoint(current, hashAt)
+	checkpointHashAt := hashAt
+	if event == nil {
+		// detectRGB11L1Reorg matched the previous tip on the current
+		// chain; the hashes below it are already known. Keep the builder's
+		// independent check of the new tip after reading new blocks.
+		first := previous.Blocks[0].Height
+		checkpointHashAt = func(height int64) (string, error) {
+			if height >= first && height <= previous.Tip.Height {
+				return previous.Blocks[height-first].Hash, nil
+			}
+			return hashAt(height)
+		}
+	}
+	checkpoint, err := buildRGB11L1MonitorCheckpoint(current, checkpointHashAt)
 	if err != nil {
 		return err
 	}
-	return p.saveRGB11L1MonitorCheckpoint(checkpoint)
+	if event == nil && p.rgb11ScopeState().coldStartup == rgb11ColdObservePending {
+		return p.finishRGB11PendingStartup(ctx, checkpoint)
+	}
+	return p.saveRGB11MonitorTick(checkpoint, true)
 }
+
+func (p *rgb11Manager) verifyFirstRGB11Anchor(ctx context.Context, tip *bitcoinMonitorTip, auth *accountSyncNotice) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	source, ok := p.evidence.(*indexerBitcoinEvidenceProvider)
+	if !ok || source == nil || tip == nil || tip.source == nil || source.client != tip.source {
+		return ErrRGB11Inconsistent
+	}
+	pending, err := p.hasPendingRGB11ChainReconciliation()
+	if err != nil {
+		return err
+	}
+	owner := p.accountManagementOwner()
+	first := &rgb11FirstAnchor{auth: auth, tip: tip, scope: p.rgb11ScopeKey(),
+		epoch: owner.l1CarrierReorgEpoch.Load(), pending: pending}
+	owner.mutex.RLock()
+	authorized := p.firstRGB11AnchorCurrent(first)
+	owner.mutex.RUnlock()
+	if !authorized {
+		if pending {
+			return p.refreshRGB11OnHealthyTip(ctx)
+		}
+		return nil
+	}
+	ctx = context.WithValue(ctx, rgb11FirstAnchorKey{}, first)
+	ctx = context.WithValue(ctx, rgb11ChainObservationKey{}, true)
+	// Do not route through the ordinary pending-only helper: the transfer
+	// may already have settled, and a nil no-op cannot prove a first anchor.
+	if _, err := p.refreshRGB11State(ctx); err != nil {
+		if errors.Is(err, errRGB11FirstAnchorPending) {
+			return nil // the original next tick may obtain complete evidence
+		}
+		return err
+	}
+	p.setRGB11ReconciliationState("idle")
+	// Leave the gate in Observe. The next normal tick must recognize the
+	// saved checkpoint before the existing current-view release.
+	return nil
+}
+
+// The caller holds the owner catalog mutex, before taking Locker/frontier.
+func (p *rgb11Manager) firstRGB11AnchorCurrent(first *rgb11FirstAnchor) bool {
+	owner := p.accountManagementOwner()
+	state := p.rgb11ScopeState()
+	return state.coldStartup == rgb11ColdObservePending && state.firstAnchor == first.auth &&
+		first.auth != nil && first.scope == p.rgb11ScopeKey() && owner.rgbManager != nil &&
+		owner.rgbManager.scopeStates == p.scopeStates && owner.accountNoticeCurrentLocked(*first.auth) &&
+		owner.alignedNoticeCurrentLocked(*first.auth) &&
+		p.checkRGB11CatalogIDLocked(owner) == nil &&
+		owner.checkAccountRestore(first.auth.provider, first.auth.scope) == nil &&
+		owner.checkAccountRestore("wallets", AccountManagedDataGlobalScope) == nil
+}
+
+// Only the regular monitor, after matching the saved checkpoint and running
+// its existing pending reconciliation, can release this startup hold.
+func (p *rgb11Manager) finishRGB11PendingStartup(ctx context.Context, checkpoint *rgb11L1MonitorCheckpoint) error {
+	if p.rgb11ScopeState().coldStartup != rgb11ColdObservePending {
+		return nil
+	}
+	view := p.rgb11AlignedColdView()
+	if view == nil || view.pendingChain {
+		return nil
+	}
+	owner := p.accountManagementOwner()
+	auth := p.rgb11ScopeState().firstAnchor
+	if auth != nil {
+		owner.mutex.RLock()
+		if !p.firstRGB11AnchorCurrent(&rgb11FirstAnchor{auth: auth, scope: p.rgb11ScopeKey()}) {
+			owner.mutex.RUnlock()
+			return nil
+		}
+	}
+	owner.l1CarrierFrontierMu.Lock()
+	state := p.rgb11ScopeState()
+	ready := state.coldStartup == rgb11ColdObservePending && state.ReconciliationState == "idle" &&
+		state.firstAnchor == auth && (ctx == nil || ctx.Err() == nil)
+	var err error
+	if ready && checkpoint != nil {
+		err = p.saveRGB11L1MonitorCheckpoint(checkpoint)
+	}
+	if ready && err == nil {
+		ready = p.scopeStates.finishAlignedColdStartup(p.rgb11ScopeKey(), view, rgb11ColdObservePending, nil)
+	}
+	owner.l1CarrierFrontierMu.Unlock()
+	if auth != nil {
+		owner.mutex.RUnlock()
+	}
+	if ready && err == nil {
+		p.notifyRGB11ChainUpdate()
+	}
+	return err
+}
+
+func (p *rgb11Manager) saveRGB11MonitorTick(checkpoint *rgb11L1MonitorCheckpoint, ack bool) error {
+	owner := p.accountManagementOwner()
+	if owner.IsServerMode() {
+		return p.saveRGB11L1MonitorCheckpoint(checkpoint)
+	}
+	owner.l1CarrierFrontierMu.Lock()
+	defer owner.l1CarrierFrontierMu.Unlock()
+	// A cold check can start while the monitor is awaiting hashes. The
+	// provisional tip must never become that check's pre-existing anchor.
+	if p.coldCarrierCheckPending() {
+		return nil
+	}
+	if err := p.saveRGB11L1MonitorCheckpoint(checkpoint); err != nil {
+		return err
+	}
+	if ack {
+		p.updateRGB11ScopeState(func(state *rgb11ScopeBackupState) { state.ReconciliationState = "idle" })
+	}
+	return nil
+}
+
+func (p *rgb11Manager) markRGB11ClientFork() {
+	owner := p.accountManagementOwner()
+	owner.l1CarrierFrontierMu.Lock()
+	defer owner.l1CarrierFrontierMu.Unlock()
+	p.setRGB11ReconciliationState("reorging")
+}
+
+// Called at the local projection CAS with Locker held. The frontier protects
+// the checkpoint comparison through Flush and the resulting RAM publication.
+func (p *rgb11Manager) stageRGB11ForkCommit(batch indexer.WriteBatch, fork *rgb11ForkCommit) (func(bool), error) {
+	raw, err := encodeRGB11L1MonitorCheckpoint(fork.after)
+	if err != nil {
+		return nil, err
+	}
+	owner := p.accountManagementOwner()
+	owner.l1CarrierFrontierMu.Lock()
+	release := owner.l1CarrierFrontierMu.Unlock
+	if p.coldCarrierCheckPending() || p.rgb11ScopeState().ReconciliationState != "reorging" {
+		release()
+		return nil, errL1BranchRecoveryInProgress
+	}
+	current, err := p.loadRGB11L1MonitorCheckpoint()
+	if err == nil && (current.Tip != fork.before.Tip || !slices.Equal(current.Blocks, fork.before.Blocks)) {
+		err = errRGB11StaleLocal
+	}
+	if err == nil {
+		err = p.projectionStore.StageLocalMetadata(batch, p.l1MonitorMetadataKey(), raw)
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return func(committed bool) {
+		if committed {
+			p.invalidateL1AssetView()
+			p.updateRGB11ScopeState(func(state *rgb11ScopeBackupState) { state.ReconciliationState = "idle" })
+		}
+		release()
+	}, nil
+}
+
+// A client compares only known assignments and signed wallet consumers. A
+// height-only checkpoint cannot locate a missing transaction or certify a
+// different confirmed witness. Keep custody and retry the existing scope.
+func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB11L1ReorgEvent,
+	hashAt func(int64) (string, error), previous *rgb11L1MonitorCheckpoint, cold *rgb11ColdAuth) error {
+	if event.CommonAncestor == nil {
+		return errL1BranchRecoveryInProgress
+	}
+	var frontier *l1PublicationView
+	if cold != nil {
+		var err error
+		frontier, err = p.captureRGB11PublicationView(p.evidence)
+		if err != nil || frontier == nil || frontier.core {
+			return errL1BranchRecoveryInProgress
+		}
+	}
+	id, err := p.RGB11WalletID()
+	if err != nil {
+		return err
+	}
+	current, err := p.readRGB11Local(id)
+	if err != nil {
+		return err
+	}
+	view, err := rgb11wallet.SplitLocalProjection(current.ProjectionRecords, p.rgb11ScopeState().ProofFaults...)
+	if err != nil {
+		return err
+	}
+	historyOnly := p.rgb11HistoryOnlyReceives(current, view)
+	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
+	if err != nil {
+		return err
+	}
+	transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(view.Records)
+	if err != nil {
+		return err
+	}
+	// Healthy scopes may have tracker entries from separate status/raw
+	// requests. A fork uses only pairs from its own fixed-source pass.
+	facts := newRGB11CandidateEvidence(p.evidence)
+	facts.pairedTx = true
+	ctx = context.WithValue(ctx, rgb11CandidateFactsKey{}, facts)
+	statuses := make(map[string]*rgb11wallet.BitcoinTxStatus)
+	ancestor := event.CommonAncestor.Height
+	stableSpends, err := p.rgb11ForkLocker(view.Faults, proofs, ancestor)
+	if err != nil {
+		return err
+	}
+	spliceInputs, spliceWitnesses, err := p.loadRGB11ForkSplices(view.Outputs)
+	if err != nil {
+		return err
+	}
+	forkSpends := make(map[string]int64)
+	activeInputs := rgb11ReservedInputOutpoints(transfers)
+	unknown := false
+	observe := func(id string) *rgb11wallet.BitcoinTxStatus {
+		if status, seen := statuses[id]; seen {
+			return status
+		}
+		status, err := facts.GetTxStatus(id)
+		if err != nil || !validRGB11ObservedTxStatus(status, id) || (!status.InMempool && !status.Confirmed) {
+			status = nil
+		} else if status.Confirmed {
+			if status.BlockHeight <= 0 || status.BlockHeight > event.NewTip.Height || status.BlockHash == "" {
+				status = nil
+			} else if hash, err := hashAt(status.BlockHeight); err != nil || hash != status.BlockHash {
+				status = nil
+			}
+		}
+		statuses[id] = status
+		return status
+	}
+	knownSends := make(map[string]string)
+	for _, state := range transfers {
+		if state.Direction == "send" && state.Status == "settled" {
+			for _, point := range state.InputOutPoints {
+				knownSends[point] = state.WitnessTxID
+			}
+		}
+	}
+	receives := rgb11ReceiveWitnesses(transfers)
+	journals, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(view.Records)
+	if err != nil {
+		return err
+	}
+	signed := make(map[string]*rgb11wallet.PendingTransfer, len(journals))
+	for _, journal := range journals {
+		if journal.State.Direction == "send" && len(journal.SignedTx) != 0 {
+			signed[journal.State.WitnessTxID] = journal
+		}
+	}
+	work := view.Records
+	sendOwners := make(map[string]string)
+	sendChanges := make(map[string]string)
+	sendSpends := make(map[string]int64)
+	confirmedSends := make(map[string]*rgb11wallet.PendingTransfer)
+	seenSends := make(map[string]bool)
+	for _, journal := range journals {
+		state := &journal.State
+		if !rgb11ForkSendPending(journal) || seenSends[state.WitnessTxID] {
+			continue
+		}
+		if err := checkRGB11PendingTxInputs(journal, true); err != nil {
+			unknown = true
+			continue
+		}
+		if !rgb11PendingHasWitness(journal) {
+			// The attempt is persisted before signing. Leave that intent and
+			// its leases in place without treating it as an on-chain send.
+			unknown = unknown || state.Status != rgb11StatusBroadcastAttempted
+			continue
+		}
+		seenSends[state.WitnessTxID] = true
+		status := observe(state.WitnessTxID)
+		if status == nil || !bytes.Equal(journal.SignedTx, facts.rawTxs[state.WitnessTxID]) {
+			unknown = true
+			continue
+		}
+		if !status.Confirmed || status.Confirmations < max(1, int64(state.MinConfirmations)) {
+			continue
+		}
+		next, err := p.buildRGB11ForkSend(ctx, work, journal, proofs, status)
+		if err != nil {
+			unknown = true
+			continue
+		}
+		for _, point := range state.InputOutPoints {
+			if sendOwners[point] != "" || view.Points[point] {
+				return errL1BranchRecoveryInProgress
+			}
+			sendOwners[point] = journal.ReservationID
+			sendSpends[point] = status.BlockHeight
+		}
+		for _, point := range rgb11PendingChangeOutpoints(journal) {
+			sendChanges[point] = journal.ReservationID
+		}
+		work = next
+		confirmedSends[status.TxID] = journal
+	}
+	var workReceipts map[string]*rgb11wallet.ValidationReceipt
+	if len(confirmedSends) != 0 {
+		proofs, err = rgb11wallet.ProofsFromProjectionSnapshot(work)
+		if err != nil {
+			return err
+		}
+		workReceipts, err = rgb11wallet.ValidationReceiptsFromProjectionSnapshot(work)
+		if err != nil {
+			return err
+		}
+		view.Outputs, err = rgb11wallet.OutputsFromProjectionSnapshot(work)
+		if err != nil {
+			return err
+		}
+	}
+	histories := make(map[string]*rgb11wallet.ValidationReceipt)
+	rechecked := make(map[rgb11RecvRef]int64)
+	requirements := rgb11ProofConfirmationRequirements(transfers)
+	var updates []rgb11wallet.SnapshotProofUpdate
+	for _, proof := range proofs {
+		if proof.Status == "orphaned" {
+			continue
+		}
+		ref := rgb11ProofRecvRef(proof)
+		assignment, linked := receives[ref]
+		stableSpend := proof.Status == "spending" && stableSpends[proof.OutPoint]
+		spentAt := sendSpends[proof.OutPoint]
+		if inputs := spliceInputs[proof.OutPoint]; spentAt == 0 && len(inputs) != 0 && !stableSpend &&
+			knownSends[proof.OutPoint] == "" {
+			var mined *rgb11wallet.BitcoinTxStatus
+			for _, input := range inputs {
+				if activeInputs[proof.OutPoint] || input.source.AssetName != proof.AssetName {
+					continue
+				}
+				status := observe(input.txid)
+				if status == nil || !status.Confirmed || !bytes.Equal(spliceWitnesses[input.txid], facts.rawTxs[input.txid]) {
+					continue
+				}
+				root, err := p.ownSpliceRoot(input.source)
+				if err != nil || root.receipt != proof.ValidationHash {
+					continue
+				}
+				if mined != nil && mined.TxID != status.TxID {
+					mined = nil
+					break
+				}
+				mined = status
+			}
+			if mined == nil {
+				unknown = true
+				continue
+			}
+			spentAt = mined.BlockHeight
+		}
+		if spentAt > 0 {
+			if proof.Status != "spending" {
+				updates = append(updates, rgb11wallet.SnapshotProofUpdate{OutPoint: proof.OutPoint,
+					AssetName: proof.AssetName, Status: "spending", Confirmations: proof.Confirmations})
+				spent := *proof
+				spent.Status = "spending"
+				proof = &spent
+			}
+			forkSpends[proof.OutPoint] = spentAt
+			stableSpend = true
+		}
+		var archive *rgb11SpliceRecipientCompletion
+		if raw, err := p.db.Read(rgb11SpliceRecipientCompleteKey(proof.OutPoint)); err == nil {
+			archive, err = readRGB11SpliceCompletion(raw)
+			if err != nil {
+				unknown = true
+				continue
+			}
+		} else if !errors.Is(err, indexer.ErrKeyNotFound) {
+			return err
+		}
+		if archive != nil && archive.Mined.Height <= ancestor && proof.Status != "spending" {
+			continue // the archived complete witness already has a common-chain anchor
+		}
+		if proof.Status != "spending" && proof.Confirmations <= 0 && !linked &&
+			(archive == nil || archive.Mined.Height <= ancestor) && confirmedSends[proof.WitnessTxID] == nil {
+			continue
+		}
+		id := proof.WitnessTxID
+		if stableSpend && !linked {
+			continue // the exact carrier spend was already applied on the common chain
+		}
+		if proof.Status == "spending" && !stableSpend {
+			id = knownSends[proof.OutPoint]
+		} else if linked {
+			id = assignment
+		} else if id == "" {
+			id = allocationOutpointTxID(proof.OutPoint)
+		}
+		if id == "" {
+			unknown = true
+			continue
+		}
+		status := observe(id)
+		if witness, splice := spliceWitnesses[id]; splice &&
+			(status == nil || !status.Confirmed || !bytes.Equal(witness, facts.rawTxs[id])) {
+			unknown = true
+			continue
+		}
+		if archive != nil && archive.Mined.Height > ancestor && status != nil && proof.Status != "spending" {
+			if status.Confirmed {
+				if proof.Confirmations > 0 && status.BlockHeight == archive.Mined.Height &&
+					status.BlockHash == archive.Mined.Hash && bytes.Equal(facts.rawTxs[id], archive.Witness) {
+					continue
+				}
+				if cold != nil {
+					return errL1BranchRecoveryInProgress // This path can write a splice proof.
+				}
+				done, err := p.refreshClientSpliceAnchor(ctx, event.NewTip, hashAt, proof, archive)
+				if done && err == nil {
+					return errRGB11StaleLocal // this exact proof committed; reload the scope on the next tick
+				}
+				unknown = true
+				if !errors.Is(err, ErrRGB11AssetPreservation) {
+					continue // unavailable exact evidence cannot change projection bytes
+				}
+			} else {
+				unknown = true // keep observing this archived target until confirmation
+			}
+			if proof.Confirmations > 0 && (proof.Status == "valid" || proof.Status == "settled") {
+				updates = append(updates, rgb11wallet.SnapshotProofUpdate{OutPoint: proof.OutPoint,
+					AssetName: proof.AssetName, Status: "valid", Confirmations: 0})
+			}
+			continue
+		}
+		if status == nil {
+			unknown = true
+			continue
+		}
+		if status.Confirmed {
+			if proof.Status == "spending" && !stableSpend {
+				// A retired input can stay retired only if our saved full
+				// spending witness still exists on the replacement branch.
+				if status.BlockHeight > ancestor {
+					raw, rawErr := facts.GetRawTx(id)
+					own := signed[id]
+					if rawErr != nil || own == nil || checkRGB11PendingTxInputs(own, true) != nil ||
+						!bytes.Equal(own.SignedTx, raw) || !containsString(own.State.InputOutPoints, proof.OutPoint) {
+						unknown = true
+						continue
+					}
+				}
+				if !linked {
+					continue
+				}
+				status = observe(assignment)
+				if status == nil || !status.Confirmed {
+					unknown = true
+					continue
+				}
+			}
+			if status.BlockHeight <= ancestor && proof.Confirmations > 0 {
+				continue
+			}
+			own := signed[status.TxID]
+			var changeReceipt *rgb11wallet.ValidationReceipt
+			if pending := confirmedSends[status.TxID]; pending != nil &&
+				pending.ReservationID == sendChanges[proof.OutPoint] && rgb11ForkChangeProof(pending, proof) {
+				own = pending
+				changeReceipt = workReceipts[proof.ConsignmentHash]
+				if changeReceipt == nil {
+					unknown = true
+					continue
+				}
+			}
+			if !p.checkRGB11ForkProof(ctx, facts, histories, own, proof,
+				view.Outputs[proof.OutPoint], status.TxID, changeReceipt) {
+				unknown = true
+				continue
+			}
+			rechecked[ref] = status.Confirmations
+			if proof.Status == "valid" || proof.Status == "settled" {
+				state := "valid"
+				if status.Confirmations >= max(1, requirements[proof.OutPoint]) {
+					state = "settled"
+				}
+				if state != proof.Status || proof.Confirmations != status.Confirmations {
+					updates = append(updates, rgb11wallet.SnapshotProofUpdate{OutPoint: proof.OutPoint,
+						AssetName: proof.AssetName, Status: state, Confirmations: status.Confirmations})
+				}
+			}
+			continue
+		}
+		if status.InMempool && (proof.Status == "valid" || proof.Status == "settled") {
+			updates = append(updates, rgb11wallet.SnapshotProofUpdate{OutPoint: proof.OutPoint,
+				AssetName: proof.AssetName, Status: "valid", Confirmations: 0})
+		} else if status.InMempool {
+			unknown = true // a retired input needs its specific consumer recovery
+		}
+	}
+	if len(updates) != 0 {
+		work, err = rgb11wallet.UpdateProjectionSnapshotProofs(work, updates)
+		if err != nil {
+			return err
+		}
+	}
+	transferChanged := false
+	for _, state := range transfers {
+		if state.Direction != "receive" || state.Status != "settled" && state.Status != "pending" {
+			continue
+		}
+		if historyOnly[state.TransferID] {
+			continue
+		}
+		status := statuses[state.WitnessTxID]
+		if state.Status == "settled" && status == nil {
+			status = observe(state.WitnessTxID)
+		}
+		if status == nil {
+			unknown = unknown || state.Status == "settled"
+			continue
+		}
+		nextState := state.Status
+		if status.InMempool {
+			nextState = "pending"
+		} else if status.BlockHeight > ancestor || state.Status == "pending" {
+			checked := len(state.OutputOutPoints) != 0
+			for _, point := range state.OutputOutPoints {
+				ref := rgb11RecvRef{point, state.ConsignmentHash, state.Asset.Name}
+				checked = checked && rechecked[ref] == status.Confirmations && receives[ref] == state.WitnessTxID
+			}
+			if checked {
+				nextState = "pending"
+				if status.Confirmations >= max(1, int64(state.MinConfirmations)) {
+					nextState = "settled"
+				}
+			} else if state.Status == "settled" {
+				unknown = true
+			}
+		}
+		if nextState != state.Status {
+			state.Status = nextState
+			work, err = rgb11wallet.UpsertLocalTransfer(work, state)
+			if err != nil {
+				return err
+			}
+			transferChanged = true
+		}
+	}
+	checkTip := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hash, err := hashAt(event.NewTip.Height)
+		if err != nil || hash != event.NewTip.Hash {
+			return errL1BranchRecoveryInProgress
+		}
+		return nil
+	}
+	if len(view.Faults) != 0 {
+		if _, err := p.rgb11ForkLocker(view.Faults, nil, ancestor); err != nil {
+			return err
+		}
+	}
+	if cold != nil {
+		// The cold handoff can acknowledge only a proved, effect-free fork.
+		// Never publish changes to proofs, transfers or input reservations here.
+		if unknown || len(updates) != 0 || transferChanged || len(forkSpends) != 0 {
+			return errL1BranchRecoveryInProgress
+		}
+		checkpoint, err := buildRGB11L1MonitorCheckpoint(event.NewTip, hashAt)
+		if err != nil {
+			return err
+		}
+		if err := p.saveRGB11ColdFork(ctx, cold, *frontier, current, previous, checkpoint); err != nil {
+			return err
+		}
+		p.accountManagementOwner().startReadyRGB11ColdCheck()
+		return nil
+	}
+	var forkCommit *rgb11ForkCommit
+	if len(forkSpends) != 0 {
+		if unknown {
+			return errL1BranchRecoveryInProgress
+		}
+		checkpoint, err := buildRGB11L1MonitorCheckpoint(event.NewTip, hashAt)
+		if err != nil {
+			return err
+		}
+		forkCommit = &rgb11ForkCommit{before: previous, after: checkpoint, ancestor: ancestor,
+			sendOwners: sendOwners, sendChanges: sendChanges}
+	}
+	if len(updates) != 0 || transferChanged || len(forkSpends) != 0 {
+		next := *current
+		next.ProjectionRecords, err = view.Merge(work)
+		if err != nil {
+			return err
+		}
+		if err := p.commitRGB11LocalChecked(ctx, current, &next, forkSpends, false, forkCommit, checkTip); err != nil {
+			return err
+		}
+		p.notifyRGB11ChainUpdate()
+	} else if err := checkTip(); err != nil {
+		return err
+	}
+	if unknown {
+		return errL1BranchRecoveryInProgress
+	}
+	if forkCommit != nil {
+		return nil // the projection batch already acknowledged the replacement checkpoint
+	}
+	checkpoint, err := buildRGB11L1MonitorCheckpoint(event.NewTip, hashAt)
+	if err != nil {
+		return err
+	}
+	return p.saveRGB11MonitorTick(checkpoint, true)
+}
+
+func (p *rgb11Manager) saveRGB11ColdFork(ctx context.Context, auth *rgb11ColdAuth, frontier l1PublicationView,
+	snapshot *RGB11WalletSnapshot, before, after *rgb11L1MonitorCheckpoint) error {
+	owner := p.accountManagementOwner()
+	release := p.beginRGB11ReservationRead()
+	defer release()
+	owner.mutex.RLock()
+	defer owner.mutex.RUnlock()
+	if !p.coldAlignedCurrent(auth.notice) || !owner.coldSignedAligned(auth.notice) ||
+		owner.checkAccountRestore("wallets", AccountManagedDataGlobalScope) != nil ||
+		owner.checkAccountWriteLocked(auth.notice.provider, auth.notice.scope) != nil {
+		return errRGB11StaleLocal
+	}
+	owner.l1CarrierFrontierMu.Lock()
+	defer owner.l1CarrierFrontierMu.Unlock()
+	now, err := owner.l1PublicationViewLocked()
+	if err != nil || now != frontier || now.pending.valid() ||
+		owner.l1CarrierRewinds != 0 || owner.l1CarrierApplyActive != 0 {
+		return errRGB11StaleLocal
+	}
+	checkpoint, err := p.loadRGB11L1MonitorCheckpoint()
+	if err != nil || checkpoint.Version != before.Version || checkpoint.Tip != before.Tip ||
+		!slices.Equal(checkpoint.Blocks, before.Blocks) {
+		return errRGB11StaleLocal
+	}
+	actual, err := p.readRGB11LocalLocked(snapshot.WalletID)
+	if err != nil || rgb11SnapshotChanged(snapshot, actual) {
+		return errRGB11StaleLocal
+	}
+	return p.scopeStates.finishColdFork(p.rgb11ScopeKey(), auth, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return p.saveRGB11L1MonitorCheckpoint(after)
+	})
+}
+
+func rgb11ForkSendPending(pending *rgb11wallet.PendingTransfer) bool {
+	state := &pending.State
+	return pending.ChannelSend == nil && state.Direction == "send" && rgbDeliveryReady(pending) &&
+		(state.Status == "broadcast" || state.Status == "pending" || state.Status == rgb11StatusBroadcastAttempted)
+}
+
+func rgb11ForkChangeProof(pending *rgb11wallet.PendingTransfer, proof *rgb11wallet.AllocationProof) bool {
+	witness := pending.State.WitnessTxID
+	if proof.Status == "spending" || proof.WitnessTxID != witness {
+		return false
+	}
+	for _, change := range pending.LocalChanges() {
+		if change.ObjectHash != proof.ConsignmentHash {
+			continue
+		}
+		for _, seal := range change.Seals {
+			if proof.OutPoint != fmt.Sprintf("%s:%d", witness, seal.Vout) {
+				continue
+			}
+			raw, err := seal.StrictBytes()
+			if err == nil && bytes.Equal(raw, proof.SealDisclosure) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Build the existing Direct settlement closure for this exact confirmed
+// witness. The caller has already paired the signed bytes and branch status.
+func (p *rgb11Manager) buildRGB11ForkSend(ctx context.Context, records []rgb11wallet.SnapshotRecord,
+	first *rgb11wallet.PendingTransfer, proofs []*rgb11wallet.AllocationProof,
+	status *rgb11wallet.BitcoinTxStatus) ([]rgb11wallet.SnapshotRecord, error) {
+	if first.ReservationID == "" || !rgb11PendingHasWitness(first) || checkRGB11PendingTxInputs(first, true) != nil {
+		return nil, ErrRGB11Inconsistent
+	}
+	release := p.beginRGB11ReservationRead()
+	batch, err := p.loadRGB11AddressBatch(first)
+	if err == nil {
+		err = p.checkRGB11DurableDispatch(first)
+	}
+	release()
+	if err != nil {
+		return nil, err
+	}
+	objects := make(map[string][]byte)
+	validator := rgb11wallet.NewRGB11ConsensusValidator()
+	for _, pending := range batch {
+		if !rgb11ForkSendPending(pending) || pending.ReservationID != first.ReservationID ||
+			checkRGB11PendingTxInputs(pending, true) != nil ||
+			!equalRGB11StringSet(pending.State.InputOutPoints, first.State.InputOutPoints) ||
+			!slices.Equal(rgb11PendingChangeOutpoints(pending), rgb11PendingChangeOutpoints(first)) ||
+			!pending.SamePreservedChanges(first) || pending.LocalObjectHash != first.LocalObjectHash ||
+			status.Confirmations < max(1, int64(pending.State.MinConfirmations)) ||
+			pending.RecipientObjectHash != pending.State.ConsignmentHash {
+			return nil, ErrRGB11Inconsistent
+		}
+		objects[pending.RecipientObjectHash] = rgb11SnapshotObject(records, pending.RecipientObjectHash)
+	}
+	first.LocalConsignment = rgb11SnapshotObject(records, first.LocalObjectHash)
+	for _, change := range first.LocalChanges() {
+		if change.ObjectHash != "" || len(change.Seals) != 0 {
+			objects[change.ObjectHash] = rgb11SnapshotObject(records, change.ObjectHash)
+			validator.Reveals = append(validator.Reveals, change.Seals...)
+		}
+	}
+	evidence := p.rgb11CandidateFactSource(ctx)
+	consumers, reports, err := rgb11SnapshotConsignmentConsumers(ctx, validator, evidence, objects)
+	if err != nil || len(reports) != len(objects) {
+		return nil, ErrRGB11Inconsistent
+	}
+	for _, pending := range batch {
+		report := reports[pending.RecipientObjectHash]
+		if !slices.ContainsFunc(report.Consumers, func(edge rgb11wallet.ValidatedConsumer) bool {
+			return edge.WitnessTxID == status.TxID && edge.WitnessState == uint8(coreconsignment.WitnessMined)
+		}) {
+			return nil, rgb11wallet.ErrValidationReceipt
+		}
+	}
+	edges := make(map[string]bool)
+	for _, consumer := range consumers {
+		if consumer.WitnessTxID == status.TxID && consumer.WitnessState == uint8(coreconsignment.WitnessMined) {
+			key, err := rgb11ConsumerInputKey(consumer)
+			if err != nil {
+				return nil, err
+			}
+			edges[key] = true
+		}
+	}
+	receipts, err := rgb11wallet.ValidationReceiptsFromProjectionSnapshot(records)
+	if err != nil {
+		return nil, err
+	}
+	carrier := false
+	for _, proof := range proofs {
+		if !containsString(first.State.InputOutPoints, proof.OutPoint) {
+			continue
+		}
+		if proof.Status != "valid" && proof.Status != "settled" && proof.Status != "spending" {
+			return nil, ErrRGB11Inconsistent
+		}
+		receipt := receipts[proof.ConsignmentHash]
+		if receipt == nil {
+			return nil, rgb11wallet.ErrValidationReceipt
+		}
+		contractID, err := rgb11wallet.RGB11ContractIDHex(receipt.ContractID)
+		if err != nil || !edges[rgb11ProofIndexKey(contractID, proof.OperationID, proof.AssignmentType, proof.AssignmentIndex)] {
+			return nil, rgb11wallet.ErrValidationReceipt
+		}
+		carrier = true
+	}
+	if !carrier {
+		return nil, ErrRGB11Inconsistent
+	}
+	records, err = p.addRGB11LocalChangeCandidate(ctx, records, first)
+	if err != nil {
+		return nil, err
+	}
+	for _, pending := range batch {
+		pending.State.Status = "settled"
+		records, err = rgb11wallet.UpsertLocalPending(records, pending)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return records, nil
+}
+
+type rgb11ForkSpliceInput struct {
+	source rgb11wallet.ChannelFunding
+	txid   string
+}
+
+// Completed splice rows remain durable even after leaving the active channel
+// lifecycle. Read only this scope's signed splice-ins on the fork path.
+func (p *rgb11Manager) loadRGB11ForkSplices(outputs map[string]*indexer.TxOutput) (
+	map[string][]rgb11ForkSpliceInput, map[string][]byte, error) {
+	inputs := make(map[string][]rgb11ForkSpliceInput)
+	witnesses := make(map[string][]byte)
+	if len(outputs) == 0 || p.wallet == nil {
+		return inputs, witnesses, nil
+	}
+	walletID := p.wallet.GetWalletId()
+	prefix := []byte(GetDBKeyPrefix() + DB_KEY_RESV + RESV_TYPE_SPLICING + "-")
+	err := p.db.BatchRead(prefix, false, func(key, raw []byte) error {
+		var saved SplicingDataInDB
+		if DecodeFromBytes(raw, &saved) != nil || string(key) != GetResvKey(RESV_TYPE_SPLICING, saved.Id) ||
+			!saved.IsInitiator || !saved.NeedSendSplicingTx || saved.WalletId != walletID ||
+			saved.AssetName == nil || saved.AssetName.Protocol != rgb11wallet.Protocol ||
+			saved.SplicingTx == nil || !saved.SplicingTx.HasWitness() {
+			return nil
+		}
+		switch saved.Status {
+		case RS_SPLICINGIN_STARTED, RS_SPLICINGIN_BROADCASTED, RS_SPLICINGIN_CONFIRMED,
+			RS_SPLICINGIN_ANCHOR_BROADCASTED, RS_SPLICINGIN_ANCHOR_CONFIRMED, RS_CLOSED:
+		default:
+			return nil
+		}
+		pkg, err := rgb11wallet.DecodeChannelPackage(saved.AssetProofs[rgb11wallet.Protocol])
+		if err != nil || pkg == nil || len(pkg.Steps) != 1 {
+			return nil
+		}
+		step := pkg.Steps[0]
+		planned, err := decodeRGB11BroadcastTx(step.Tx)
+		if err != nil || step.Context.Operation != string(STPOpSpliceIn) || step.Context.ChannelID != saved.ChannelId ||
+			step.Context.Entropy != saved.AssetEntropy || step.Context.BitcoinNetwork != GetChainParam().Name ||
+			!sameRGB11UnsignedTx(planned, saved.SplicingTx) {
+			return nil
+		}
+		var signed bytes.Buffer
+		if err := saved.SplicingTx.Serialize(&signed); err != nil {
+			return nil
+		}
+		id := saved.SplicingTx.TxID()
+		if previous, seen := witnesses[id]; !seen {
+			witnesses[id] = signed.Bytes()
+		} else if !bytes.Equal(previous, signed.Bytes()) {
+			witnesses[id] = nil // conflicting local signing records cannot authorize a projection
+		}
+		for _, source := range step.Sources {
+			if outputs[source.OutPoint] == nil || source.AssetName != saved.AssetName.AssetName {
+				continue
+			}
+			matches := 0
+			for _, vin := range saved.SplicingTx.TxIn {
+				if vin != nil && vin.PreviousOutPoint.String() == source.OutPoint {
+					matches++
+				}
+			}
+			if matches == 1 {
+				inputs[source.OutPoint] = append(inputs[source.OutPoint], rgb11ForkSpliceInput{source, id})
+			}
+		}
+		return nil
+	})
+	return inputs, witnesses, err
+}
+
+func (p *rgb11Manager) rgb11ForkLocker(faults []rgb11wallet.ProofFault, proofs []*rgb11wallet.AllocationProof,
+	ancestor int64) (map[string]bool, error) {
+	if len(faults) == 0 && !slices.ContainsFunc(proofs, func(proof *rgb11wallet.AllocationProof) bool {
+		return proof.Status == "spending"
+	}) {
+		return nil, nil
+	}
+	locker := p.utxoLockerL1
+	if locker == nil {
+		return nil, ErrRGB11Inconsistent
+	}
+	locker.mutex.Lock()
+	defer locker.mutex.Unlock()
+	if err := locker.reload(); err != nil {
+		return nil, err
+	}
+	for _, fault := range faults {
+		if height := locker.confirmedCarrierSpends[fault.OutPoint]; height > 0 {
+			if height > ancestor {
+				return nil, errL1BranchRecoveryInProgress
+			}
+			continue // this exact confirmed historical spend needs no active lock
+		}
+		if !isRGB11ExactCarrierMarker(locker.lockmap[fault.OutPoint]) {
+			return nil, errL1BranchRecoveryInProgress
+		}
+	}
+	stable := make(map[string]bool)
+	for _, proof := range proofs {
+		if proof.Status != "spending" {
+			continue
+		}
+		// The existing block-consumer marker records an already applied
+		// spend, including STP inputs without an ordinary send journal.
+		height := locker.confirmedCarrierSpends[proof.OutPoint]
+		if height > 0 && height <= ancestor {
+			stable[proof.OutPoint] = true
+		}
+	}
+	return stable, nil
+}
+
+// Recheck only the local proof whose assignment is on the replacement branch.
+// The RGB receipt binds the full Opout. A local send also binds the signed
+// Bitcoin bytes; a remote consignment may commit only the RGB witness txid.
+func (p *rgb11Manager) checkRGB11ForkProof(ctx context.Context, facts *rgb11CandidateEvidence,
+	histories map[string]*rgb11wallet.ValidationReceipt, own *rgb11wallet.PendingTransfer,
+	proof *rgb11wallet.AllocationProof, output *indexer.TxOutput, witness string,
+	changeReceipt *rgb11wallet.ValidationReceipt) bool {
+	raw, err := facts.GetRawTx(witness)
+	if err != nil || own != nil && (checkRGB11PendingTxInputs(own, true) != nil || !bytes.Equal(own.SignedTx, raw)) {
+		return false
+	}
+	if proof.Status != "spending" {
+		utxo, err := facts.GetUTXO(proof.OutPoint)
+		if err != nil || !rgb11SnapshotOutputMatchesUTXO(output, utxo) || utxo.Confirmations <= 0 {
+			return false
+		}
+	}
+	if changeReceipt != nil {
+		// The Direct candidate already matched this disclosed change seal and
+		// witness in core history. Its selected receipt is still in memory.
+		hash, err := changeReceipt.Hash()
+		allocation := rgb11ValidatedAllocationForProof(proof, changeReceipt, output)
+		return err == nil && hash == proof.ValidationHash && changeReceipt.ConsignmentHash == proof.ConsignmentHash &&
+			allocation != nil && allocation.WitnessTxPtr && p.ownsRGB11Carrier(proof.CarrierBinding, nil) &&
+			bytes.Equal(proof.CarrierBinding.ActualPkScript, output.OutValue.PkScript)
+	}
+	material, checked := histories[proof.ConsignmentHash]
+	if !checked {
+		histories[proof.ConsignmentHash] = nil
+		stored, err := p.projectionStore.LoadValidationReceipt(proof.ConsignmentHash)
+		if err != nil || stored == nil {
+			return false
+		}
+		raw, err := p.projectionStore.LoadObject(proof.ConsignmentHash)
+		if err != nil {
+			return false
+		}
+		history, err := p.validateRGB11ReceiptHistory(ctx, raw, rgb11wallet.NewRGB11ConsensusValidator(), stored)
+		if err != nil {
+			return false
+		}
+		receipt, err := rgb11wallet.SelectHistoricalValidationReceipt(history, stored, nil)
+		if err != nil {
+			return false
+		}
+		want, loadErr := stored.Hash()
+		got, hashErr := receipt.Hash()
+		if loadErr != nil || hashErr != nil || want != got {
+			return false
+		}
+		material = history.MaterialReceipt
+		histories[proof.ConsignmentHash] = material
+	}
+	allocation := rgb11ValidatedAllocationForProof(proof, material, output)
+	return allocation != nil && (allocation.WitnessTxID == witness ||
+		allocation.WitnessTxID == "" && proof.CarrierBinding.CommitmentMethod == "genesis" &&
+			allocationOutpointTxID(proof.OutPoint) == witness)
+}
+
+func (p *rgb11Manager) refreshClientSpliceAnchor(ctx context.Context, point RGB11L1ChainPoint,
+	hashAt func(int64) (string, error), proof *rgb11wallet.AllocationProof, archive *rgb11SpliceRecipientCompletion) (bool, error) {
+	source, ok := p.evidence.(*indexerBitcoinEvidenceProvider)
+	if !ok || source.client == nil {
+		return false, errSpliceRemineUnverified
+	}
+	owner := p.accountManagementOwner()
+	record, err := owner.readRGB11SpliceRecipient(rgb11SpliceRecipientKey(proof.OutPoint), archive.Receipt)
+	if err != nil || record.Scope.ID() != p.localAccountScopeForWallet(p.wallet).ID() || record.Asset != proof.AssetName {
+		return false, ErrRGB11AssetPreservation
+	}
+	witness, err := decodeRGB11BroadcastTx(archive.Witness)
+	if err != nil || !witness.HasWitness() {
+		return false, ErrRGB11AssetPreservation
+	}
+	tip := &bitcoinMonitorTip{point: point, hashAt: hashAt, source: source.client, blockAt: source.client.GetBlock}
+	facts := &clientSpliceFacts{archive: archive}
+	if paired := rgb11TrackedCandidateFacts(ctx); paired != nil && paired.pairedTx {
+		id := witness.TxID()
+		status, raw := paired.statuses[id], paired.rawTxs[id]
+		if status == nil || !status.Confirmed || len(raw) == 0 {
+			return false, errSpliceRemineUnverified
+		}
+		facts.observed = &rgb11AccountWitnessEvidence{raw: raw, confirmations: status.Confirmations,
+			block: l1CarrierPoint{Height: status.BlockHeight, Hash: status.BlockHash}}
+	}
+	return owner.observeRGB11SpliceRecipient(ctx, tip, record, archive.Receipt, witness, facts)
+}
+
+type rgb11ChainObservationKey struct{}
 
 // Ordinary monitoring handles pending transactions only. Cold unlock checks
 // saved carriers once; reorgs retain handleL1Reorg.
@@ -334,7 +1627,12 @@ func (p *rgb11Manager) refreshRGB11OnHealthyTip(ctx context.Context) error {
 	if p == nil || p.Manager == nil || p.projectionStore == nil {
 		return nil
 	}
-	if err := p.checkRGB11Account(rgb11ManagedOperationRefresh); err != nil {
+	state := p.rgb11ScopeState()
+	if state.coldStartup == rgb11ColdAwaitAccount || state.coldAligned != nil {
+		// Do not reconcile a scope until the account manager has aligned it.
+		return nil
+	}
+	if err := p.checkRGB11Account(rgb11ManagedOperationReconcile); err != nil {
 		return err
 	}
 	pending, err := p.hasPendingRGB11ChainReconciliation()
@@ -342,11 +1640,29 @@ func (p *rgb11Manager) refreshRGB11OnHealthyTip(ctx context.Context) error {
 		return err
 	}
 	if pending {
-		if _, err := p.RefreshRGB11State(ctx); err != nil {
-			p.setRGB11ReconciliationState("error")
-			p.notifyRGB11ChainUpdate()
-			return err
+		if ctx == nil {
+			ctx = context.Background()
 		}
+		// The builder uses only already saved transfer/consignment data in
+		// this mode. In particular, don't expire unrelated unused requests.
+		ctx = context.WithValue(ctx, rgb11ChainObservationKey{}, true)
+		_, err := p.RefreshRGB11State(ctx)
+		if err != nil {
+			var advance *rgb11TxAdvance
+			if errors.As(err, &advance) {
+				return nil // bounded refresh was overtaken; next ordinary tick continues
+			}
+			var isolated *rgb11IsolatedProofDamage
+			if !errors.As(err, &isolated) {
+				p.setRGB11ReconciliationState("error")
+				p.notifyRGB11ChainUpdate()
+				return err
+			}
+
+		}
+	} else if p.rgb11ScopeState().ReconciliationState == "idle" {
+		// Nothing changed; a global wallet update would rebuild the PWA view.
+		return nil
 	}
 	p.setRGB11ReconciliationState("idle")
 	p.notifyRGB11ChainUpdate()

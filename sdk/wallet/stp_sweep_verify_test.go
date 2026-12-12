@@ -2,7 +2,7 @@ package wallet
 
 import (
 	"bytes"
-	"strings"
+	"encoding/json"
 	"testing"
 
 	"github.com/btcsuite/btcd/txscript"
@@ -48,24 +48,27 @@ func TestSTPSweepRGB11ExportsOnlyBoundPublicMaterial(t *testing.T) {
 			Context: rgb11wallet.ChannelContext{Entropy: [32]byte{99}, ChannelID: "private-channel"}}}}
 	encoded, err := rgb11wallet.EncodeChannelPackage(pkg)
 	require.NoError(t, err)
-	proof, err := STPSweepRGB11Proof(tx, map[string][]byte{"rgb11": encoded})
+	materials, err := STPSweepSigningProofs(tx, map[string][]byte{"rgb11": encoded})
 	require.NoError(t, err)
+	var proof RGB11SigningProof
+	require.NoError(t, json.Unmarshal(materials["rgb11"], &proof))
 	require.Equal(t, []byte("public proof"), proof.Consignment)
 	require.Equal(t, [][]byte{[]byte("public seal")}, proof.ChangeSeals)
 	// Returned slices must not alias the private lifecycle record.
 	proof.Consignment[0] = 'x'
-	proof2, err := STPSweepRGB11Proof(tx, map[string][]byte{"rgb11": encoded})
+	materials, err = STPSweepSigningProofs(tx, map[string][]byte{"rgb11": encoded})
 	require.NoError(t, err)
-	require.Equal(t, []byte("public proof"), proof2.Consignment)
+	require.NoError(t, json.Unmarshal(materials["rgb11"], &proof))
+	require.Equal(t, []byte("public proof"), proof.Consignment)
 	changed := tx.Copy()
 	changed.TxOut[0].Value++
-	_, err = STPSweepRGB11Proof(changed, map[string][]byte{"rgb11": encoded})
+	_, err = STPSweepSigningProofs(changed, map[string][]byte{"rgb11": encoded})
 	require.Error(t, err)
-	_, err = STPSweepRGB11Proof(tx, map[string][]byte{"rgb11": []byte("invalid")})
+	_, err = STPSweepSigningProofs(tx, map[string][]byte{"rgb11": []byte("invalid")})
 	require.Error(t, err)
-	proof, err = STPSweepRGB11Proof(tx, nil)
+	materials, err = STPSweepSigningProofs(tx, nil)
 	require.NoError(t, err)
-	require.Nil(t, proof)
+	require.Nil(t, materials)
 }
 
 func TestSTPServerSweepRejectsUnknownProoflessCommitmentsBeforeIO(t *testing.T) {
@@ -137,7 +140,7 @@ func TestSTPServerSweepHistoricalBRC20View(t *testing.T) {
 		name  string
 		asset indexer.AssetName
 	}{
-		{"rgb11-flag-is-not-history", indexer.AssetName{Protocol: "rgb11", Type: indexer.ASSET_TYPE_FT, Ticker: strings.Repeat("a", 64)}},
+		{"rgb11-flag-is-not-history", indexer.AssetName{Protocol: "rgb11", Type: indexer.ASSET_TYPE_FT, Ticker: "sweep@aaaa"}},
 		{"unknown-true-is-not-history", indexer.AssetName{Protocol: "unknown-protocol", Type: indexer.ASSET_TYPE_FT, Ticker: "token"}},
 	} {
 		t.Run(marker.name, func(t *testing.T) {

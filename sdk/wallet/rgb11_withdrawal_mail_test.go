@@ -10,7 +10,6 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
-	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 	swire "github.com/sat20-labs/satoshinet/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -56,7 +55,7 @@ func TestRGB11WithdrawalMailBindsExactArchive(t *testing.T) {
 	mail := [][]byte{raw}
 	binding, err := signRGB11WithdrawalMail(local, "test-contract", tx.TxID(), mail)
 	require.NoError(t, err)
-	proof := &wwire.RGB11SigningProof{RecipientMail: mail, RecipientMailSignature: binding}
+	proof := &RGB11SigningProof{RecipientMail: mail, RecipientMailSignature: binding}
 
 	got, err := checkRGB11WithdrawalMail("test-contract", tx, proof, sender)
 	require.NoError(t, err)

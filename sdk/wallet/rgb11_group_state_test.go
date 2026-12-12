@@ -23,7 +23,14 @@ func prepareRGBGroup(t *testing.T, manager *Manager, state accountGroupState,
 	if state != accountGroupInactive {
 		t.Fatalf("unsupported RGB account group state %q", state)
 	}
-	remote := newRGB11MemoryDKVSHTTP()
+	prepareInactiveRGBGroup(t, manager, newRGB11MemoryDKVSHTTP(), false)
+}
+
+func prepareInactiveRGBGroup(t *testing.T, manager *Manager, remote *rgb11MemoryDKVSHTTP, reopening bool) {
+	t.Helper()
+	remote.mu.Lock()
+	oldSnapshots, oldDeltas := remote.snapshotCalls, remote.deltaCalls
+	remote.mu.Unlock()
 	configureRGB11DKVSTestManager(manager, remote)
 	t.Cleanup(func() {
 		manager.StopDKVSSync()
@@ -32,9 +39,13 @@ func prepareRGBGroup(t *testing.T, manager *Manager, state accountGroupState,
 	})
 	discoverInactiveAccount(t, manager)
 	remote.mu.Lock()
-	snapshots := remote.snapshotCalls
+	snapshots, deltas := remote.snapshotCalls-oldSnapshots, remote.deltaCalls-oldDeltas
 	remote.mu.Unlock()
-	if snapshots == 0 {
+	if reopening {
+		if snapshots != 0 || deltas == 0 {
+			t.Fatalf("reopened inactive RGB group must use the known endpoint baseline: snapshots=%d deltas=%d", snapshots, deltas)
+		}
+	} else if snapshots == 0 {
 		t.Fatal("inactive RGB group did not receive an endpoint snapshot")
 	}
 	t.Cleanup(func() {

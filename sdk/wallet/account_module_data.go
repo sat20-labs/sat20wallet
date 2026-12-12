@@ -198,22 +198,38 @@ func validateAccountWalletState(state account.ManagedState) error {
 }
 
 // Called only by importAccountValue, after validation and the durable restore marker.
-func (p *Manager) importAccountPayload(entry account.ManagedEntry, catalog AccountManagedDataCatalog, payload []byte) error {
+func (p *Manager) importAccountPayload(entry account.ManagedEntry, catalog AccountManagedDataCatalog, payload []byte, deferToNotice bool,
+	settlement ...*rgb11AccountSettlement) (bool, error) {
 	if entry.Provider == "wallets" {
 		state, err := account.DecodeManagedState(payload)
 		if err != nil {
-			return err
+			return false, err
 		}
-		return p.importAccountWallets(state)
+		return false, p.importAccountWallets(state)
 	}
 	if entry.Provider == rgb11AccountManagedProviderID {
 		if err := p.verifyRGB11PublicRecoveryReferences(account.ManagedDataBundle{Items: []account.ManagedDataItem{{Provider: entry.Provider, Scope: entry.Scope, Payload: payload}}}); err != nil {
-			return err
+			return false, err
 		}
 	}
 	selected, err := accountScopeCatalog(catalog, entry.Scope)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return p.accountProvider(entry.Provider).Import(selected, []AccountManagedDataPayload{{Scope: entry.Scope, Payload: payload}})
+	provider := p.accountProvider(entry.Provider)
+	payloads := []AccountManagedDataPayload{{Scope: entry.Scope, Payload: payload}}
+	rgb, isRGB := provider.(*rgb11AccountManagedDataProvider)
+	if len(settlement) == 1 && settlement[0] != nil {
+		if !isRGB || settlement[0].scope != entry.Scope {
+			return false, rgb11ManualConflict("", "", "")
+		}
+		return rgb.importSelected(selected, payloads, settlement[0], deferToNotice)
+	}
+	if deferToNotice && isRGB {
+		return rgb.importSelected(selected, payloads, nil, true)
+	}
+	if reporter, ok := provider.(accountImportReporter); ok {
+		return reporter.importWithChanges(selected, payloads)
+	}
+	return false, provider.Import(selected, payloads)
 }

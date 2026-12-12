@@ -46,10 +46,11 @@ type MsgTx struct {
 }
 
 type TxAssetInfo struct {
-	TxId         string
-	TxHex        string
-	InputAssets  []*indexer.AssetsInUtxo // 与输入索引一一对应
-	OutputAssets []*indexer.AssetsInUtxo // 与输出索引一一对应
+	L1StatusUnknown bool
+	TxId            string
+	TxHex           string
+	InputAssets     []*indexer.AssetsInUtxo // 与输入索引一一对应
+	OutputAssets    []*indexer.AssetsInUtxo // 与输出索引一一对应
 }
 
 

@@ -1,5 +1,7 @@
 package wallet
 
+import "errors"
+
 // Finish only per-key receipts. This path does not receive remote state or
 // grant business eligibility; its cleanup may safely be retried locally.
 func (p *Manager) finishAccountManagedACK(client *SatsNetDKVSClient, entry *DKVSBatchOutboxEntry) error {
@@ -29,6 +31,10 @@ func (p *Manager) finishReadyAccountACKsLocked() error {
 			continue
 		}
 		if err := p.finishAccountKVACKLocked(client, entry); err != nil {
+			if errors.Is(err, errRGBSpliceCatalogHeld) {
+				cleanup = accountACKCleanup(entry, err)
+				continue // only this acknowledged key is waiting on its B receipt
+			}
 			return accountACKCleanup(entry, err)
 		}
 		if err := store.DiscardOutbox(entry); err != nil {

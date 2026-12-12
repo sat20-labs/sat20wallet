@@ -231,10 +231,9 @@ await assertNotContains('store/wallet.ts', [
   'satsnetStp.start()',
 ], 'Obsolete STP start calls removed');
 
-await assertContains('components/wallet/HomeHeader.vue', [
+await assertNotContains('components/wallet/HomeHeader.vue', [
   'TranscendingMode',
-  'showTranscendingMode',
-], 'Mode switch entry');
+], 'Mode switch removed');
 
 await assertContains('components/wallet/AssetList.vue', [
   'ChannelCard',
@@ -244,12 +243,44 @@ await assertContains('components/wallet/AssetList.vue', [
   'unlock',
   'LockWithExpandConfirmDialog',
   'confirmLockWithExpand',
+  'await walletManager.prepareAssetOperation(type,',
 ], 'Channel asset operations');
 
+await assertNotContains('components/wallet/AssetList.vue', [
+  'getCrossLayerContractURL(',
+  'getDeployedContractStatus(',
+  'getFeeForDeployContract(',
+  'contractType: TRANSCEND_TEMPLATE',
+  'walletStore.accountIndex !== 0',
+], 'Asset operation UI does not choose markets or interpret protocol eligibility');
+
 await assertContains('components/asset/BalanceSummary.vue', [
-  'LockWithExpandConfirmDialog',
-  'confirmLockWithExpand',
-], 'Balance channel lock expansion flow');
+  "emit('asset-action',",
+], 'Native balance actions share the asset flow');
+
+await assertContains('components/wallet/ChannelCard.vue', [
+  'channelAddress',
+  'await satsnetStp.previewChannelFunding()',
+  "if (view.fundingAction !== 'rebuild')",
+  'channel.value?.assetActionsReady',
+  'fundingView.value?.canReviewExpand',
+  'addressAssets',
+], 'Channel address and recovery choices');
+
+await assertContains('store/channel.ts', [
+  'await satsnetStp.getChannelOverview()',
+  'addressAssets.value = view.addressAssets',
+], 'Channel display uses SDK-prepared inventory');
+
+await assertNotContains('store/channel.ts', [
+  'satsnetStp.previewChannelFunding()',
+  'getMinerInfo(',
+  'getAssetSummary(',
+], 'Funding eligibility is checked when requested, after Channel display');
+
+await assertNotContains('components/wallet/ChannelCard.vue', [
+  'addressAssets.value.length',
+], 'Asset rows never decide which funding action is available');
 
 await assertContains('entrypoints/popup/pages/wallet/Setting.vue', [
   'EscapeHatch',

@@ -203,16 +203,37 @@ func (p *Manager) finalizePeerForceClose(channel *Channel, generation channelSaf
 		if err != nil || actual.TxID() != txid {
 			return fmt.Errorf("peer channel force-close canonical transaction is unavailable")
 		}
+		channel.Mutex.RLock()
+		ref := channel.rgbOwnerRef.Load()
+		useOwner := ref != nil && ref.matches(&channel.ChannelInDB)
+		channel.Mutex.RUnlock()
+		var proofFrame *ChannelInDB
+		if useOwner {
+			proofFrame, err = p.detachedRGBChannel(ref)
+			if err != nil {
+				return err
+			}
+		}
 		channel.Mutex.Lock()
-		if p.GetChannel(channel.ChannelId) != channel || !channelSafetyTransitionMatches(channel, generation) {
+		if p.GetChannel(channel.ChannelId) != channel || !channelSafetyTransitionMatches(channel, generation) ||
+			useOwner && channel.rgbOwnerRef.Load() != ref {
 			channel.Mutex.Unlock()
 			return fmt.Errorf("channel changed during peer channel force-close")
+		}
+		proofs := channel.RemoteCommitment.AssetProofs
+		if proofFrame != nil {
+			if proofFrame.RemoteCommitment == nil || proofFrame.RemoteCommitment.CommitTx == nil ||
+				proofFrame.RemoteCommitment.CommitTx.TxID() != txid {
+				channel.Mutex.Unlock()
+				return fmt.Errorf("peer force-close changed its exact owner proof parent")
+			}
+			proofs = proofFrame.RemoteCommitment.AssetProofs
 		}
 		packageTxs := []*wire.MsgTx{actual}
 		packageTxs = append(packageTxs, channel.RemoteCommitment.NextTxs...)
 		// Observing the server's current main is not the client's choice to
 		// withdraw. Protocol successors remain automatic; signed Others and
-		// RGBClientRecovery stay intact on the commitment for an explicit choice.
+		// the auxiliary recovery branches stay intact on the commitment for an explicit choice.
 		if !channel.IsInitiator {
 			packageTxs = appendCommitmentOtherTxs(packageTxs, channel.RemoteCommitment)
 		}
@@ -232,7 +253,7 @@ func (p *Manager) finalizePeerForceClose(channel *Channel, generation channelSaf
 		resv := &ClosingReservation{ClosingDataInDB: ClosingDataInDB{
 			ReservationBase: NewReservationBase(p.GenerateNewResvId(), false, 0, channel.LocalWallet()),
 			ChannelId:       channel.ChannelId, CloseTx: actual, PreTxs: packageTxs,
-			AssetProofs: cloneSTPAssetProofs(channel.RemoteCommitment.AssetProofs),
+			AssetProofs: cloneSTPAssetProofs(proofs),
 			DeAnchorTx:  channel.RemoteCommitment.DeAnchorTx,
 		}, Channel: channel}
 		err = p.persistForceCloseLocked(resv, resv.ClosingDataInDB, CS_CLOSE_FORCELY_SWEEP_BROADCASTED)
@@ -293,20 +314,20 @@ func (p *Manager) handleRevokedCommitment(channel *Channel, generation channelSa
 }
 
 func (p *Manager) completePunishBroadcast(channelID, commitTxID, punishTxID string) error {
-	if err := p.completePunishBroadcastState(channelID, commitTxID); err != nil {
+	var notify bool
+	if err := p.completePunishBroadcastState(channelID, commitTxID, &notify); err != nil {
 		return err
 	}
-	p.SendMessageToUpper(MSG_CHANNEL_PUNISHED, punishTxID)
+	if notify {
+		p.SendMessageToUpper(MSG_CHANNEL_PUNISHED, punishTxID)
+	}
 	return nil
 }
 
-func (p *Manager) completePunishBroadcastState(channelID, commitTxID string) error {
+func (p *Manager) completePunishBroadcastState(channelID, commitTxID string, notice ...*bool) error {
 	tower := p.GetWatchTower()
 	if tower == nil {
 		return fmt.Errorf("watchtower is not initialized")
-	}
-	if err := tower.importRGB11Punishment(channelID, commitTxID); err != nil {
-		return err
 	}
 	channel := p.FindChannel(channelID)
 	if channel == nil {
@@ -319,8 +340,15 @@ func (p *Manager) completePunishBroadcastState(channelID, commitTxID string) err
 	if err := p.persistTerminalTransition(channel, generation, CS_CLOSED_UNEXPECTED); err != nil {
 		return err
 	}
-	if err := tower.completePunishCleanup(channelID, commitTxID); err != nil {
+	signed, err := loadSTPPunishChain(p.db, channelID, commitTxID)
+	if err != nil {
 		return err
+	}
+	if err := tower.completePunishCleanup(channelID, commitTxID, signed.NoticeOnBroadcast); err != nil {
+		return err
+	}
+	if len(notice) != 0 {
+		*notice[0] = signed.NoticeOnBroadcast
 	}
 	return nil
 }

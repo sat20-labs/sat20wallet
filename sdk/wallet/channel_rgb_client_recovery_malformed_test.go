@@ -7,12 +7,12 @@ import "testing"
 // make this test pass before it reaches the stored-slot check.
 func TestSTPRGBRecoveryRejectsMalformedStoredSlotWithoutPanic(t *testing.T) {
 	f, encoded := rgbRecoveryExchangeFixture(t)
-	f.channel.RemoteCommitment.RGBClientRecovery.CommitTx = nil
+	f.channel.RemoteCommitment.AuxiliaryRecovery["rgb11"].CommitTx = nil
 	var gotErr error
 	var panicValue any
 	func() {
 		defer func() { panicValue = recover() }()
-		_, gotErr = validateRGBClientRecovery(f.channel, encoded)
+		_, gotErr = verifyAuxiliaryRecoveryReply(f.channel, map[string][]string{"rgb11": encoded})
 	}()
 	if panicValue != nil {
 		t.Fatalf("malformed stored RGB recovery must return an error without panic: %v", panicValue)
@@ -20,7 +20,7 @@ func TestSTPRGBRecoveryRejectsMalformedStoredSlotWithoutPanic(t *testing.T) {
 	if gotErr == nil {
 		t.Fatal("malformed stored RGB recovery without a transaction was accepted")
 	}
-	if f.channel.RemoteCommitment.RGBClientRecovery.CommitTx != nil {
+	if f.channel.RemoteCommitment.AuxiliaryRecovery["rgb11"].CommitTx != nil {
 		t.Fatal("rejection rebuilt or replaced the malformed stored recovery")
 	}
 }

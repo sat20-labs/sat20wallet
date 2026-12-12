@@ -29,7 +29,17 @@ func (e *namingObservationEvidence) GetUTXO(string) (*rgb11wallet.BitcoinUTXO, e
 	return nil, errors.New("UI observation must not read the network")
 }
 
-func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
+type rgb11NamingIssueFixture struct {
+	manager           *Manager
+	evidence          *rgb11FlowEvidence
+	address, outpoint string
+	rpc               *rgb11FlowIndexer
+	remote            *rgb11MemoryDKVSHTTP
+	client            *rgb11MessageNodeClient
+}
+
+func newRGB11NamingIssueFixture(t *testing.T) rgb11NamingIssueFixture {
+	t.Helper()
 	previous := _chain
 	_chain = "testnet4"
 	t.Cleanup(func() { _chain = previous })
@@ -70,6 +80,12 @@ func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
 	if manager.wallet.GetAddress() != address {
 		t.Fatal("activated issuer changed fixture wallet")
 	}
+	return rgb11NamingIssueFixture{manager: manager, evidence: evidence, address: address, outpoint: origin, rpc: rpc, remote: remote, client: client}
+}
+
+func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
+	f := newRGB11NamingIssueFixture(t)
+	manager, evidence, address := f.manager, f.evidence, f.address
 	issued, err := manager.IssueRGB11Asset(context.Background(), RGB11IssueRequest{
 		Schema: "NIA", Ticker: "NAMING", Name: "Naming test", Precision: 0, Amounts: []uint64{1000}, MinConfirmations: 1,
 	})
@@ -84,12 +100,15 @@ func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
 	}
 	info := before.TickerInfos[0]
 	want := "naming@" + address[len(address)-12:]
-	id := issued.AssetName.Ticker
+	id, err := rgb11wallet.RGB11ContractIDHex(issued.ContractID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	canonical := "rgb11:f:naming@" + id[len(id)-4:]
-	if info.Ticker != want || info.AssetKey != issued.AssetName.String() || info.ContractID != issued.ContractID ||
+	if info.DisplayTicker != want || info.AssetKey != issued.AssetName.String() || info.ContractID != issued.ContractID ||
 		info.GenesisAddress != address || info.CanonicalName != canonical || info.Verified {
 		t.Fatalf("wrong naming view: ticker=%q canonical=%q verified=%t, want ticker=%q canonical=%q and unverified",
-			info.Ticker, info.CanonicalName, info.Verified, want, canonical)
+			info.DisplayTicker, info.CanonicalName, info.Verified, want, canonical)
 	}
 	beforeAssets, err := json.Marshal(before.Assets)
 	if err != nil {
@@ -106,7 +125,7 @@ func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.TickerInfos[0].Ticker != "my local RGB asset" || after.TickerInfos[0].AssetKey != info.AssetKey ||
+	if after.TickerInfos[0].DisplayTicker != "my local RGB asset" || after.TickerInfos[0].AssetKey != info.AssetKey ||
 		after.TickerInfos[0].CanonicalName != canonical || after.TickerInfos[0].Verified ||
 		after.TickerInfos[0].ContractID != info.ContractID || !bytes.Equal(beforeAssets, afterAssets) || observation.reads != 0 {
 		t.Fatalf("local rename affected identity/balance or read network: %+v reads=%d", after.TickerInfos[0], observation.reads)
@@ -119,7 +138,7 @@ func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
 	}
 	foundAlias := false
 	for _, record := range records {
-		if record.Key == "local-name-"+issued.AssetName.Ticker {
+		if record.Key == "local-name-"+id {
 			foundAlias = string(record.Value) == "my local RGB asset"
 		}
 	}
@@ -149,7 +168,7 @@ func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
 	if recipientWallet == nil {
 		t.Fatal("create recipient fixture")
 	}
-	recipient := newRGB11ActivatedFlowAccount(t, "comfort very add tuition senior run eight snap burst appear exile dutch", remote, client, evidence, rpc)
+	recipient := newRGB11ActivatedFlowAccount(t, "comfort very add tuition senior run eight snap burst appear exile dutch", f.remote, f.client, evidence, f.rpc)
 	if recipient.wallet.GetAddress() != recipientWallet.GetAddress() {
 		t.Fatal("activated recipient changed fixture wallet")
 	}
@@ -157,7 +176,7 @@ func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	received, err := recipient.GetRGB11State()
-	if err != nil || len(received.TickerInfos) != 1 || received.TickerInfos[0].Ticker != want || received.TickerInfos[0].GenesisAddress != address ||
+	if err != nil || len(received.TickerInfos) != 1 || received.TickerInfos[0].DisplayTicker != want || received.TickerInfos[0].GenesisAddress != address ||
 		received.TickerInfos[0].CanonicalName != canonical || received.TickerInfos[0].Verified {
 		t.Fatalf("receiver changed provider origin or inherited local alias: %+v %v", received, err)
 	}
@@ -176,7 +195,7 @@ func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
 		t.Fatalf("cold rename must read durable metadata: %v", err)
 	}
 	received, err = recipient.GetRGB11State()
-	if err != nil || len(received.TickerInfos) != 1 || len(received.Assets) != 0 || received.TickerInfos[0].AssetKey != issued.AssetName.String() || received.TickerInfos[0].Ticker != "receiver reload alias" {
+	if err != nil || len(received.TickerInfos) != 1 || len(received.Assets) != 0 || received.TickerInfos[0].AssetKey != issued.AssetName.String() || received.TickerInfos[0].DisplayTicker != "receiver reload alias" {
 		t.Fatalf("zero-balance imported contract disappeared after restart: %+v %v", received, err)
 	}
 	if err := recipient.SwitchAccount(1); err != nil {

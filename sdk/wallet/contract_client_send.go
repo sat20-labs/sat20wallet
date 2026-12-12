@@ -158,15 +158,13 @@ func (p *Manager) coBatchSendV3WithMaxConfirmedInputHeight(localWallet common.Wa
 	if asset == nil {
 		return "", 0, fmt.Errorf("invalid asset name %s", assetNameStr)
 	}
-	// RGB's Bitcoin OP_RETURN is its consensus commitment. The contract
-	// invoice is carried by the authenticated peer message, and includes a
-	// full immutable contract ID instead of a short ticker.
-	if asset.Protocol == "rgb11" {
-		if len(memo) > 4096 {
-			return "", 0, fmt.Errorf("RGB11 contract invoice is too large")
-		}
-	} else if len(memo) > txscript.MaxDataCarrierSize {
-		return "", 0, fmt.Errorf("too large data %d in op_return", len(memo))
+	adapter := assetCoSendAdapter(asset)
+	memoLimit := txscript.MaxDataCarrierSize
+	if adapter != nil {
+		memoLimit = adapter.maxAssetContractMemo()
+	}
+	if len(memo) > memoLimit {
+		return "", 0, fmt.Errorf("contract signing memo exceeds its %d-byte limit", memoLimit)
 	}
 	tickerInfo := p.getTickerInfo(asset)
 	if tickerInfo == nil {
@@ -180,16 +178,12 @@ func (p *Manager) coBatchSendV3WithMaxConfirmedInputHeight(localWallet common.Wa
 	if channelID == "" {
 		return "", 0, fmt.Errorf("invalid channel address")
 	}
-	if asset.Protocol == "rgb11" {
-		md, err := json.Marshal(wwire.RemoteSignMoreData_Contract{ContractURL: contractURL,
-			InvokeCount: invokeCount, StaticMerkleRoot: static, RuntimeMerkleRoot: runtime, MoreData: memo, RGB11Withdrawal: sendDeAnchorTx})
-		if err != nil {
-			return "", 0, err
-		}
-		if sendDeAnchorTx {
-			return p.SendRGB11ContractWithdrawal(localWallet, dest, assetNameStr, feeRate, channelID, reason, md, excludeRecentBlock, maxConfirmedInputHeight)
-		}
-		return p.sendRGB11FromChannelAtHeight(localWallet, dest, assetNameStr, feeRate, channelID, reason, md, payFeeByCurrentAddress, excludeRecentBlock, maxConfirmedInputHeight)
+	if adapter != nil {
+		return adapter.sendChannelAsset(p, stpAssetCoSendRequest{wallet: localWallet, destinations: dest,
+			name: assetNameStr, channel: channelID, reason: reason, contract: contractURL, feeRate: feeRate,
+			memo: memo, invokeCount: invokeCount, staticRoot: static, runtimeRoot: runtime,
+			payFeeLocally: payFeeByCurrentAddress, excludeRecent: excludeRecentBlock, descend: sendDeAnchorTx,
+			maxConfirmedInputHeight: maxConfirmedInputHeight})
 	}
 
 	protocol, err := STPAssetProtocolFor(asset, STPOpTransfer)

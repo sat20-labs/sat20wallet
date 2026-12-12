@@ -1,6 +1,9 @@
 <template>
+  <div v-if="autopay?.status === 'unverified'" class="mb-3 flex items-center justify-end">
+    <Button size="sm" variant="ghost" @click="openFunding">{{ t('accountManagement.dkvsPaymentDetails') }}</Button>
+  </div>
   <div
-    v-if="autopay && autopay.status !== 'ready'"
+    v-else-if="autopay && autopay.status !== 'ready'"
     class="mb-3 flex items-start justify-between gap-3 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3"
   >
     <div class="flex min-w-0 items-start gap-2">
@@ -14,8 +17,8 @@
         </div>
       </div>
     </div>
-    <Button v-if="autopay.can_fund" size="sm" variant="outline" class="shrink-0" @click="openFunding">
-      {{ t('accountManagement.dkvsPay') }}
+    <Button size="sm" variant="outline" class="shrink-0" @click="openFunding">
+      {{ t('accountManagement.dkvsPaymentDetails') }}
     </Button>
   </div>
   <div v-else-if="autopay?.expiry_height" class="mb-3 flex items-center justify-between gap-3 text-xs text-muted-foreground">

@@ -61,6 +61,9 @@ func (p *SatsNetDKVSClient) acceptCoreBinding(root common.Wallet,
 		}
 		descriptor.CoreNodeID = coreID
 		descriptor.Capabilities |= accountServiceCapabilityRGB11Direct
+		if desired, err := dkvsindexer.DecodeAccountServiceDescriptor(initialValue); err == nil {
+			descriptor.Capabilities |= desired.Capabilities & rgbGroupService
+		}
 		value, err = dkvsindexer.EncodeAccountServiceDescriptor(*descriptor)
 		if err != nil {
 			return nil, err
@@ -189,6 +192,12 @@ func (m *dkvsManager) registerRootService(ctx context.Context, root common.Walle
 }
 
 func verifyBindingOnNode(ctx context.Context, store *dkvsStore, root common.Wallet, node *Node) error {
+	return verifyAccountBinding(ctx, store, root, node, "")
+}
+
+// verifiedEndpoint is the pinned configuration of this operation's exact
+// client. The signed mapping is still independently checked.
+func verifyAccountBinding(ctx context.Context, store *dkvsStore, root common.Wallet, node *Node, verifiedEndpoint string) error {
 	coreID, err := accountServiceCoreNodeID(node)
 	if err != nil {
 		return err
@@ -197,11 +206,19 @@ func verifyBindingOnNode(ctx context.Context, store *dkvsStore, root common.Wall
 	if err != nil {
 		return err
 	}
-	config, err := store.client.getDKVSClientConfigContext(ctx)
-	if err != nil {
-		return err
+	if verifyAccountBindingFromWatch(ctx, store, root.GetAddress(), accountID, coreID) {
+		return nil
 	}
-	if config == nil || config.EndpointID != coreID {
+	if verifiedEndpoint == "" {
+		config, err := store.client.getDKVSClientConfigContext(ctx)
+		if err != nil {
+			return err
+		}
+		if config != nil {
+			verifiedEndpoint = config.EndpointID
+		}
+	}
+	if verifiedEndpoint != coreID {
 		return dkvsindexer.ErrEndpointMismatch
 	}
 	return readRootBinding(ctx, store, root, GetChainParam().Name, accountID, coreID)

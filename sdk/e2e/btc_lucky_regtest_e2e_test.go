@@ -29,6 +29,7 @@ import (
 	btcbtcutil "github.com/btcsuite/btcd/btcutil"
 	btcchaincfg "github.com/btcsuite/btcd/chaincfg"
 	btcwire "github.com/btcsuite/btcd/wire"
+	indexercommon "github.com/sat20-labs/indexer/common"
 	indexerdb "github.com/sat20-labs/indexer/indexer/db"
 	"github.com/sat20-labs/indexer/share/btclucky"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
@@ -432,9 +433,13 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 	require.NotEmpty(t, seeds["core"])
 	require.NotEmpty(t, seeds["ordinary-1"])
 	coreKey := keyFromMnemonic(t, seeds["core"], 0)
-	corePub := hex.EncodeToString(coreKey.PubKey().SerializeCompressed())
+	servicePub := coreKey.PubKey().SerializeCompressed()
+	corePub := hex.EncodeToString(servicePub)
+	bootstrapPub := keyFromMnemonic(t, seeds["bootstrap"], 0).PubKey().SerializeCompressed()
+	publicChannel, err := indexercommon.GetChannelAddress(servicePub, bootstrapPub, &btcchaincfg.RegressionNetParams)
+	require.NoError(t, err)
 
-	indexer := newLuckyIndexer(t, core, corePub)
+	indexer := newLuckyIndexer(t, core, corePub, publicChannel)
 	indexer.start(t)
 	t.Setenv("SAT20_REAL_L1_INDEXER", indexer.url)
 	waitLuckyIndexer(t, indexer, core)
@@ -450,13 +455,13 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 
 	minerWallet := manager.GetWallet()
 	require.NotNil(t, minerWallet)
-	servicePub := coreKey.PubKey().SerializeCompressed()
-	rewardAddress, err := wallet.GetP2WSHaddress(minerWallet.GetPubKey().SerializeCompressed(), servicePub)
+	_, publicScript, err := wallet.GetP2WSHscript(servicePub, bootstrapPub)
 	require.NoError(t, err)
-	_, rewardScript, err := wallet.GetP2WSHscript(minerWallet.GetPubKey().SerializeCompressed(), servicePub)
+	rewardAddress := wallet.PublicKeyToP2TRAddress_SatsNet(minerWallet.GetPubKey())
+	rewardScript, err := wallet.GetPkScriptFromAddress_SatsNet(rewardAddress)
 	require.NoError(t, err)
 	var mempoolTxID string
-	require.NoError(t, coreWallet.call("sendtoaddress", []any{rewardAddress, 0.05}, &mempoolTxID))
+	require.NoError(t, coreWallet.call("sendtoaddress", []any{publicChannel, 0.05}, &mempoolTxID))
 	var mempoolTxHex string
 	require.NoError(t, core.call("getrawtransaction", []any{mempoolTxID}, &mempoolTxHex))
 	mempoolTx := spRealDecodeTx(t, mempoolTxHex)
@@ -465,9 +470,9 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 	api := btclucky.NewHTTPTemplateBackend(indexer.url, 15*time.Second)
 	minerCfg := btclucky.BTCLuckyMinerConfig{
 		Enabled: true, Backend: btclucky.BTCLuckyBackendHTTPTemplate,
-		RewardAddr: rewardAddress,
-		MinerID:    hex.EncodeToString(minerWallet.GetPubKey().SerializeCompressed()),
-		Jobs:       "1", Network: "regtest", TipCheckInterval: 100 * time.Millisecond,
+		RewardAddr: rewardAddress, RewardScript: rewardScript,
+		MinerID: hex.EncodeToString(minerWallet.GetPubKey().SerializeCompressed()),
+		Jobs:    "1", Network: "regtest", TipCheckInterval: 100 * time.Millisecond,
 	}
 
 	t.Run("A_old_template_survives_indexer_restart", func(t *testing.T) {
@@ -480,6 +485,7 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 		})
 		require.NoError(t, miner.Start())
 		template := waitLuckyTemplate(t, gate.seenTemplate)
+		require.Equal(t, publicChannel, template.PublicChannelAddress)
 		assertLuckyETag(t, indexer.url, template)
 		require.Len(t, template.Transactions, 1)
 		require.Equal(t, mempoolTx.TxHash().String(), template.Transactions[0].TxID)
@@ -493,7 +499,7 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, info.Service.TemplateCacheSize, "first template request must populate the live indexer cache")
 		raw := waitLuckyBlock(t, gate.pendingBlock)
-		block, coinbase := assertLuckyBlock(t, raw, rewardScript, template)
+		block, coinbase := assertLuckyBlock(t, raw, publicScript, rewardScript, template)
 
 		indexer.stop(t)
 		gate.allowSubmit()
@@ -521,7 +527,7 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 	})
 
 	t.Run("B_backup_indexer_accepts_after_primary_outage", func(t *testing.T) {
-		backup := newLuckyIndexer(t, core, corePub)
+		backup := newLuckyIndexer(t, core, corePub, publicChannel)
 		backup.start(t)
 		waitLuckyIndexer(t, backup, core)
 		primaryRelay := newLuckyRPCRelay(t, indexer.url)
@@ -546,7 +552,7 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 		require.Zero(t, backupInfo.Service.TemplateCacheSize, "backup must have no template cache before failover")
 		gate.allowTemplate()
 		raw := waitLuckyBlock(t, gate.pendingBlock)
-		block, coinbase := assertLuckyBlock(t, raw, rewardScript, template)
+		block, coinbase := assertLuckyBlock(t, raw, publicScript, rewardScript, template)
 		primaryRelay.setMode("truncate-forward")
 		gate.allowSubmit()
 		result := waitLuckySubmit(t, gate.result)
@@ -671,7 +677,7 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 		var rewards []*wallet.BTCLuckyReward
 		require.Eventually(t, func() bool {
 			var rewardErr error
-			rewards, rewardErr = manager.GetBTCLuckyRewards()
+			rewards, rewardErr = manager.GetBTCLuckyRewardsForAddress(rewardAddress)
 			return rewardErr == nil && hasLuckyReward(rewards, coinbase.TxHash().String()+":0")
 		}, 45*time.Second, 500*time.Millisecond, "the actual SDK wallet must discover Core's coinbase by polling after indexer recovery")
 		var reward *wallet.BTCLuckyReward
@@ -744,7 +750,7 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 		minedTemplate := waitLuckyTemplate(t, gate.seenTemplate)
 		require.Equal(t, template.ID, minedTemplate.ID)
 		raw := waitLuckyBlock(t, gate.pendingBlock)
-		block, coinbase := assertLuckyBlock(t, raw, rewardScript, template)
+		block, coinbase := assertLuckyBlock(t, raw, publicScript, rewardScript, template)
 		weight := btcblockchain.GetBlockWeight(btcbtcutil.NewBlock(block))
 		require.Greater(t, int64(len(raw)), int64(900_000), "near-limit block serialization must cross 900 KB")
 		require.GreaterOrEqual(t, template.SizeLimit, int64(len(raw)), "serialized block must fit the Core template size limit")
@@ -802,7 +808,7 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 	})
 
 	t.Run("D_missing_parent_retry_and_chain_readback", func(t *testing.T) {
-		backup := newLuckyIndexer(t, core, corePub)
+		backup := newLuckyIndexer(t, core, corePub, publicChannel)
 		backup.start(t)
 		waitLuckyIndexer(t, backup, core)
 		primaryRelay := newLuckyRPCRelay(t, indexer.url)
@@ -813,8 +819,8 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 		require.NoError(t, err)
 		parentRaw := mineLuckyCandidate(t, minerCfg, template)
 		sideRaw := mineLuckyCandidate(t, minerCfg, template)
-		parentBlock, parentCoinbase := assertLuckyBlock(t, parentRaw, rewardScript, template)
-		sideBlock, _ := assertLuckyBlock(t, sideRaw, rewardScript, template)
+		parentBlock, parentCoinbase := assertLuckyBlock(t, parentRaw, publicScript, rewardScript, template)
+		sideBlock, _ := assertLuckyBlock(t, sideRaw, publicScript, rewardScript, template)
 		require.NotEqual(t, parentBlock.BlockHash(), sideBlock.BlockHash(), "independent coinbases must create competing blocks")
 		require.Equal(t, parentBlock.Header.PrevBlock, sideBlock.Header.PrevBlock)
 
@@ -831,7 +837,7 @@ func TestBTCLuckyRegtestE2E(t *testing.T) {
 		subsidy := btcblockchain.CalcBlockSubsidy(int32(childTemplate.Height), &btcchaincfg.RegressionNetParams)
 		childTemplate.CoinbaseValue = &subsidy
 		childRaw := mineLuckyCandidate(t, minerCfg, &childTemplate)
-		childBlock, childCoinbase := assertLuckyBlock(t, childRaw, rewardScript, &childTemplate)
+		childBlock, childCoinbase := assertLuckyBlock(t, childRaw, publicScript, rewardScript, &childTemplate)
 		require.Equal(t, parentBlock.BlockHash(), childBlock.Header.PrevBlock,
 			"child must depend on the not-yet-submitted parent block")
 
@@ -951,9 +957,9 @@ func (g *luckyMinerGate) releaseAll() {
 	}
 }
 
-func newLuckyIndexer(t *testing.T, core *spRealCoreRPC, pubkey string) *luckyIndexerProc {
+func newLuckyIndexer(t *testing.T, core *spRealCoreRPC, pubkey, coinbaseAddress string) *luckyIndexerProc {
 	t.Helper()
-	return newLuckyIndexerWithFlush(t, core, pubkey, 1)
+	return newLuckyIndexerWithFlush(t, core, pubkey, coinbaseAddress, 1)
 }
 
 var luckyIndexerBuild struct {
@@ -985,7 +991,7 @@ func buildLuckyIndexer(t *testing.T) string {
 	return binary
 }
 
-func newLuckyIndexerWithFlush(t *testing.T, core *spRealCoreRPC, pubkey string, flushPeriod int) *luckyIndexerProc {
+func newLuckyIndexerWithFlush(t *testing.T, core *spRealCoreRPC, pubkey, coinbaseAddress string, flushPeriod int) *luckyIndexerProc {
 	t.Helper()
 	binary := buildLuckyIndexer(t)
 	dir := testCaseDirectory(t)
@@ -1009,6 +1015,7 @@ share_rpc:
     user: %q
     password: %q
     coinbase_maturity: 100
+    lucky_coinbase_address: %q
 log:
   level: warn
   path: %q
@@ -1020,7 +1027,7 @@ rpc_service:
   proxy: btc/regtest
   log_path: %q
 pubkey: %q
-`, dbPath, rpcPort, core.user, core.pass, filepath.Join(dir, "log"), flushPeriod, httpPort, filepath.Join(dir, "rpc-log"), pubkey)
+`, dbPath, rpcPort, core.user, core.pass, coinbaseAddress, filepath.Join(dir, "log"), flushPeriod, httpPort, filepath.Join(dir, "rpc-log"), pubkey)
 	require.NoError(t, os.WriteFile(config, []byte(configBody), 0o600))
 	proc := &luckyIndexerProc{
 		dir: dir, binary: binary, config: config,
@@ -1420,7 +1427,7 @@ func mineLuckyCandidate(t *testing.T, cfg btclucky.BTCLuckyMinerConfig, template
 	}
 }
 
-func assertLuckyBlock(t *testing.T, raw, script []byte, template *btclucky.BlockTemplate) (*btcwire.MsgBlock, *btcwire.MsgTx) {
+func assertLuckyBlock(t *testing.T, raw, publicScript, rewardScript []byte, template *btclucky.BlockTemplate) (*btcwire.MsgBlock, *btcwire.MsgTx) {
 	t.Helper()
 	reader := bytes.NewReader(raw)
 	block := btcwire.NewMsgBlock(&btcwire.BlockHeader{})
@@ -1437,7 +1444,10 @@ func assertLuckyBlock(t *testing.T, raw, script []byte, template *btclucky.Block
 	require.NotNil(t, template.CoinbaseValue)
 	require.NotEmpty(t, coinbase.TxOut)
 	require.Equal(t, *template.CoinbaseValue, coinbase.TxOut[0].Value, "coinbase must include the template subsidy and transaction fees")
-	require.Equal(t, script, coinbase.TxOut[0].PkScript, "coinbase output must pay the SDK wallet's reward script")
+	require.Equal(t, publicScript, coinbase.TxOut[0].PkScript, "coinbase must pay the template Core and Bootstrap public channel")
+	committed, err := btclucky.ParseCoinbaseRewardScript(coinbase.TxIn[0].SignatureScript)
+	require.NoError(t, err)
+	require.Equal(t, rewardScript, committed, "coinbase must commit the independent miner SatoshiNet payout script")
 	if template.DefaultWitnessCommitment != "" {
 		commitment, err := hex.DecodeString(template.DefaultWitnessCommitment)
 		require.NoError(t, err)

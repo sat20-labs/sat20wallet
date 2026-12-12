@@ -8,32 +8,13 @@
       </DialogHeader>
       <div class="min-w-0 space-y-4">
         <template v-if="!transfer">
-          <select v-if="!inflation" v-model="mode" :disabled="loading"
-            :aria-label="t('rgb11Transfer.destinationType')"
-            class="h-10 w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 text-sm">
-            <option value="address">{{ t('rgb11Transfer.addressMode') }}</option>
-            <option value="invoice">{{ t('rgb11Transfer.invoiceMode') }}</option>
-          </select>
-          <RGB11InvoiceGuide v-if="!addressMode && !inflation" />
+          <RGB11InvoiceGuide v-if="!inflation" />
           <div class="space-y-2">
-            <Label :for="fieldId + '-destination'">{{ t(addressMode ? 'rgb11Transfer.receiverAddress' : 'rgb11Transfer.invoice') }}</Label>
+            <Label :for="fieldId + '-destination'">{{ t('rgb11Transfer.invoice') }}</Label>
             <Textarea :id="fieldId + '-destination'" v-model="destination" :disabled="loading" spellcheck="false"
-              :rows="addressMode ? 2 : 3" class="min-h-0 bg-zinc-900 font-mono text-xs" />
-            <p class="text-xs text-muted-foreground">
-              {{ t(addressMode ? 'rgb11Transfer.addressModeHint' : 'rgb11Invoice.sendInvoiceHelp') }}
-            </p>
-            <p v-if="!addressMode && !inflation" class="text-xs text-muted-foreground">{{ t('rgb11Transfer.batchHint') }}</p>
-          </div>
-          <div v-if="addressMode" class="space-y-2">
-            <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-              <Label :for="fieldId + '-amount'">{{ t('rgb11Invoice.amount') }}</Label>
-              <p :id="fieldId + '-amount-limit'" class="min-w-0 break-words text-xs tabular-nums text-muted-foreground">
-                {{ maxSendAmount === undefined ? t('rgb11Transfer.maxSendUnavailable')
-                  : t('rgb11Transfer.maxSendAmount', { amount: maxSendAmount }) }}
-              </p>
-            </div>
-            <Input :id="fieldId + '-amount'" v-model="amount" :disabled="loading" inputmode="decimal"
-              :aria-describedby="fieldId + '-amount-limit'" />
+              :rows="3" class="min-w-0 bg-zinc-900 font-mono text-xs" />
+            <p class="text-xs text-muted-foreground">{{ t('rgb11Invoice.sendInvoiceHelp') }}</p>
+            <p v-if="!inflation" class="text-xs text-muted-foreground">{{ t('rgb11Transfer.batchHint') }}</p>
           </div>
         </template>
         <template v-else>
@@ -157,12 +138,11 @@ import { useRGB11Store } from '@/store/rgb11'
 import { useAccountManagementStore } from '@/store/accountManagement'
 import { subscribeWalletIdentity } from '@/lib/identity-boundary'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { useToast } from '@/components/ui/toast-new'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-const props = defineProps<{asset: {key?: string; asset?: string; chain_asset?: string; contract_id?: string; label?: string} | null; resumeTransferId?: string; inflation?: boolean}>()
+const props = defineProps<{asset: {key?: string; asset?: string; contract_id?: string; label?: string} | null; resumeTransferId?: string; inflation?: boolean}>()
 const emit = defineEmits<{(event: 'completed'): void}>()
 const isOpen = defineModel('open', {type: Boolean})
 const {t, te} = useI18n()
@@ -170,11 +150,8 @@ const { toast } = useToast()
 const account = useAccountManagementStore()
 const wallet = useWalletStore()
 const rgb11 = useRGB11Store()
-const mode = ref('address')
-const addressMode = computed(() => mode.value === 'address' && !props.inflation)
 const fieldId = useId()
 const destination = ref('')
-const amount = ref('')
 const transfer = ref<RGBTransferView | null>(null)
 const receipts = ref<string[]>([])
 const receiptsMissing = computed(() => !!transfer.value?.needs_receipts &&
@@ -188,14 +165,6 @@ const uncertain = ref(false)
 const cancelReview = ref(false)
 const canCancelTransfer = computed(() => !!transfer.value?.can_cancel && transfer.value.status !== 'preview' && !uncertain.value)
 const assetKey = () => props.asset?.key || props.asset?.asset || ''
-const maxSendAmount = computed(() => {
-  const { lock_scope: scope, assets, can_write: canWrite, error_code: errorCode } = rgb11.state
-  if (!canWrite || errorCode || rgb11.error || scope.network !== wallet.network ||
-      String(scope.wallet_id) !== String(wallet.walletId) || scope.account_index !== Number(wallet.accountIndex)) {
-    return undefined
-  }
-  return assets.find(asset => asset.asset === assetKey())?.available
-})
 const handleOpenChange = (open: boolean) => {
   if (!open && preparing.value) return
   isOpen.value = open
@@ -233,9 +202,10 @@ const prepare = () => run(async () => {
   try {
     const result = props.inflation
       ? await walletManager.prepareRGB11Inflation(destination.value.trim(), Number(wallet.btcFeeRate || 1))
-      : await walletManager.prepareRGB11Transfer({fee_rate: Number(wallet.btcFeeRate || 1), recipients: mode.value === 'address'
-        ? [{destination: destination.value.trim(), asset: props.asset?.chain_asset || assetKey(), amount: amount.value.trim()}]
-        : destination.value.split('\n').map(value => value.trim()).filter(Boolean).map(value => ({destination: value, asset: '', amount: ''}))})
+      : await walletManager.prepareRGB11Transfer({
+        fee_rate: Number(wallet.btcFeeRate || 1),
+        invoices: destination.value.split('\n').map(value => value.trim()).filter(Boolean),
+      })
     if (result[0] || !result[1]) throw result[0] || new Error(t('rgb11Transfer.prepareFailed'))
     if (preparedGeneration !== generation || !isOpen.value) {
       discardPreview(result[1])
@@ -326,10 +296,7 @@ watch([isOpen, assetKey], ([open]) => {
   }
   discardPreview(transfer.value)
   message.value = ''; saveNotice.value = ''; files.value = []; receipts.value = []; transfer.value = null; uncertain.value = false
-  destination.value = ''; amount.value = ''
-  const firstAccount = wallet.accounts?.find(account => Number(account.index) === 0)
-  const root = Number(wallet.accountIndex) === 0 && (!wallet.rootAccountId || firstAccount?.accountId === wallet.rootAccountId)
-  mode.value = props.inflation || !root ? 'invoice' : 'address'
+  destination.value = ''
   if (props.resumeTransferId) void run(async () => {
     const [error, value] = await walletManager.getRGB11View()
     if (error) throw error

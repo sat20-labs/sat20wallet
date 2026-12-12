@@ -7,7 +7,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 )
 
-func rgbPaymentReservationBindingFixture(t *testing.T) (*PaymentReservation, *STPRGBReservationEvidence) {
+func rgbPaymentReservationBindingFixture(t *testing.T) (*PaymentReservation, *stpRGBReservationEvidence) {
 	t.Helper()
 	channel, facts := rgbReservationBindingFixture(t)
 	old := &Channel{ChannelInDB: *NewChannelInDB()}
@@ -73,7 +73,7 @@ func TestSTPRGBPaymentEvidenceBindsRequestPhaseAndOldObligation(t *testing.T) {
 func TestSTPRGBPaymentEvidencePureLegacyNeedsNoProvider(t *testing.T) {
 	channel := &Channel{ChannelInDB: *NewChannelInDB()}
 	payment := &PaymentReservation{RevocationInfo: RevocationInfo{Channel: channel}}
-	facts, err := (&Manager{}).PrepareSTPRGBPaymentReservationEvidence(payment, []byte("legacy-unlock"))
+	facts, err := (&Manager{}).PrepChannelPaymentEvidence(payment, []byte("legacy-unlock"))
 	if err != nil || facts != nil {
 		t.Fatalf("legacy unlock acquired RGB facts or provider requirement: %v", err)
 	}

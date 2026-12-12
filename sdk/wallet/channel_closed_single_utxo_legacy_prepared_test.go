@@ -16,6 +16,9 @@ type singleUTXOLegacyLedgerFailure struct {
 	reads int
 }
 
+// The ordinary, unstaked channel reaches the intended ledger read failure.
+func (*singleUTXOLegacyLedgerFailure) IsMinerNode([]byte) (bool, error) { return false, nil }
+
 func (r *singleUTXOLegacyLedgerFailure) GetChannelLedger(string) ([]*sindexer.ChannelLedgerEntry, error) {
 	r.reads++
 	return nil, errSingleUTXOLegacyLedgerUnavailable

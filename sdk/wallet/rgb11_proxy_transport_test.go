@@ -7,25 +7,24 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"github.com/btcsuite/btcd/txscript"
-	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
-	"github.com/sat20-labs/rgb11/consensus"
 	coreconsignment "github.com/sat20-labs/rgb11/consignment"
 	"github.com/sat20-labs/rgb11/invoicing"
 	corewallet "github.com/sat20-labs/rgb11/wallet"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
@@ -621,146 +620,125 @@ func TestRGB11ProxyDefersNackUntilBitcoinEvidenceIsAvailable(t *testing.T) {
 	}
 }
 
+// The flow indexer only models local UTXOs. Represent its already verified
+// location with a canonical checkpoint in this sender's active RGB scope.
+func seedRGB11ProxyFlowAnchor(t *testing.T, sender *Manager, evidence *rgb11AddressEvidence) {
+	t.Helper()
+	observed, err := evidence.GetTip()
+	if err != nil || observed == nil || observed.Height != 1 || observed.BlockHash == "" {
+		t.Fatalf("expected a one-block synthetic chain: %v", err)
+	}
+	genesis, err := evidence.GetGenesisHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip := RGB11L1ChainPoint(l1CarrierFixturePoint(observed.Height, observed.BlockHash))
+	if err := sender.rgbManager.saveRGB11L1MonitorCheckpoint(&rgb11L1MonitorCheckpoint{
+		Version: rgb11L1MonitorCheckpointVersion, Tip: tip,
+		Blocks: []RGB11L1ChainPoint{{Height: 0, Hash: genesis}, tip},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRGB11ProxyDeliveryWaitsForAckBeforeBroadcast(t *testing.T) {
 	state := &rgb11ProxyTestServer{}
 	server := httptest.NewServer(http.HandlerFunc(state.serveHTTP))
 	defer server.Close()
 
-	testWallet := NewInternalWalletWithMnemonic(
-		"inflict resource march liquid pigeon salad ankle miracle badge twelve smart wire",
-		"", &chaincfg.TestNet4Params,
-	)
-	if testWallet == nil {
-		t.Fatal("create test wallet")
-	}
-	evidence := &rgb11FlowEvidence{
-		utxos: make(map[string]*rgb11wallet.BitcoinUTXO),
-		rawTx: make(map[string][]byte), spendingTx: make(map[string]string),
-	}
-	manager := newRGB11FlowManager(t, testWallet, &rgb11FlowIndexer{
-		outputs: make(map[string]*TxOutput),
-	}, evidence, 91)
-
-	script, err := AddrToPkScript(testWallet.GetAddress(), &chaincfg.TestNet4Params)
+	ctx := context.Background()
+	manager, recipient, issued, evidence, _ := newRGB11GenericSendFixture(t)
+	manager.rgbManager.scopeStates.stopReconciliations()
+	recipient.rgbManager.scopeStates.stopReconciliations()
+	seedRGB11ProxyFlowAnchor(t, manager, evidence)
+	request, err := recipient.CreateRGB11Invoice(RGB11InvoiceRequest{
+		Mode: "witness", TransportMode: RGB11ProxyTransport, ContractID: issued.ContractID,
+		TransportEndpoints: []string{"rpc://" + strings.TrimPrefix(server.URL, "http://")},
+		AmountRaw:          "10000", WitnessVout: 1, Expiry: time.Now().Add(time.Hour).Unix(),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	beneficiary, err := invoicing.NewWitnessBeneficiary(invoicing.BitcoinTestnet4, script, nil)
+	prepared, err := manager.PrepareRGB11Transfer(ctx, RGB11SendRequest{
+		Invoice: request.Invoice, FeeRate: 2, MinConfirmations: 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	contract, err := consensus.ParseContractID("rgb:eIbQx5Am-XRDjj01-RM~5eo7-rv2nluD-OnBJRAy-S9~Yfts")
+	transferID := prepared.State.TransferID
+	pending, err := manager.rgbManager.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport, err := invoicing.ParseTransport("rpc://" + strings.TrimPrefix(server.URL, "http://"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	expiry := time.Now().Add(time.Hour).Unix()
-	invoice := invoicing.Invoice{
-		Transports:     []invoicing.Transport{transport},
-		Contract:       &contract,
-		AssignmentName: "assetOwner",
-		Assignment:     &invoicing.InvoiceState{Kind: invoicing.StateAmount, Amount: 10},
-		Beneficiary:    beneficiary,
-		Expiry:         &expiry,
-	}
-	if err := invoice.Validate(time.Now().Unix()); err != nil {
-		t.Fatal(err)
-	}
-
 	tx := wire.NewMsgTx(wire.TxVersion)
-	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
-	tx.AddTxOut(wire.NewTxOut(330, script))
-	var signed bytes.Buffer
-	if err := tx.Serialize(&signed); err != nil {
-		t.Fatal(err)
+	if err := tx.Deserialize(bytes.NewReader(pending.SignedTx)); err != nil || tx.HasWitness() || tx.TxID() != prepared.TxID {
+		t.Fatalf("invalid pre-ACK RGB witness intent: %v", err)
 	}
-	packet, err := CreatePsbt(tx, txscript.NewCannedPrevOutputFetcher(script, 10_000), nil)
+	packet, err := psbt.NewFromRawBytes(bytes.NewReader(pending.SignedPSBT), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var preparedPSBT bytes.Buffer
-	if err := packet.Serialize(&preparedPSBT); err != nil {
-		t.Fatal(err)
+	if committed, err := rgb11CommittedSpendOpouts(packet); err != nil || len(committed) == 0 {
+		t.Fatalf("positive ACK fixture has no genuine RGB commitments: %v", err)
 	}
-	consignment, err := os.ReadFile("../../../rgb11/testvectors/rc2/nia-transfer.rgba")
-	if err != nil {
-		t.Fatal(err)
-	}
-	consignmentHash := sha256.Sum256(consignment)
-	transferID := "proxy-transfer"
-	pending := &rgb11wallet.PendingTransfer{
-		State: rgb11wallet.TransferState{
-			TransferID: transferID, BatchTransferIDs: []string{transferID}, BatchSize: 1,
-			RecipientVout: 1, TransportMode: RGB11ProxyTransport, Direction: "send",
-			Asset: indexer.AssetInfo{
-				Name:   indexer.AssetName{Protocol: "rgb11", Type: "f", Ticker: "proxy"},
-				Amount: *indexer.NewDefaultDecimal(10),
-			},
-			RecipientID: beneficiary.String(), Invoice: invoice.String(),
-			InputOutPoints:  []string{tx.TxIn[0].PreviousOutPoint.String()},
-			OutputOutPoints: []string{tx.TxHash().String() + ":0"},
-			Expiry:          expiry, ConsignmentHash: hexString(consignmentHash[:]),
-			WitnessTxID: tx.TxHash().String(), AckStatus: "awaiting", Status: "prepared",
-		},
-		RecipientConsignment: consignment,
-		LocalConsignment:     append([]byte(nil), consignment...),
-		SignedTx:             signed.Bytes(), SignedPSBT: preparedPSBT.Bytes(), CreatedAt: time.Now().Unix(),
-		ReservationID: "proxy-transfer-reservation",
-	}
-	if err := manager.rgbManager.projectionStore.SavePendingTransfer(pending); err != nil {
-		t.Fatal(err)
+
+	// These other cases must stop before signing. Each owns its own exact
+	// input but deliberately has no ability to sign or broadcast that input.
+	makeNegative := func(id, input, status string, expiry int64) {
+		t.Helper()
+		outpoint, err := wire.NewOutPointFromString(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := tx.TxOut[1].PkScript
+		unsigned := wire.NewMsgTx(wire.TxVersion)
+		unsigned.AddTxIn(wire.NewTxIn(outpoint, nil, nil))
+		unsigned.AddTxOut(wire.NewTxOut(330, script))
+		var raw bytes.Buffer
+		if err := unsigned.Serialize(&raw); err != nil {
+			t.Fatal(err)
+		}
+		packet, err := CreatePsbt(unsigned, txscript.NewCannedPrevOutputFetcher(script, 10_000), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var psbtBytes bytes.Buffer
+		if err := packet.Serialize(&psbtBytes); err != nil {
+			t.Fatal(err)
+		}
+		record := *pending
+		record.State.TransferID, record.State.BatchID, record.State.BatchSize = id, "", 1
+		record.State.BatchTransferIDs = []string{id}
+		record.State.Expiry, record.State.Status, record.State.AckStatus = expiry, status, "awaiting"
+		record.State.WitnessTxID = unsigned.TxID()
+		record.State.InputOutPoints = []string{input}
+		record.State.OutputOutPoints = []string{unsigned.TxID() + ":0"}
+		// This cancellation-only witness has no wallet change. Do not carry
+		// the successful transaction's private change vouts into its journal.
+		record.ChangeSeals, record.PreservedChanges = nil, nil
+		record.SignedTx, record.SignedPSBT, record.ReservationID = raw.Bytes(), psbtBytes.Bytes(), id+"-reservation"
+		owner, points, err := rgb11PendingReservationOutpoints([]*rgb11wallet.PendingTransfer{&record})
+		if err != nil || owner != record.ReservationID || len(points) != 1 || points[0] != input {
+			t.Fatalf("cancellation must reserve only its actual input: %v, %v", points, err)
+		}
+		if err := manager.rgbManager.projectionStore.SavePendingTransfer(&record); err != nil {
+			t.Fatal(err)
+		}
+		if err := manager.utxoLockerL1.TryReserve([]string{input}, sdkcommon.UtxoLockRGBPending, record.ReservationID); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// A transient proxy error after expiry must not pin the unsigned witness
 	// forever. This relayed transfer has no locally observed ACK or broadcast
 	// intent; expiry cleanup should be local and must not broadcast it.
 	expiredID := "proxy-expired-ack-error"
-	expired := *pending
-	expired.State = pending.State
-	expired.State.TransferID = expiredID
-	expired.State.BatchTransferIDs = []string{expiredID}
-	expired.State.Expiry = time.Now().Add(-time.Hour).Unix()
-	expired.State.Status = "relayed"
-	expired.State.AckStatus = "awaiting"
-	expiredTx := tx.Copy()
 	expiredInput := strings.Repeat("55", 32) + ":0"
-	expiredOutpoint, err := wire.NewOutPointFromString(expiredInput)
-	if err != nil {
-		t.Fatal(err)
-	}
-	expiredTx.TxIn[0].PreviousOutPoint = *expiredOutpoint
-	var expiredSigned bytes.Buffer
-	if err := expiredTx.Serialize(&expiredSigned); err != nil {
-		t.Fatal(err)
-	}
-	expired.State.WitnessTxID = expiredTx.TxHash().String()
-	expired.State.InputOutPoints = []string{expiredInput}
-	expired.State.OutputOutPoints = []string{expired.State.WitnessTxID + ":0"}
-	expired.SignedTx = expiredSigned.Bytes()
-	expiredPacket, err := CreatePsbt(expiredTx, txscript.NewCannedPrevOutputFetcher(script, 10_000), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var expiredPSBT bytes.Buffer
-	if err := expiredPacket.Serialize(&expiredPSBT); err != nil {
-		t.Fatal(err)
-	}
-	expired.SignedPSBT = expiredPSBT.Bytes()
-	expired.ReservationID = "proxy-expired-reservation"
-	if err := manager.rgbManager.projectionStore.SavePendingTransfer(&expired); err != nil {
-		t.Fatal(err)
-	}
-	if err := manager.utxoLockerL1.TryReserve([]string{expiredInput},
-		sdkcommon.UtxoLockRGBPending, expired.ReservationID, sdkcommon.UtxoLockRGB); err != nil {
-		t.Fatal(err)
-	}
+	makeNegative(expiredID, expiredInput, "relayed", time.Now().Add(-time.Hour).Unix())
 	state.mu.Lock()
 	state.ackGetHTTPStatus = http.StatusServiceUnavailable
 	state.mu.Unlock()
-	broadcastsBeforeExpiry := len(evidence.broadcasted)
+	broadcastsBeforeExpiry := evidence.broadcastCount
 	expiredResult, expiredErr := manager.rgbManager.DeliverAndBroadcastRGB11ProxyTransfer(
 		context.Background(), []string{expiredID},
 	)
@@ -780,7 +758,7 @@ func TestRGB11ProxyDeliveryWaitsForAckBeforeBroadcast(t *testing.T) {
 	if lock := manager.utxoLockerL1.GetLockedUtxoList()[expiredInput]; lock != nil {
 		t.Fatalf("expired proxy retained input lock: %+v", lock)
 	}
-	if len(evidence.broadcasted) != broadcastsBeforeExpiry {
+	if evidence.broadcastCount != broadcastsBeforeExpiry {
 		t.Fatal("expired proxy crossed the broadcast boundary without ACK")
 	}
 
@@ -790,14 +768,14 @@ func TestRGB11ProxyDeliveryWaitsForAckBeforeBroadcast(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !delivered.AwaitingACK || delivered.Broadcast || delivered.TxID != "" || len(evidence.broadcasted) != 0 {
+	if !delivered.AwaitingACK || delivered.Broadcast || delivered.TxID != "" || evidence.broadcastCount != 0 {
 		t.Fatalf("delivery crossed the ACK boundary: result=%+v", delivered)
 	}
 	state.mu.Lock()
 	postedTxID, postedRecipient := state.txID, state.recipientID
 	postedConsignment := append([]byte(nil), state.consignment...)
 	state.mu.Unlock()
-	if postedTxID != tx.TxHash().String() || postedRecipient != beneficiary.String() {
+	if postedTxID != tx.TxHash().String() || postedRecipient != pending.State.RecipientID {
 		t.Fatalf("unexpected proxy upload txid=%s recipient=%s", postedTxID, postedRecipient)
 	}
 	if !bytes.HasPrefix(postedConsignment, []byte("RGB\x00TFR")) {
@@ -826,7 +804,7 @@ func TestRGB11ProxyDeliveryWaitsForAckBeforeBroadcast(t *testing.T) {
 		context.Background(), []string{transferID},
 	)
 	if err != nil || !delivered.Broadcast || delivered.AwaitingACK ||
-		delivered.TxID != tx.TxHash().String() || len(evidence.broadcasted) == 0 {
+		delivered.TxID != tx.TxHash().String() || evidence.broadcastCount != 1 {
 		t.Fatalf("accepted transfer was not broadcast: result=%+v err=%v", delivered, err)
 	}
 	stored, err = manager.rgbManager.projectionStore.LoadPendingTransfer(transferID)
@@ -836,62 +814,39 @@ func TestRGB11ProxyDeliveryWaitsForAckBeforeBroadcast(t *testing.T) {
 	if stored.State.Status != "broadcast" || stored.State.AckStatus != "accepted" {
 		t.Fatalf("ACK-before-broadcast lifecycle is incorrect: %+v", stored.State)
 	}
+	broadcast := wire.NewMsgTx(wire.TxVersion)
+	if err := broadcast.Deserialize(bytes.NewReader(evidence.broadcasted)); err != nil || !broadcast.HasWitness() ||
+		broadcast.TxID() != prepared.TxID || !bytes.Equal(stored.SignedTx, evidence.broadcasted) {
+		t.Fatalf("proxy broadcast changed the reviewed witness or did not retain its exact signed bytes: %v", err)
+	}
+
 	stored.State.Expiry = time.Now().Add(-time.Hour).Unix()
 	if err := manager.rgbManager.projectionStore.SavePendingTransferState(stored); err != nil {
 		t.Fatal(err)
 	}
-	broadcastCount := len(evidence.broadcasted)
+	broadcastCount := evidence.broadcastCount
 	repeated, err := manager.rgbManager.DeliverAndBroadcastRGB11ProxyTransfer(
 		context.Background(), []string{transferID},
 	)
 	if err != nil || repeated == nil || !repeated.Broadcast ||
-		repeated.TxID != tx.TxHash().String() || len(evidence.broadcasted) != broadcastCount {
+		repeated.TxID != tx.TxHash().String() || evidence.broadcastCount != broadcastCount {
 		t.Fatalf("expired completed transfer was not idempotent: result=%+v err=%v", repeated, err)
 	}
 
 	nackID := "proxy-recipient-nack"
 	nackInput := strings.Repeat("33", 32) + ":0"
-	nack := *pending
-	nack.State = pending.State
-	nack.State.TransferID = nackID
-	nack.State.BatchTransferIDs = []string{nackID}
-	nack.State.Status = "prepared"
-	nack.State.AckStatus = "awaiting"
-	nack.State.InputOutPoints = []string{nackInput}
-	nack.ReservationID = "proxy-nack-reservation"
-	// The rejected operation must own the inputs of its own immutable witness,
-	// rather than reusing a transaction which spends the preceding fixture.
-	nackTx := tx.Copy()
-	nackPoint, err := wire.NewOutPointFromString(nackInput)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nackTx.TxIn[0].PreviousOutPoint = *nackPoint
-	var nackRaw bytes.Buffer
-	if err := nackTx.Serialize(&nackRaw); err != nil {
-		t.Fatal(err)
-	}
-	nack.SignedTx = nackRaw.Bytes()
-	nack.State.WitnessTxID = nackTx.TxHash().String()
-	nack.State.OutputOutPoints = []string{nack.State.WitnessTxID + ":0"}
-	if err := manager.rgbManager.projectionStore.SavePendingTransfer(&nack); err != nil {
-		t.Fatal(err)
-	}
-	if err := manager.utxoLockerL1.TryReserve([]string{nackInput},
-		sdkcommon.UtxoLockRGBPending, nack.ReservationID); err != nil {
-		t.Fatal(err)
-	}
+	makeNegative(nackID, nackInput, "prepared", time.Now().Add(time.Hour).Unix())
 	rejectedDecision := false
 	state.mu.Lock()
 	state.consignment = nil
 	state.ack = &rejectedDecision
 	state.mu.Unlock()
-	broadcastCount = len(evidence.broadcasted)
+	broadcastCount = evidence.broadcastCount
 	rejectedDelivery, err := manager.rgbManager.DeliverAndBroadcastRGB11ProxyTransfer(
 		context.Background(), []string{nackID},
 	)
 	if err != nil || rejectedDelivery == nil || !rejectedDelivery.Rejected ||
-		rejectedDelivery.Broadcast || len(evidence.broadcasted) != broadcastCount {
+		rejectedDelivery.Broadcast || evidence.broadcastCount != broadcastCount {
 		t.Fatalf("NACK crossed the broadcast boundary: result=%+v err=%v", rejectedDelivery, err)
 	}
 	rejected, err := manager.rgbManager.projectionStore.LoadPendingTransfer(nackID)
@@ -905,27 +860,13 @@ func TestRGB11ProxyDeliveryWaitsForAckBeforeBroadcast(t *testing.T) {
 
 	conflictID := "proxy-recipient-conflict"
 	inputOutpoint := strings.Repeat("44", 32) + ":0"
-	conflict := *pending
-	conflict.State = pending.State
-	conflict.State.TransferID = conflictID
-	conflict.State.BatchTransferIDs = []string{conflictID}
-	conflict.State.Status = "prepared"
-	conflict.State.AckStatus = "awaiting"
-	conflict.State.InputOutPoints = []string{inputOutpoint}
-	conflict.ReservationID = "proxy-conflict-reservation"
-	if err := manager.rgbManager.projectionStore.SavePendingTransfer(&conflict); err != nil {
-		t.Fatal(err)
-	}
-	if err := manager.utxoLockerL1.TryReserve([]string{inputOutpoint},
-		sdkcommon.UtxoLockRGBPending, conflict.ReservationID); err != nil {
-		t.Fatal(err)
-	}
+	makeNegative(conflictID, inputOutpoint, "prepared", time.Now().Add(time.Hour).Unix())
 	state.mu.Lock()
 	state.postError = &rgb11ProxyError{Code: -101, Message: "Cannot change uploaded file"}
 	state.consignment = []byte("different-existing-consignment")
 	state.ack = nil
 	state.mu.Unlock()
-	broadcastCount = len(evidence.broadcasted)
+	broadcastCount = evidence.broadcastCount
 	_, err = manager.rgbManager.DeliverAndBroadcastRGB11ProxyTransfer(
 		context.Background(), []string{conflictID},
 	)
@@ -933,7 +874,7 @@ func TestRGB11ProxyDeliveryWaitsForAckBeforeBroadcast(t *testing.T) {
 	if !errors.As(err, &proxyErr) || proxyErr.Code != -101 {
 		t.Fatalf("terminal proxy error = %v", err)
 	}
-	if len(evidence.broadcasted) != broadcastCount {
+	if evidence.broadcastCount != broadcastCount {
 		t.Fatal("terminal proxy conflict broadcast the witness transaction")
 	}
 	rejected, err = manager.rgbManager.projectionStore.LoadPendingTransfer(conflictID)
@@ -1063,6 +1004,7 @@ func TestRGB11ProxyBlindReceiveAcknowledgesBeforeBroadcast(t *testing.T) {
 		{receiveOutpoint, 100_000, recipientScript},
 	} {
 		output := indexer.NewTxOutput(item.value)
+		output.UtxoId = indexer.ToUtxoId(1, len(rpc.outputs)+1, 0)
 		output.OutPointStr = item.outpoint
 		output.OutValue.PkScript = append([]byte(nil), item.script...)
 		rpc.outputs[item.outpoint] = output

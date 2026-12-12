@@ -146,18 +146,13 @@ func (c *closedAssetPipelinePeer) SendSplicingInReq(resv *SplicingReservation) e
 	return errClosedAssetPipelineObserved
 }
 
-func addClosedAssetPipelineOutput(t *testing.T, rpc *closedAssetPipelineIndexer, output *TxOutput, seed byte, coinbase bool) {
+func addClosedAssetPipelineOutput(t *testing.T, rpc *closedAssetPipelineIndexer, output *TxOutput, seed byte) {
 	t.Helper()
 	tx := wire.NewMsgTx(2)
 	previous := &wire.OutPoint{}
 	script := []byte("ordinary closed-channel source")
-	if coinbase {
-		previous.Index = ^uint32(0)
-		script = []byte("height1-satoshinet")
-	} else {
-		previous.Hash[0] = seed
-		previous.Index = uint32(seed)
-	}
+	previous.Hash[0] = seed
+	previous.Index = uint32(seed)
 	tx.AddTxIn(wire.NewTxIn(previous, script, nil))
 	tx.AddTxOut(&wire.TxOut{Value: output.Value(), PkScript: append([]byte(nil), output.OutValue.PkScript...)})
 	raw, err := EncodeMsgTx(tx)
@@ -193,12 +188,12 @@ func closedAssetPipelineFixture(t *testing.T, enoughStubs bool) (*Manager, *Chan
 	channel.PeerRPC = peer
 	manager.serverNode.SetRPCClient(peer)
 	rpc := &closedAssetPipelineIndexer{channelID: channel.ChannelId, walletAddress: captured.GetAddress(), outputs: make(map[string]*TxOutput), raw: make(map[string]string)}
-	addClosedAssetPipelineOutput(t, rpc, output, 1, false)
+	addClosedAssetPipelineOutput(t, rpc, output, 1)
 	if enoughStubs {
 		for i := 0; i < 2; i++ {
 			stub := channel.ChanPoint.Clone()
 			stub.OutValue.Value, stub.Assets, stub.Offsets = 330, nil, nil
-			addClosedAssetPipelineOutput(t, rpc, stub, byte(2+i), false)
+			addClosedAssetPipelineOutput(t, rpc, stub, byte(2+i))
 			rpc.stubs = append(rpc.stubs, stub)
 		}
 	}

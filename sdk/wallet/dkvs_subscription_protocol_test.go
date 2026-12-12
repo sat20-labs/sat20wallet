@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -281,6 +282,24 @@ func TestDKVSCurrentSyncRejectsSourceGenerationRollback(t *testing.T) {
 
 func TestDKVSFinalLocalPutInstallsVerifiedDeltaBeforeReturning(t *testing.T) {
 	manager, remote := finalDKVSTestManager(t)
+	h := &reviewAcceptanceHTTP{rgb11MemoryDKVSHTTP: remote}
+	configureRGB11DKVSTestManager(manager, h)
+	var sequence []string
+	h.post = func(ctx context.Context, path string, body []byte) ([]byte, error) {
+		switch path {
+		case "/v3/dkvs/active/sync":
+			var request dkvsindexer.ActiveSyncRequest
+			require.NoError(t, json.Unmarshal(body, &request))
+			if request.PageSize == 1 {
+				sequence = append(sequence, "bound height")
+			} else {
+				sequence = append(sequence, "install")
+			}
+		case "/v3/dkvs/records/batch-cas":
+			sequence = append(sequence, "CAS")
+		}
+		return remote.SendDKVSPostContext(ctx, path, body)
+	}
 	key := accountTestKey(t, manager, "wallet/local-put")
 	prefix, _, err := dkvsManagedPathForKey(key)
 	require.NoError(t, err)
@@ -289,6 +308,7 @@ func TestDKVSFinalLocalPutInstallsVerifiedDeltaBeforeReturning(t *testing.T) {
 	require.NoError(t, err)
 	store, err := manager.ensureDKVSManager().primaryStore()
 	require.NoError(t, err)
+	sequence = nil
 	value, err := store.Put(dkvsValueMutation{Key: key, Value: []byte("local-v1"), Owner: manager.wallet, Signature: dkvsSignatureAccount})
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), value.Seq)
@@ -301,7 +321,8 @@ func TestDKVSFinalLocalPutInstallsVerifiedDeltaBeforeReturning(t *testing.T) {
 	require.Equal(t, "local-v1", string(local.Value))
 	require.Equal(t, value.Hash, local.Hash)
 	status, snapshots, deltas := currentTransportCounts(remote)
-	require.Equal(t, []int{0, 1, 1}, []int{status, snapshots, deltas})
+	require.Equal(t, []int{0, 1, 2}, []int{status, snapshots, deltas})
+	require.Equal(t, []string{"bound height", "CAS", "install"}, sequence)
 	state, err = manager.GetDKVSSubscriptionStatus()
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), state.Generations[prefix])
@@ -319,31 +340,85 @@ func TestDKVSFinalLocalPutInstallsVerifiedDeltaBeforeReturning(t *testing.T) {
 }
 
 func TestDKVSFinalResponseLossReceivesBeforeExactOutboxReplay(t *testing.T) {
-	manager, remote := finalDKVSTestManager(t)
-	key := accountTestKey(t, manager, "wallet/response-loss")
-	prefix, _, err := dkvsManagedPathForKey(key)
-	require.NoError(t, err)
-	require.NoError(t, manager.SubscribeDKVSPrefix(prefix))
-	_, err = manager.syncDKVSOnce()
-	require.NoError(t, err)
-	store, err := manager.ensureDKVSManager().primaryStore()
-	require.NoError(t, err)
-	remote.mu.Lock()
-	remote.postCommitErr = &net.OpError{Op: "read", Net: "tcp", Err: errors.New("response lost")}
-	remote.mu.Unlock()
-	_, err = store.Put(dkvsValueMutation{Key: key, Value: []byte("committed"), Owner: manager.wallet, Signature: dkvsSignatureAccount})
-	require.Error(t, err)
-	_, err = manager.syncDKVSOnce()
-	require.NoError(t, err)
-	local, err := store.Get(key)
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), local.Seq)
-	require.Equal(t, "committed", string(local.Value))
-	status, snapshots, deltas := currentTransportCounts(remote)
-	require.Equal(t, []int{0, 1, 2}, []int{status, snapshots, deltas})
-	entries, err := newDKVSReplicaStore(manager.db).LoadOutbox(store.client.replicaNamespace)
-	require.NoError(t, err)
-	require.Empty(t, entries)
+	for _, tc := range []struct {
+		name                     string
+		committed, advanceHeight bool
+		wantDeltas               int
+	}{
+		{"already-installed", true, false, 2},
+		{"not-installed", false, false, 3},
+		{"newer-ack-height", true, true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, remote := finalDKVSTestManager(t)
+			http := &reviewAcceptanceHTTP{rgb11MemoryDKVSHTTP: remote}
+			var requests []DKVSBatchCASRequest
+			http.post = func(ctx context.Context, path string, body []byte) ([]byte, error) {
+				if path != "/v3/dkvs/records/batch-cas" {
+					return remote.SendDKVSPostContext(ctx, path, body)
+				}
+				var request DKVSBatchCASRequest
+				if err := json.Unmarshal(body, &request); err != nil {
+					return nil, err
+				}
+				// The durable codec canonicalizes absent byte fields to empty.
+				// Compare the signed request, not JSON null versus empty string.
+				for _, mutation := range request.Mutations {
+					if len(mutation.Record.PubKey) == 0 {
+						mutation.Record.PubKey = nil
+					}
+					if len(mutation.Record.FeeProof) == 0 {
+						mutation.Record.FeeProof = nil
+					}
+				}
+				requests = append(requests, request)
+				if len(requests) == 1 {
+					if tc.committed {
+						if _, err := remote.SendDKVSPostContext(ctx, path, body); err != nil {
+							return nil, err
+						}
+					}
+					return nil, &net.OpError{Op: "read", Net: "tcp", Err: errors.New("response lost")}
+				}
+				if tc.advanceHeight {
+					remote.mu.Lock()
+					remote.bestHeight = 2
+					remote.mu.Unlock()
+				}
+				return remote.SendDKVSPostContext(ctx, path, body)
+			}
+			configureRGB11DKVSTestManager(manager, http)
+			key := accountTestKey(t, manager, "wallet/response-loss")
+			prefix, _, err := dkvsManagedPathForKey(key)
+			require.NoError(t, err)
+			require.NoError(t, manager.SubscribeDKVSPrefix(prefix))
+			_, err = manager.syncDKVSOnce()
+			require.NoError(t, err)
+			status, snapshots, deltas := currentTransportCounts(remote)
+			require.Equal(t, []int{0, 1, 0}, []int{status, snapshots, deltas})
+			store, err := manager.ensureDKVSManager().primaryStore()
+			require.NoError(t, err)
+			_, err = store.Put(dkvsValueMutation{Key: key, Value: []byte("committed"), Owner: manager.wallet, Signature: dkvsSignatureAccount})
+			require.Error(t, err)
+			status, snapshots, deltas = currentTransportCounts(remote)
+			require.Equal(t, []int{0, 1, 1}, []int{status, snapshots, deltas}, "signing requires one height probe")
+			_, err = manager.syncDKVSOnce()
+			require.NoError(t, err)
+			require.Len(t, requests, 2)
+			require.Equal(t, requests[0], requests[1], "replay must retain the exact signed request")
+			status, snapshots, deltas = currentTransportCounts(remote)
+			require.Equal(t, []int{0, 1, tc.wantDeltas}, []int{status, snapshots, deltas})
+			local, err := store.Get(key)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), local.Seq)
+			require.Equal(t, "committed", string(local.Value))
+			status, snapshots, deltas = currentTransportCounts(remote)
+			require.Equal(t, []int{0, 1, tc.wantDeltas}, []int{status, snapshots, deltas}, "the verified local read must not fetch again")
+			entries, err := newDKVSReplicaStore(manager.db).LoadOutbox(store.client.replicaNamespace)
+			require.NoError(t, err)
+			require.Empty(t, entries)
+		})
+	}
 }
 
 func TestDKVSFinalNewEmptyPrefixStillGetsSnapshotAndBecomesReady(t *testing.T) {
@@ -555,6 +630,25 @@ func TestDKVSFinalManagedMailboxUsesCurrentGeneration(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, values, 1)
 	require.Equal(t, key, values[0].Key)
+	_, beforeSnapshots, beforeDeltas := currentTransportCounts(remote)
+	notifications, err := manager.readAccountMessagesFromReplica(manager.wallet, dkvsindexer.RecordVerificationOptions{}, true)
+	require.NoError(t, err)
+	require.Len(t, notifications, 1)
+	_, afterSnapshots, afterDeltas := currentTransportCounts(remote)
+	require.Equal(t, beforeSnapshots, afterSnapshots)
+	require.Equal(t, beforeDeltas, afterDeltas, "a committed mailbox notification only reads its local replica")
+
+	local, err := manager.readAccountMailbox(manager.wallet, dkvsindexer.RecordVerificationOptions{}, mailboxPreferReplica)
+	require.NoError(t, err)
+	require.Len(t, local, 1)
+	_, localSnapshots, localDeltas := currentTransportCounts(remote)
+	require.Equal(t, beforeSnapshots+beforeDeltas, localSnapshots+localDeltas, "a ready mailbox refresh should not fetch")
+	manager.dkvs.invalidateOnlineSession()
+	recovered, err := manager.readAccountMailbox(manager.wallet, dkvsindexer.RecordVerificationOptions{}, mailboxPreferReplica)
+	require.NoError(t, err)
+	require.Len(t, recovered, 1)
+	_, recoveredSnapshots, recoveredDeltas := currentTransportCounts(remote)
+	require.Greater(t, recoveredSnapshots+recoveredDeltas, localSnapshots+localDeltas, "a lost grant still requires alignment")
 	_, initialSnapshots, initialDeltas := currentTransportCounts(remote)
 	_, err = manager.syncDKVSOnce()
 	require.NoError(t, err)
@@ -586,12 +680,31 @@ func TestDKVSFinalAccountActivationRegistersReceiveAndMailboxPrefixes(t *testing
 	require.NoError(t, err)
 	require.Contains(t, prefixes, mailboxPrefix)
 	require.Contains(t, prefixes, mappingPrefix)
-	// Make the next idle poll due even if discovery already read the mailbox.
+	// Complete the startup baseline, then check idle mailbox housekeeping
+	// in isolation: it must consume the already-installed local replica.
+	_, err = manager.syncDKVSOnce()
+	require.NoError(t, err)
 	manager.dkvs.mu.Lock()
 	manager.dkvs.mailboxPollAt = time.Time{}
 	manager.dkvs.mu.Unlock()
-	_, err = manager.syncDKVSOnce()
+	client, err := manager.dkvs.primaryClient()
 	require.NoError(t, err)
+	statusBefore, snapshotBefore, deltaBefore := currentTransportCounts(remote)
+	remote.mu.Lock()
+	configBefore, readBefore := remote.configCalls, remote.readCalls
+	remote.mu.Unlock()
+	worked, err := manager.pollRootAccountMailboxIfDue(client)
+	require.NoError(t, err)
+	require.False(t, worked, "an empty mailbox is not a user-visible update")
+	statusAfter, snapshotAfter, deltaAfter := currentTransportCounts(remote)
+	require.Equal(t, statusBefore, statusAfter)
+	require.Equal(t, snapshotBefore, snapshotAfter)
+	require.Equal(t, deltaBefore, deltaAfter)
+	remote.mu.Lock()
+	configAfter, readAfter := remote.configCalls, remote.readCalls
+	remote.mu.Unlock()
+	require.Equal(t, configBefore, configAfter)
+	require.Equal(t, readBefore, readAfter)
 	manager.dkvs.mu.Lock()
 	polledAccount, polledAt := manager.dkvs.mailboxPollAccount, manager.dkvs.mailboxPollAt
 	manager.dkvs.mu.Unlock()

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { expect } from '@playwright/test'
 import { Transaction } from 'bitcoinjs-lib'
+import { runeOpenMintCase, runRuneOpenMint } from './wallet-runes-mint-e2e.mjs'
 
 // Reuse the configured L1 indexer. Regtest runs use actual Core-backed queries
 // and confirm the original signed commit/reveal package through the existing controller.
@@ -16,11 +17,21 @@ export const requiredPwaMintCases = [
   'Mint PWA: DID inscription confirms ownership and duplicate registration is rejected',
 ]
 
+export { runeOpenMintCase }
+export const requiredPwaRegtestMintCases = [...requiredPwaMintCases, runeOpenMintCase]
+
 const poll = { timeout: 120000, intervals: [250, 500, 1000] }
 
 export async function runPwaMintCases(t, fixture) {
-  const { check, device, ready, unlock, walletCall, accountCall } = t
-  const actor = fixture.basicWallet
+  const { check, device, ready, unlock, walletCall, accountCall, selectedCases } = t
+  const runeOnly = selectedCases?.includes(runeOpenMintCase) === true
+  if (runeOnly || fixture.runeOpenWallet !== undefined) {
+    assert.ok(runeOnly && selectedCases.length === 1 && fixture.config.Chain === 'regtest' &&
+      fixture.realBitcoinControl === true && typeof fixture.runeOpenWallet?.address === 'string' &&
+      typeof fixture.basicWallet?.address === 'string' && fixture.runeOpenWallet.address !== fixture.basicWallet.address,
+    'the focused Runes case must use its dedicated Regtest wallet, not the provenance wallet')
+  }
+  const actor = runeOnly ? fixture.runeOpenWallet : fixture.basicWallet
   assert.ok(actor?.mnemonic && actor.password && actor.address)
   assert.ok(['testnet', 'regtest'].includes(fixture.config.Chain))
   const bitcoinLabel = `Bitcoin ${fixture.config.Chain}`
@@ -192,12 +203,12 @@ export async function runPwaMintCases(t, fixture) {
     amount: await walletCall(page, 'getAssetAmount', actor.address, '::'),
     logs: await logs(page),
   })
-  const unchanged = async (page, before) => {
+  const unchanged = async (page, before, checkAmount = true) => {
     const after = await evidence(page)
     assert.deepEqual(after.l1.broadcast_count, before.l1.broadcast_count, 'a cancelled or invalid mint broadcast an L1 transaction')
     assert.deepEqual(after.l1.pending_txids, before.l1.pending_txids)
     assert.deepEqual(after.l1.confirmed_txids.slice().sort(), before.l1.confirmed_txids.slice().sort())
-    assert.deepEqual(after.amount, before.amount, 'review/cancellation reserved or spent wallet funds')
+    if (checkAmount) assert.deepEqual(after.amount, before.amount, 'review/cancellation reserved or spent wallet funds')
     assert.deepEqual(after.logs, before.logs, 'review/cancellation started a signing operation')
     await expect(page.getByRole('dialog', { name: 'Confirm Transaction', exact: true })).toBeHidden()
     await expect(page.getByText(/^txid: [0-9a-f]{64}$/)).toHaveCount(0)
@@ -225,19 +236,37 @@ export async function runPwaMintCases(t, fixture) {
     await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
     await expect(dialog).toBeHidden()
   }
-  const prepareDeploy = async (page, protocol, ticker) => {
+  const prepareDeploy = async (page, protocol, ticker, values = {}) => {
     const deploy = card(page, 'Deploy ticker')
     await select(page, field(deploy, 'Protocol').getByRole('combobox'), protocol)
     await input(deploy, 'Fee rate').fill('2')
     await deploy.getByPlaceholder('Ticker name', { exact: true }).fill(ticker)
-    await input(deploy, 'Max supply').fill('12000')
-    await input(deploy, 'Mint limit').fill('120')
+    await input(deploy, 'Max supply').fill(values['Max supply'] ?? '12000')
+    await input(deploy, 'Mint limit').fill(values['Mint limit'] ?? '120')
     const button = deploy.getByRole('button', { name: 'Deploy ticker', exact: true })
     await expect(button).toBeDisabled()
     await deploy.getByRole('button', { name: 'Check', exact: true }).click()
     await expect(button).toBeEnabled()
     return { deploy, button }
   }
+  if (runeOnly) {
+    let runePage
+    try {
+      return await check(runeOpenMintCase, async () => {
+        const page = runePage = await device()
+        await openMint(page)
+        return runRuneOpenMint({ t, fixture, actor, page, card, field, input, select,
+          assertRow, prepareDeploy, visit, indexerJSON, indexerURL, snapshot })
+      })
+    } finally {
+      if (runePage) {
+        await runePage.context().unrouteAll({ behavior: 'wait' })
+        await runePage.context().close().catch(() => {})
+      }
+    }
+  }
+
+
   // Separate contexts keep a failed validation from hiding other independent
   // protocol entries. All failures remain required failures in the report.
   const failures = []
@@ -513,7 +542,7 @@ export async function runPwaMintCases(t, fixture) {
       await unlock(page, actor.password)
       await expect.poll(async () => (await walletCall(page, 'getWalletAddress', 0)).address, poll).toBe(actor.address)
       await expect.poll(balance, poll).toBe(BigInt(amount))
-      const reloadedTicker = JSON.parse((await walletCall(page, 'getTickerInfo', asset)).ticker)
+      const reloadedTicker = JSON.parse((await walletCall(page, 'getTickerInfo', asset, true)).ticker)
       assert.equal(reloadedTicker.name.Ticker, ticker.toLowerCase())
       assert.equal(String(reloadedTicker.maxSupply), '12000')
       assert.equal(String(reloadedTicker.limit), '120')
@@ -559,8 +588,8 @@ export async function runPwaMintCases(t, fixture) {
       await expect(deploy.getByText(/^txid: [0-9a-f]{64}$/)).toHaveText(`txid: ${deployTx.revealTxId}`)
       await confirmPendingL1([deployTx.commitTxId, deployTx.revealTxId])
 
-      const readTicker = async () => {
-        const response = await walletCall(page, 'getTickerInfo', asset)
+      const readTicker = async (refreshMint = false) => {
+        const response = await walletCall(page, 'getTickerInfo', asset, refreshMint)
         return JSON.parse(response.ticker)
       }
       await expect.poll(async () => {
@@ -604,7 +633,7 @@ export async function runPwaMintCases(t, fixture) {
           .reduce((sum, item) => sum + BigInt(item.Amount), 0n)
       }
       await expect.poll(balance, poll).toBe(BigInt(amount))
-      const mintedTicker = await readTicker()
+      const mintedTicker = await readTicker(true)
       assert.equal(String(mintedTicker.totalMinted), amount, 'confirmed BRC20 supply must reflect the real mint inscription')
       const carriers = await walletCall(page, 'getAssetAmount', actor.address, asset)
       assert.equal(BigInt(carriers.availableAmt) + BigInt(carriers.lockedAmt), 0n,
@@ -713,7 +742,11 @@ export async function runPwaMintCases(t, fixture) {
           'the unconfirmed DID submission guard must survive clearing history')
         assert.equal(await page.evaluate(() => window.__PWA_MINT_E2E_CALLS__?.inscribeName), undefined,
           'clearing history must not dispatch a second DID inscription')
-        await unchanged(page, afterClear)
+        // The original DID is already broadcast; indexer reconciliation can
+        // move its fee out of available/locked balance during this guard check.
+        // Broadcast count, pending/confirmed txids, and operation logs prove
+        // that rechecking the submitted name did not submit it a second time.
+        await unchanged(page, afterClear, false)
         const confirmed = await confirmPendingL1([didTx.commitTxId, didTx.revealTxId])
         assert.ok(confirmed.l1.confirmed_txids.includes(didTx.revealTxId))
         await clearOperationHistory(page)
@@ -767,6 +800,7 @@ export async function runPwaMintCases(t, fixture) {
       await didPage.context().close().catch(() => {})
     }
   }
+
 
   if (failures.length) throw new AggregateError(failures, 'PWA mint review/cancellation cases failed')
 }

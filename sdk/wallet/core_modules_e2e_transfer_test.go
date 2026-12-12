@@ -18,6 +18,26 @@ import (
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
+// Standard Proxy preparation needs the controlled chain's local checkpoint.
+// Seed only the sending scope in fixtures that substitute for the BTC indexer.
+func coreSeedProxyAnchor(t *testing.T, sender *Manager, chain *coreE2EChain) {
+	t.Helper()
+	_, err := sender.rgbManager.loadRGB11ProxyAnchor()
+	if !errors.Is(err, indexer.ErrKeyNotFound) {
+		coreRequire(t, "read existing synthetic Proxy checkpoint", err)
+		return
+	}
+	tip, err := chain.GetTip()
+	coreRequire(t, "read controlled Bitcoin tip for Proxy preparation", err)
+	l1 := &coreE2EL1Indexer{chain: chain}
+	checkpoint, err := buildRGB11L1MonitorCheckpoint(RGB11L1ChainPoint{
+		Height: tip.Height, Hash: tip.BlockHash,
+	}, func(height int64) (string, error) { return l1.GetBlockHash(int(height)) })
+	coreRequire(t, "build the controlled Bitcoin checkpoint", err)
+	coreRequire(t, "persist the current proxy sender's synthetic checkpoint",
+		sender.rgbManager.saveRGB11L1MonitorCheckpoint(checkpoint))
+}
+
 func coreInvoiceTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 	sender, receiver *Manager, senderMaterial, receiverMaterial *coreRecoveryMaterial) {
 	if !coreProxySafetyE2E(t, chain, sender, receiver) {
@@ -79,6 +99,7 @@ func coreInvoiceTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain
 	})
 	coreRequire(t, "create standard-proxy witness invoice", err)
 	receiver = corePendingCheckpoint(t, "02_invoice_receiver", receiver, cfg, chain, receiverMaterial)
+	coreSeedProxyAnchor(t, sender, chain)
 	before := chain.broadcastCount()
 	prepared, err := sender.PrepareRGB11Transfer(context.Background(), RGB11SendRequest{
 		Invoice: invoice.Invoice, FeeRate: 2, MinConfirmations: 1,
@@ -310,6 +331,7 @@ func coreInvoiceTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain
 	})
 	coreRequire(t, "create Standard invoice after Direct hop", err)
 	receiver = corePendingCheckpoint(t, "08b_standard_return_invoice_receiver", receiver, cfg, chain, receiverMaterial)
+	coreSeedProxyAnchor(t, sender, chain)
 	beforeReturn := chain.broadcastCount()
 	returnPrepared, err := sender.PrepareRGB11Transfer(context.Background(), RGB11SendRequest{
 		Invoice: returnInvoice.Invoice, FeeRate: 2, MinConfirmations: 1,
@@ -403,6 +425,9 @@ func coreInvoiceTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain
 	coreRequire(t, "read cold blind allocation before re-spend", err)
 	coreAssert(t, blindRecovered.Value.Uint64() == 600,
 		"cold recovery did not retain the settled blind-invoice allocation")
+	// This recovered wallet can also see settled Direct mail on re-entry.
+	sender.StopDKVSSync()
+	coreBindMailboxBitcoinSource(t, sender, chain)
 	beforeBlindRespend := chain.broadcastCount()
 	coreSendRGB11AddressAmountAndSettle(t, chain, coldBlindReceiver, sender,
 		issued.AssetName, "100", beforeBlindRespend)
@@ -430,6 +455,26 @@ func coreTransferDeviceCleanup(t *testing.T, sender, receiver *Manager) {
 		coreWaitPrivateBackup(t, sender)
 		coreWaitPrivateBackup(t, receiver)
 	})
+}
+
+// Use the same pinned BTC source for history and live carrier evidence before
+// the fixture's existing mailbox wake. Its decorated holdings view cannot read
+// historical outputs reliably while the wallet projection is being restored.
+func coreBindMailboxBitcoinSource(t *testing.T, fixtureWallet *Manager, chain *coreE2EChain) func() {
+	t.Helper()
+	previousSource, previousEvidence := fixtureWallet.l1IndexerClient.primaryIndexer(), fixtureWallet.rgbManager.evidence
+	raw, ok := previousSource.(*coreE2EL1Indexer)
+	coreAssert(t, ok && raw.chain == chain && previousEvidence == chain && !fixtureWallet.dkvs.workerRunning(),
+		"mailbox fixture source must be the same controlled chain with its existing worker stopped")
+	historySource := &coreColdL1Indexer{coreE2EL1Indexer: &coreE2EL1Indexer{chain: chain}}
+	fixtureWallet.SetIndexerHttpClient(historySource)
+	fixtureWallet.rgbManager.evidence = newIndexerBitcoinEvidenceProvider(historySource)
+	coreAssert(t, fixtureWallet.l1IndexerClient.bitcoinMonitorSource() == historySource,
+		"restored mailbox reader must use the same controlled Bitcoin source for history and publication")
+	return func() {
+		fixtureWallet.SetIndexerHttpClient(previousSource)
+		fixtureWallet.rgbManager.evidence = previousEvidence
+	}
 }
 
 func coreSendRGB11AddressAmountAndSettle(t *testing.T, chain *coreE2EChain,
@@ -542,10 +587,15 @@ func (h *coreRejectDirtyManagedCASHTTP) SendPostRequestContext(ctx context.Conte
 }
 
 // Keep one real account module outage across the local business operation and
-// the existing worker's attempted publication. Neither this fixture nor its
+// the worker's attempted publication. Neither this fixture nor its
 // assertions replace the node, signer, local transaction or backup payload.
-func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, contractID string, timeout bool) func() {
+// The optional cold chain selects a Direct case whose fresh worker starts
+// only after the original foreground broadcast or receive/ACK.
+func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, contractID string, timeout bool,
+	coldChain ...*coreE2EChain) func() {
 	t.Helper()
+	cold := len(coldChain) != 0
+	coreAssert(t, !cold || len(coldChain) == 1 && coldChain[0] != nil, "cold backup must have one controlled chain")
 	// A device can resume through a foreground operation before its automatic
 	// receiver starts. Establish real account qualification without polling RGB.
 	readyCtx, cancelReady := context.WithTimeout(context.Background(), 30*time.Second)
@@ -597,6 +647,7 @@ func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, cont
 		manager.dkvs.mu.Lock()
 		running := manager.dkvs.stop != nil
 		manager.dkvs.mu.Unlock()
+		coreAssert(t, !cold || !running, "cold backup requires a fresh worker after the original Direct operation")
 		if !running {
 			coreRequire(t, "resume this device backup worker after local business", manager.StartDKVSSync())
 		}
@@ -680,20 +731,38 @@ func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, cont
 				running, manager.dkvs.scopeReady(accountScope), manager.dkvs.scopeReady(manager.dkvs.sessionKey(store.client, "read")),
 				manager.dkvs.scopeReady(manager.dkvs.sessionKey(store.client, "write")), pending.Restoring, pending.Conflict)
 		}
-		coreRequire(t, "upload failure keeps local RGB writable", err)
-		nextInvoice, err := manager.CreateRGB11Invoice(RGB11InvoiceRequest{
+		invoiceRequest := RGB11InvoiceRequest{
 			Mode: "witness", TransportMode: "out-of-band", ContractID: contractID,
 			AmountRaw: "1", WitnessVout: 1, Expiry: time.Now().Add(time.Hour).Unix(),
-		})
-		coreRequire(t, "persist new invoice during failed backup", err)
-		coreAssert(t, nextInvoice != nil, "local invoice result is missing during failed backup")
-		changed, err := manager.readAccountLocal(accountID, rgb11AccountManagedProviderID, scope)
-		coreRequire(t, "read next local generation during failed backup", err)
-		coreAssert(t, changed.Generation > pending.Generation && changed.Confirmed == pending.Confirmed,
-			"new business did not persist its independent unconfirmed generation")
-		updated := coreLocalRGBBundleDigests(t, manager)
-		coreAssert(t, coreDigest(updated) != coreDigest(local), "new invoice did not change durable local material")
-		local = updated
+		}
+		broadcasts := 0
+		if cold {
+			// A fresh worker has no previous grant to retain across a failed
+			// first sync. The already committed Direct send or receive/ACK is separate.
+			coreAssert(t, errors.Is(err, ErrDKVSPathNotSynced), "cold backup must leave the account unqualified")
+			broadcasts = coldChain[0].broadcastCount()
+			denied, err := manager.CreateRGB11Invoice(invoiceRequest)
+			coreAssert(t, denied == nil && errors.Is(err, ErrDKVSPathNotSynced),
+				"cold backup must refuse the new invoice before the first successful sync")
+			unchanged, err := manager.readAccountLocal(accountID, rgb11AccountManagedProviderID, scope)
+			coreRequire(t, "read local generation after cold invoice denial", err)
+			coreAssert(t, unchanged != nil && unchanged.Generation == pending.Generation && unchanged.Confirmed == pending.Confirmed,
+				"denied cold invoice changed the pending generation")
+			coreAssertMapEqual(t, "denied cold invoice kept exact local materials", local, coreLocalRGBBundleDigests(t, manager))
+			coreAssert(t, coldChain[0].broadcastCount() == broadcasts, "denied cold invoice caused a broadcast")
+		} else {
+			coreRequire(t, "upload failure keeps local RGB writable", err)
+			nextInvoice, err := manager.CreateRGB11Invoice(invoiceRequest)
+			coreRequire(t, "persist new invoice during failed backup", err)
+			coreAssert(t, nextInvoice != nil, "local invoice result is missing during failed backup")
+			changed, err := manager.readAccountLocal(accountID, rgb11AccountManagedProviderID, scope)
+			coreRequire(t, "read next local generation during failed backup", err)
+			coreAssert(t, changed.Generation > pending.Generation && changed.Confirmed == pending.Confirmed,
+				"new business did not persist its independent unconfirmed generation")
+			updated := coreLocalRGBBundleDigests(t, manager)
+			coreAssert(t, coreDigest(updated) != coreDigest(local), "new invoice did not change durable local material")
+			local = updated
+		}
 		entries, err = replica.LoadOutbox(store.client.replicaNamespace)
 		coreRequire(t, "read original request after another local edit", err)
 		retained := false
@@ -702,9 +771,12 @@ func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, cont
 				continue
 			}
 			coreAssert(t, entry.RequestID == frozen.RequestID, "another local edit replaced the frozen request")
+			coreAssert(t, !cold || !retained && entry.OriginGeneration == frozen.OriginGeneration &&
+				(entry.State == DKVSOutboxPending || entry.State == DKVSOutboxInflight),
+				"denied cold invoice changed or duplicated the frozen request")
 			stored, err := entry.DecodeMutations()
 			coreRequire(t, "read frozen mutation after local edit", err)
-			coreAssert(t, len(stored) == 1 && dkvsindexer.RecordHash(stored[0].Record).String() == frozenHash,
+			coreAssert(t, len(stored) == 1 && stored[0].Record != nil && dkvsindexer.RecordHash(stored[0].Record).String() == frozenHash,
 				"another local edit changed the original signed record")
 			retained = true
 		}
@@ -728,6 +800,27 @@ func coreRGBBackupOutage(t *testing.T, manager *Manager, cfg coreE2EConfig, cont
 		}
 		coreAssertMapEqual(t, "backup recovery retained exact local materials", local, coreLocalRGBBundleDigests(t, manager))
 		coreAssertMapEqual(t, "backup recovery confirmed complete local materials", local, coreRemoteStableRGB(t, manager, cfg))
+		if cold {
+			coreWaitAccountOnline(t, manager)
+			coreRequire(t, "verify first account authorization after cold backup recovery",
+				manager.CheckAccountWrite(rgb11AccountManagedProviderID, scope))
+			recovered, err := manager.readAccountLocal(accountID, rgb11AccountManagedProviderID, scope)
+			coreRequire(t, "read recovered RGB generation before new business", err)
+			coreAssert(t, recovered != nil, "cold backup recovery lost the confirmed RGB module")
+			nextInvoice, err := manager.CreateRGB11Invoice(invoiceRequest)
+			coreRequire(t, "persist the same new invoice after cold backup recovery", err)
+			coreAssert(t, nextInvoice != nil, "local invoice result is missing after cold backup recovery")
+			changed, err := manager.readAccountLocal(accountID, rgb11AccountManagedProviderID, scope)
+			coreRequire(t, "read next local generation after cold backup recovery", err)
+			coreAssert(t, changed != nil && changed.Generation > recovered.Generation,
+				"new invoice did not create a local generation after authorization")
+			updated := coreLocalRGBBundleDigests(t, manager)
+			coreAssert(t, coreDigest(updated) != coreDigest(local), "new invoice did not change durable local material")
+			coreReplayManagedOutbox(t, manager)
+			coreWaitPrivateBackup(t, manager)
+			coreAssertMapEqual(t, "cold backup confirmed the new invoice", updated, coreRemoteStableRGB(t, manager, cfg))
+			coreAssert(t, coldChain[0].broadcastCount() == broadcasts, "cold backup recovery changed the original Direct broadcast count")
+		}
 	}
 }
 
@@ -761,7 +854,7 @@ func coreDirectTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 	// broadcast, not automatic continuation, runs inside the backup fault.
 	const keepRecoveredOffline = true
 	sender = corePendingCheckpoint(t, "03_mailbox_committed_sender", sender, cfg, chain, senderMaterial, keepRecoveredOffline)
-	finishDirectBroadcast := coreRGBBackupOutage(t, sender, cfg, issued.ContractID, false)
+	finishDirectBroadcast := coreRGBBackupOutage(t, sender, cfg, issued.ContractID, false, chain)
 	delivery, err := sender.DeliverAndBroadcastConfiguredRGB11AddressTransfer(prepared.State.TransferID)
 	coreRequire(t, "broadcast Direct after durable Core mailbox commit", err)
 	coreAssert(t, delivery != nil && delivery.Broadcast && !delivery.AwaitingACK &&
@@ -782,7 +875,7 @@ func coreDirectTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 
 	// The real receipt and ACK must persist even if their own backup is delayed.
 	localBeforeDirectACKFault := coreLocalRGBBundleDigests(t, receiver)
-	finishDirectACK := coreRGBBackupOutage(t, receiver, cfg, issued.ContractID, false)
+	finishDirectACK := coreRGBBackupOutage(t, receiver, cfg, issued.ContractID, false, chain)
 	directACK, err := receiver.SyncConfiguredRGB11AddressMailbox(context.Background(),
 		dkvsindexer.RecordVerificationOptions{})
 	coreRequire(t, "locally accept and ACK Direct consignment", err)
@@ -819,7 +912,13 @@ func coreDirectTransferE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 	coreWaitRGB11MailboxACK(t, chain, receiver, prepared, before+1)
 	coreAssertRGB11DirectMempoolRecovery(t, receiver, prepared)
 	receiver = corePendingCheckpoint(t, "05_receiver_ACK_committed", receiver, cfg, chain, receiverMaterial)
-	coreWaitRGB11MailboxBroadcast(t, chain, sender, prepared, before)
+	func() {
+		// Keep the pinned source local to this recovered sender's explicit
+		// mailbox scan. The next checkpoint uses the original chain fixture.
+		restore := coreBindMailboxBitcoinSource(t, sender, chain)
+		defer restore()
+		coreWaitRGB11MailboxBroadcast(t, chain, sender, prepared, before)
+	}()
 	sender = corePendingCheckpoint(t, "06_ACK_recorded_sender", sender, cfg, chain, senderMaterial)
 
 	chain.confirm(prepared.TxID)

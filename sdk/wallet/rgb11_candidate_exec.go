@@ -23,6 +23,29 @@ const (
 // Only refresh may rebuild on a proven extension of the canonical chain.
 type rgb11RefreshContext struct{ context.Context }
 
+type rgb11CandidateFactsKey struct{}
+type rgb11MonitorRefreshKey struct{}
+type rgb11TxAdvanceKey struct{}
+
+type rgb11RecoveryEpochKey struct{}
+
+// Forced replay spans an initial resolution, a journal builder and a final
+// resolution. All three may contribute Bitcoin facts to the same commit.
+func rgb11TrackedCandidateFacts(ctx context.Context) *rgb11CandidateEvidence {
+	if ctx == nil {
+		return nil
+	}
+	facts, _ := ctx.Value(rgb11CandidateFactsKey{}).(*rgb11CandidateEvidence)
+	return facts
+}
+
+func (p *rgb11Manager) rgb11CandidateFactSource(ctx context.Context) rgb11wallet.BitcoinEvidenceProvider {
+	if facts := rgb11TrackedCandidateFacts(ctx); facts != nil {
+		return facts
+	}
+	return p.rgbManager.evidence
+}
+
 var errRGB11TipAdvanced = errors.New("Bitcoin chain advanced during RGB11 refresh")
 
 type rgb11CandidateOp struct {
@@ -66,6 +89,10 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 		ctx = rgb11RefreshContext{ctx}
 	}
 	lastRetry := errRGB11StaleLocal
+	var deferSpliceAbsence bool
+	firstAnchor := rgb11FirstAnchorFrom(ctx)
+	monitor := op.kind == rgb11RefreshCandidate && ctx.Value(rgb11MonitorRefreshKey{}) != nil
+	var advance *rgb11TxAdvance
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -81,24 +108,43 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
+		attemptCtx := context.WithValue(ctx, rgb11RecoveryEpochKey{}, p.accountManagementOwner().l1CarrierReorgEpoch.Load())
+		if deferSpliceAbsence {
+			attemptCtx = context.WithValue(attemptCtx, deferSpliceAbsenceKey{}, true)
+		}
+		if op.kind == rgb11RefreshCandidate {
+			attemptCtx = rgb11RefreshContext{attemptCtx}
+		}
+		if op.kind == rgb11RefreshCandidate && (ctx.Value(rgb11RecoveryAnchorKey{}) != nil || firstAnchor != nil || monitor && attempt > 0) {
+			// A retry starts a new window and must never reuse stale facts.
+			facts := newRGB11CandidateEvidence(p.rgbManager.evidence)
+			if advance != nil {
+				status := advance.status
+				facts.statuses[status.TxID] = &status
+				attemptCtx = context.WithValue(attemptCtx, rgb11TxAdvanceKey{}, advance)
+				advance = nil
+			}
+			attemptCtx = rgb11RefreshContext{context.WithValue(attemptCtx, rgb11CandidateFactsKey{}, facts)}
+		}
 		result := &rgb11CandidateResult{current: current}
 		var first *rgb11ResolvedRecoveryProjection
 		switch op.kind {
 		case rgb11AcceptCandidate:
 			result.candidate, result.receipt, _, err = p.buildRGB11AcceptedConsignmentCandidateWithID(
-				ctx, current, op.requestID, op.raw, op.expectedTxID, op.expectedVout, op.localTransferID, nil)
+				attemptCtx, current, op.requestID, op.raw, op.expectedTxID, op.expectedVout, op.localTransferID, nil)
 		case rgb11PrepareCandidate:
 			result.candidate, result.receipt, err = p.buildRGB11PreparedReceiveCandidate(
-				ctx, current, op.requestID, op.raw, op.expectedTxID, op.expectedVout, op.localTransferID)
+				attemptCtx, current, op.requestID, op.raw, op.expectedTxID, op.expectedVout, op.localTransferID)
 		case rgb11RefreshCandidate:
-			first, err = p.resolveRGB11Local(ctx, current)
+			first, err = p.resolveRGB11Local(attemptCtx, current)
 			if err == nil {
 				var view *rgb11wallet.LocalProjection
 				view, err = rgb11wallet.SplitLocalProjection(current.ProjectionRecords, first.faults...)
 				if err == nil {
 					work := *current
 					work.ProjectionRecords = view.Records
-					result.candidate, result.refresh, err = p.buildRGB11RefreshCandidate(ctx, &work, time.Now().Unix())
+					result.candidate, result.refresh, err = p.buildRGB11RefreshCandidate(attemptCtx, &work, time.Now().Unix(),
+						p.rgb11HistoryOnlyReceives(current, view))
 					if err == nil {
 						result.candidate.ProjectionRecords, err = view.Merge(result.candidate.ProjectionRecords)
 					}
@@ -117,14 +163,31 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 			}
 			return nil, err
 		}
+		if firstAnchor != nil {
+			first := *firstAnchor
+			first.complete = result.refresh != nil && result.refresh.Unresolved == 0 && result.refresh.Pending == 0 &&
+				result.refresh.Conflicted == 0 && result.refresh.Reorged == 0
+			attemptCtx = rgb11RefreshContext{context.WithValue(attemptCtx, rgb11FirstAnchorKey{}, &first)}
+		}
 		if first != nil && len(first.faults) == 0 && result.candidate != nil && current.Version == result.candidate.Version &&
 			!rgb11SnapshotChanged(current, result.candidate) {
 			// Only an identical refresh candidate can reuse this attempt's
 			// resolution. Publication still rechecks chain evidence and the
 			// local baseline before atomically committing the fresh lock plan.
-			result.resolved, err = p.publishRGB11CandidateSnapshot(ctx, current, first)
+			result.resolved, err = p.publishRGB11CandidateSnapshot(attemptCtx, current, first)
 		} else {
-			result.resolved, err = p.applyRGB11CandidateSnapshot(ctx, current, result.candidate)
+			result.resolved, err = p.applyRGB11CandidateSnapshot(attemptCtx, current, result.candidate)
+		}
+		if op.kind == rgb11RefreshCandidate && errors.Is(err, errSpliceAbsenceChanged) && !deferSpliceAbsence {
+			// This optional negative can never grant credit or spend a lock.
+			// Rebuild once without a negative verdict; an unrelated valid scope
+			// need not wait for the exact old producer to be queryable.
+			deferSpliceAbsence, lastRetry = true, err
+			continue
+		}
+		if monitor && errors.As(err, &advance) {
+			lastRetry = err
+			continue
 		}
 		if errors.Is(err, errRGB11StaleLocal) || errors.Is(err, errRGB11TipAdvanced) {
 			lastRetry = err

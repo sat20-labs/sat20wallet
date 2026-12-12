@@ -11,7 +11,7 @@ import (
 // Caller owns the RGB execution/lifecycle gates, reservation gate and Manager
 // mutex. The catalog, business rows and owned locks share one atomic batch.
 // Only receipt metadata needed to finish account deletion remains elsewhere.
-func (p *Manager) stageWalletRemoval(batch indexer.WriteBatch, infos []*WalletInfo) (func(bool), error) {
+func (p *Manager) stageWalletRemoval(batch indexer.WriteBatch, infos []*WalletInfo, planned ...*walletRemovalKeys) (func(bool), error) {
 	if len(infos) == 0 {
 		return func(bool) {}, nil
 	}
@@ -55,10 +55,25 @@ func (p *Manager) stageWalletRemoval(batch indexer.WriteBatch, infos []*WalletIn
 		}
 	}
 	active := GetDBKeyPrefix()
-	partitions, err := p.scanWalletDeleteKeys(batch, fingerprints)
-	if err != nil {
-		return nil, err
+	var keys *walletRemovalKeys
+	if len(planned) != 0 {
+		keys = planned[0]
 	}
+	if keys == nil {
+		var err error
+		keys, err = p.scanWalletDeleteKeys(fingerprints)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for fingerprint := range fingerprints {
+		for _, key := range keys.sp[fingerprint] {
+			if err := batch.Delete(key); err != nil {
+				return nil, err
+			}
+		}
+	}
+	partitions := keys.partitions
 	removed := make(map[int64]bool)
 	operationLogMu.Lock()
 	failed := true
@@ -168,8 +183,14 @@ type walletDeletePartition struct {
 	points map[string]bool
 }
 
-func (p *Manager) scanWalletDeleteKeys(batch indexer.WriteBatch, fingerprints map[string]bool) (map[string]*walletDeletePartition, error) {
-	partitions := make(map[string]*walletDeletePartition)
+type walletRemovalKeys struct {
+	partitions map[string]*walletDeletePartition
+	sp         map[string][][]byte
+}
+
+func (p *Manager) scanWalletDeleteKeys(fingerprints map[string]bool) (*walletRemovalKeys, error) {
+	keys := &walletRemovalKeys{partitions: make(map[string]*walletDeletePartition), sp: make(map[string][][]byte)}
+	partitions := keys.partitions
 	add := func(prefix string) {
 		if partitions[prefix] == nil {
 			partitions[prefix] = &walletDeletePartition{owners: make(map[string]bool), points: make(map[string]bool)}
@@ -199,12 +220,12 @@ func (p *Manager) scanWalletDeleteKeys(batch indexer.WriteBatch, fingerprints ma
 		if len(parts) != 4 && !(len(parts) == 5 && parts[1] == "history") {
 			return nil
 		}
-		if fingerprints[parts[len(parts)-2]] {
-			return batch.Delete(bytes.Clone(key))
+		if fingerprint := parts[len(parts)-2]; fingerprints[fingerprint] {
+			keys.sp[fingerprint] = append(keys.sp[fingerprint], bytes.Clone(key))
 		}
 		return nil
 	})
-	return partitions, err
+	return keys, err
 }
 
 func (p *UtxoLocker) stageWalletUnlock(batch indexer.WriteBatch, ids map[int64]bool, fingerprints, projected map[string]bool, partitions map[string]*walletDeletePartition) (func(bool), error) {

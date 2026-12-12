@@ -12,7 +12,6 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
-	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 	dkvs "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 	swire "github.com/sat20-labs/satoshinet/wire"
 )
@@ -72,7 +71,7 @@ func signRGB11WithdrawalMail(sender common.Wallet, contractURL, txid string, mai
 
 // The caller supplies the already authenticated Core key. Neither the
 // attestation nor its enclosed Direct sender can select the trusted identity.
-func checkRGB11WithdrawalMail(contractURL string, bitcoin *wire.MsgTx, proof *wwire.RGB11SigningProof,
+func checkRGB11WithdrawalMail(contractURL string, bitcoin *wire.MsgTx, proof *RGB11SigningProof,
 	core *btcec.PublicKey) ([]string, error) {
 	if bitcoin == nil || proof == nil || len(bitcoin.TxOut) <= len(proof.RecipientMail) {
 		return nil, fmt.Errorf("incomplete RGB11 withdrawal recipient mail")

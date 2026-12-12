@@ -130,3 +130,13 @@ test('account approval card imports every rendered Lucide icon', () => {
   const accountCard = fs.readFileSync(new URL('../../components/wallet/AccountCard.vue', import.meta.url), 'utf8')
   assert.match(accountCard, /import\s*\{[^}]*\bChevronRight\b[^}]*\bUser2\b[^}]*\}\s*from\s*['"]lucide-vue-next['"]/)
 })
+
+test('DApp RGB11 ticker list forwards the narrow SDK catalog after the identity guard', () => {
+  const bridge = fs.readFileSync(new URL('../../composables/usePwaDappBridge.ts', import.meta.url), 'utf8')
+  const policy = fs.readFileSync(new URL('../../lib/dapp-policy.ts', import.meta.url), 'utf8')
+  const action = bridge.match(/if \(action === 'listRGB11Tickers'\) \{([\s\S]*?)\n    \}/)?.[1]
+  assert.ok(action)
+  assert.match(action, /await sat20Wallet\.getAssetTickerCatalog\('rgb11'\)[\s\S]*assertWalletIdentityReady\(identityGeneration\)[\s\S]*return result/)
+  assert.doesNotMatch(action, /getRGB11View|parseRGB11AssetName|\.assets\b/)
+  assert.match(policy, /listRGB11Tickers: policy\('balance:read', 'none'\)/)
+})

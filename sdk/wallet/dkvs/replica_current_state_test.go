@@ -11,14 +11,32 @@ import (
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
+type replicaScanCountingDB struct {
+	indexercommon.KVDB
+	recordsPrefix string
+	recordScans   int
+}
+
+func (db *replicaScanCountingDB) NewAtomicWriteBatch() indexercommon.WriteBatch {
+	return db.KVDB.(indexercommon.AtomicWriteBatchDB).NewAtomicWriteBatch()
+}
+
+func (db *replicaScanCountingDB) BatchRead(prefix []byte, reverse bool, callback func([]byte, []byte) error) error {
+	if string(prefix) == db.recordsPrefix {
+		db.recordScans++
+	}
+	return db.KVDB.BatchRead(prefix, reverse, callback)
+}
+
 func TestReplicaStateIsDerivedFromConfirmedRecordAndActiveMeta(t *testing.T) {
 	database := indexerdb.NewKVDB(t.TempDir())
 	if database == nil {
 		t.Fatal("NewKVDB returned nil")
 	}
 	t.Cleanup(func() { database.Close() })
-	store := NewReplicaStore(database)
 	const namespace = "testnet:derived"
+	countDB := &replicaScanCountingDB{KVDB: database}
+	store := NewReplicaStore(countDB)
 	priv, err := btcec.NewPrivateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -32,6 +50,7 @@ func TestReplicaStateIsDerivedFromConfirmedRecordAndActiveMeta(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := dkvsindexer.ActiveScope{Prefix: prefix}
+	countDB.recordsPrefix = string(dkvsSubscriptionRecordKey(namespace, prefix))
 	proof, err := dkvsindexer.EncodeFeeProof(&dkvsindexer.FeeProof{Mode: dkvsindexer.FeeModeFreeLocal})
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +82,9 @@ func TestReplicaStateIsDerivedFromConfirmedRecordAndActiveMeta(t *testing.T) {
 	meta := dkvsindexer.ActiveMeta{EndpointID: "core", Scope: scope, Generation: 7, Root: root, ViewHeight: 10}
 	if _, err := store.InstallActiveState(namespace, baseline, meta, []*dkvsindexer.Record{record}, true); err != nil {
 		t.Fatal(err)
+	}
+	if countDB.recordScans != 2 {
+		t.Fatalf("expected one scan per baseline and install, got %d", countDB.recordScans)
 	}
 	if err := store.CompletePrefixSync(namespace, "core", []string{prefix}); err != nil {
 		t.Fatal(err)

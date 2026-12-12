@@ -3,9 +3,11 @@ package wallet
 import (
 	"bytes"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/txscript"
 	indexer "github.com/sat20-labs/indexer/common"
 	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 )
@@ -24,8 +26,27 @@ func preparedRecoveryFixture(t *testing.T, arc bool) (*otherJournalFixture, *Rev
 		t.Fatal(err)
 	}
 	info := &RevocationInfo{Channel: f.channel, OldChannel: old}
-	info.RemoteCommitInfo.CommitAssetProofs = cloneSTPAssetProofs(f.channel.RemoteCommitment.AssetProofs)
-	response := &wwire.CommitSigInfo{RecoveryOnly: true, RecoveryCommitTxID: f.channel.RemoteCommitment.CommitTx.TxID(), OtherTxs: f.packages}
+	info.RemoteCommitInfo.CommitAssetProofs = commitmentWireProofs(f.channel.RemoteCommitment.AssetProofs)
+	remote := f.channel.RemoteCommitment
+	signed, err := DecodeMsgTx(f.packages[0][0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevouts := txscript.NewMultiPrevOutFetcher(nil)
+	AddTxOutputsToPrevFetcher(prevouts, remote.CommitTx)
+	sigs, err := GetSignFromChannelSignedTx(signed, prevouts,
+		f.channel.GetRemotePubKey().SerializeCompressed(), f.channel.GetLocalPubKey().SerializeCompressed())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model the existing SignNextCommitment step. Only the wallet's own
+	// signature is in the candidate before the Core returns its signature.
+	remote.Others[0].CommitTx = signed.Copy()
+	peer := f.channel.GetRemotePubKey().SerializeCompressed()
+	local := f.channel.GetLocalPubKey().SerializeCompressed()
+	remote.Others[0].CommitTx.TxIn[0].Witness[GetCurrSignPosition2(peer, local)+1] = nil
+	response := &wwire.CommitSigInfo{RecoveryOnly: true, RecoveryCommitTxID: remote.CommitTx.TxID(),
+		CommitOtherPrevTxSig: [][][][]byte{nil}, CommitOtherTxSig: [][][]byte{sigs}}
 	return f, info, response
 }
 
@@ -53,7 +74,10 @@ func TestRecoveryWithholdsParent(t *testing.T) {
 		case "successor":
 			copy.CommitNextTxSig = [][][]byte{{{1}}}
 		case "response":
-			copy.OtherTxs = f.packages
+			if _, exists := reflect.TypeOf(copy).FieldByName("OtherTxs"); exists {
+				t.Fatal("recovery request can still carry complete transactions")
+			}
+			continue
 		}
 		if err := ValidateRecoveryOnly(&copy); err == nil {
 			t.Fatalf("preparation accepted forbidden %s authorization", field)

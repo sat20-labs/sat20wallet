@@ -26,6 +26,10 @@ func (r *rgb11ScopeStateRegistry) reconciliation(scope string) *rgb11ScopeReconc
 }
 
 func (r *rgb11ScopeStateRegistry) startReconciliation(scope string) (*rgb11ScopeReconciliation, bool) {
+	return r.claimReconciliation(scope, true)
+}
+
+func (r *rgb11ScopeStateRegistry) claimReconciliation(scope string, wakeRunning bool) (*rgb11ScopeReconciliation, bool) {
 	item := r.reconciliation(scope)
 	if item == nil {
 		return nil, false
@@ -36,9 +40,11 @@ func (r *rgb11ScopeStateRegistry) startReconciliation(scope string) (*rgb11Scope
 		return item, false
 	}
 	if item.running {
-		select {
-		case item.wake <- struct{}{}:
-		default:
+		if wakeRunning {
+			select {
+			case item.wake <- struct{}{}:
+			default:
+			}
 		}
 		return item, false
 	}
@@ -84,6 +90,8 @@ func (r *rgb11ScopeStateRegistry) stopReconciliations() {
 	if r == nil {
 		return
 	}
+	r.reconciliationLifecycle.Lock()
+	defer r.reconciliationLifecycle.Unlock()
 	r.mu.Lock()
 	r.stopping = true
 	for _, item := range r.reconciliations {
@@ -94,6 +102,24 @@ func (r *rgb11ScopeStateRegistry) stopReconciliations() {
 	}
 	r.mu.Unlock()
 	r.reconciliationWG.Wait()
+}
+
+func (r *rgb11ScopeStateRegistry) resumeReconciliations() bool {
+	if r == nil {
+		return false
+	}
+	// Stop retains this gate until all previous workers finish. A late
+	// cancellation cannot overwrite values from a replacement worker.
+	r.reconciliationLifecycle.Lock()
+	defer r.reconciliationLifecycle.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.stopping {
+		return false
+	}
+	r.stopping = false
+	r.coldRetryAfter = time.Time{}
+	return true
 }
 
 func (r *rgb11ScopeStateRegistry) reconciliationDelay() time.Duration {
@@ -110,7 +136,11 @@ func (r *rgb11ScopeStateRegistry) reconciliationDelay() time.Duration {
 }
 
 func (p *rgb11Manager) setRGB11ReconciliationState(status string) {
+	client := !p.accountManagementOwner().IsServerMode()
 	p.updateRGB11ScopeState(func(state *rgb11ScopeBackupState) {
+		if client && state.ReconciliationState == "reorging" && status != "reorging" {
+			return // only the scoped chain monitor can acknowledge a fork
+		}
 		state.ReconciliationState = status
 	})
 }
@@ -119,35 +149,8 @@ func (p *rgb11Manager) hasPendingRGB11ChainReconciliation() (bool, error) {
 	if p == nil || p.projectionStore == nil {
 		return false, ErrRGB11Inconsistent
 	}
-	transfers, err := p.projectionStore.ListTransfers()
-	if err != nil {
-		return false, err
-	}
-	for _, state := range transfers {
-		if state == nil {
-			continue
-		}
-		if state.Direction == "send" &&
-			(state.Status == rgb11StatusBroadcastAttempted || state.Status == "broadcast" || state.Status == "pending") {
-			return true, nil
-		}
-		if state.Direction == "receive" &&
-			(state.Status == "awaiting_broadcast" || state.Status == "pending") {
-			return true, nil
-		}
-	}
-	proofs, err := p.projectionStore.ListProofs()
-	if err != nil {
-		return false, err
-	}
-	requirements := rgb11ProofConfirmationRequirements(transfers)
-	for _, proof := range proofs {
-		if proof != nil && proof.Status == "valid" &&
-			!rgb11ProofIsAvailable(proof, requirements) {
-			return true, nil
-		}
-	}
-	return false, nil
+	view, err := p.localL1AssetView()
+	return view != nil && view.pendingChain, err
 }
 
 func (p *rgb11Manager) fixedRGB11ScopeAccount() (localRGB11Account, error) {
@@ -171,7 +174,11 @@ func (p *rgb11Manager) fixedRGB11ScopeAccount() (localRGB11Account, error) {
 	}, nil
 }
 
-func (p *rgb11Manager) scheduleRGB11ChainReconciliation(checkLocal bool) {
+func (p *rgb11Manager) scheduleRGB11ChainReconciliation() {
+	p.scheduleRGB11Reconciliation(true)
+}
+
+func (p *rgb11Manager) scheduleRGB11Reconciliation(wakeRunning bool) {
 	if p == nil || p.scopeStates == nil {
 		return
 	}
@@ -181,7 +188,7 @@ func (p *rgb11Manager) scheduleRGB11ChainReconciliation(checkLocal bool) {
 		Log.Warningf("inspect RGB11 chain reconciliation failed: %v", err)
 		return
 	}
-	if !pending && !checkLocal {
+	if !pending {
 		p.setRGB11ReconciliationState("idle")
 		return
 	}
@@ -192,7 +199,7 @@ func (p *rgb11Manager) scheduleRGB11ChainReconciliation(checkLocal bool) {
 		return
 	}
 	scope := rgb11StorageScope(account.WalletID, account.AccountIndex)
-	worker, started := p.scopeStates.startReconciliation(scope)
+	worker, started := p.scopeStates.claimReconciliation(scope, wakeRunning)
 	if !started {
 		return
 	}
@@ -207,25 +214,19 @@ func (p *rgb11Manager) scheduleRGB11ChainReconciliation(checkLocal bool) {
 	// This keeps standard RGB and SAT20 transport paths on one chain view.
 	scoped.evidence = p.evidence
 	scoped.setRGB11ReconciliationState("syncing")
-	go scoped.runRGB11ChainReconciliation(scope, worker, checkLocal)
+	go scoped.runRGB11ChainReconciliation(scope, worker)
 }
 
-func (p *rgb11Manager) runRGB11ChainReconciliation(scope string, worker *rgb11ScopeReconciliation, checkLocal bool) {
+func (p *rgb11Manager) runRGB11ChainReconciliation(scope string, worker *rgb11ScopeReconciliation) {
 	defer p.scopeStates.finishReconciliation(scope, worker)
 	for {
 		p.scopeStates.mu.Lock()
 		worker.attempts++
 		p.scopeStates.mu.Unlock()
 		_, refreshErr := runRGB11ManagedOperationWithManager(p.accountManagementOwner(),
-			context.Background(), rgb11ManagedOperationRefresh,
+			context.Background(), rgb11ManagedOperationReconcile,
 			func() (*rgb11Manager, error) { return p, nil },
 			func(manager *rgb11Manager) (*RGB11RefreshResult, error) {
-				if checkLocal {
-					if err := manager.refreshRGB11UTXOs(context.Background()); err != nil {
-						return nil, err
-					}
-					checkLocal = false
-				}
 				return nil, manager.refreshRGB11OnHealthyTip(context.Background())
 			})
 

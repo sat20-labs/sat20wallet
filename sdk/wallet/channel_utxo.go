@@ -86,14 +86,9 @@ func (p *Manager) getUtxosForBRC20(fundingAddr, assetAddr string, fundingUtxoMgr
 	if fundingUtxoMgr == nil {
 		fundingUtxoMgr = NewUtxoMgr(fundingAddr, p.l1IndexerClient)
 	}
-	var defaultUtxos []*TxOutput
-	for _, utxo := range preTxInputs {
-		txOut, err := p.getL1TxOutput(utxo)
-		if err != nil {
-			Log.Errorf("GetTxOutFromRawTx %s failed, %v", utxo, err)
-			return nil, nil, err
-		}
-		defaultUtxos = append(defaultUtxos, txOut)
+	defaultUtxos, err := p.loadOrdinaryInscriptionInputs(preTxInputs)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	inscribe, err := p.MintTransferV3_brc20(fundingUtxoMgr, assetAddr,

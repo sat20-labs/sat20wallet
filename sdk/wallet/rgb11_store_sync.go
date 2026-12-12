@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
+	"maps"
 
 	indexer "github.com/sat20-labs/indexer/common"
 	coreconsignment "github.com/sat20-labs/rgb11/consignment"
@@ -211,7 +212,8 @@ func (p *rgb11Manager) importRGB11AccountRecoverySnapshotResult(snapshot *RGB11W
 }
 
 func (p *rgb11Manager) applyRGB11Recovery(current, snapshot *RGB11WalletSnapshot,
-	localMutation bool, swap *rgb11ImportSwap) (*RGB11WalletSnapshot, error) {
+	localMutation bool, swap *rgb11ImportSwap, settlement ...*rgb11AccountSettlement) (*RGB11WalletSnapshot, error) {
+	epoch := p.accountManagementOwner().l1CarrierReorgEpoch.Load()
 	var merged *RGB11WalletSnapshot
 	var faults []rgb11wallet.ProofFault
 	var err error
@@ -240,11 +242,28 @@ func (p *rgb11Manager) applyRGB11Recovery(current, snapshot *RGB11WalletSnapshot
 			}
 		}
 	}
-	resolved, err := p.resolveRGB11Recovery(context.Background(), merged, expandedReceipts, faults)
+	ctx := context.WithValue(context.Background(), rgb11RecoveryEpochKey{}, epoch)
+	if len(settlement) == 1 && settlement[0] != nil {
+		ctx = context.WithValue(ctx, rgb11AccountSettlementKey{}, settlement[0])
+	}
+	resolved, err := p.resolveRGB11Recovery(ctx, merged, expandedReceipts, faults, nil)
 	if err != nil {
 		return nil, err
 	}
 	lockPlan, err := p.rgb11SnapshotLockPlan(current, resolved.snapshot, resolved.lockReasons)
+	if err != nil {
+		return nil, err
+	}
+	lockPlan.carrierValues = resolved.carrierValues
+	// The account importer may retire an input before the block monitor
+	// reaches it. Preserve the exact, already verified Bitcoin spends in the
+	// same batch, or a later block cannot find the now-removed carrier lock.
+	lockPlan.ConfirmedMarkers = maps.Clone(resolved.confirmedSpends)
+	var exact *rgb11AccountSettlement
+	if len(settlement) == 1 {
+		exact = settlement[0]
+	}
+	ctx, err = p.pinRGB11RecoverySpends(ctx, current, resolved, &lockPlan, exact)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +273,7 @@ func (p *rgb11Manager) applyRGB11Recovery(current, snapshot *RGB11WalletSnapshot
 	}
 	// No fallible work after publication: the account provider must retain
 	// the exact before/after pair for every scope it actually committed.
-	if err := p.importRGB11ReservationSnapshotWithMutation(context.Background(), resolved.snapshot,
+	if err := p.importRGB11ReservationSnapshotWithMutation(withRGB11PublicationFrontier(ctx, resolved.publication), resolved.snapshot,
 		resolved.tickerInfos, resolved.lockReasons, &lockPlan, resolved.checkEvidence, current, localMutation, nil, swap); err != nil {
 		return nil, err
 	}
@@ -306,8 +325,34 @@ func (p *rgb11Manager) publishRGB11CandidateSnapshot(ctx context.Context,
 	if err != nil {
 		return nil, fmt.Errorf("plan RGB11 candidate locks: %w", err)
 	}
-	if err := p.importRGB11ReservationSnapshotWithMutation(ctx, resolved.snapshot,
-		resolved.tickerInfos, resolved.lockReasons, &lockPlan, resolved.checkEvidence, current, true, resolved, nil); err != nil {
+	lockPlan.carrierValues = resolved.carrierValues
+	lockPlan.ConfirmedMarkers = maps.Clone(resolved.confirmedSpends)
+	lockPlan.LocalObservation = resolved.localObservation
+	lockPlan.forkCommit = resolved.forkCommit
+	ctx, err = p.pinRGB11RecoverySpends(ctx, current, resolved, &lockPlan, nil)
+	if err != nil {
+		return nil, err
+	}
+	first := rgb11FirstAnchorFrom(ctx)
+	if first != nil {
+		if err := first.prepareCheckpoint(current, resolved, &lockPlan); err != nil {
+			if !first.pending {
+				return nil, err
+			}
+			// A missing first anchor is not a prerequisite to the ordinary
+			// settlement of an already recorded transfer in this candidate.
+			ctx = context.WithValue(ctx, rgb11FirstAnchorKey{}, (*rgb11FirstAnchor)(nil))
+		} else if !first.pending {
+			resolved.localObservation = true
+			lockPlan.LocalObservation = true
+		}
+	}
+	// Depth/spend observations are reconstructible from L1 and are checked
+	// independently after a remote snapshot is installed. Commit the local
+	// proof and Locker projection atomically without touching DKVS backup
+	// generation or any persisted account-import intent.
+	if err := p.importRGB11ReservationSnapshotWithMutation(withRGB11PublicationFrontier(ctx, resolved.publication), resolved.snapshot,
+		resolved.tickerInfos, resolved.lockReasons, &lockPlan, resolved.checkEvidence, current, !resolved.localObservation, resolved, nil); err != nil {
 		return nil, fmt.Errorf("publish RGB11 candidate projection: %w", err)
 	}
 	inconsistent, err := rgb11SnapshotInconsistentOutpoints(resolved.snapshot)
@@ -320,6 +365,55 @@ func (p *rgb11Manager) publishRGB11CandidateSnapshot(ctx context.Context,
 	}
 
 	return resolved.snapshot, nil
+}
+
+func (first *rgb11FirstAnchor) prepareCheckpoint(current *RGB11WalletSnapshot,
+	resolved *rgb11ResolvedRecoveryProjection, lockPlan *rgb11LockPlan) error {
+	point := l1CarrierPoint(first.tip.point)
+	if !first.complete || resolved.forkCommit != nil || resolved.checkEvidence == nil ||
+		resolved.publication == nil || resolved.publication.point != point ||
+		resolved.spendObservation != point || resolved.recoveryEpoch != first.epoch ||
+		len(resolved.faults) != 0 || len(lockPlan.UnverifiedSpends) != 0 || len(resolved.carrierValues) == 0 ||
+		len(lockPlan.FrozenInputs) != 0 {
+		return errRGB11FirstAnchorPending
+	}
+	for outpoint, reason := range resolved.lockReasons {
+		// An unrelated blind invoice can reserve an ordinary BTC output.
+		// It is not a conflict with this verified RGB carrier.
+		if reason != sdkcommon.UtxoLockRGB || resolved.carrierValues[outpoint] <= 0 ||
+			lockPlan.DesiredOwners[outpoint].ReservationID != "" {
+			return errRGB11FirstAnchorPending
+		}
+	}
+	inconsistent, err := rgb11SnapshotInconsistentOutpoints(resolved.snapshot)
+	if err != nil {
+		return err
+	}
+	if len(inconsistent) != 0 || (!first.pending && !sameRGB11AnchorBusiness(current, resolved.snapshot)) {
+		return errRGB11FirstAnchorPending
+	}
+	// Query the usual bounded hash window only after the full resolver
+	// proved this attempt could publish a first baseline.
+	first.checkpoint, err = buildRGB11L1MonitorCheckpoint(first.tip.point, first.tip.hashAt)
+	return err
+}
+
+func sameRGB11AnchorBusiness(before, after *RGB11WalletSnapshot) bool {
+	// Use the same portable recovery closure as the account provider.
+	// Local confirmation/cache changes disappear; a newly recovered
+	// allocation or changed receipt still changes the closure.
+	old, err := rgb11wallet.RecoveryPackageFromSnapshot(before, 0)
+	if err != nil {
+		return false
+	}
+	next, err := rgb11wallet.RecoveryPackageFromSnapshot(after, 0)
+	if err != nil {
+		return false
+	}
+	return old.Version == next.Version && old.WalletID == next.WalletID &&
+		old.AccountIndex == next.AccountIndex && old.EngineBuildID == next.EngineBuildID &&
+		sameRGB11SnapshotRecords(old.ProjectionRecords, next.ProjectionRecords) &&
+		sameRGB11SnapshotRecords(old.EngineRecords, next.EngineRecords)
 }
 
 func rgb11SnapshotObject(records []rgb11wallet.SnapshotRecord, hash string) []byte {
@@ -356,7 +450,11 @@ func (p *rgb11Manager) tickerInfosFromRGB11Snapshot(snapshot *RGB11WalletSnapsho
 	if p == nil || snapshot == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	refs, err := rgb11wallet.TickerRefsFromProjectionSnapshot(snapshot.ProjectionRecords)
+	return p.tickerInfosFromRGB11Records(snapshot.ProjectionRecords)
+}
+
+func (p *rgb11Manager) tickerInfosFromRGB11Records(records []rgb11wallet.SnapshotRecord) ([]*indexer.TickerInfo, error) {
+	refs, err := rgb11wallet.TickerRefsFromProjectionSnapshot(records)
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +471,7 @@ func (p *rgb11Manager) tickerInfosFromRGB11Snapshot(snapshot *RGB11WalletSnapsho
 			}
 			continue
 		}
-		raw, receipt, err := rgb11wallet.ContractObjectForTickerRef(snapshot.ProjectionRecords, ref)
+		raw, receipt, err := rgb11wallet.ContractObjectForTickerRef(records, ref)
 		if err != nil {
 			return nil, err
 		}
@@ -401,7 +499,20 @@ func (p *rgb11Manager) resolveRGB11Local(ctx context.Context, full *RGB11WalletS
 		}
 		work := *full
 		work.ProjectionRecords = view.Records
-		resolved, err := p.resolveRGB11RecoveryProjection(ctx, &work)
+		var historyOnly map[string]bool
+		// Both passes of an ordinary local refresh start from their own full
+		// view. Recovery, fork replay and internal chain observations keep
+		// the original eager checks, as do scopes with unresolved faults.
+		if _, refresh := ctx.(rgb11RefreshContext); refresh && !p.accountManagementOwner().IsServerMode() &&
+			ctx.Value(rgb11RecoveryAnchorKey{}) == nil && ctx.Value(rgb11ChainObservationKey{}) == nil &&
+			rgb11TrackedCandidateFacts(ctx) == nil && len(view.Outputs) == 0 && len(view.Faults) == 0 && len(view.Frozen) == 0 {
+			state := p.rgb11ScopeState()
+			if state.ReconciliationState == "idle" && state.ColdCarrierCheck == "" &&
+				len(state.ProofFaults) == 0 && len(state.ReservationConflicts) == 0 {
+				historyOnly = p.rgb11HistoryOnlyReceives(full, view)
+			}
+		}
+		resolved, err := p.resolveRGB11Recovery(ctx, &work, nil, nil, historyOnly)
 		if err != nil {
 			var fault *rgb11CarrierFault
 			if !errors.As(err, &fault) || view.Points[fault.fault.OutPoint] || ctx.Err() != nil {
@@ -416,15 +527,17 @@ func (p *rgb11Manager) resolveRGB11Local(ctx context.Context, full *RGB11WalletS
 		if err != nil {
 			return nil, err
 		}
-		owned, err := rgb11wallet.OutputsFromProjectionSnapshot(full.ProjectionRecords)
+		owned := view.Outputs
+		locks := p.utxoLockerL1.GetLockedUtxoList()
+		transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(full.ProjectionRecords)
 		if err != nil {
 			return nil, err
 		}
-		locks := p.utxoLockerL1.GetLockedUtxoList()
+		retired := p.retiredRGB11ProjectionPoints(view, rgb11ReservedInputOutpoints(transfers))
 		for point := range view.Points {
 			// Freeze an entire operation without claiming foreign recipient
 			// outputs as new local carriers. Existing fee/change owners survive.
-			if owned[point] != nil || locks[point] != nil {
+			if !retired[point] && view.DamagedCarriers[point] == nil && (owned[point] != nil || locks[point] != nil) {
 				resolved.lockReasons[point] = sdkcommon.UtxoLockRGBPending
 			}
 		}

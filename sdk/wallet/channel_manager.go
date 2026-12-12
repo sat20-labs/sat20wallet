@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/sat20-labs/sat20wallet/sdk/common"
+	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 )
 
 func (p *Manager) enableChannel(channel *Channel) {
@@ -22,16 +23,22 @@ func (p *Manager) EnableChannel(channel *Channel) error {
 			return err
 		} else if recovered != nil {
 			channel.ChannelInDB = *recovered
+			channel.setRGBOwnerRef([32]byte{})
 		}
 	}
 	p.mutex.Lock()
+	if channel.Status == CS_READY && p.channelMap[channel.ChannelId] != channel {
+		// A rollback may pass a detached compatibility snapshot. Only a
+		// newly installed, already durable owner frame may drop its mirrors.
+		channel.stripOwnedRGBLive()
+	}
 	p.installChannelLocked(channel)
 	p.mutex.Unlock()
 
 	// The current remote commitment is valid, not revoked. Keep this invariant
 	// inside the SDK so every client, including the PWA, restores the same
 	// watchtower state without relying on an upper STP service callback.
-	if tower := p.GetWatchTower(); tower != nil {
+	if tower := p.GetWatchTower(); tower != nil && channel.Status == CS_READY {
 		tower.CleanCurrentRemoteCommitTx(channel)
 	}
 	return nil
@@ -94,8 +101,10 @@ func (p *Manager) rebindReservationChannelsLocked(channel *Channel) {
 			resv.Channel = channel
 		}
 	}
+	// A decoded splice with no runtime channel has not passed operation
+	// recovery. Only its dedicated validator can attach the first channel.
 	for _, resv := range p.splicingChannelMap {
-		if resv != nil && resv.ChannelId == channel.ChannelId {
+		if resv != nil && resv.Channel != nil && resv.ChannelId == channel.ChannelId {
 			resv.Channel = channel
 		}
 	}
@@ -167,33 +176,44 @@ func (p *Manager) HasChannel() bool {
 // RejectStakedAddr checks the current membership for the exact channel
 // address. A failed indexer read must not be treated as an unstaked address.
 func (p *Manager) RejectStakedAddr(pubkey []byte, address string) error {
-	if p == nil || p.l2IndexerClient == nil || len(pubkey) == 0 || address == "" {
-		return fmt.Errorf("stake state is unavailable")
-	}
-	staked, err := p.l2IndexerClient.IsMinerNode(pubkey)
+	info, err := p.stakeAtAddress(pubkey, address)
 	if err != nil {
-		return fmt.Errorf("check stake state: %w", err)
+		return err
 	}
-	if !staked {
-		return nil
-	}
-	info, err := p.l2IndexerClient.GetMinerInfo(pubkey)
-	if err != nil {
-		return fmt.Errorf("read stake address: %w", err)
-	}
-	if info == nil || info.MinerInfo == nil {
-		return fmt.Errorf("stake address is unavailable")
-	}
-	if info.ChannelAddr == "" {
-		if info.AscendUtxo == "" && info.AssetAmt == "0" {
-			return nil // Configured core without a stake allocation.
-		}
-		return fmt.Errorf("stake address is unavailable")
-	}
-	if info.ChannelAddr == address {
+	if info != nil {
 		return fmt.Errorf("channel address %s is used for stake", address)
 	}
 	return nil
+}
+
+func (p *Manager) stakeAtAddress(pubkey []byte, address string) (*sindexer.MinerInfo, error) {
+	if p == nil || p.l2IndexerClient == nil || len(pubkey) == 0 || address == "" {
+		return nil, fmt.Errorf("stake state is unavailable")
+	}
+	staked, err := p.l2IndexerClient.IsMinerNode(pubkey)
+	if err != nil {
+		return nil, fmt.Errorf("check stake state: %w", err)
+	}
+	if !staked {
+		return nil, nil
+	}
+	info, err := p.l2IndexerClient.GetMinerInfo(pubkey)
+	if err != nil {
+		return nil, fmt.Errorf("read stake address: %w", err)
+	}
+	if info == nil || info.MinerInfo == nil {
+		return nil, fmt.Errorf("stake address is unavailable")
+	}
+	if info.ChannelAddr == "" {
+		if info.AscendUtxo == "" && info.AssetAmt == "0" {
+			return nil, nil // Configured core without a stake allocation.
+		}
+		return nil, fmt.Errorf("stake address is unavailable")
+	}
+	if info.ChannelAddr == address {
+		return info.MinerInfo, nil
+	}
+	return nil, nil
 }
 
 // RejectChannelStake protects an existing channel and its opening reservation
@@ -325,15 +345,6 @@ func (p *Manager) hasPendingPaymentReservation(channelID string, walletID common
 	return false
 }
 
-func (p *Manager) hasPendingSplicingReservation(channelID string, walletID common.WalletId) bool {
-	for _, resv := range p.GetSplicingReservations() {
-		if reservationMatchesChannelContext(resv, channelID, walletID) {
-			return true
-		}
-	}
-	return false
-}
-
 func (p *Manager) hasPendingLockWithExpand(channelID string) bool {
 	for _, reservation := range p.GetLocalActionReservations() {
 		resv, ok := reservation.(*LocalActionPerformData)
@@ -452,6 +463,11 @@ func (p *Manager) FindChannel(channelId string) *Channel {
 	if err != nil {
 		return nil
 	}
+	// Only the cold fallback reaches here. A local action must not take an
+	// isolated on-disk READY snapshot and re-enable it via this lookup.
+	if c.Status == CS_READY && p.requireSTPReadyJournals(&c.ChannelInDB) != nil {
+		return nil
+	}
 	return c
 }
 
@@ -506,7 +522,7 @@ func (p *Manager) SaveChannelToDB(c *Channel) error {
 	if c == nil {
 		return fmt.Errorf("channel is nil")
 	}
-	if err := p.SaveChannelInDB(&c.ChannelInDB); err != nil {
+	if err := p.saveRuntimeChannel(c, false); err != nil {
 		return err
 	}
 	p.backupChannel(c)
@@ -519,10 +535,11 @@ func (p *Manager) backupChannel(c *Channel) {
 	p.mutex.RLock()
 	handler := p.channelBackupHandler
 	p.mutex.RUnlock()
-	if handler == nil {
+	switch handler.(type) {
+	case nil, noopChannelBackupHandler:
 		return
 	}
-	buf, err := EncodeToBytes(&c.ChannelInDB)
+	buf, err := p.encodeChannelBackup(c)
 	if err != nil {
 		Log.Warningf("backup channel %s encoding failed: %v", c.ChannelId, err)
 		return

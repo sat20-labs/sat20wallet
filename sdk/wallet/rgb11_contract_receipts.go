@@ -18,8 +18,8 @@ import (
 // exact canonical mapping/burn lineage are sufficient; private channel state
 // and revocation material are never sent to the public-contract counterparty.
 func (p *Manager) rgb11ContractSigningReceipts(ctx context.Context, local common.Wallet,
-	channel string, bitcoin *wire.MsgTx, previous *txscript.MultiPrevOutFetcher) ([]*wwire.RGB11ChannelSettlementReceipt, error) {
-	var receipts []*wwire.RGB11ChannelSettlementReceipt
+	channel string, bitcoin *wire.MsgTx, previous *txscript.MultiPrevOutFetcher) ([]*RGB11ChannelSettlementReceipt, error) {
+	var receipts []*RGB11ChannelSettlementReceipt
 	script, err := GetPkScriptFromAddress(channel)
 	if err != nil {
 		return nil, err
@@ -55,10 +55,14 @@ func (p *Manager) rgb11ContractSigningReceipts(ctx context.Context, local common
 // transaction. Admission is limited to exact inputs of this signed request;
 // an unrelated valid receipt cannot alter the contract's inventory here.
 func (p *ContractRuntimeBase) registerRGB11SigningReceipts(req *wwire.RemoteSignMoreData_Contract) error {
-	if len(req.RGB11SettlementReceipts) == 0 {
+	material, err := rgbSignFromWire(req)
+	if err != nil {
+		return err
+	}
+	if len(material.Receipts) == 0 {
 		return nil
 	}
-	if !p.rgb11PublicContract() || !req.RGB11Withdrawal || req.ContractURL != p.URL() || len(req.RGB11SettlementReceipts) > 64 {
+	if !p.rgb11PublicContract() || !material.PairedDescend || req.ContractURL != p.URL() || len(material.Receipts) > 64 {
 		return fmt.Errorf("unexpected RGB11 contract settlement receipts")
 	}
 	var bitcoin *wire.MsgTx
@@ -74,14 +78,14 @@ func (p *ContractRuntimeBase) registerRGB11SigningReceipts(req *wwire.RemoteSign
 			}
 		}
 	}
-	if bitcoin == nil || len(req.RGB11SettlementReceipts) > len(bitcoin.TxIn) {
+	if bitcoin == nil || len(material.Receipts) > len(bitcoin.TxIn) {
 		return fmt.Errorf("RGB11 receipt has no corresponding Bitcoin input")
 	}
 	inputs := make(map[string]bool, len(bitcoin.TxIn))
 	for _, input := range bitcoin.TxIn {
 		inputs[input.PreviousOutPoint.String()] = true
 	}
-	for _, receipt := range req.RGB11SettlementReceipts {
+	for _, receipt := range material.Receipts {
 		if receipt == nil || !inputs[receipt.SourceOutpoint] {
 			return fmt.Errorf("unrelated or repeated RGB11 settlement receipt")
 		}

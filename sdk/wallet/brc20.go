@@ -33,15 +33,17 @@ func (p *Manager) inscribeV2(srcUtxoMgr *UtxoMgr, destAddr string,
 		feeRate = p.GetFeeRate()
 	}
 
-	p.utxoLockerL1.Reload(srcAddr)
+	if err := p.utxoLockerL1.Reload(srcAddr); err != nil {
+		return nil, err
+	}
 	commitTxPrevOutputList := make([]*PrevOutput, 0)
 	total := int64(0)
 	estimatedFee := EstimatedInscribeFee(1, len(body), feeRate, 330)
 
 	if len(defaultUtxos) != 0 {
 		for _, utxo := range defaultUtxos {
-			if utxo == nil || p.isL1RGBInputProtected(utxo.OutPointStr) {
-				return nil, fmt.Errorf("inscription input contains protected RGB state")
+			if utxo == nil || p.isL1ManagedInputProtected(utxo.OutPointStr) {
+				return nil, fmt.Errorf("inscription input is protected")
 			}
 			if utxo.HasAsset() {
 				return nil, fmt.Errorf("inscription input contains asset")
@@ -146,20 +148,44 @@ func (p *Manager) DeployTicker_brc20(ticker string, max, lim int64, decimal int6
 		body, feeRate, nil, false, nil, p.SignTxV2, 0, nil, true)
 }
 
+// Explicit inscription funding accepts only ordinary BTC inputs. Reject
+// protected points in the shared Locker before any output lookup; no local
+// asset-protocol overlay is needed here. inscribeV2 checks again before use.
+func (p *Manager) loadOrdinaryInscriptionInputs(points []string) ([]*TxOutput, error) {
+	if len(points) == 0 {
+		return nil, nil
+	}
+	if p.utxoLockerL1 == nil || p.l1IndexerClient == nil {
+		return nil, fmt.Errorf("inscription funding is unavailable")
+	}
+	if err := p.utxoLockerL1.Reload(""); err != nil {
+		return nil, err
+	}
+	for _, point := range points {
+		if point == "" || p.isL1ManagedInputProtected(point) {
+			return nil, fmt.Errorf("inscription input is protected")
+		}
+	}
+	outputs := make([]*TxOutput, 0, len(points))
+	for _, point := range points {
+		output, err := p.l1IndexerClient.GetTxOutput(point)
+		if err != nil {
+			return nil, err
+		}
+		outputs = append(outputs, output)
+	}
+	return outputs, nil
+}
+
 // 需要调用方确保amt<=limit
 func (p *Manager) MintAsset_brc20(destAddr string, assetName *indexer.AssetName,
 	amt *Decimal, defaultUtxos []string, feeRate int64) (opValue0 *InscribeResv, opErr error) {
 	opLogID := p.beginWalletLog("asset", "mint_brc20_asset", "Mint BRC20 asset")
 	defer func() { p.finishWalletLog(opLogID, opErr, opValue0) }()
 
-	var outputs []*TxOutput
-	for _, utxo := range defaultUtxos {
-		txOut, err := p.getL1TxOutput(utxo)
-		if err != nil {
-			Log.Errorf("GetTxOutFromRawTx %s failed, %v", utxo, err)
-			return nil, err
-		}
-		outputs = append(outputs, txOut)
+	outputs, err := p.loadOrdinaryInscriptionInputs(defaultUtxos)
+	if err != nil {
+		return nil, err
 	}
 
 	return p.MintAssetV2_brc20(destAddr, assetName, amt, outputs, feeRate)
@@ -210,14 +236,9 @@ func (p *Manager) MintTransfer_brc20(srcAddr, destAddr string,
 	amt *Decimal, feeRate int64, defaultUtxos []string, onlyUsingDefaultUtxos bool,
 	revealPrivKey []byte, inChannel, broadcast, lockInputs bool) (*InscribeResv, error) {
 
-	var outputs []*TxOutput
-	for _, utxo := range defaultUtxos {
-		txOut, err := p.getL1TxOutput(utxo)
-		if err != nil {
-			Log.Errorf("GetTxOutFromRawTx %s failed, %v", utxo, err)
-			return nil, err
-		}
-		outputs = append(outputs, txOut)
+	outputs, err := p.loadOrdinaryInscriptionInputs(defaultUtxos)
+	if err != nil {
+		return nil, err
 	}
 
 	return p.MintTransferV2_brc20(srcAddr, destAddr, excludedUtxoMap, assetName,

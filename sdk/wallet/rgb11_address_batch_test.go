@@ -85,6 +85,7 @@ func rgb11SendFixture(t *testing.T, carrierValue int64, precision uint8, prepare
 	addOutput := func(value int64, marker byte) string {
 		point := seedRGB11FlowEvidenceUTXO(t, base, script, value, marker)
 		output := indexer.NewTxOutput(value)
+		output.UtxoId = indexer.ToUtxoId(1, int(marker), 0) // Matches the confirmed evidence fixture.
 		output.OutPointStr, output.OutValue.PkScript = point, append([]byte(nil), script...)
 		rpc.outputs[point] = output
 		rpc.plain = append(rpc.plain, &indexerwire.TxOutputInfo{OutPoint: point, Value: value, PkScript: append([]byte(nil), script...)})
@@ -375,15 +376,95 @@ func TestDirectBatchMailboxCommits(t *testing.T) {
 	assertRGB11FrameworkRecovery(t, sender, recipient)
 }
 
+// This receive fixture models absence only for the live two-output group
+// already prepared by the sender. All other evidence keeps the original fake's errors.
+type rgb11BatchReceiveEvidence struct {
+	*rgb11AddressEvidence
+	sender  *rgb11Manager
+	address string
+}
+
+func (e *rgb11BatchReceiveEvidence) GetTxStatus(txid string) (*rgb11wallet.BitcoinTxStatus, error) {
+	status, err := e.rgb11AddressEvidence.GetTxStatus(txid)
+	if err == nil || err.Error() != "unknown test transaction "+txid {
+		return status, err
+	}
+	release := e.sender.beginRGB11ReservationRead()
+	states, readErr := e.sender.projectionStore.ListTransfers()
+	release()
+	if readErr != nil {
+		return nil, readErr
+	}
+	var group string
+	var members int
+	for _, state := range states {
+		if state.WitnessTxID != txid || state.Direction != "send" || !state.AddressMode ||
+			state.TransportMode != rgbGroupTransport || state.ReceiverAddress != e.address ||
+			state.BatchSize != 2 || state.AddressMessageID == "" || !rgb11TransferKeepsInputsLocked(state) {
+			continue
+		}
+		if group != "" && group != state.AddressMessageID {
+			return status, err
+		}
+		group = state.AddressMessageID
+		members++
+	}
+	if members != 2 {
+		return status, err
+	}
+	return &rgb11wallet.BitcoinTxStatus{TxID: txid}, nil
+}
+
+type rgb11BatchSendEvidence struct {
+	*rgb11AcceptedEvidence
+	recipient *rgb11BatchReceiveEvidence
+	t         *testing.T
+}
+
+func (e *rgb11BatchSendEvidence) Broadcast(raw []byte) (string, error) {
+	tx, err := decodeRGB11BroadcastTx(raw)
+	if err != nil || !tx.HasWitness() {
+		return "", fmt.Errorf("generic RGB batch backend expected a signed transaction")
+	}
+	txid := tx.TxID()
+	status, err := e.recipient.GetTxStatus(txid)
+	if err != nil || status == nil || status.TxID != txid || status.InMempool || status.Confirmed {
+		return "", errors.Join(errors.New("generic RGB batch was not absent before backend acceptance"), err)
+	}
+	e.t.Log("rgb-batch-fixture phase=before-query absent=true")
+	accepted, err := e.rgb11AcceptedEvidence.Broadcast(raw)
+	if err != nil {
+		return accepted, err
+	}
+	e.t.Log("rgb-batch-fixture phase=backend-accepted signed=true")
+	status, err = e.recipient.GetTxStatus(txid)
+	if err != nil || accepted != txid || !validRGB11ObservedTxStatus(status, txid) || !status.InMempool || status.Confirmed {
+		return accepted, errors.Join(errors.New("generic RGB batch was not visible after backend acceptance"), err)
+	}
+	visible, err := e.recipient.GetRawTx(txid)
+	if err != nil || !bytes.Equal(visible, raw) {
+		return accepted, errors.Join(errors.New("generic RGB batch evidence did not expose the signed witness"), err)
+	}
+	e.t.Log("rgb-batch-fixture phase=after-query mempool=true exact_witness=true")
+	return accepted, nil
+}
+
 func TestGenericBatchSendAssetsRGB11(t *testing.T) {
-	sender, recipient, imported, evidence, _ := newRGB11GenericSendFixture(t)
+	sender, recipient, imported, evidence, rpc := newRGB11GenericSendFixture(t)
+	address := recipient.wallet.GetAddress()
+	receiver := &rgb11BatchReceiveEvidence{rgb11AddressEvidence: evidence, sender: sender.rgbManager, address: address}
+	recipient.rgbManager.evidence = receiver
+	backend := newRGB11AcceptedEvidence(evidence, rpc)
+	sender.rgbManager.evidence = &rgb11BatchSendEvidence{rgb11AcceptedEvidence: backend, recipient: receiver, t: t}
 	type result struct {
-		err error
-		fee int64
+		err  error
+		fee  int64
+		txid string
 	}
 	done := make(chan result, 1)
 	go func() {
-		tx, fee, err := sender.BatchSendAssets(recipient.wallet.GetAddress(), imported.AssetName.String(), indexer.NewDecimalWithScale(20000, sender.getTickerInfo(&imported.AssetName).Divisibility).String(), 2, 2, nil)
+		tx, fee, err := sender.BatchSendAssets(address, imported.AssetName.String(), indexer.NewDecimalWithScale(20000, sender.getTickerInfo(&imported.AssetName).Divisibility).String(), 2, 2, nil)
+		var txid string
 		if err == nil && tx == nil {
 			err = fmt.Errorf("missing sent transaction")
 		}
@@ -391,6 +472,7 @@ func TestGenericBatchSendAssetsRGB11(t *testing.T) {
 			err = fmt.Errorf("generic RGB send returned an unsigned transaction after broadcast")
 		}
 		if err == nil {
+			txid = tx.TxID()
 			var raw bytes.Buffer
 			if encodeErr := tx.Serialize(&raw); encodeErr != nil {
 				err = encodeErr
@@ -402,7 +484,7 @@ func TestGenericBatchSendAssetsRGB11(t *testing.T) {
 				err = fmt.Errorf("generic RGB send did not return the exact broadcast witness")
 			}
 		}
-		done <- result{err, fee}
+		done <- result{err: err, fee: fee, txid: txid}
 	}()
 	finished := false
 	defer func() {
@@ -414,22 +496,17 @@ func TestGenericBatchSendAssetsRGB11(t *testing.T) {
 	defer deadline.Stop()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
-	for {
+	var sent result
+	groups := 0
+	for !finished || groups == 0 {
 		select {
-		case r := <-done:
+		case sent = <-done:
 			finished = true
-			if r.err != nil || r.fee <= 0 {
-				t.Fatalf("generic RGB batch fee=%d err=%v", r.fee, r.err)
+			if sent.err != nil || sent.fee <= 0 {
+				t.Fatalf("generic RGB batch fee=%d err=%v", sent.fee, sent.err)
 			}
-			evidence.mu.Lock()
-			sent := len(evidence.broadcasted) > 0
-			evidence.mu.Unlock()
-			if !sent {
-				t.Fatal("generic send succeeded without broadcast")
-			}
-			return
 		case <-deadline.C:
-			t.Fatal("generic RGB send did not finish")
+			t.Fatalf("generic RGB batch did not finish: sent=%t received_groups=%d", finished, groups)
 		case <-tick.C:
 			syncResult, err := recipient.rgbManager.SyncConfiguredRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
 			if err != nil || syncResult.Invalid != 0 {
@@ -439,11 +516,27 @@ func TestGenericBatchSendAssetsRGB11(t *testing.T) {
 				t.Fatalf("receive=%+v err=%v state=%+v transferErr=%v reservations=%+v reservationErr=%v engineRecords=%+v engineErr=%v",
 					syncResult, err, transfers, transferErr, reservations, reservationErr, engineRecords, engineErr)
 			}
+			groups += syncResult.Received
 		}
 	}
+	backend.mu.Lock()
+	accepted := backend.accepted
+	backend.mu.Unlock()
+	require.Equal(t, 1, accepted, "signed Bitcoin backend acceptance count")
+	require.Equal(t, 1, groups, "one Core envelope was received")
+	states, err := recipient.rgbManager.projectionStore.ListTransfers()
+	require.NoError(t, err)
+	var vouts []uint32
+	for _, state := range states {
+		if state.Direction == "receive" && state.WitnessTxID == sent.txid && state.TransportMode == rgbGroupTransport {
+			vouts = append(vouts, state.RecipientVout)
+		}
+	}
+	require.ElementsMatch(t, []uint32{1, 2}, vouts, "both outputs of the exact signed batch were received")
+	t.Log("rgb-batch-fixture phase=group-received envelopes=1 outputs=2")
 }
 
-func TestRGB11CollidingLocalSends(t *testing.T) {
+func TestRGB11ShortNameCollisionRejectsSecondImport(t *testing.T) {
 	sender, recipient, _, evidence, rpc := newRGB11GenericSendFixture(t)
 	sender.rgbManager.evidence = newRGB11AcceptedEvidence(evidence, rpc)
 	oldChain := indexer.CHAIN
@@ -455,8 +548,8 @@ func TestRGB11CollidingLocalSends(t *testing.T) {
 	require.NoError(t, err)
 
 	// These two genuine genesis consignments deterministically share twin@7c9b.
-	assets := make([]indexer.AssetName, 2)
 	var shortName indexer.AssetName
+	var firstID string
 	for i, timestamp := range []int64{1730000298, 1730000292} {
 		source := seedRGB11FlowEvidenceUTXO(t, evidence.rgb11FlowEvidence, script, 10_000, byte(93+i))
 		output := indexer.NewTxOutput(10_000)
@@ -472,70 +565,46 @@ func TestRGB11CollidingLocalSends(t *testing.T) {
 			Allocations: []coreissuance.Allocation{{Seal: seal, Amount: 50_000}},
 		})
 		require.NoError(t, err)
+		name, err := rgb11wallet.NewContractAssetKey(issued.ContractID, "f", "TWIN")
+		require.NoError(t, err)
 		imported, err := sender.ImportRGB11Contract(ctx, []byte(issued.Armor))
+		if i == 1 {
+			require.Equal(t, shortName, name)
+			require.ErrorIs(t, err, dkvsindexer.ErrWriteConflict)
+			require.Nil(t, imported)
+			info, err := loadTickerInfo(sender.db, &shortName)
+			require.NoError(t, err)
+			require.Equal(t, firstID, info.ContractID)
+			balance, err := sender.GetRGB11AssetBalance(&shortName)
+			require.NoError(t, err)
+			require.EqualValues(t, 50_000, balance.Value.Uint64())
+			sender.RemoveAllTickerInfo()
+			imported, err = sender.ImportRGB11Contract(ctx, []byte(issued.Armor))
+			require.Error(t, err, "the existing projection must own the name even after cache clear")
+			require.Nil(t, imported)
+			// The second wallet has never imported this name. The signed
+			// registration alone must prevent import of a different contract.
+			recipient.rgbManager.evidence = newRGB11AcceptedEvidence(evidence, rpc)
+			seedRGB11RegistryName(t, sender, shortName, "TWIN", firstID)
+			_, err = recipient.db.Read(rgb11TickerBindingKey(shortName))
+			require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+			view, err := recipient.ImportRGBContract(ctx, []byte(issued.Armor))
+			require.ErrorIs(t, err, dkvsindexer.ErrWriteConflict)
+			require.Nil(t, view)
+			_, err = recipient.db.Read(rgb11TickerBindingKey(shortName))
+			require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+
+			rebuilt := sender.GetTickerInfo(&shortName)
+			require.NotNil(t, rebuilt)
+			require.Equal(t, firstID, rebuilt.ContractID)
+			return
+		}
 		require.NoError(t, err)
 		require.Equal(t, 1, imported.Projected)
 		installRGB11PublicContractFixture(t, sender, remote, imported.ContractID)
-		assets[i] = imported.AssetName
-		if i == 0 {
-			shortName = seedRGB11Name(t, sender, assets[i], "TWIN")
-		}
-	}
-	require.NotEqual(t, assets[0], assets[1])
-	otherShort, err := dkvsindexer.RGB11NameTicker("TWIN", assets[1].Ticker)
-	require.NoError(t, err)
-	require.Equal(t, shortName.Ticker, otherShort)
-	_, err = sender.RGB11ChainAsset(&assets[1], false)
-	require.ErrorIs(t, err, dkvsindexer.ErrWriteConflict)
-	require.Nil(t, sender.getSendTickerInfo_SatsNet(&shortName))
-
-	checkBalance := func(manager *Manager, asset *indexer.AssetName, want uint64) {
-		t.Helper()
-		balance, err := manager.GetRGB11AssetBalance(asset)
+		shortName = imported.AssetName
+		firstID, err = rgb11wallet.RGB11ContractIDHex(imported.ContractID)
 		require.NoError(t, err)
-		if want == 0 && balance == nil {
-			return
-		}
-		require.NotNil(t, balance, asset.String())
-		require.Equal(t, want, balance.Value.Uint64(), asset.String())
-	}
-	remaining := [2]uint64{50_000, 50_000}
-	paid := [2]uint64{}
-	for i, name := range []indexer.AssetName{shortName, assets[1]} {
-		txid, err := sender.SendAssetsV3(recipient.wallet.GetAddress(), name.String(), "1.5", 2, nil)
-		require.NoError(t, err)
-		require.NotEmpty(t, txid)
-		evidence.mu.Lock()
-		for point, output := range evidence.utxos {
-			if allocationOutpointTxID(point) == txid {
-				output.Confirmations = 1
-			}
-		}
-		evidence.mu.Unlock()
-		evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true, Confirmations: 1})
-		received, err := recipient.SyncConfiguredRGB11AddressMailbox(ctx, dkvsindexer.RecordVerificationOptions{})
-		require.NoError(t, err)
-		require.NotNil(t, received)
-		require.Equal(t, 1, received.Received, "%+v", received)
-		_, err = recipient.RefreshRGB11State(ctx)
-		require.NoError(t, err)
-		_, err = sender.RefreshRGB11State(ctx)
-		require.NoError(t, err)
-		transfers, err := recipient.rgbManager.projectionStore.ListTransfers()
-		require.NoError(t, err)
-		var receivedAsset indexer.AssetName
-		for _, transfer := range transfers {
-			if transfer.WitnessTxID == txid {
-				receivedAsset = transfer.Asset.Name
-			}
-		}
-		require.Equal(t, assets[i], receivedAsset)
-		paid[i] = [2]uint64{15, 150}[i]
-		remaining[i] -= paid[i]
-		for j := range assets {
-			checkBalance(sender, &assets[j], remaining[j])
-			checkBalance(recipient, &assets[j], paid[j])
-		}
 	}
 }
 
@@ -768,6 +837,250 @@ func TestRGB11DirectReservationResumesAfterSDKRestart(t *testing.T) {
 	evidence.mu.Unlock()
 	if broadcastCount != 1 || len(broadcasted) == 0 {
 		t.Fatalf("Direct transfer broadcast count=%d bytes=%d", broadcastCount, len(broadcasted))
+	}
+}
+
+func TestDirectBroadcastFork(t *testing.T) {
+	testDirectBroadcastFork(t, false)
+}
+
+func TestDirectLostReplyFork(t *testing.T) {
+	testDirectBroadcastFork(t, true)
+}
+
+func TestDirectUnsignedFork(t *testing.T) {
+	f := newRGB11DeliveredBroadcastFixture(t)
+	sender := f.manager
+	m := sender.rgbManager
+	id := f.transferIDs[0]
+	db := &reviewRGB11WritesDB{KVDB: sender.db}
+	store := setRGB11BroadcastTestStore(t, sender, db)
+	var intent *rgb11wallet.PendingTransfer
+	db.afterFlush = func() {
+		record, err := store.ReadPendingTransferRecord(id)
+		if err == nil && record.State.Status == rgb11StatusBroadcastAttempted {
+			intent = record
+			// Interrupt after the real journal commit and before signing.
+			m.scopeStates.setColdCarrierCheck(m.rgb11ScopeKey(), "syncing")
+		}
+	}
+	_, err := m.BroadcastRGB11AddressTransfer(id)
+	require.Error(t, err)
+	db.afterFlush = nil
+	m.scopeStates.setColdCarrierCheck(m.rgb11ScopeKey(), "")
+	require.NotNil(t, intent)
+	require.NoError(t, checkRGB11PendingTxInputs(intent, true))
+	require.False(t, rgb11PendingHasWitness(intent))
+	require.True(t, rgbDeliveryReady(intent))
+	owner, points, err := rgb11PendingReservationOutpoints([]*rgb11wallet.PendingTransfer{intent})
+	require.NoError(t, err)
+	require.NotEmpty(t, owner)
+	require.NotEmpty(t, points)
+	checkLeases := func() {
+		t.Helper()
+		locks := sender.utxoLockerL1.GetLockedUtxoList()
+		for _, point := range points {
+			require.NotNil(t, locks[point], point)
+			require.Equal(t, owner, locks[point].ReservationID)
+		}
+	}
+	checkLeases()
+
+	ctx := context.Background()
+	hashes := rgb11MonitorHashes("unsigned-", 10)
+	hashes[1] = "test-tip"
+	hashAt := func(height int64) (string, error) { return hashes[int(height)], nil }
+	old := RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}
+	checkpoint, err := buildRGB11L1MonitorCheckpoint(old, hashAt)
+	require.NoError(t, err)
+	require.NoError(t, m.saveRGB11L1MonitorCheckpoint(checkpoint))
+	next := RGB11L1ChainPoint{Height: 10, Hash: "unsigned-fork"}
+	hashes[10] = next.Hash
+	probe := &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: f.evidence}
+	m.evidence = probe
+
+	damaged := cloneRGB11BroadcastIntent(intent)
+	damaged.SignedTx = append(damaged.SignedTx, 0)
+	require.NoError(t, store.SavePendingTransferState(damaged))
+	require.ErrorIs(t, m.handleL1MonitorTick(ctx, next, hashAt, nil), errL1BranchRecoveryInProgress)
+	saved, err := m.loadRGB11L1MonitorCheckpoint()
+	require.NoError(t, err)
+	require.Equal(t, old, saved.Tip)
+	require.ErrorIs(t, m.requireRGB11CurrentL1Branch(), errL1BranchRecoveryInProgress)
+	checkLeases()
+
+	require.NoError(t, store.SavePendingTransferState(intent))
+	require.NoError(t, m.handleL1MonitorTick(ctx, next, hashAt, nil))
+	saved, err = m.loadRGB11L1MonitorCheckpoint()
+	require.NoError(t, err)
+	require.Equal(t, next, saved.Tip)
+	require.NoError(t, m.requireRGB11CurrentL1Branch())
+	require.Zero(t, probe.pairs[intent.State.WitnessTxID], "an unsigned intent needs no transaction observation")
+	require.Zero(t, probe.statusCalls)
+	require.Zero(t, probe.rawCalls)
+	stored, err := store.ReadPendingTransferRecord(id)
+	require.NoError(t, err)
+	require.Equal(t, intent, stored)
+	checkLeases()
+	f.evidence.mu.Lock()
+	broadcasts := f.evidence.broadcastCount
+	f.evidence.mu.Unlock()
+	require.Zero(t, broadcasts)
+}
+
+func testDirectBroadcastFork(t *testing.T, lostReply bool) {
+	t.Helper()
+	sender, recipient, imported, evidence, rpc := newRGB11GenericSendFixtureWithCarrier(t, 330)
+	ctx := context.Background()
+	m := sender.rgbManager
+	m.scopeStates.stopReconciliations()
+	accepted := newRGB11AcceptedEvidence(evidence, rpc)
+	m.evidence = accepted
+	carrier := rgb11GenericFixtureSource(t, sender, imported)
+	prepared, _, err := sender.PrepareConfiguredRGB11AddressTransfer(ctx, RGB11AddressSendRequest{
+		ReceiverAddress: recipient.wallet.GetAddress(), AssetName: imported.AssetName,
+		AmountRaw: "20000", FeeRate: 2, MinConfirmations: 1,
+	}, dkvsindexer.RecordVerificationOptions{})
+	require.NoError(t, err)
+	id := prepared.State.TransferID
+	phase := "broadcast"
+	var lost *controlledRGB11BroadcastEvidence
+	if lostReply {
+		lost = &controlledRGB11BroadcastEvidence{BitcoinEvidenceProvider: accepted, err: context.DeadlineExceeded}
+		m.evidence = lost
+		phase = rgb11StatusBroadcastAttempted
+	}
+	result, err := sender.DeliverAndBroadcastConfiguredRGB11AddressTransfer(id)
+	if lostReply {
+		require.ErrorIs(t, err, ErrRGB11BroadcastResultUnknown)
+		require.Equal(t, 1, lost.calls())
+	} else {
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.True(t, result.Broadcast)
+	}
+	pending, err := m.projectionStore.LoadPendingTransfer(id)
+	require.NoError(t, err)
+	require.Equal(t, phase, pending.State.Status)
+	require.Equal(t, "mailbox-committed", pending.State.AckStatus)
+	require.True(t, rgbDeliveryReady(pending))
+	require.True(t, rgb11PendingHasWitness(pending))
+	if lostReply {
+		// The backend could not report acceptance before the original call
+		// ended. The original signed bytes become visible through L1 evidence.
+		require.NoError(t, acceptRGB11FlowTx(evidence, rpc, pending.SignedTx, pending.State.WitnessTxID))
+	}
+	require.Greater(t, len(pending.State.InputOutPoints), 1, "fixture needs an actual fee lease")
+	locks := sender.utxoLockerL1.GetLockedUtxoList()
+	for _, point := range pending.State.InputOutPoints {
+		require.NotNil(t, locks[point], point)
+		require.Equal(t, pending.ReservationID, locks[point].ReservationID)
+		if point != carrier {
+			require.Empty(t, locks[point].ReservationPreviousReason)
+		}
+	}
+	change := rgb11PendingChangeOutpoints(pending)
+	require.Len(t, change, 1)
+	require.NotEmpty(t, pending.LocalObjectHash)
+	_, err = m.projectionStore.LoadValidationReceipt(pending.LocalObjectHash)
+	require.ErrorIs(t, err, indexer.ErrKeyNotFound, "fixture begins without a local change receipt")
+	_, err = m.projectionStore.LoadProof(change[0], imported.AssetName)
+	require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+
+	hashes := rgb11MonitorHashes("direct-", 10)
+	hashes[1] = "test-tip" // the seeded carrier and fee producer
+	hashAt := func(height int64) (string, error) { return hashes[int(height)], nil }
+	old := RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}
+	checkpoint, err := buildRGB11L1MonitorCheckpoint(old, hashAt)
+	require.NoError(t, err)
+	require.NoError(t, m.saveRGB11L1MonitorCheckpoint(checkpoint))
+	newTip := RGB11L1ChainPoint{Height: 10, Hash: fmt.Sprintf("%064x", 7331)}
+	hashes[10] = newTip.Hash
+	txid := pending.State.WitnessTxID
+	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{
+		TxID: txid, Confirmed: true, Confirmations: 1, BlockHeight: newTip.Height, BlockHash: newTip.Hash,
+	})
+	wrong := changedAccountSettlementWitness(t, pending.SignedTx, txid)
+	probe := &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: accepted}
+	m.evidence = probe
+	evidence.mu.Lock()
+	evidence.rawTx[txid] = wrong
+	for _, point := range pending.State.OutputOutPoints {
+		if utxo := evidence.utxos[point]; utxo != nil {
+			utxo.Confirmations = 1
+		}
+	}
+	evidence.mu.Unlock()
+	require.ErrorIs(t, m.handleL1MonitorTick(ctx, newTip, hashAt, nil), errL1BranchRecoveryInProgress)
+	saved, err := m.loadRGB11L1MonitorCheckpoint()
+	require.NoError(t, err)
+	require.Equal(t, old, saved.Tip)
+	stillPending, err := m.projectionStore.LoadPendingTransfer(id)
+	require.NoError(t, err)
+	require.Equal(t, phase, stillPending.State.Status)
+	require.Equal(t, pending.State.AckStatus, stillPending.State.AckStatus)
+	_, err = m.projectionStore.LoadValidationReceipt(pending.LocalObjectHash)
+	require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+	_, err = m.projectionStore.LoadProof(change[0], imported.AssetName)
+	require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+	locks = sender.utxoLockerL1.GetLockedUtxoList()
+	for _, point := range pending.State.InputOutPoints {
+		require.NotNil(t, locks[point], point)
+		require.Equal(t, pending.ReservationID, locks[point].ReservationID)
+	}
+	spent, unavailable := sender.utxoLockerL1.l1InputState(carrier)
+	require.False(t, spent)
+	require.True(t, unavailable)
+
+	evidence.mu.Lock()
+	evidence.rawTx[txid] = bytes.Clone(pending.SignedTx)
+	evidence.mu.Unlock()
+	require.NoError(t, m.handleL1MonitorTick(ctx, newTip, hashAt, nil))
+	saved, err = m.loadRGB11L1MonitorCheckpoint()
+	require.NoError(t, err)
+	require.Equal(t, newTip, saved.Tip)
+	settled, err := m.projectionStore.LoadPendingTransfer(id)
+	require.NoError(t, err)
+	require.Equal(t, "settled", settled.State.Status)
+	require.Equal(t, "mailbox-committed", settled.State.AckStatus)
+	require.Equal(t, 2, probe.pairs[txid], "reuse one paired observation per fork attempt")
+	proof, err := m.projectionStore.LoadProof(carrier, imported.AssetName)
+	require.NoError(t, err)
+	require.Equal(t, "spending", proof.Status)
+	locks = sender.utxoLockerL1.GetLockedUtxoList()
+	for _, point := range pending.State.InputOutPoints {
+		if lock := locks[point]; lock != nil {
+			require.NotEqual(t, pending.ReservationID, lock.ReservationID)
+		}
+		if point != carrier {
+			feeSpent, feeUnavailable := sender.utxoLockerL1.l1InputState(point)
+			require.False(t, feeSpent, "a plain fee input gets no RGB spend marker")
+			require.False(t, feeUnavailable, "the plain fee input had no other protection")
+		}
+	}
+	spent, unavailable = sender.utxoLockerL1.l1InputState(carrier)
+	require.True(t, spent)
+	require.True(t, unavailable)
+	changeProof, err := m.projectionStore.LoadProof(change[0], imported.AssetName)
+	require.NoError(t, err)
+	require.Equal(t, "settled", changeProof.Status)
+	require.EqualValues(t, 1, changeProof.Confirmations)
+	require.Equal(t, txid, changeProof.WitnessTxID)
+	receipt, err := m.projectionStore.LoadValidationReceipt(pending.LocalObjectHash)
+	require.NoError(t, err)
+	changeOutput, err := m.projectionStore.LoadOutput(change[0])
+	require.NoError(t, err)
+	allocation := rgb11ValidatedAllocationForProof(changeProof, receipt, changeOutput)
+	require.NotNil(t, allocation)
+	require.EqualValues(t, 30_000, allocation.Amount.Value.Uint64())
+	evidence.mu.Lock()
+	broadcasts := evidence.broadcastCount
+	evidence.mu.Unlock()
+	if lostReply {
+		require.Equal(t, 1, lost.calls())
+		require.Zero(t, broadcasts, "fork recovery does not replay the original submission")
+	} else {
+		require.Equal(t, 1, broadcasts)
 	}
 }
 

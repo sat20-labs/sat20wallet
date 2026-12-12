@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/andybalholm/brotli"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
@@ -492,10 +493,26 @@ func coreAssertRGB11DirectMempoolRecovery(t *testing.T, receiver *Manager,
 			receive = row
 		}
 	}
-	coreAssert(t, receive != nil && receive.AddressMode && receive.TransportMode == RGB11AddressTransport &&
+	coreAssert(t, receive != nil && receive.AddressMode &&
 		receive.WitnessTxID == txID && receive.ConsignmentHash == hash && receive.Status == "pending" &&
-		receive.ReceiveRequestID != "" && receive.DeliveryAcknowledged && receive.AckStatus == "ack-sent",
-		"backed-up Direct receive lost its pending payment or ACK identity")
+		receive.ReceiveRequestID != "", "backed-up Direct receive lost its pending payment identity")
+	if expected := prepared.State; expected.TransportMode == rgbGroupTransport {
+		coreAssert(t, receive.TransportMode == rgbGroupTransport && receive.AckStatus == "persisted" &&
+			!receive.DeliveryAcknowledged && receive.AckRecordKey == "" &&
+			receive.AddressMessageID != "" && receive.AddressMessageID == expected.AddressMessageID &&
+			receive.DeliveryRecordKey != "" && receive.DeliveryRecordKey == expected.DeliveryRecordKey &&
+			receive.DeliveryRecordHash != "" && receive.DeliveryRecordHash == expected.DeliveryRecordHash &&
+			receive.BatchID == expected.BatchID && receive.BatchSize == expected.BatchSize &&
+			slices.Equal(receive.BatchTransferIDs, expected.BatchTransferIDs) &&
+			receive.SenderAccountID == expected.SenderAccountID && receive.ReceiverAccountID == expected.ReceiverAccountID &&
+			receive.ReceiveRequestID == expected.ReceiveRequestID && receive.RecipientVout == expected.RecipientVout &&
+			slices.Equal(receive.OutputOutPoints, expected.OutputOutPoints),
+			"backed-up group child lost the exact local receive or Core delivery identity")
+	} else {
+		coreAssert(t, receive.TransportMode == RGB11AddressTransport &&
+			receive.DeliveryAcknowledged && receive.AckStatus == "ack-sent",
+			"backed-up Direct receive lost its wallet ACK identity")
+	}
 	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(snapshot.ProjectionRecords)
 	coreRequire(t, "read backed-up Direct receive proofs", err)
 	matches := 0
@@ -1197,7 +1214,7 @@ func coreAssertRGB11SettledRecoveryPublished(t *testing.T, receiver *Manager,
 }
 
 type coreManagedRecoverySize struct {
-	packages, rpkRaw, rpkDeflate, rpkEncoded, amd, ade, dkb1    int
+	packages, rpkRaw, rpkStream, rpkEncoded, amd, ade, dkb1     int
 	objectRows, objectBytes, uniqueObjects, uniqueObjectBytes   int
 	duplicateObjectRows, duplicateContentDistinctKeys           int
 	proofRows, receiptRows, outputRows                          int
@@ -1258,7 +1275,7 @@ func coreLogManagedRecoverySize(t *testing.T, hop int, role string, manager *Man
 		packageValue, err := rgb11wallet.DecodeRecoveryPackage(payload.Payload)
 		coreRequire(t, "decode RGB11 package for size sample", err)
 		size.packages++
-		size.rpkDeflate += coreRecoveryPackageDeflateSize(t, payload.Payload)
+		size.rpkStream += coreRecoveryPackageStreamSize(t, payload.Payload)
 		size.rpkEncoded += len(payload.Payload)
 		size.rpkRaw += coreRecoveryPackageRawSize(t, payload.Payload)
 		accountValue, ok := accounts[payload.Scope]
@@ -1468,9 +1485,9 @@ func coreLogManagedRecoverySize(t *testing.T, hop int, role string, manager *Man
 	}
 	previousSize := previous[role]
 	previous[role] = size
-	t.Logf("core-e2e: RGB11 recovery-size role=%s hop=%d packages=%d RPK_raw=%d delta=%+d RPK_deflate_stream=%d delta=%+d RPK_encoded=%d delta=%+d RGB_payload_total=%d delta=%+d AMOE_total=%d delta=%+d DKB1_total=%d delta=%+d",
+	t.Logf("core-e2e: RGB11 recovery-size role=%s hop=%d packages=%d RPK_raw=%d delta=%+d RPK_compressed_stream=%d delta=%+d RPK_encoded=%d delta=%+d RGB_payload_total=%d delta=%+d AMOE_total=%d delta=%+d DKB1_total=%d delta=%+d",
 		role, hop, size.packages, size.rpkRaw, size.rpkRaw-previousSize.rpkRaw,
-		size.rpkDeflate, size.rpkDeflate-previousSize.rpkDeflate,
+		size.rpkStream, size.rpkStream-previousSize.rpkStream,
 		size.rpkEncoded, size.rpkEncoded-previousSize.rpkEncoded,
 		size.amd, size.amd-previousSize.amd, size.ade, size.ade-previousSize.ade,
 		size.dkb1, size.dkb1-previousSize.dkb1)
@@ -1494,33 +1511,38 @@ func coreLogManagedRecoverySize(t *testing.T, hop int, role string, manager *Man
 		size.uncategorizedRows, size.uncategorizedKVBytes)
 }
 
-// coreRecoveryPackageDeflateSize counts only the raw-DEFLATE member. The RPK
-// wire representation has a fixed four-byte magic and one-byte version before
-// that member; report those bytes separately through RPK_encoded.
-func coreRecoveryPackageDeflateSize(t *testing.T, encoded []byte) int {
+// Count the compression stream separately from its R11K envelope.
+func coreRecoveryPackageStreamSize(t *testing.T, encoded []byte) int {
 	t.Helper()
 	const (
-		magic        = "R11K"
-		codecVersion = byte(1)
-		headerBytes  = len(magic) + 1
+		magic       = "R11K"
+		headerBytes = len(magic) + 1
 	)
-	if len(encoded) <= headerBytes || string(encoded[:len(magic)]) != magic || encoded[len(magic)] != codecVersion {
-		t.Fatal("core-e2e: malformed encoded recovery package during deflate-size measurement")
+	if len(encoded) <= headerBytes || string(encoded[:len(magic)]) != magic ||
+		(encoded[len(magic)] != 1 && encoded[len(magic)] != 2) {
+		t.Fatal("core-e2e: malformed encoded recovery package during stream-size measurement")
 	}
 	return len(encoded) - headerBytes
 }
 
 func coreRecoveryPackageRawSize(t *testing.T, encoded []byte) int {
 	t.Helper()
-	const (
-		magic        = "R11K"
-		codecVersion = byte(1)
-		maxRawSize   = 4 * 1024 * 1024
-	)
-	if len(encoded) <= len(magic)+1 || string(encoded[:len(magic)]) != magic || encoded[len(magic)] != codecVersion {
-		t.Fatal("core-e2e: malformed encoded recovery package during size measurement")
+	raw := coreRecoveryPackageRaw(t, encoded)
+	defer zeroBytes(raw)
+	return len(raw)
+}
+
+func coreRecoveryPackageRaw(t *testing.T, encoded []byte) []byte {
+	t.Helper()
+	const maxRawSize = 4 * 1024 * 1024
+	headerBytes := len(encoded) - coreRecoveryPackageStreamSize(t, encoded)
+	compressed := bytes.NewReader(encoded[headerBytes:])
+	var reader io.ReadCloser
+	if encoded[headerBytes-1] == 1 {
+		reader = flate.NewReader(compressed)
+	} else {
+		reader = io.NopCloser(brotli.NewReader(compressed))
 	}
-	reader := flate.NewReader(bytes.NewReader(encoded[len(magic)+1:]))
 	raw, err := io.ReadAll(io.LimitReader(reader, maxRawSize+1))
 	closeErr := reader.Close()
 	if err != nil || closeErr != nil || len(raw) == 0 || len(raw) > maxRawSize {
@@ -1528,9 +1550,7 @@ func coreRecoveryPackageRawSize(t *testing.T, encoded []byte) int {
 		t.Fatalf("core-e2e: invalid raw recovery package size: bytes=%d limit=%d read_error=%v close_error=%v",
 			len(raw), maxRawSize, err, closeErr)
 	}
-	size := len(raw)
-	zeroBytes(raw)
-	return size
+	return raw
 }
 
 func coreReorgControlledTransaction(t *testing.T, chain *coreE2EChain, txid string) {

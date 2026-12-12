@@ -73,21 +73,24 @@ func (p *Manager) CoBatchSendAssetsV3FromAddress(localWallet common.Wallet, dest
 			localWallet = channel.LocalWallet()
 		}
 	}
-	if err := p.excludeBTCLuckyL1Outputs(channelId, excluded); err != nil {
+	if adapter := assetCoSendAdapter(name); adapter != nil {
+		return adapter.sendChannelAsset(p, stpAssetCoSendRequest{wallet: localWallet, destinations: dest,
+			name: assetNameStr, channel: channelId, reason: reason, action: action, feeRate: feeRate,
+			memo: memo, payFeeLocally: payFeeByLocalAddress, excludeRecent: true})
+	}
+	witness, peerPubKey, err := p.channelWitness(localWallet, channelId)
+	if err != nil {
 		return "", 0, err
 	}
-	if name.Protocol == "rgb11" {
-		md, err := json.Marshal(wwire.RemoteSignMoreData{Action: action, MoreData: memo})
-		if err != nil {
+	if IsBootstrapChannelWitness(witness) {
+		if err := p.excludeBTCLuckyL1Outputs(channelId, excluded); err != nil {
 			return "", 0, err
 		}
-		return p.SendRGB11FromChannel(localWallet, dest, assetNameStr, feeRate, channelId, reason, md, payFeeByLocalAddress, true)
 	}
 	var tx *wire.MsgTx
 	var prevFetcher *txscript.MultiPrevOutFetcher
 	var fee int64
 	var inscribes []*InscribeResv
-	var err error
 	switch name.Protocol {
 	case "":
 		tx, prevFetcher, fee, err = p.BuildBatchSendTxV3_btc(channelId,
@@ -111,11 +114,6 @@ func (p *Manager) CoBatchSendAssetsV3FromAddress(localWallet common.Wallet, dest
 		return "", 0, err
 	}
 	defer p.unlockOpenInscribes(inscribes)
-
-	witness, peerPubKey, err := p.channelWitness(localWallet, channelId)
-	if err != nil {
-		return "", 0, err
-	}
 
 	signData, txsSignInfo, txs, err := p.generateSignData(localWallet, inscribes,
 		dest, witness, peerPubKey, payFeeByLocalAddress)
@@ -178,27 +176,27 @@ func (p *Manager) CoBatchSendV4(localWallet common.Wallet, dest []*SendAssetInfo
 	if feeRate == 0 {
 		feeRate = p.GetFeeRate()
 	}
-	if asset.Protocol == "rgb11" {
-		if sendDeAnchorTx {
-			return "", 0, ErrRGB11STPUnavailable
-		}
-		md, err := json.Marshal(wwire.RemoteSignMoreData{Action: action, MoreData: memo})
-		if err != nil {
-			return "", 0, err
-		}
-		return p.SendRGB11FromChannel(localWallet, dest, assetNameStr, feeRate, channelId, reason, md, payFeeByCurrentAddress, excludeRecentBlock)
+	if adapter := assetCoSendAdapter(asset); adapter != nil {
+		return adapter.sendChannelAsset(p, stpAssetCoSendRequest{wallet: localWallet, destinations: dest,
+			name: assetNameStr, channel: channelId, reason: reason, action: action, feeRate: feeRate,
+			memo: memo, payFeeLocally: payFeeByCurrentAddress, excludeRecent: excludeRecentBlock, descend: sendDeAnchorTx})
 	}
 
 	excluded := make(map[string]bool)
-	if err := p.excludeBTCLuckyL1Outputs(channelId, excluded); err != nil {
+	witness, peerPubKey, err := p.channelWitness(localWallet, channelId)
+	if err != nil {
 		return "", 0, err
+	}
+	if IsBootstrapChannelWitness(witness) {
+		if err := p.excludeBTCLuckyL1Outputs(channelId, excluded); err != nil {
+			return "", 0, err
+		}
 	}
 
 	var tx *wire.MsgTx
 	var prevFetcher *txscript.MultiPrevOutFetcher
 	var fee int64
 	var inscribes []*InscribeResv
-	var err error
 	switch asset.Protocol {
 	case "":
 		tx, prevFetcher, fee, err = p.BuildBatchSendTxV3_btc(channelId,
@@ -219,11 +217,6 @@ func (p *Manager) CoBatchSendV4(localWallet common.Wallet, dest []*SendAssetInfo
 		return "", 0, err
 	}
 	defer p.unlockOpenInscribes(inscribes)
-
-	witness, peerPubKey, err := p.channelWitness(localWallet, channelId)
-	if err != nil {
-		return "", 0, err
-	}
 
 	signData, txsSignInfo, txs, err := p.generateSignData(localWallet, inscribes,
 		dest, witness, peerPubKey, payFeeByCurrentAddress)
@@ -308,11 +301,7 @@ func (p *Manager) CoBatchSendV4_SatsNet(localWallet common.Wallet, dest []*SendA
 		return "", err
 	}
 
-	excluded := make(map[string]bool)
-	if err := p.excludeBTCLuckyL2Outputs(channelId, excluded); err != nil {
-		return "", err
-	}
-	utxos, fees, err := p.GetUtxosWithAssetV2_SatsNet(channelId, totalValue, totalAmt, asset, excluded)
+	utxos, fees, err := p.GetUtxosWithAssetV2_SatsNet(channelId, totalValue, totalAmt, asset, nil)
 	if err != nil {
 		return "", err
 	}
@@ -392,11 +381,7 @@ func (p *Manager) CreateDeAnchorTx(channelAddr string, splicingOutTxId string,
 	if err != nil {
 		return nil, nil, err
 	}
-	excluded := make(map[string]bool)
-	if err := p.excludeBTCLuckyL2Outputs(channelAddr, excluded); err != nil {
-		return nil, nil, err
-	}
-	utxos, fees, err := p.GetUtxosWithAssetV2_SatsNet(channelAddr, totalValue, totalAmt, &assetName.AssetName, excluded)
+	utxos, fees, err := p.GetUtxosWithAssetV2_SatsNet(channelAddr, totalValue, totalAmt, &assetName.AssetName, nil)
 	if err != nil {
 		return nil, nil, err
 	}

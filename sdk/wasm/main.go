@@ -128,6 +128,8 @@ func registerWalletDataUpdateCallback() {
 		}
 	}
 	_mgr.SetDKVSUpdateCallback(func() { dispatch("sat20:wallet-data-updated") })
+	_mgr.SetLocalL1AssetUpdateCallback(func() { dispatch("sat20:l1-assets-updated") })
+	_mgr.SetWalletCatalogUpdateCallback(func() { dispatch("sat20:wallet-catalog-updated") })
 	_mgr.SetDKVSStatusUpdateCallback(func() { dispatch("sat20:account-status-updated") })
 }
 
@@ -352,6 +354,9 @@ func startBTCLuckyMining(this js.Value, p []js.Value) any {
 		LowPrioritySleep: "1s",
 	}
 	if len(p) > 0 && p[0].Type() == js.TypeObject {
+		if address := p[0].Get("rewardAddress"); address.Type() == js.TypeString {
+			req.RewardAddress = address.String()
+		}
 		if jobs := p[0].Get("jobs"); jobs.Type() == js.TypeString {
 			req.Jobs = jobs.String()
 		}
@@ -387,17 +392,30 @@ func getBTCLuckyMiningStatus(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "Manager not initialized")
 	}
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		return jsSafeData(_mgr.GetBTCLuckyMiningStatus()), 0, "ok"
+		data := jsSafeData(_mgr.GetBTCLuckyMiningStatus())
+		data["walletRewardAddress"] = _mgr.GetBTCLuckyWalletAddress()
+		return data, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(handler)
 }
 
 func getBTCLuckyRewards(this js.Value, p []js.Value) any {
-	if _mgr == nil {
+	manager := _mgr
+	if manager == nil {
 		return createJsRet(nil, -1, "Manager not initialized")
 	}
+	address := ""
+	if len(p) > 0 {
+		if p[0].Type() != js.TypeString {
+			return createJsRet(nil, -1, "SatoshiNet reward address must be a string")
+		}
+		address = p[0].String()
+	}
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		rewards, err := _mgr.GetBTCLuckyRewards()
+		rewards, err := manager.GetBTCLuckyRewardsForAddress(address)
+		if manager != _mgr {
+			return nil, -1, "Wallet changed during BTC lucky history refresh"
+		}
 		if err != nil {
 			return nil, -1, err.Error()
 		}
@@ -410,24 +428,6 @@ func getBTCLuckyRewards(this js.Value, p []js.Value) any {
 			return nil, -1, err.Error()
 		}
 		return data, 0, "ok"
-	})
-	return js.Global().Get("Promise").New(handler)
-}
-
-func claimBTCLuckyReward(this js.Value, p []js.Value) any {
-	if _mgr == nil {
-		return createJsRet(nil, -1, "Manager not initialized")
-	}
-	if len(p) != 1 || p[0].Type() != js.TypeString {
-		return createJsRet(nil, -1, "reward outpoint required")
-	}
-	utxo := p[0].String()
-	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		txid, err := _mgr.ClaimBTCLuckyReward(utxo)
-		if err != nil {
-			return nil, -1, err.Error()
-		}
-		return txid, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(handler)
 }
@@ -634,12 +634,7 @@ func recoverAccountManagementFromRootMnemonic(this js.Value, p []js.Value) any {
 	}
 	mnemonic, password := p[0].String(), p[1].String()
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		// password is the local recovery/storage credential, not a BIP39
-		// passphrase. Account identity must match the wallet restored below.
-		identity, identityErr := _mgr.ValidateMnemonic(mnemonic, "")
-		if identityErr != nil {
-			return nil, -1, identityErr.Error()
-		}
+		var accountID string
 		var err error
 		if len(p) == 3 {
 			ctx, done, ctxErr := importRequestContext(p[2])
@@ -647,10 +642,9 @@ func recoverAccountManagementFromRootMnemonic(this js.Value, p []js.Value) any {
 				return nil, -1, ctxErr.Error()
 			}
 			defer done()
-			_, err = _mgr.WaitForImportRoot(ctx, mnemonic, password)
+			accountID, err = _mgr.DiscoverAccountRootForImport(ctx, mnemonic, password, true)
 		} else {
-			_, err = _mgr.RecoverAccountManagementFromRootMnemonic(
-				context.Background(), mnemonic, password)
+			accountID, err = _mgr.DiscoverAccountRootForImport(context.Background(), mnemonic, password, false)
 		}
 		switch {
 		case err == nil:
@@ -660,17 +654,17 @@ func recoverAccountManagementFromRootMnemonic(this js.Value, p []js.Value) any {
 			}
 			return map[string]any{
 				"status": "found", "code": wallet.RootAccountRecoveryCodeRecovered,
-				"walletId": walletID, "accountId": identity.AccountID,
+				"walletId": walletID, "accountId": accountID,
 			}, 0, "ok"
 		case errors.Is(err, wallet.ErrRootAccountNotFound):
 			return map[string]any{
 				"status": "not_found", "code": wallet.RootAccountRecoveryCodeNotFound,
-				"accountId": identity.AccountID,
+				"accountId": accountID,
 			}, 0, "ok"
 		case errors.Is(err, wallet.ErrRootAccountDiscoveryPending):
 			return map[string]any{
 				"status": "pending", "code": wallet.RootAccountRecoveryCodePending,
-				"accountId": identity.AccountID,
+				"accountId": accountID,
 			}, 0, "ok"
 		default:
 			return nil, -1, err.Error()
@@ -764,18 +758,19 @@ func unlockWallet(this js.Value, p []js.Value) any {
 	}
 	password := p[0].String()
 
-	// id, err := _mgr.UnlockWallet(password)
-	// if err != nil {
-	// 	return createJsRet(nil, -1, err.Error())
-	// }
-	// data := map[string]any{
-	// 	"walletId": id,
-	// }
-	// return createJsRet(data, 0, "ok")
-
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
 		id, err := _mgr.UnlockWallet(password)
 		if err != nil {
+			switch {
+			case errors.Is(err, wallet.ErrWalletRecordMissing):
+				wallet.Log.Infof("Wallet unlock failed: %v", err)
+				return accountErrorData{code: "WALLET_RECORD_MISSING"}, -1, wallet.ErrWalletRecordMissing.Error()
+			case errors.Is(err, wallet.ErrWalletRecordRead):
+				wallet.Log.Infof("Wallet unlock failed: %v", err)
+				return accountErrorData{code: "WALLET_RECORD_READ_FAILED"}, -1, wallet.ErrWalletRecordRead.Error()
+			case errors.Is(err, wallet.ErrWalletPassword):
+				return accountErrorData{code: "WALLET_PASSWORD_INCORRECT"}, -1, "password is incorrect"
+			}
 			return nil, -1, err.Error()
 		}
 		return map[string]any{
@@ -1401,14 +1396,11 @@ func reservationStatus(this js.Value, p []js.Value) any {
 		"type":           resv.GetType(),
 		"status":         int(resv.GetStatus()),
 	}
-	// RGB11 reservation details are exposed only through the redacted RGB11 state API.
-	// The common reservation record contains internal transport/lifecycle fields
-	// that must not be surfaced to JavaScript as a raw persistence object.
-	if resv.GetType() != wallet.RESV_TYPE_RGB11 {
-		buf, err := json.Marshal(resv.GetStructInDB())
-		if err != nil {
-			return createJsRet(nil, -1, err.Error())
-		}
+	buf, err := wallet.PublicReservationPayload(resv)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	if len(buf) != 0 {
 		data["json"] = string(buf)
 	}
 	return createJsRet(data, 0, "ok")
@@ -1946,14 +1938,34 @@ func expandAsset(this js.Value, p []js.Value) any {
 	}
 	channel := p[0].String()
 	assetName := p[1].String()
+	var progress func(string, int, int)
+	if len(p) > 2 {
+		callback := p[2]
+		if callback.Type() != js.TypeFunction {
+			return createJsRet(nil, -1, "expansion progress callback must be a function")
+		}
+		progress = func(asset string, index, total int) {
+			defer func() {
+				if r := recover(); r != nil {
+					wallet.Log.Warnf("Expansion progress callback failed: %v", r)
+				}
+			}()
+			callback.Invoke(asset, index, total)
+		}
+	}
 
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		txIds, amt, err := _mgr.ExpandAsset(channel, assetName)
+		txIds, amt, err := _mgr.ExpandAssetWithProgress(channel, assetName, progress)
+		ids := make([]any, len(txIds))
+		for i, id := range txIds {
+			ids[i] = id
+		}
+		data := map[string]any{"txIds": ids, "amount": amt}
 		if err != nil {
 			wallet.Log.Errorf("ExpandAsset error: %v", err)
-			return map[string]interface{}{"txIds": txIds, "amount": amt}, -1, err.Error()
+			return data, -1, err.Error()
 		}
-		return map[string]interface{}{"txIds": txIds, "amount": amt}, 0, "ok"
+		return data, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(handler)
 }
@@ -1966,14 +1978,66 @@ func reopenChannel(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "expandAll parameter should be a boolean")
 	}
 	expandAll := p[0].Bool()
+	var channelID, parentID string
+	if len(p) != 1 {
+		if len(p) != 3 || p[1].Type() != js.TypeString || p[2].Type() != js.TypeString {
+			return createJsRet(nil, -1, "Expected the reviewed channel and parent transaction IDs")
+		}
+		channelID, parentID = p[1].String(), p[2].String()
+		if channelID == "" || parentID == "" || expandAll {
+			return createJsRet(nil, -1, "Invalid reviewed channel reopen request")
+		}
+	}
 
 	handler := createAsyncJsHandler(func() (interface{}, int, string) {
-		txId, err := _mgr.ReopenChannel(expandAll)
+		var txId string
+		var err error
+		if channelID != "" {
+			txId, err = _mgr.ReopenChannelWithFunds(channelID, parentID)
+		} else {
+			txId, err = _mgr.ReopenChannel(expandAll)
+		}
 		if err != nil {
 			wallet.Log.Errorf("ReopenChannel error: %v", err)
 			return nil, -1, err.Error()
 		}
 		return map[string]interface{}{"txId": txId}, 0, "ok"
+	})
+	return js.Global().Get("Promise").New(handler)
+}
+
+func getChannelOverview(this js.Value, p []js.Value) any {
+	if _mgr == nil {
+		return createJsRet(nil, -1, "Manager not initialized")
+	}
+	handler := createAsyncJsHandler(func() (interface{}, int, string) {
+		view, err := _mgr.GetChannelOverview()
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		data, err := jsonObject(view)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return data, 0, "ok"
+	})
+	return js.Global().Get("Promise").New(handler)
+}
+
+func previewChannelFunding(this js.Value, p []js.Value) any {
+	if _mgr == nil {
+		return createJsRet(nil, -1, "Manager not initialized")
+	}
+	handler := createAsyncJsHandler(func() (interface{}, int, string) {
+		view, err := _mgr.PreviewChannelFunding()
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		data, err := jsonObject(view)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return data, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(handler)
 }
@@ -2762,62 +2826,99 @@ func sendGarbage(this js.Value, p []js.Value) any {
 	return js.Global().Get("Promise").New(jsHandler)
 }
 
-func sendAssets(this js.Value, p []js.Value) any {
+func parseAssetSendArgs(args []js.Value) (address, asset, amount string, feeRate int64, err error) {
+	if len(args) < 4 {
+		err = fmt.Errorf("expected address, asset, amount and fee rate")
+		return
+	}
+	for _, value := range args[:4] {
+		if value.Type() != js.TypeString {
+			err = fmt.Errorf("asset send parameters must be strings")
+			return
+		}
+	}
+	address, asset, amount = args[0].String(), args[1].String(), args[2].String()
+	feeRate, err = strconv.ParseInt(args[3].String(), 10, 64)
+	return
+}
+
+func previewAssetSend(_ js.Value, args []js.Value) any {
 	if _mgr == nil {
 		return createJsRet(nil, -1, "Manager not initialized")
 	}
-
-	if len(p) < 4 {
-		return createJsRet(nil, -1, "Expected 4 parameters")
-	}
-
-	if p[0].Type() != js.TypeString {
-		return createJsRet(nil, -1, "destAddr parameter should be a string")
-	}
-	destAddress := p[0].String()
-
-	if p[1].Type() != js.TypeString {
-		return createJsRet(nil, -1, "asset name parameter should be a string")
-	}
-	assetName := p[1].String()
-
-	// amount
-	p2 := p[2]
-	if p2.Type() != js.TypeString {
-		return createJsRet(nil, -1, "amount parameter should be a string")
-	}
-	amt := p2.String()
-
-	if p[3].Type() != js.TypeString {
-		return createJsRet(nil, -1, "feeRate parameter should be a string")
-	}
-	feeRate := p[3].String()
-	feeRate64, err := strconv.ParseInt(feeRate, 10, 64)
+	address, asset, amount, feeRate, err := parseAssetSendArgs(args)
 	if err != nil {
 		return createJsRet(nil, -1, err.Error())
 	}
-
-	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
-		name := indexer.NewAssetNameFromString(assetName)
-		if name != nil && name.Protocol == indexer.PROTOCOL_NAME_ORDX {
-			txID, err := _mgr.SendAssetsV3(destAddress, assetName, amt, feeRate64, nil)
-			if err != nil {
-				wallet.Log.Errorf("SendAssetsV3 error: %v", err)
-				return nil, -1, err.Error()
-			}
-			return map[string]interface{}{"txId": txID}, 0, "ok"
-		}
-		tx, err := _mgr.SendAssets(destAddress, assetName, amt, feeRate64, nil)
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		view, err := _mgr.PreviewAssetSend(context.Background(), address, asset, amount, feeRate)
 		if err != nil {
-			wallet.Log.Errorf("SendAssets error: %v", err)
 			return nil, -1, err.Error()
 		}
+		return map[string]interface{}{"mode": view.Mode, "previewId": view.ID, "feeSats": view.FeeSats, "warning": view.Warning}, 0, "ok"
+	}))
+}
 
-		return map[string]interface{}{
-			"txId": tx.TxID(),
-		}, 0, "ok"
-	})
-	return js.Global().Get("Promise").New(jsHandler)
+func discardAssetSendPreview(_ js.Value, args []js.Value) any {
+	if _mgr == nil || len(args) != 1 || args[0].Type() != js.TypeString {
+		return createJsRet(nil, -1, "invalid send preview")
+	}
+	id := args[0].String()
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		_mgr.DiscardAssetSendPreview(id)
+		return nil, 0, "ok"
+	}))
+}
+
+func assetSendAsyncError(err error) (interface{}, int, string) {
+	if wallet.AssetSendHasResumeReference(err) {
+		return accountErrorData{code: "ASSET_SEND_PENDING"}, -1, "Transfer saved; continue it from Operation Logs instead of sending again."
+	}
+	return nil, -1, err.Error()
+}
+
+func sendAssets(_ js.Value, args []js.Value) any {
+	if _mgr == nil {
+		return createJsRet(nil, -1, "Manager not initialized")
+	}
+	address, asset, amount, feeRate, err := parseAssetSendArgs(args)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	var previewID string
+	if len(args) > 4 {
+		if len(args) != 5 || args[4].Type() != js.TypeString || args[4].String() == "" {
+			return createJsRet(nil, -1, "invalid send preview")
+		}
+		previewID = args[4].String()
+	}
+	if previewID == "" && wallet.RequiresExactAssetSendPreview(wallet.ParseAssetString(asset)) {
+		return createJsRet(nil, -1, wallet.ErrInvalidAssetSendPreview.Error())
+	}
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		if previewID != "" {
+			txid, err := _mgr.ConfirmAssetSend(context.Background(), previewID, address, asset, amount, feeRate)
+			if err != nil {
+				return assetSendAsyncError(err)
+			}
+			return map[string]interface{}{"txId": txid}, 0, "ok"
+		}
+		name := indexer.NewAssetNameFromString(asset)
+		if name != nil && name.Protocol == indexer.PROTOCOL_NAME_ORDX {
+			txid, err := _mgr.SendAssetsV3(address, asset, amount, feeRate, nil)
+			if err != nil {
+				wallet.Log.Errorf("SendAssetsV3 error: %v", err)
+				return assetSendAsyncError(err)
+			}
+			return map[string]interface{}{"txId": txid}, 0, "ok"
+		}
+		tx, err := _mgr.SendAssets(address, asset, amount, feeRate, nil)
+		if err != nil {
+			wallet.Log.Errorf("SendAssets error: %v", err)
+			return assetSendAsyncError(err)
+		}
+		return map[string]interface{}{"txId": tx.TxID()}, 0, "ok"
+	}))
 }
 
 func sendAssets_SatsNet(this js.Value, p []js.Value) any {
@@ -2947,6 +3048,9 @@ func batchSendAssets(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "asset name parameter should be a string")
 	}
 	assetName := pn.String()
+	if wallet.RequiresExactAssetSendPreview(wallet.ParseAssetString(assetName)) {
+		return createJsRet(nil, -1, wallet.ErrInvalidAssetSendPreview.Error())
+	}
 
 	// amount
 	pn = p[2]
@@ -3063,10 +3167,11 @@ func getTxAssetInfoFromPsbt(this js.Value, p []js.Value) any {
 		}
 
 		return map[string]any{
-			"txId":    info.TxId,
-			"txHex":   info.TxHex,
-			"inputs":  string(inputs),
-			"outputs": string(outputs),
+			"txId":            info.TxId,
+			"txHex":           info.TxHex,
+			"inputs":          string(inputs),
+			"outputs":         string(outputs),
+			"l1StatusUnknown": info.L1StatusUnknown,
 		}, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)
@@ -3175,14 +3280,25 @@ func getTickerInfo(this js.Value, p []js.Value) any {
 		return xapTickerPromise(assetName, query)
 	}
 
+	name := wallet.ParseAssetString(assetName)
+	if name == nil {
+		return createJsRet(nil, -1, "invalid asset name")
+	}
+	// Optional second argument: explicitly refresh mint totals.
+	refresh := len(p) > 1 && p[1].Type() == js.TypeBoolean && p[1].Bool()
 	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
-		tickerInfo := _mgr.GetTickerInfoV2(assetName)
+		var tickerInfo *indexer.TickerInfo
+		if refresh {
+			tickerInfo = _mgr.RefreshTickerMintInfo(name)
+		} else {
+			tickerInfo = _mgr.GetTickerInfo(name)
+		}
 		if tickerInfo == nil {
 			wallet.Log.Errorf("GetTickerInfo error ")
 			return nil, -1, "GetTickerInfo error"
 		}
 
-		jsonStr, err := json.Marshal(tickerInfo)
+		jsonStr, err := json.Marshal(wallet.AssetTickerPresentation(tickerInfo))
 		if err != nil {
 			return nil, -1, err.Error()
 		}
@@ -3328,6 +3444,48 @@ func isUtxoLocked(this js.Value, p []js.Value) any {
 		return r, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)
+}
+
+// These actions are for the owning wallet's Settings screen. They are not
+// registered with the DApp/provider bridge.
+func prepareSettingsUTXORelease(this js.Value, p []js.Value) any {
+	if _mgr == nil || len(p) != 2 || p[0].Type() != js.TypeString || p[1].Type() != js.TypeString {
+		return createJsRet(nil, -1, "Expected chain and exact outpoint")
+	}
+	manager, chain, point := _mgr, p[0].String(), p[1].String()
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		info, err := manager.PrepareSettingsUTXORelease(chain, point)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		raw, err := json.Marshal(info)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return string(raw), 0, "ok"
+	}))
+}
+
+func confirmSettingsUTXORelease(this js.Value, p []js.Value) any {
+	if _mgr == nil || len(p) < 1 || len(p) > 2 || p[0].Type() != js.TypeString ||
+		(len(p) == 2 && p[1].Type() != js.TypeBoolean) {
+		return createJsRet(nil, -1, "Expected the reviewed settings token and optional RGB confirmation")
+	}
+	manager, token := _mgr, p[0].String()
+	discardRGB := len(p) == 2 && p[1].Bool()
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		if err := manager.ConfirmSettingsUTXORelease(token, discardRGB); err != nil {
+			return nil, -1, err.Error()
+		}
+		return nil, 0, "ok"
+	}))
+}
+
+func clearSettingsUTXORelease(this js.Value, p []js.Value) any {
+	if _mgr != nil {
+		_mgr.ClearSettingsUTXORelease()
+	}
+	return createJsRet(nil, 0, "ok")
 }
 
 func getAllLockedUtxo(this js.Value, p []js.Value) any {
@@ -3801,41 +3959,37 @@ func getAssetSummary(this js.Value, p []js.Value) any {
 		return createJsRet(nil, -1, "address parameter should be a string")
 	}
 	address := strings.TrimSpace(p[0].String())
-	query, err := xapQueryArgs(p, 1)
-	if err != nil {
-		return createJsRet(nil, -1, err.Error())
+	if len(p) > 2 {
+		return createJsRet(nil, -1, "expected one optional asset query or cached-only flag")
 	}
-	if query.Protocol == "xap" {
-		return xapReadPromise(func(manager *wallet.Manager) (any, error) {
-			return manager.XAPSummary(context.Background(), address)
-		})
-	}
-	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
-		summary, err := _mgr.GetAssetSummary(address)
+	cached := false
+	if len(p) == 2 && p[1].Type() == js.TypeBoolean {
+		cached = p[1].Bool()
+	} else {
+		query, err := xapQueryArgs(p, 1)
 		if err != nil {
-			return nil, -1, err.Error()
+			return createJsRet(nil, -1, err.Error())
 		}
-		assets := make([]*indexer.DisplayAsset, 0, len(summary.Data))
-		for _, asset := range summary.Data {
-			if asset == nil {
-				continue
-			}
-			assets = append(assets, &indexer.DisplayAsset{
-				AssetName:  asset.Name,
-				Amount:     asset.Amount.String(),
-				Precision:  asset.Amount.Precision,
-				BindingSat: int(asset.BindingSat),
+		if query.Protocol == "xap" {
+			return xapReadPromise(func(manager *wallet.Manager) (any, error) {
+				return manager.XAPSummary(context.Background(), address)
 			})
 		}
-		encoded, err := json.Marshal(assets)
+	}
+	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
+		display, err := _mgr.GetL1AssetDisplay(address, cached)
 		if err != nil {
 			return nil, -1, err.Error()
 		}
-		var payload []any
+		encoded, err := json.Marshal(display)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		var payload map[string]any
 		if err := json.Unmarshal(encoded, &payload); err != nil {
 			return nil, -1, err.Error()
 		}
-		result := map[string]any{"assets": payload}
+		assets, _ := payload["assets"].([]any)
 		if _mgr.HasXAP() {
 			xap, xapErr := _mgr.XAPSummary(context.Background(), address)
 			// Native assets remain usable while the independent XAP scan is not
@@ -3844,19 +3998,19 @@ func getAssetSummary(this js.Value, p []js.Value) any {
 			if err != nil {
 				return nil, -1, err.Error()
 			}
-			result["sync"] = state
+			payload["sync"] = state
 			if xapErr == nil {
 				for _, asset := range xap.Assets {
 					item, err := jsonObject(asset)
 					if err != nil {
 						return nil, -1, err.Error()
 					}
-					payload = append(payload, item)
+					assets = append(assets, item)
 				}
-				result["assets"] = payload
+				payload["assets"] = assets
 			}
 		}
-		return result, 0, "ok"
+		return payload, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)
 }
@@ -4112,6 +4266,87 @@ func getDeployedContractsInServer(this js.Value, p []js.Value) any {
 	return js.Global().Get("Promise").New(jsHandler)
 }
 
+func prepareAssetOperation(_ js.Value, args []js.Value) any {
+	if _mgr == nil || len(args) != 4 {
+		return createJsRet(nil, -1, "expected operation, network, asset and channel")
+	}
+	for _, arg := range args {
+		if arg.Type() != js.TypeString {
+			return createJsRet(nil, -1, "invalid asset operation parameters")
+		}
+	}
+	operation, network, asset, channel := args[0].String(), args[1].String(), args[2].String(), args[3].String()
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		view, err := _mgr.PrepareAssetOperation(operation, network, asset, channel)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return map[string]any{"status": view.Status, "destination": view.Destination, "precision": view.Precision,
+			"maximumAmount": view.MaximumAmount, "suggestedMaxAmount": view.SuggestedMaxAmount, "serviceFeeSats": view.ServiceFeeSats, "exitReserveSats": view.ExitReserveSats,
+			"withdrawalFeeNotice": view.WithdrawalFeeNotice, "advancedSend": view.AdvancedSend}, 0, "ok"
+	}))
+}
+
+func quoteAssetMarket(_ js.Value, args []js.Value) any {
+	if _mgr == nil || len(args) != 2 || args[0].Type() != js.TypeString || args[1].Type() != js.TypeString {
+		return createJsRet(nil, -1, "expected asset and fee rate")
+	}
+	asset := args[0].String()
+	feeRate, err := strconv.ParseInt(args[1].String(), 10, 64)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		quote, err := _mgr.QuoteAssetMarket(asset, feeRate)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return map[string]any{"serviceFee": strconv.FormatInt(quote.ServiceFee, 10),
+			"networkFee": strconv.FormatInt(quote.NetworkFee, 10), "totalFee": strconv.FormatInt(quote.TotalFee, 10)}, 0, "ok"
+	}))
+}
+
+func deployAssetMarket(_ js.Value, args []js.Value) any {
+	if _mgr == nil || len(args) != 3 || args[0].Type() != js.TypeString ||
+		args[1].Type() != js.TypeString || args[2].Type() != js.TypeString {
+		return createJsRet(nil, -1, "expected asset, fee rate and reviewed service fee")
+	}
+	asset := args[0].String()
+	feeRate, err := strconv.ParseInt(args[1].String(), 10, 64)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	fee, err := strconv.ParseInt(args[2].String(), 10, 64)
+	if err != nil {
+		return createJsRet(nil, -1, err.Error())
+	}
+	return js.Global().Get("Promise").New(createAsyncJsHandler(func() (interface{}, int, string) {
+		txid, err := _mgr.DeployAssetMarket(asset, feeRate, fee)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return map[string]any{"txId": txid}, 0, "ok"
+	}))
+}
+
+func getCrossLayerContractURL(this js.Value, p []js.Value) any {
+	if _mgr == nil {
+		return createJsRet(nil, -1, "Manager not initialized")
+	}
+	if len(p) != 1 || p[0].Type() != js.TypeString {
+		return createJsRet(nil, -1, "Expected an asset name")
+	}
+	assetName := p[0].String()
+	handler := createAsyncJsHandler(func() (interface{}, int, string) {
+		url, err := _mgr.GetCrossLayerContractURL(assetName)
+		if err != nil {
+			return nil, -1, err.Error()
+		}
+		return map[string]any{"url": url}, 0, "ok"
+	})
+	return js.Global().Get("Promise").New(handler)
+}
+
 func getDeployedContractStatus(this js.Value, p []js.Value) any {
 	if _mgr == nil {
 		return createJsRet(nil, -1, "Manager not initialized")
@@ -4204,7 +4439,8 @@ func getFeeForDeployContract(this js.Value, p []js.Value) any {
 		}
 
 		return map[string]any{
-			"fee": fee,
+			"fee":               fee,
+			"networkFeeSatsNet": wallet.DEFAULT_FEE_SATSNET,
 		}, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)
@@ -4945,12 +5181,6 @@ func withdraw(this js.Value, p []js.Value) any {
 			int64(feeRate64))
 		if err != nil {
 			wallet.Log.Errorf("Withdraw error: %v", err)
-			switch {
-			case errors.Is(err, wallet.ErrRGBWithdrawRoot):
-				return accountErrorData{code: "RGB_WITHDRAW_ROOT_REQUIRED"}, -1, err.Error()
-			case errors.Is(err, wallet.ErrRGBWithdrawNotRegistered):
-				return accountErrorData{code: "RGB_WITHDRAW_ROOT_UNREGISTERED"}, -1, err.Error()
-			}
 			return nil, -1, err.Error()
 		}
 
@@ -5435,12 +5665,13 @@ func main() {
 	obj.Set("stopBTCLuckyMining", js.FuncOf(stopBTCLuckyMining))
 	obj.Set("getBTCLuckyMiningStatus", js.FuncOf(getBTCLuckyMiningStatus))
 	obj.Set("getBTCLuckyRewards", js.FuncOf(getBTCLuckyRewards))
-	obj.Set("claimBTCLuckyReward", js.FuncOf(claimBTCLuckyReward))
 	obj.Set("getChannelAddrByPeerPubkey", js.FuncOf(getChannelAddrByPeerPubkey))
 	obj.Set("previewOpenChannel", js.FuncOf(previewOpenChannel))
 	obj.Set("quoteClosedChannelSingleUTXOTopup", js.FuncOf(quoteClosedChannelSingleUTXOTopup))
 	obj.Set("confirmClosedChannelSingleUTXOTopup", js.FuncOf(confirmClosedChannelSingleUTXOTopup))
 	obj.Set("previewClosedChannelRecovery", js.FuncOf(previewClosedChannelRecovery))
+	obj.Set("previewChannelFunding", js.FuncOf(previewChannelFunding))
+	obj.Set("getChannelOverview", js.FuncOf(getChannelOverview))
 	obj.Set("withdrawClosedChannelExact", js.FuncOf(withdrawClosedChannelExact))
 	obj.Set("openChannel", js.FuncOf(openChannel))
 	obj.Set("closeChannel", js.FuncOf(closeChannel))
@@ -5500,6 +5731,8 @@ func main() {
 	obj.Set("addInputsToPsbt_SatsNet", js.FuncOf(addInputsToPsbt_SatsNet))
 	obj.Set("addOutputsToPsbt_SatsNet", js.FuncOf(addOutputsToPsbt_SatsNet))
 
+	obj.Set("previewAssetSend", js.FuncOf(previewAssetSend))
+	obj.Set("discardAssetSendPreview", js.FuncOf(discardAssetSendPreview))
 	obj.Set("sendAssets", js.FuncOf(sendAssets))
 	obj.Set("sendSilentPayment", js.FuncOf(sendSilentPayBitcoin))
 	obj.Set("sendGarbage", js.FuncOf(sendGarbage))
@@ -5515,6 +5748,9 @@ func main() {
 	obj.Set("unlockUtxoForOwner", js.FuncOf(unlockUtxoForOwner))
 	obj.Set("isUtxoLocked", js.FuncOf(isUtxoLocked))
 	obj.Set("getAllLockedUtxo", js.FuncOf(getAllLockedUtxo))
+	obj.Set("prepareSettingsUTXORelease", js.FuncOf(prepareSettingsUTXORelease))
+	obj.Set("confirmSettingsUTXORelease", js.FuncOf(confirmSettingsUTXORelease))
+	obj.Set("clearSettingsUTXORelease", js.FuncOf(clearSettingsUTXORelease))
 	obj.Set("lockUtxo_SatsNet", js.FuncOf(lockUtxo_SatsNet))
 	obj.Set("unlockUtxo_SatsNet", js.FuncOf(unlockUtxo_SatsNet))
 	obj.Set("lockUtxoForOwner_SatsNet", js.FuncOf(lockUtxoForOwner_SatsNet))
@@ -5529,6 +5765,7 @@ func main() {
 	obj.Set("getAssetAmount", js.FuncOf(getAssetAmount))
 	obj.Set("getAssetAmount_SatsNet", js.FuncOf(getAssetAmount_SatsNet))
 	obj.Set("getAssetSummary", js.FuncOf(getAssetSummary))
+	obj.Set("getAssetTickerCatalog", js.FuncOf(getAssetTickerCatalog))
 	registerRGBViews(obj)
 	obj.Set("exportPublicRGB11Contract", js.FuncOf(exportPublicRGB11Contract))
 	obj.Set("verifyRGB11PublicContract", js.FuncOf(verifyRGB11PublicContract))
@@ -5542,6 +5779,10 @@ func main() {
 	obj.Set("getFeeForInvokeUnifiedContract", js.FuncOf(getFeeForInvokeUnifiedContract))
 	obj.Set("getSupportedContracts", js.FuncOf(getSupportedContracts))
 	obj.Set("getDeployedContractsInServer", js.FuncOf(getDeployedContractsInServer))
+	obj.Set("prepareAssetOperation", js.FuncOf(prepareAssetOperation))
+	obj.Set("quoteAssetMarket", js.FuncOf(quoteAssetMarket))
+	obj.Set("deployAssetMarket", js.FuncOf(deployAssetMarket))
+	obj.Set("getCrossLayerContractURL", js.FuncOf(getCrossLayerContractURL))
 	obj.Set("getDeployedContractStatus", js.FuncOf(getDeployedContractStatus))
 	obj.Set("getDeployedContractAnalytics", js.FuncOf(getDeployedContractAnalytics))
 	obj.Set("getFeeForDeployContract", js.FuncOf(getFeeForDeployContract))

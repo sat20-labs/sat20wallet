@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -40,8 +41,8 @@ func nativeUIFund(t *testing.T, f *nativeIfaceChain, address string) {
 }
 func nativeUIRGBPair(t *testing.T, f *nativeIfaceChain, seed byte) (*nativeUIDevice, *nativeUIDevice) {
 	t.Helper()
-	a := newNativeUIDevice(t, f.cfg, accountSyncMnemonic(t, seed))
-	b := newNativeUIDevice(t, f.cfg, accountSyncMnemonic(t, seed+1))
+	a := newNativeUIRGBDevice(t, f.cfg, accountSyncMnemonic(t, seed))
+	b := newNativeUIRGBDevice(t, f.cfg, accountSyncMnemonic(t, seed+1))
 	nativeUIFund(t, f, a.mgr.GetWallet().GetAddress())
 	nativeUIFund(t, f, b.mgr.GetWallet().GetAddress())
 	return a, b
@@ -64,7 +65,7 @@ func nativeUIIssue(t *testing.T, d *nativeUIDevice, kind, ticker string) *wallet
 }
 func nativeUIContract(t *testing.T, owner *nativeUIDevice, asset *wallet.RGBAssetView, suffix string) []byte {
 	t.Helper()
-	files, err := owner.mgr.ExportRGBContract(asset.Asset)
+	files, err := owner.mgr.ExportRGBContract(asset.ContractID)
 	require.NoError(t, err)
 	for _, f := range files {
 		if strings.HasSuffix(f.Name, suffix) {
@@ -99,27 +100,39 @@ func nativeUIInvoice(t *testing.T, d *nativeUIDevice, asset *wallet.RGBAssetView
 }
 func nativeUIBalance(t *testing.T, d *nativeUIDevice, asset *wallet.RGBAssetView, amount string) {
 	t.Helper()
-	var last *wallet.RGBView
-	var lastErr error
-	ok := false
-	defer func() {
-		if !ok {
-			t.Logf("last RGB refresh: %+v; error=%v", last, lastErr)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	var lastAmount, errorCode string
+	var firstErr, lastErr error
+	// Poll synchronously. On timeout no refresh may still be running when the
+	// test cleanup closes the device's DB.
+	for ctx.Err() == nil {
+		var view *wallet.RGBView
+		view, lastErr = d.mgr.RefreshRGBState(ctx)
+		if firstErr == nil && lastErr != nil && !errors.Is(lastErr, context.DeadlineExceeded) && !errors.Is(lastErr, context.Canceled) {
+			firstErr = lastErr
 		}
-	}()
-	require.Eventually(t, func() bool {
-		last, lastErr = d.mgr.RefreshRGBState(context.Background())
-		if lastErr != nil || last.ErrorCode != "" {
-			return false
-		}
-		for _, a := range last.Assets {
-			if a.Asset == asset.Asset {
-				return a.Available == amount
+		if view != nil {
+			errorCode = view.ErrorCode
+			for _, item := range view.Assets {
+				if item.Asset != asset.Asset {
+					continue
+				}
+				lastAmount = item.Available
+				if lastErr == nil && errorCode == "" && lastAmount == amount {
+					return
+				}
+				break
 			}
 		}
-		return false
-	}, 90*time.Second, 200*time.Millisecond, "RGB amount must be %s", amount)
-	ok = true
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	t.Fatalf("RGB amount must be %s: last amount=%q status=%q first error=%v last error=%v", amount, lastAmount, errorCode, firstErr, lastErr)
 }
 func nativeUITransfer(t *testing.T, d *nativeUIDevice, id string) wallet.RGBTransferView {
 	t.Helper()
@@ -195,7 +208,7 @@ func nativeUIBroadcast(t *testing.T, f *nativeIfaceChain, owner, receiver *nativ
 	if inflate {
 		prepared, err = owner.mgr.PrepareRGBInflation(ctx, invoice.Invoice, 2)
 	} else {
-		prepared, err = owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Recipients: []wallet.RGBRecipient{{Destination: invoice.Invoice}}, FeeRate: 2})
+		prepared, err = owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Invoices: []string{invoice.Invoice}, FeeRate: 2})
 	}
 	require.NoError(t, err)
 	require.True(t, prepared.NeedsReceipts)
@@ -253,7 +266,8 @@ func runNativeRGBManual(t *testing.T, f *nativeIfaceChain) {
 	nativeUIBalance(t, receiver, asset, "12.75")
 	nativeUIBalance(t, owner, asset, "89.75")
 	invoice := nativeUIInvoice(t, receiver, asset, "1", "witness", "")
-	pending, err := owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Recipients: []wallet.RGBRecipient{{Destination: invoice.Invoice}}, FeeRate: 2})
+	broadcasts := owner.http.broadcasts.Load()
+	pending, err := owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Invoices: []string{invoice.Invoice}, FeeRate: 2})
 	require.NoError(t, err)
 	root := owner.mgr.GetCurrentWalletId()
 	require.NoError(t, owner.mgr.EnsureAccount(root, 1, "Separate account", ""))
@@ -280,20 +294,31 @@ func runNativeRGBManual(t *testing.T, f *nativeIfaceChain) {
 	cancelled, err := owner.mgr.CancelRGBTransfer(ctx, pending.ID)
 	require.NoError(t, err)
 	require.Equal(t, "cancelled", cancelled.Status)
+	require.NotEmpty(t, cancelled.TxID)
+	require.Equal(t, pending.TxID, cancelled.TxID)
 	owner.http.l1Offline.Store(true)
 	owner.reopen(t)
 	nativeUIReady(t, owner.mgr)
+	localStatus := owner.mgr.GetAccountManagementStatus()
+	require.True(t, localStatus.LocalOnly)
+	require.False(t, localStatus.RecoveryConfigured)
+	require.Equal(t, "inactive", localStatus.DiscoveryStatus)
 	saved, err := owner.mgr.GetRGBView()
 	require.NoError(t, err)
 	found := false
 	for _, a := range saved.Assets {
 		if a.Asset == asset.Asset {
-			require.Equal(t, "89.75", a.Available)
-			require.True(t, a.CanSend)
+			require.Equal(t, "89.75", a.Available, "local allocation must remain visible offline")
+			require.Equal(t, "0", a.Pending)
+			require.True(t, a.CanSend, "the view derives CanSend from the local available balance")
 			found = true
 		}
 	}
 	require.True(t, found, "local saved allocation must be readable without L1 refresh")
+	stored := nativeUITransfer(t, owner, pending.ID)
+	require.Equal(t, "cancelled", stored.Status)
+	require.Equal(t, cancelled.TxID, stored.TxID)
+	nativeUINoBroadcast(t, f, owner, broadcasts, stored.TxID)
 	owner.http.l1Offline.Store(false)
 	receiver.reopen(t)
 	nativeUIReady(t, receiver.mgr)
@@ -314,10 +339,10 @@ func runNativeRGBManual(t *testing.T, f *nativeIfaceChain) {
 	}
 	first := nativeUIInvoice(t, receiver, asset, "1.25", "witness", "")
 	blind := nativeUIInvoice(t, receiver, asset, "2.5", "blind", "")
-	_, err = owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Recipients: []wallet.RGBRecipient{{Destination: first.Invoice}, {Destination: blind.Invoice}}, FeeRate: 2})
+	_, err = owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Invoices: []string{first.Invoice, blind.Invoice}, FeeRate: 2})
 	require.EqualError(t, err, "RGB11 batch send requires witness invoices")
 	second := nativeUIInvoice(t, receiver, asset, "2.5", "witness", "")
-	batch, err := owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Recipients: []wallet.RGBRecipient{{Destination: first.Invoice}, {Destination: second.Invoice}}, FeeRate: 2})
+	batch, err := owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Invoices: []string{first.Invoice, second.Invoice}, FeeRate: 2})
 	require.NoError(t, err)
 	require.Len(t, batch.Recipients, 2)
 	require.Equal(t, "1.25", batch.Recipients[0].Amount.Amount)
@@ -357,7 +382,6 @@ func runNativeRGBManual(t *testing.T, f *nativeIfaceChain) {
 
 	// Recovering the root on a completely empty device restores actual remote
 	// allocations and inflation authority; no database or proof file is copied.
-	owner.mgr.Start()
 	nativeUIReady(t, owner.mgr)
 	catalog := owner.mgr.GetWalletCatalog()
 	nativeUIConfirm(t, owner.mgr, nativeUIStorage(t, owner.mgr, wallet.AccountStorageTemporary, 0))
@@ -381,7 +405,7 @@ func runNativeRGBManual(t *testing.T, f *nativeIfaceChain) {
 	require.Empty(t, source.PackageID)
 	require.Equal(t, wallet.AccountStorageTemporary, source.StorageMode)
 	owner.close()
-	recovered := newNativeUIDevice(t, f.cfg, "")
+	recovered := newNativeUIRGBDevice(t, f.cfg, "")
 	require.Empty(t, recovered.mgr.GetWalletCatalog())
 	// Do not create a fresh local profile or request a backup before the
 	// authenticated recovery has restored the existing account backup.
@@ -423,7 +447,7 @@ func runNativeRGBBlind(t *testing.T, f *nativeIfaceChain) {
 	nativeUIImport(t, owner, receiver, asset, ".asc")
 	_, err = receiver.mgr.CreateRGBInvoice(ctx, wallet.RGBInvoiceRequest{Asset: asset.Asset, Amount: "0", ReceiveMode: "blind", Transport: "manual"})
 	require.Error(t, err)
-	_, err = owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Recipients: []wallet.RGBRecipient{{Destination: "invalid address", Asset: asset.Asset, Amount: "1"}}, FeeRate: 2})
+	_, err = owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Invoices: []string{"invalid address"}, FeeRate: 2})
 	require.Error(t, err)
 	nativeUISend(t, f, owner, receiver, asset, "10.25", "blind", ".rgb", false)
 	nativeUIBalance(t, owner, asset, "89.75")
@@ -451,7 +475,7 @@ func runNativeRGBProxy(t *testing.T, f *nativeIfaceChain) {
 		{"witness", "10.25", "10.25", "89.75"}, {"blind", "2.5", "12.75", "87.25"},
 	} {
 		invoice := nativeUIInvoice(t, receiver, asset, item.amount, item.mode, proxy)
-		prepared, err := owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Recipients: []wallet.RGBRecipient{{Destination: invoice.Invoice}}, FeeRate: 2})
+		prepared, err := owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Invoices: []string{invoice.Invoice}, FeeRate: 2})
 		require.NoError(t, err)
 		require.False(t, prepared.NeedsReceipts)
 		receiver.close()
@@ -490,18 +514,7 @@ func runNativeRGBProxy(t *testing.T, f *nativeIfaceChain) {
 		require.True(t, found)
 		// Read-only polling exercises the existing sender monitor. Refreshing the
 		// sender here would hide a missing automatic change reconciliation.
-		require.Eventually(t, func() bool {
-			view, e := owner.mgr.GetRGBView()
-			if e != nil {
-				return false
-			}
-			for _, a := range view.Assets {
-				if a.Asset == asset.Asset {
-					return a.Available == item.remaining
-				}
-			}
-			return false
-		}, 90*time.Second, 200*time.Millisecond)
+		awaitNativeRGBMonitoredBalance(t, owner, asset.Asset, item.remaining)
 	}
 	nativeUIBalance(t, owner, asset, "87.25")
 	receiver.reopen(t)
@@ -524,18 +537,30 @@ func runNativeRGBDirect(t *testing.T, f *nativeIfaceChain) {
 	require.NoError(t, err)
 	nativeUIBackup(t, receiver.mgr)
 	receiver.close()
-	prepared, err := owner.mgr.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Recipients: []wallet.RGBRecipient{{Destination: targetAddress, Asset: asset.Asset, Amount: "10.25"}}, FeeRate: 2})
-	require.NoError(t, err)
+	const amount, feeRate = "10.25", 2
 	before := owner.http.broadcasts.Load()
+	prepared, err := owner.mgr.PreviewAssetSend(ctx, targetAddress, asset.Asset, amount, feeRate)
+	require.NoError(t, err)
+	require.Equal(t, "exact", prepared.Mode)
+	require.NotEmpty(t, prepared.TxID)
 	nativeUINoBroadcast(t, f, owner, before, prepared.TxID)
 	// The receiver wallet is closed, but its Core can durably accept the consignment.
-	broadcast, err := owner.mgr.ConfirmRGBTransfer(ctx, prepared.ID, nil)
+	txid, err := owner.mgr.ConfirmAssetSend(ctx, prepared.ID, targetAddress, asset.Asset, amount, feeRate)
 	require.NoError(t, err)
-	require.Equal(t, prepared.ID, broadcast.ID)
-	require.Equal(t, prepared.TxID, broadcast.TxID)
-	require.Equal(t, "pending_chain", broadcast.Status)
+	require.Equal(t, prepared.TxID, txid)
 	require.Equal(t, before+1, owner.http.broadcasts.Load())
-	tx := nativeUITransaction(t, f, broadcast.TxID)
+	view, err := owner.mgr.GetRGBView()
+	require.NoError(t, err)
+	var transferID string
+	for _, transfer := range view.Transfers {
+		if transfer.TxID == txid {
+			require.Equal(t, "pending_chain", transfer.Status)
+			transferID = transfer.ID
+			break
+		}
+	}
+	require.NotEmpty(t, transferID, "the exact send is available for durable resumption")
+	tx := nativeUITransaction(t, f, txid)
 	owner.close()
 	receiver.reopen(t)
 	nativeUIReady(t, receiver.mgr)
@@ -545,10 +570,10 @@ func runNativeRGBDirect(t *testing.T, f *nativeIfaceChain) {
 	receiver.close()
 	owner.reopen(t)
 	nativeUIReady(t, owner.mgr)
-	replayed, err := owner.mgr.ConfirmRGBTransfer(ctx, prepared.ID, nil)
+	replayed, err := owner.mgr.ConfirmRGBTransfer(ctx, transferID, nil)
 	require.NoError(t, err)
-	require.Equal(t, broadcast.ID, replayed.ID)
-	require.Equal(t, broadcast.TxID, replayed.TxID)
+	require.Equal(t, transferID, replayed.ID)
+	require.Equal(t, txid, replayed.TxID)
 	require.Equal(t, "pending_chain", replayed.Status)
 	require.Equal(t, before+1, owner.http.broadcasts.Load(), "restart and confirmation must not rebroadcast")
 	f.mine(t, 1)
@@ -566,16 +591,17 @@ func runNativeRGBDirect(t *testing.T, f *nativeIfaceChain) {
 	nativeUIBalance(t, owner, asset, "89.75")
 	spent, invoice := nativeUIBroadcast(t, f, owner, owner, asset, "1", "witness", ".asc", false)
 	f.mine(t, 1)
+	awaitNativeRGBSettled(t, f, owner, spent)
 	nativeUIRepeatSelfReceive(t, owner, spent, invoice, "89.75")
 	spendTx := nativeUITransaction(t, f, spent.TxID)
 	consumed := false
 	for _, input := range spendTx.TxIn {
-		consumed = consumed || input.PreviousOutPoint.Hash.String() == broadcast.TxID && int(input.PreviousOutPoint.Index) == otherIndex
+		consumed = consumed || input.PreviousOutPoint.Hash.String() == txid && int(input.PreviousOutPoint.Index) == otherIndex
 	}
 	require.True(t, consumed, "the second valid RGB transfer must spend the sibling RGB change")
 	var own, other json.RawMessage
-	require.NoError(t, f.core.call("gettxout", []any{broadcast.TxID, ownIndex, true}, &own))
-	require.NoError(t, f.core.call("gettxout", []any{broadcast.TxID, otherIndex, true}, &other))
+	require.NoError(t, f.core.call("gettxout", []any{txid, ownIndex, true}, &own))
+	require.NoError(t, f.core.call("gettxout", []any{txid, otherIndex, true}, &other))
 	require.NotEqual(t, "null", string(own), "receiver's actual output remains unspent")
 	require.NotEmpty(t, own)
 	require.Equal(t, "null", string(other), "sibling change is genuinely spent")
@@ -590,12 +616,78 @@ func runNativeRGBDirect(t *testing.T, f *nativeIfaceChain) {
 }
 
 func runNativeRGBBlindSelf(t *testing.T, f *nativeIfaceChain) {
-	owner := newNativeUIDevice(t, f.cfg, accountSyncMnemonic(t, 234))
+	owner := newNativeUIRGBDevice(t, f.cfg, accountSyncMnemonic(t, 234))
 	nativeUIFund(t, f, owner.mgr.GetWallet().GetAddress())
 	asset := nativeUIIssue(t, owner, "NIA", "UIBS")
 	sent, invoice := nativeUIBroadcast(t, f, owner, owner, asset, "1", "blind", ".asc", false)
 	f.mine(t, 1)
+	awaitNativeRGBSettled(t, f, owner, sent)
 	nativeUIRepeatSelfReceive(t, owner, sent, invoice, "100")
+}
+
+func awaitNativeRGBMonitoredBalance(t *testing.T, device *nativeUIDevice, asset, amount string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	var firstErr error
+	var observed, code string
+	for ctx.Err() == nil {
+		view, err := device.mgr.GetRGBView()
+		if firstErr == nil && err != nil {
+			firstErr = err
+		}
+		if err == nil && view != nil {
+			code = view.ErrorCode
+			for _, item := range view.Assets {
+				if item.Asset == asset {
+					observed = item.Available
+					if observed == amount {
+						return
+					}
+					break
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	t.Fatalf("real sender monitor must settle %s: last amount=%q status=%q first error=%v", amount, observed, code, firstErr)
+}
+
+func awaitNativeRGBSettled(t *testing.T, f *nativeIfaceChain, device *nativeUIDevice, sent *wallet.RGBTransferView) {
+	t.Helper()
+	var witness struct {
+		BlockHash     string `json:"blockhash"`
+		Confirmations int    `json:"confirmations"`
+	}
+	require.NoError(t, f.core.call("getrawtransaction", []any{sent.TxID, true}, &witness))
+	require.NotEmpty(t, witness.BlockHash)
+	require.Positive(t, witness.Confirmations)
+	var header struct {
+		Height        int64 `json:"height"`
+		Confirmations int   `json:"confirmations"`
+	}
+	require.NoError(t, f.core.call("getblockheader", []any{witness.BlockHash, true}, &header))
+	require.Positive(t, header.Height)
+	require.Positive(t, header.Confirmations)
+	// Observe completion through the read-only UI view so the background
+	// monitor has to settle the exact send before the self-receive checks.
+	require.Eventually(t, func() bool {
+		view, err := device.mgr.GetRGBView()
+		if err != nil || view == nil {
+			return false
+		}
+		for _, transfer := range view.Transfers {
+			if transfer.ID == sent.ID && transfer.TxID == sent.TxID && transfer.Status == "completed" {
+				return true
+			}
+		}
+		return false
+	}, 30*time.Second, 200*time.Millisecond, "wallet did not settle mined RGB transfer %s", sent.TxID)
 }
 
 func nativeUIRepeatSelfReceive(t *testing.T, owner *nativeUIDevice, sent *wallet.RGBTransferView,

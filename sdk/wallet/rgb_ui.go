@@ -26,11 +26,20 @@ import (
 // remain available to native SDK callers; they are not exported to the PWA.
 func rgbAssetInfo(state *RGB11State, key string) (*RGB11TickerInfo, error) {
 	for _, t := range state.TickerInfos {
-		if t.AssetName.String() == key || t.ContractID == key {
+		if t.AssetName.String() == key {
 			return t, nil
 		}
 	}
 	return nil, fmt.Errorf("RGB asset is not available in the current wallet")
+}
+
+func rgbAssetInfoByContractID(state *RGB11State, id string) (*RGB11TickerInfo, error) {
+	for _, ticker := range state.TickerInfos {
+		if ticker.ContractID == id {
+			return ticker, nil
+		}
+	}
+	return nil, fmt.Errorf("RGB contract is not available in the current wallet")
 }
 
 func (p *Manager) rgbWalletInfo(state *RGB11State, key string) (*RGB11TickerInfo, error) {
@@ -58,9 +67,9 @@ func rgbDisplayAmount(a indexer.AssetInfo) AssetAmount {
 	return AssetAmount{Asset: a.Name.String(), Amount: a.Amount.String(), Precision: uint8(a.Amount.Precision)}
 }
 func (p *Manager) rgbAssetView(t *RGB11TickerInfo, state *RGB11State) RGBAssetView {
-	v := RGBAssetView{Asset: t.AssetName.String(), ContractID: t.ContractID, Ticker: t.Ticker, Name: t.DisplayName, Precision: uint8(t.Divisibility), Available: "0", Pending: "0", CanExport: true, CanInvoice: true, CanonicalName: t.CanonicalName, GenesisAddress: t.GenesisAddress, NamingStatus: t.NamingStatus, Verified: t.Verified}
+	v := RGBAssetView{Asset: t.AssetName.String(), ContractID: t.ContractID, Ticker: t.Ticker, DisplayTicker: t.Ticker, Name: t.DisplayName, Precision: uint8(t.Divisibility), Available: "0", Pending: "0", CanExport: true, CanInvoice: true, CanonicalName: t.CanonicalName, GenesisAddress: t.GenesisAddress, NamingStatus: t.NamingStatus, Verified: t.Verified}
 	if name := ParseAssetString(t.CanonicalName); name != nil && name.Type == indexer.ASSET_TYPE_FT {
-		if id, err := p.loadRGB11Name(name.Ticker); err == nil && id == t.AssetName.Ticker {
+		if id, err := p.loadRGB11Name(name.Ticker); err == nil && t.TickerInfo != nil && id == t.TickerInfo.ContractID {
 			v.ChainAsset = name.String()
 		}
 	}
@@ -102,31 +111,41 @@ func rgbBatch(state *RGB11State, id string) ([]*rgb.TransferState, error) {
 	if first == nil {
 		return nil, fmt.Errorf("RGB transfer not found in current wallet")
 	}
+	return rgbBatchMembers(first, func(id string) *rgb.TransferState {
+		for _, t := range state.Transfers {
+			if t.Direction == "send" && t.TransferID == id {
+				return t
+			}
+		}
+		return nil
+	})
+}
+
+func rgbBatchMembers(first *rgb.TransferState, lookup func(string) *rgb.TransferState) ([]*rgb.TransferState, error) {
 	ids := first.BatchTransferIDs
 	if len(ids) == 0 {
 		ids = []string{first.TransferID}
 	}
 	result := make([]*rgb.TransferState, 0, len(ids))
-	for _, member := range ids {
-		found := false
-		for _, t := range state.Transfers {
-			if t.Direction == "send" && t.TransferID == member {
-				result = append(result, t)
-				found = true
-				break
-			}
-		}
-		if !found {
+	for _, id := range ids {
+		member := lookup(id)
+		if member == nil {
 			return nil, fmt.Errorf("RGB transfer batch is incomplete")
 		}
+		result = append(result, member)
 	}
 	return result, nil
 }
+
 func (p *Manager) rgbTransferView(state *RGB11State, id string) (*RGBTransferView, error) {
 	members, err := rgbBatch(state, id)
 	if err != nil {
 		return nil, err
 	}
+	return p.rgbTransferMembersView(members)
+}
+
+func (p *Manager) rgbTransferMembersView(members []*rgb.TransferState) (*RGBTransferView, error) {
 	first := members[0]
 	view := &RGBTransferView{ID: first.TransferID, Status: first.Status, TxID: first.WitnessTxID, ErrorCode: first.RejectReason}
 	for _, m := range members {
@@ -203,9 +222,33 @@ func (p *Manager) GetRGBView() (*RGBView, error) {
 	if err != nil {
 		return nil, err
 	}
-	view := &RGBView{LockScope: lockScope, Locks: locks, Assets: []RGBAssetView{}, Transfers: []RGBTransferView{}, Receives: []RGBReceiveView{}, Syncing: state.SyncStatus == "syncing", CanWrite: state.ConsistencyStatus != "broken" && p.rgbModuleView(p.GetAccountManagementStatus()).CanWrite}
+	canWrite := false
+	if state.ConsistencyStatus != "broken" || state.HasOnlyLocalizedDamage {
+		_, rgb := p.readAccountStatus(true)
+		canWrite = rgb.CanWrite
+	}
+	view := &RGBView{LockScope: lockScope, Locks: locks, Assets: []RGBAssetView{}, Transfers: []RGBTransferView{}, Receives: []RGBReceiveView{}, Syncing: state.SyncStatus == "syncing", CanWrite: canWrite}
 	for _, t := range state.TickerInfos {
 		view.Assets = append(view.Assets, p.rgbAssetView(t, state))
+	}
+	sends := make(map[string]*rgb.TransferState)
+	sendAliases := make(map[string]*rgb.TransferState)
+	received := make(map[string]*rgb.TransferState)
+	for _, t := range state.Transfers {
+		if t.Direction == "send" {
+			if sends[t.TransferID] == nil {
+				sends[t.TransferID] = t
+			}
+			for _, id := range []string{t.TransferID, t.BatchID} {
+				if id != "" && sendAliases[id] == nil {
+					sendAliases[id] = t
+				}
+			}
+		}
+		// Direct messages are not invoice requests.
+		if t.Direction == "receive" && !t.AddressMode && t.ReceiveRequestID != "" && received[t.ReceiveRequestID] == nil {
+			received[t.ReceiveRequestID] = t
+		}
 	}
 	seen := make(map[string]bool)
 	for _, t := range state.Transfers {
@@ -220,27 +263,36 @@ func (p *Manager) GetRGBView() (*RGBView, error) {
 			continue
 		}
 		seen[key] = true
-		v, err := p.rgbTransferView(state, t.TransferID)
+		first := sendAliases[t.TransferID]
+		if first == nil {
+			return nil, fmt.Errorf("RGB transfer not found in current wallet")
+		}
+		members, err := rgbBatchMembers(first, func(id string) *rgb.TransferState { return sends[id] })
+		if err != nil {
+			return nil, err
+		}
+		v, err := p.rgbTransferMembersView(members)
 		if err != nil {
 			return nil, err
 		}
 		view.Transfers = append(view.Transfers, *v)
 	}
 	receiveIDs := make(map[string]bool)
+	reservations := make(map[string]*rgb.RGB11Reservation)
 	for _, r := range state.Reservations {
+		if reservations[r.RequestID] == nil {
+			reservations[r.RequestID] = r
+		}
 		if r.Direction == "receive" && r.RequestID != "" {
 			receiveIDs[r.RequestID] = true
 		}
 	}
-	// Settled reservations leave the active list; their existing transfers
-	// retain the receive history. Direct messages are not invoice requests.
-	for _, t := range state.Transfers {
-		if t.Direction == "receive" && !t.AddressMode && t.ReceiveRequestID != "" {
-			receiveIDs[t.ReceiveRequestID] = true
-		}
+	// Settled reservations are no longer active; their transfers retain the history.
+	for id := range received {
+		receiveIDs[id] = true
 	}
 	for id := range receiveIDs {
-		v, err := p.rgbReceiveView(state, id)
+		v, err := p.rgbReceiveRecordsView(state, id, reservations[id], received[id])
 		if err != nil {
 			return nil, err
 		}
@@ -253,17 +305,24 @@ func (p *Manager) GetRGBView() (*RGBView, error) {
 	return view, nil
 }
 func (p *Manager) RefreshRGBState(ctx context.Context) (*RGBView, error) {
-	if _, err := p.SyncConfiguredRGB11AddressMailbox(ctx, dkvsindexer.RecordVerificationOptions{}); err != nil {
+	// The local carrier check is independent of mailbox / DKVS readiness.
+	p.retryRGB11ColdCheck()
+	if _, err := p.syncConfiguredRGB11AddressMailbox(ctx, dkvsindexer.RecordVerificationOptions{}, mailboxPreferReplica); err != nil {
 		return nil, err
 	}
-	if _, err := p.RefreshRGB11State(ctx); err != nil {
-		return nil, err
+	_, refreshErr := p.RefreshRGB11State(ctx)
+	var isolated *rgb11IsolatedProofDamage
+	if refreshErr != nil && !errors.As(refreshErr, &isolated) {
+		return nil, refreshErr
 	}
 	state, err := p.GetRGB11State()
 	if err != nil {
 		return nil, err
 	}
 	for _, r := range state.Reservations {
+		if isolated != nil && isolated.requests[r.RequestID] {
+			continue
+		}
 		if r.Direction == "receive" && r.TransportMode == "rgb-json-rpc" && r.Status != "closed" {
 			if _, err := p.ReceiveRGB11ProxyConsignment(ctx, r.RequestID); err != nil && !errors.Is(err, ErrRGB11ProxyNoConsignment) {
 				return nil, err
@@ -273,40 +332,17 @@ func (p *Manager) RefreshRGBState(ctx context.Context) (*RGBView, error) {
 	return p.GetRGBView()
 }
 func (p *Manager) PrepareRGBTransfer(ctx context.Context, req RGBSendRequest) (opValue0 *RGBTransferView, opErr error) {
-	if len(req.Recipients) == 0 {
-		return nil, fmt.Errorf("recipient is required")
+	if len(req.Invoices) == 0 {
+		return nil, fmt.Errorf("RGB invoice is required")
 	}
-	state, err := p.GetRGB11State()
-	if err != nil {
-		return nil, err
+	for _, invoice := range req.Invoices {
+		if _, err := invoicing.Parse(invoice); err != nil {
+			return nil, fmt.Errorf("RGB invoice is required; use the common asset send for an address: %w", err)
+		}
 	}
-	first := req.Recipients[0]
-	var prepared *RGB11PreparedTransfer
-	if _, parseErr := invoicing.Parse(first.Destination); parseErr == nil {
-		opLogID := p.beginWalletLog("rgb", "rgb_send", "Send RGB asset")
-		defer func() { p.finishWalletLog(opLogID, opErr, opValue0) }()
-		invoices := make([]string, 0, len(req.Recipients))
-		for _, r := range req.Recipients {
-			if r.Asset != "" || r.Amount != "" {
-				return nil, fmt.Errorf("invoice already specifies its asset and amount")
-			}
-			invoices = append(invoices, r.Destination)
-		}
-		prepared, err = p.PrepareRGB11Transfer(ctx, RGB11SendRequest{Invoices: invoices, FeeRate: req.FeeRate, MinConfirmations: 1})
-	} else {
-		if len(req.Recipients) != 1 {
-			return nil, fmt.Errorf("address transfer requires one recipient")
-		}
-		asset, e := p.rgbWalletInfo(state, first.Asset)
-		if e != nil {
-			return nil, e
-		}
-		amount, e := rgbAmount(first.Amount, uint8(asset.Divisibility))
-		if e != nil {
-			return nil, e
-		}
-		return p.previewRGBDirectTransfer(ctx, RGB11AddressSendRequest{ReceiverAddress: first.Destination, AssetName: asset.AssetName, AmountRaw: amount, FeeRate: req.FeeRate, MinConfirmations: 1})
-	}
+	opLogID := p.beginWalletLog("rgb", "rgb_send", "Send RGB asset")
+	defer func() { p.finishWalletLog(opLogID, opErr, opValue0) }()
+	prepared, err := p.PrepareRGB11Transfer(ctx, RGB11SendRequest{Invoices: req.Invoices, FeeRate: req.FeeRate, MinConfirmations: 1})
 	if err != nil {
 		return nil, err
 	}
@@ -330,9 +366,6 @@ func (p *Manager) PrepareRGBInflation(ctx context.Context, invoice string, feeRa
 	return p.rgbCurrentTransfer(result.State.TransferID)
 }
 func (p *Manager) ConfirmRGBTransfer(ctx context.Context, id string, receipts []string) (view *RGBTransferView, opErr error) {
-	if value, ok := p.rgbDirectPreviews.Load(id); ok {
-		return p.confirmRGBDirectPreview(ctx, id, value.(*rgb11DirectPreview))
-	}
 	defer func() { p.finishRGBLog(id, opErr, view) }()
 	state, err := p.GetRGB11State()
 	if err != nil {
@@ -368,16 +401,6 @@ func (p *Manager) ConfirmRGBTransfer(ctx context.Context, id string, receipts []
 	return p.rgbCurrentTransfer(first.TransferID)
 }
 func (p *Manager) CancelRGBTransfer(ctx context.Context, id string) (view *RGBTransferView, opErr error) {
-	if value, ok := p.rgbDirectPreviews.Load(id); ok {
-		preview := value.(*rgb11DirectPreview)
-		preview.mu.Lock()
-		defer preview.mu.Unlock()
-		if !preview.saved {
-			p.rgbDirectPreviews.Delete(id)
-			preview.cancelled = true
-			return &RGBTransferView{ID: id, Status: "cancelled"}, nil
-		}
-	}
 	defer func() { p.finishRGBLog(id, opErr, view) }()
 	state, err := p.GetRGB11State()
 	if err != nil {
@@ -565,23 +588,15 @@ func (p *Manager) rgbCurrentAsset(id string) (*RGBAssetView, error) {
 	if err != nil {
 		return nil, err
 	}
-	asset, err := rgbAssetInfo(state, id)
+	asset, err := rgbAssetInfoByContractID(state, id)
 	if err != nil {
 		return nil, err
 	}
 	view := p.rgbAssetView(asset, state)
 	return &view, nil
 }
-func (p *Manager) ExportRGBContract(asset string) ([]ExportFile, error) {
-	state, err := p.GetRGB11State()
-	if err != nil {
-		return nil, err
-	}
-	info, err := p.rgbWalletInfo(state, asset)
-	if err != nil {
-		return nil, err
-	}
-	result, err := p.ExportRGB11Contract(info.ContractID)
+func (p *Manager) ExportRGBContract(contractID string) ([]ExportFile, error) {
+	result, err := p.ExportRGB11Contract(contractID)
 	if err != nil {
 		return nil, err
 	}
@@ -687,6 +702,11 @@ func (p *Manager) rgbReceiveView(state *RGB11State, id string) (*RGBReceiveView,
 			break
 		}
 	}
+	return p.rgbReceiveRecordsView(state, id, resv, transfer)
+}
+
+func (p *Manager) rgbReceiveRecordsView(state *RGB11State, id string, resv *rgb.RGB11Reservation,
+	transfer *rgb.TransferState) (*RGBReceiveView, error) {
 	if resv == nil && transfer == nil {
 		return nil, fmt.Errorf("RGB receive request not found")
 	}
@@ -711,7 +731,7 @@ func (p *Manager) rgbReceiveView(state *RGB11State, id string) (*RGBReceiveView,
 		}
 		transport = transfer.TransportMode
 	} else {
-		info, err = rgbAssetInfo(state, resv.ContractID)
+		info, err = rgbAssetInfoByContractID(state, resv.ContractID)
 		if err != nil {
 			return nil, err
 		}

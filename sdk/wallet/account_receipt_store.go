@@ -140,5 +140,6 @@ func (p *Manager) saveAccountReceipt(value *accountLocalKV) error {
 		return accountDBWriteError(err)
 	}
 	p.accountProfile = &profile
+	p.signalAccountBackupChange()
 	return nil
 }

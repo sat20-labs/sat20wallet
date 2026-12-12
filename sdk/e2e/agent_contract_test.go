@@ -373,7 +373,7 @@ func TestSDKAgentPredictionSharedNetworkGroup(t *testing.T) {
 	t.Cleanup(resultServer.Close)
 	llmServer := httptest.NewServer(agentPredictionLLMHandler(t, ""))
 	t.Cleanup(llmServer.Close)
-	fakeL1 := newFakeL1Indexer(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()), lockedPkScript,
+	fakeL1 := newFakeL1IndexerWithOrdinaryFunding(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()), lockedPkScript,
 		[]fakeL1Asset{
 			{Utxo: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0", Value: lockedValue,
 				Assets: map[string]string{gas: "4000000"}},
@@ -546,7 +546,7 @@ func agentPredictionFakeL1(t *testing.T, bootstrapPubKey string, lockedPkScript 
 		// The group preloaded every root's outpoint into one fake L1 indexer.
 		return env.network.fakeL1
 	}
-	return newFakeL1Indexer(t, bootstrapPubKey, lockedPkScript, assets)
+	return newFakeL1IndexerWithOrdinaryFunding(t, bootstrapPubKey, lockedPkScript, assets)
 }
 
 func agentPredictionCoreArgs(llmURL string) []string {

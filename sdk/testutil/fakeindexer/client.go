@@ -574,6 +574,8 @@ func (p *Client) GetUtxoId(utxo string) (uint64, error) {
 
 // btcutil.Tx
 func (p *Client) GetRawTx(tx string) (string, error) {
+	p.Network.Mutex.RLock()
+	defer p.Network.Mutex.RUnlock()
 	str, ok := p.Network.TxBroadcasted[tx]
 	if !ok {
 		return "", fmt.Errorf("not found")
@@ -884,6 +886,14 @@ func (p *Client) GetIndexerPubKey() ([]byte, error) {
 
 func (p *Client) GetUtxoListWithTicker(address string, ticker *swire.AssetName) []*indexerwire.TxOutputInfo {
 	return p.getUtxoListWithTicker(address, ticker, false)
+}
+
+func (p *Client) GetCompleteL1PlainOutputs(address string) ([]*indexerwire.TxOutputInfo, error) {
+	outputs := p.getUtxoListWithTicker(address, &indexer.ASSET_PLAIN_SAT, false)
+	if outputs == nil {
+		return nil, fmt.Errorf("plain Bitcoin outputs unavailable for %s", address)
+	}
+	return outputs, nil
 }
 
 func (p *Client) GetAllUtxosWithAddress(address string) []*indexerwire.TxOutputInfo {

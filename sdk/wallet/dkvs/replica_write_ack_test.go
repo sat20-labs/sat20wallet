@@ -188,3 +188,103 @@ func TestApplyWriteResultAndAckUnmanagedWriteDoesNotRequireReplica(t *testing.T)
 		t.Fatalf("unmanaged outbox pending=%v err=%v", pending, err)
 	}
 }
+
+type ackSubscriptionReadDB struct {
+	indexercommon.KVDB
+	stateKey string
+	reads    int
+}
+
+func (db *ackSubscriptionReadDB) Read(key []byte) ([]byte, error) {
+	if string(key) == db.stateKey {
+		db.reads++
+	}
+	return db.KVDB.Read(key)
+}
+
+func (db *ackSubscriptionReadDB) NewAtomicWriteBatch() indexercommon.WriteBatch {
+	return db.KVDB.(indexercommon.AtomicWriteBatchDB).NewAtomicWriteBatch()
+}
+
+func TestApplyWriteResultAndAckReusesSubscriptionStateAcrossPrefixes(t *testing.T) {
+	database := indexerdb.NewKVDB(t.TempDir())
+	if database == nil {
+		t.Fatal("NewKVDB returned nil")
+	}
+	defer database.Close()
+	const namespace, endpointID = "testnet:multi-ack", "core-1"
+	db := &ackSubscriptionReadDB{KVDB: database, stateKey: string(dkvsSubscriptionStateKey(namespace))}
+	store := NewReplicaStore(db)
+	privateKey, err := btcec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey := privateKey.PubKey().SerializeCompressed()
+	var prefixes []string
+	var mutations []dkvsindexer.CASMutation
+	result := &dkvsindexer.WriteResult{EndpointID: endpointID, ViewHeight: 101}
+	for _, path := range []string{"catalog/state", "settings/state", "wallet/state"} {
+		key, err := dkvsindexer.PersonalKey(publicKey, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix, err := dkvsindexer.CollectionPathForKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := dkvsindexer.NewRecord(key, []byte("state"), publicKey, dkvsindexer.RecordOptions{Seq: 1, IssueHeight: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefixes = append(prefixes, prefix)
+		mutations = append(mutations, dkvsindexer.CASMutation{Record: record, Precondition: dkvsindexer.WritePrecondition{ExpectAbsent: true}})
+		result.Records = append(result.Records, record)
+		result.Hashes = append(result.Hashes, dkvsindexer.RecordHash(record).String())
+		result.PrefixStates = append(result.PrefixStates, dkvsindexer.PrefixGeneration{Prefix: prefix, Generation: 8})
+	}
+	if err := store.PersistRegisteredPrefixes(namespace, prefixes); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PreparePrefixSync(namespace, endpointID, prefixes[:2], true); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := NewBatchOutboxEntry(namespace, mutations, endpointID, OutboxOrigin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.QueueOutbox(entry); err != nil {
+		t.Fatal(err)
+	}
+	result.RequestID, result.Applied = entry.RequestID, len(mutations)
+	if err := store.ApplyWriteResultAndAck(entry, result); !errors.Is(err, dkvsindexer.ErrEndpointMismatch) {
+		t.Fatalf("registered but not covered prefix was accepted: %v", err)
+	}
+	if entry.State != DKVSOutboxPending {
+		t.Fatalf("failed coverage check advanced outbox to %s", entry.State)
+	}
+	for _, prefix := range prefixes {
+		mark, err := store.AckGeneration(namespace, prefix, endpointID)
+		if err != nil || mark != 0 {
+			t.Fatalf("failed coverage check wrote a partial ACK: %d, %v", mark, err)
+		}
+	}
+	if err := store.PreparePrefixSync(namespace, endpointID, prefixes, false); err != nil {
+		t.Fatal(err)
+	}
+	db.reads = 0
+	if err := store.ApplyWriteResultAndAck(entry, result); err != nil {
+		t.Fatal(err)
+	}
+	if db.reads != 1 {
+		t.Fatalf("read subscription state %d times for %d prefixes, want once", db.reads, len(prefixes))
+	}
+	if entry.State != DKVSOutboxAcknowledged {
+		t.Fatalf("valid ACK did not advance outbox: %s", entry.State)
+	}
+	for _, prefix := range prefixes {
+		mark, err := store.AckGeneration(namespace, prefix, endpointID)
+		if err != nil || mark != 8 {
+			t.Fatalf("ACK not recorded for %s: %d, %v", prefix, mark, err)
+		}
+	}
+}

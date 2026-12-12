@@ -5,10 +5,51 @@ import (
 	"errors"
 )
 
-// Root creation has already committed. A started runtime finishes its entry
-// query before returning to the UI. Standalone clients can call the same
-// recovery API explicitly. No identity lock is held during remote I/O.
+// A newly generated wallet is already committed. In a running client,
+// discovery and Core registration belong to the normal background entry
+// worker; its existing authorization checks still gate managed writes.
+func (p *Manager) startCreatedRootDiscovery(password string) {
+	p.actionMonitorLock.Lock()
+	running := p.actionMonitorRunning
+	p.actionMonitorLock.Unlock()
+	if running && !p.IsServerMode() {
+		p.startAccountRuntime(true)
+		return
+	}
+	p.discoverNewRoot(password)
+}
+
 func (p *Manager) discoverNewRoot(password string) {
+	p.discoverNewRootWithImportEvidence(password, false)
+}
+
+func (p *Manager) committedImportHasCurrentNegativeRoot() bool {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	check := p.rootCheck
+	if check.active || p.accountProfile == nil || p.accountProfile.Activation != nil ||
+		p.accountProfile.RecoveryConfigured || p.accountGeneration != check.generation+1 || p.dkvs == nil {
+		return false
+	}
+	root, err := p.accountDiscoveryRootLocked()
+	if err != nil {
+		return false
+	}
+	key, err := accountRootWrapperKey(root)
+	if err != nil {
+		return false
+	}
+	client, err := p.dkvs.primaryClient()
+	if err != nil || !check.matches(client, key) {
+		return false
+	}
+	state, err := p.accountServiceStateLocked()
+	return err == nil && state == "inactive"
+}
+
+// A foreground import used a verified negative immediately before committing.
+// Reuse only that evidence, never skip Core binding or reopen a stale source.
+func (p *Manager) discoverNewRootWithImportEvidence(password string, verifiedImport bool) {
 	p.actionMonitorLock.Lock()
 	running := p.actionMonitorRunning
 	p.actionMonitorLock.Unlock()
@@ -19,7 +60,7 @@ func (p *Manager) discoverNewRoot(password string) {
 	ctx, cancel := context.WithTimeout(session, accountManagedDataReadyTimeout)
 	defer cancel()
 	var err error
-	if running && !p.IsServerMode() {
+	if running && !p.IsServerMode() && !(verifiedImport && p.committedImportHasCurrentNegativeRoot()) {
 		_, err = p.RecoverAccountManagementFromCurrentWallet(ctx, password)
 		if errors.Is(err, ErrRootAccountNotFound) {
 			err = nil
@@ -68,8 +109,8 @@ func (p *Manager) StartDKVSSync() error {
 		return err
 	}
 	if p.ensureDKVSManager().start() {
-		// A new worker needs its account baseline even when remote data is unchanged.
-		p.requestAccountSync()
+		// Validate the account baseline from the verified startup receive.
+		p.requestInitialAccountSync()
 	}
 	return nil
 }

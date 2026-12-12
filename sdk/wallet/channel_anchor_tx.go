@@ -132,8 +132,11 @@ func getReturnedChannelVouts(tx *bwire.MsgTx, channelAddr string) ([]uint32, err
 
 func CreateAnchorTx(splicingOutput *indexer.TxOutput, assetName *AssetName, tickerInfo *indexer.TickerInfo,
 	redeemScript, invoiceSig []byte, memo []byte, bindOutputs bool) (*wire.MsgTx, error) {
-	if assetName.Protocol == "rgb11" {
-		return nil, fmt.Errorf("RGB11 requires a proof-backed Anchor")
+	if assetName == nil {
+		return nil, fmt.Errorf("missing Anchor asset")
+	}
+	if _, requiresProof := stpAssetProtocols.byName[assetName.Protocol].(STPAssetExpansionFunding); requiresProof {
+		return nil, fmt.Errorf("%s requires a proof-backed Anchor", assetName.Protocol)
 	}
 	var localAsset *wire.AssetInfo
 	if len(splicingOutput.Assets) > 0 && !indexer.IsPlainAsset(&assetName.AssetName) {

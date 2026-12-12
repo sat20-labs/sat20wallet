@@ -30,14 +30,14 @@ test('funding requires available SDK quote and explicit confirmation', () => {
   assert.match(accountPage, /@click="askFunding"/)
   assert.match(accountPage, /@click="confirmPayment"/)
   assert.match(accountPage, /if \(quote\) \{ payment\.value = quote; paymentAction = action \}/)
-  assert.match(accountPage, /requestPayment\(quote, async \(\) => \{ await accountSDK\.fundAutopay\(quote\)/)
-  assert.match(accountPage, /const confirmPayment = \(\) => run\(async \(\) => \{ const action = paymentAction; cancelPayment\(\); if \(action\) await action\(\)/)
+  assert.match(accountPage, /requestPayment\(quote, async \(\) => \{\s+const result = await accountSDK\.fundAutopay\(quote\)/)
+  assert.match(accountPage, /const confirmPayment = \(\) => run\(async \(\) => \{\s+const action = paymentAction\s+cancelPayment\(\)\s+if \(action\) await runPaymentAction\(action\)/)
   // Actual unchanged-quote, changed-quote refusal and one-broadcast behavior
   // remains exercised by runAutopayPageCase, not claimed by this source guard.
 })
 test('wallet reminder identifies DKVS funding without making a payment', () => {
   assert.match(walletReminder,/accountManagement\.dkvsPaymentNeedsAttention/)
-  assert.match(walletReminder,/accountManagement\.dkvsPay/)
+  assert.match(walletReminder,/accountManagement\.dkvsPaymentDetails/)
   assert.doesNotMatch(walletReminder,/accountSDK\.fundAutopay/)
 })
 

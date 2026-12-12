@@ -68,7 +68,27 @@ func (p *Manager) watchAccountMailbox(wallet common.Wallet) error {
 	return p.ensureOwnedDKVSPrefix(target)
 }
 
+type accountMailboxReadMode uint8
+
+const (
+	mailboxForceReceive accountMailboxReadMode = iota
+	mailboxPreferReplica
+	mailboxInstalledReplica
+)
+
 func (p *Manager) readAccountMessages(wallet common.Wallet, verify dkvsindexer.RecordVerificationOptions) ([]*accountMessage, error) {
+	return p.readAccountMailbox(wallet, verify, mailboxForceReceive)
+}
+
+func (p *Manager) readAccountMessagesFromReplica(wallet common.Wallet, verify dkvsindexer.RecordVerificationOptions, changed bool) ([]*accountMessage, error) {
+	mode := mailboxForceReceive
+	if changed {
+		mode = mailboxInstalledReplica
+	}
+	return p.readAccountMailbox(wallet, verify, mode)
+}
+
+func (p *Manager) readAccountMailbox(wallet common.Wallet, verify dkvsindexer.RecordVerificationOptions, mode accountMailboxReadMode) ([]*accountMessage, error) {
 	id, err := accountWalletID(wallet)
 	if err != nil {
 		return nil, err
@@ -77,11 +97,25 @@ func (p *Manager) readAccountMessages(wallet common.Wallet, verify dkvsindexer.R
 	if err != nil {
 		return nil, err
 	}
-	if err = p.watchAccountMailbox(wallet); err != nil {
+	if mode != mailboxInstalledReplica {
+		if err = p.watchAccountMailbox(wallet); err != nil {
+			return nil, err
+		}
+	}
+	prefix, err := mailboxSubscriptionTarget(id)
+	if err != nil {
 		return nil, err
 	}
-	if err = p.dkvs.ensureCurrentSubscription(store.client); err != nil {
-		return nil, err
+	if mode != mailboxForceReceive {
+		err = store.manager.requireOnlinePaths(store.client, []string{prefix})
+		if err != nil && (mode == mailboxInstalledReplica || !errors.Is(err, ErrDKVSPathNotSynced)) {
+			return nil, err
+		}
+	}
+	if mode == mailboxForceReceive || err != nil {
+		if err := store.manager.ensureCurrentSubscription(store.client); err != nil {
+			return nil, err
+		}
 	}
 	values, err := store.ListMailboxVerified(id, verify)
 	if err != nil {
@@ -113,8 +147,10 @@ func (p *Manager) readAccountMessages(wallet common.Wallet, verify dkvsindexer.R
 	}
 	// The cursor rotates through retained messages; failed application messages
 	// remain in the mailbox and are retried on the next pass.
-	if err := p.db.Write(key, []byte(values[(start+count-1)%len(values)].Key)); err != nil {
-		return nil, err
+	if next := values[(start+count-1)%len(values)].Key; next != string(cursor) {
+		if err := p.db.Write(key, []byte(next)); err != nil {
+			return nil, err
+		}
 	}
 	return messages, nil
 }
@@ -139,33 +175,39 @@ func (p *Manager) sendAccountMessage(wallet common.Wallet, id, kind, recipient s
 }
 
 func (p *Manager) resolveRGBAddress(address string, verify dkvsindexer.RecordVerificationOptions) (*RGB11AddressEndpoint, error) {
+	endpoint, _, err := p.resolveRGBGroupBinding(address, verify)
+	return endpoint, err
+}
+
+func (p *Manager) resolveRGBGroupBinding(address string,
+	verify dkvsindexer.RecordVerificationOptions) (*RGB11AddressEndpoint, *dkvsindexer.AccountServiceDescriptor, error) {
 	store, err := p.ensureDKVSManager().primaryStore()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	key, err := dkvsindexer.AccountMappingKey(GetChainParam().Name, address)
 	if err != nil {
-		return nil, ErrRGB11TraditionalReceiveRequired
+		return nil, nil, ErrRGB11TraditionalReceiveRequired
 	}
 	value, err := store.GetVerified(key, verify)
 	if err != nil {
-		return nil, ErrRGB11TraditionalReceiveRequired
+		return nil, nil, ErrRGB11TraditionalReceiveRequired
 	}
 	service, err := dkvsindexer.DecodeAccountServiceDescriptor(value.Value)
 	if err != nil || service.Capabilities&accountServiceCapabilityRGB11Direct == 0 {
-		return nil, ErrRGB11TraditionalReceiveRequired
+		return nil, nil, ErrRGB11TraditionalReceiveRequired
 	}
 	pubkey, err := dkvsindexer.AccountPubKey(service.AccountID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	script, err := AddrToPkScript(address, GetChainParam())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return &RGB11AddressEndpoint{AccountID: service.AccountID, Address: address, MailboxID: service.AccountID,
 		CompressedPubKey: pubkey, PkScript: script, CapabilityFlags: RGB11ReceiveCapabilityAddress | RGB11ReceiveCapabilityAny,
-		CapabilityRecordKey: key, CapabilityRecordHash: value.Hash, IssueHeight: value.IssueHeight, TTL: value.TTL}, nil
+		CapabilityRecordKey: key, CapabilityRecordHash: value.Hash, IssueHeight: value.IssueHeight, TTL: value.TTL}, service, nil
 }
 
 func (p *Manager) forgetAccountMessage(wallet common.Wallet, id string) error {
@@ -199,31 +241,40 @@ func (p *Manager) registerDKVSDomainObservers() {
 	}
 	p.dkvs.addObserver(func(paths []string) {
 		p.scheduleMailboxRefreshForChanges(paths)
-		accountID := p.rootDKVSAccountID()
-		relevant := false
-		for _, path := range paths {
-			parsed, err := dkvsindexer.ParsePrefix(path)
-			if err != nil || len(parsed.Segments) < 2 || parsed.Segments[0] != accountID {
-				continue
-			}
-			// Control records share the account collection; provider modules are
-			// account-owned blobs. Mailbox and unrelated public subscriptions do
-			// not require replaying the private account synchronization path.
-			if parsed.Namespace == "blob" || parsed.Namespace == "personal" && parsed.Segments[1] == "account" {
-				relevant = true
-				break
-			}
-		}
-		if !relevant {
-			return
-		}
-		p.requestAccountSync()
 	})
 }
 
 // Notify UI subscribers after a module has committed local state.
 func (p *Manager) notifyAccountData() {
-	if p != nil && p.dkvs != nil {
+	if p == nil {
+		return
+	}
+	if p.dkvs != nil {
 		p.dkvs.notifyCallback()
 	}
+	p.queueLocalL1AssetUpdate()
+}
+
+// Projection stores can notify while holding a commit gate. Dispatch outside
+// that stack so a WASM callback can open a read view without reentering it.
+func (p *Manager) queueLocalL1AssetUpdate() {
+	if p == nil {
+		return
+	}
+	p.l1AssetSummaryMu.Lock()
+	if p.localL1AssetEventPending || p.localL1AssetUpdateCallback == nil {
+		p.l1AssetSummaryMu.Unlock()
+		return
+	}
+	p.localL1AssetEventPending = true
+	p.l1AssetSummaryMu.Unlock()
+	go func() {
+		p.l1AssetSummaryMu.Lock()
+		callback := p.localL1AssetUpdateCallback
+		p.localL1AssetEventPending = false
+		p.l1AssetSummaryMu.Unlock()
+		if callback != nil {
+			callback()
+		}
+	}()
 }

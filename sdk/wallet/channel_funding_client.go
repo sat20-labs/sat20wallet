@@ -3,15 +3,22 @@ package wallet
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet/utils"
 	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 )
+
+func firstFundingSweep(resv *FundingReservation) bool {
+	return resv.IsInitiator && resv.Channel.CommitHeight == 0 && resv.NeedSendFundingTx &&
+		!resv.SkipOpeningAnchorTx && resv.Req.L2DrainTxId == "" && string(resv.Req.Memo) != "reopen"
+}
 
 func (p *Manager) funderProcessAcceptChannel(resv *FundingReservation) error {
 	if resv == nil || resv.Accept == nil || resv.Channel == nil {
@@ -131,7 +138,7 @@ func (p *Manager) funderProcessAcceptChannel(resv *FundingReservation) error {
 	resv.Channel.SetCommitLocalValue(&PLAIN_ASSET, indexer.NewDefaultDecimal(resv.Channel.LocalChanCfg.InitialBalance))
 	resv.Channel.SetCommitRemoteValue(&PLAIN_ASSET, indexer.NewDefaultDecimal(resv.Channel.RemoteChanCfg.InitialBalance))
 
-	remoteCommitTx, _, _, err := p.CreateCommitTx(1, resv.Channel, keyRing, bootstrapKey, resv.Req.FeeRate)
+	remoteCommitTx, inscribes, next, others, err := p.CreateCommitTxWithOthers(1, resv.Channel, keyRing, bootstrapKey, resv.Req.FeeRate)
 	if err != nil {
 		return err
 	}
@@ -142,6 +149,13 @@ func (p *Manager) funderProcessAcceptChannel(resv *FundingReservation) error {
 	resv.Channel.RemoteCommitment.CommitTx = remoteCommitTx
 	resv.Channel.RemoteCommitment.Revocation = nil
 	resv.Channel.RemoteCommitment.CommitSig = remoteCommitSig
+	if firstFundingSweep(resv) {
+		if len(inscribes) != 0 || len(next) != 0 || len(others) != 1 || others[0] == nil ||
+			others[0].CommitTx == nil || len(others[0].PrevTxs) != 0 || len(others[0].NextTxs) != 0 {
+			return fmt.Errorf("first funding requires one direct server commitment sweep")
+		}
+		resv.Channel.RemoteCommitment.Others = others
+	}
 
 	remoteDeAnchorTx, prefetcher, err := CreateClosingDeAnchorTx(resv.Channel, remoteCommitTx.TxID(), daoPkScript)
 	if err != nil {
@@ -206,11 +220,101 @@ func (p *Manager) funderProcessFundingSigned(resv *FundingReservation) error {
 	resv.Channel.LocalCommitment.DeAnchorSig = resv.FundingSigned.DeAnchorSig
 	resv.LocalDeAnchorPreFetcher = prefetcher
 
+	if firstFundingSweep(resv) {
+		return verifyFirstFundingSweep(resv)
+	}
+	return nil
+}
+
+func verifyFirstFundingSweep(resv *FundingReservation) error {
+	remote := resv.Channel.RemoteCommitment
+	sigs := resv.FundingSigned.CommitOtherTxSig
+	if resv.FundingSigned.Id != resv.Id || remote == nil || remote.CommitTx == nil || len(remote.Others) != 1 ||
+		len(sigs) != 1 || len(sigs[0]) != 1 || len(sigs[0][0]) == 0 {
+		return fmt.Errorf("first funding is missing the server commitment sweep signature")
+	}
+	sweep := remote.Others[0].CommitTx
+	if len(sweep.TxIn) != 1 || len(sweep.TxOut) != 1 {
+		return fmt.Errorf("invalid first funding sweep shape")
+	}
+	point := sweep.TxIn[0].PreviousOutPoint
+	parent := remote.CommitTx
+	if point.Hash != parent.TxHash() || uint64(point.Index) >= uint64(len(parent.TxOut)) ||
+		!bytes.Equal(parent.TxOut[point.Index].PkScript, resv.Channel.GetChannelPkScript()) {
+		return fmt.Errorf("first funding sweep does not spend the exact server commitment output")
+	}
+	recipient, err := GetP2TRpkScript(resv.LocalWallet().GetPaymentPubKey())
+	if err != nil || sweep.TxOut[0].Value < 330 || !bytes.Equal(sweep.TxOut[0].PkScript, recipient) {
+		return fmt.Errorf("first funding sweep does not pay the opening wallet")
+	}
+	previous := txscript.NewMultiPrevOutFetcher(nil)
+	AddTxOutputsToPrevFetcher(previous, parent)
+	if _, err := SignAndVerifyTxWithChannel(resv.Channel, sweep, previous, sigs[0]); err != nil {
+		return fmt.Errorf("first funding sweep is not completely authorized: %w", err)
+	}
 	return nil
 }
 
 func (p *Manager) FunderProcessFundingSigned(resv *FundingReservation) error {
 	return p.funderProcessFundingSigned(resv)
+}
+
+// Save the same reservation the funding monitor can resume, together with
+// the exact channel and its operation-owned wallet inputs.
+func (p *Manager) saveFirstFunding(resv *FundingReservation) error {
+	locker := p.utxoLockerL1
+	if locker == nil {
+		return fmt.Errorf("first funding input protection is unavailable")
+	}
+	channelKey := []byte(GetChannelKey(resv.ChannelId))
+	resvKey := GetResvKey(RESV_TYPE_OPEN, resv.Id)
+	channel := &resv.Channel.ChannelInDB
+	if err := channel.PrepareForSave(); err != nil {
+		return err
+	}
+	channelRaw, err := EncodeToBytes(channel)
+	if err != nil {
+		return err
+	}
+	resvRaw, err := EncodeToBytes(&resv.FundingDataInDB)
+	if err != nil {
+		return err
+	}
+	batch, err := NewAtomicWriteBatch(p.db)
+	if err != nil {
+		return err
+	}
+	defer batch.Close()
+	if err := batch.Put(channelKey, channelRaw); err != nil {
+		return err
+	}
+	if err := batch.Put([]byte(resvKey), resvRaw); err != nil {
+		return err
+	}
+	locker.mutex.Lock()
+	defer locker.mutex.Unlock()
+	if err := locker.reload(); err != nil {
+		return err
+	}
+	if _, err := p.db.Read(channelKey); !errors.Is(err, indexer.ErrKeyNotFound) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("first funding already has a stored channel")
+	}
+	points := make(map[string]struct{}, len(resv.FundingTx.TxIn))
+	for _, point := range bitcoinTxInputPoints(resv.FundingTx) {
+		if locker.inputLocked(point) {
+			return fmt.Errorf("first funding input %s is already protected", point)
+		}
+		points[point] = struct{}{}
+	}
+	return locker.persistProtectedInputsLocked(batch, protectedInputSources{resvKey: points})
+}
+
+func savedFirstFunding(resv *FundingReservation) bool {
+	return resv.IsInitiator && resv.NeedSendFundingTx && !resv.SkipOpeningAnchorTx && resv.FundingTx != nil &&
+		resv.Channel.CommitHeight == 0 && resv.Channel.RemoteCommitment != nil && len(resv.Channel.RemoteCommitment.Others) == 1
 }
 
 func (p *Manager) FunderInitFundingProcess(feeRate, amt int64, utxos []string, memo string, l2DrainTxId string) (string, error) {
@@ -292,18 +396,13 @@ func (p *Manager) FunderInitFundingProcess(feeRate, amt int64, utxos []string, m
 		if err = p.funderProcessFundingSigned(resv); err != nil {
 			break
 		}
-		if _, err = p.BroadcastTxsIrreversibleL1([]*wire.MsgTx{resv.FundingTx}, "open funding"); err != nil {
-			break
+		first := firstFundingSweep(resv)
+		if !first {
+			if _, err = p.BroadcastTxsIrreversibleL1([]*wire.MsgTx{resv.FundingTx}, "open funding"); err != nil {
+				break
+			}
 		}
-
 		fundingTxID := resv.FundingTx.TxID()
-		p.updateOperationLogBestEffort(logID, OperationLogUpdate{
-			Status:  OperationLogRunning,
-			Message: "Funding transaction broadcast; waiting for confirmation",
-			TxID:    fundingTxID,
-			Details: map[string]string{"txid": fundingTxID},
-		})
-
 		resv.Channel.Status = CS_FUNDING_BROADCASTED
 		resv.Status = ResvStatus(resv.Channel.Status)
 		resv.Channel.ResvId = 0
@@ -314,6 +413,33 @@ func (p *Manager) FunderInitFundingProcess(feeRate, amt int64, utxos []string, m
 		resv.Channel.StaticMerkleRoot = resv.Channel.CalcStaticMerkleRoot()
 		resv.Channel.UpdateTime = resv.Id
 
+		if first {
+			if err = p.saveFirstFunding(resv); err != nil {
+				break
+			}
+			sent, sendErr := p.BroadcastTxsIrreversibleL1([]*wire.MsgTx{resv.FundingTx}, "open funding")
+			if sendErr == nil {
+				p.SendFundingBroadcastedReq(resv)
+			}
+			p.AddResv(resv)
+			p.AddChannelToNode(resv.Channel)
+			p.backupChannel(resv.Channel)
+			message := "Funding transaction broadcast; waiting for confirmation"
+			if !sent {
+				message = "Signed funding transaction saved; waiting for broadcast confirmation or retry"
+			}
+			p.updateOperationLogBestEffort(logID, OperationLogUpdate{
+				Status: OperationLogRunning, Message: message, TxID: fundingTxID,
+				Details: map[string]string{"txid": fundingTxID},
+			})
+			return resv.ChannelId, sendErr
+		}
+		p.updateOperationLogBestEffort(logID, OperationLogUpdate{
+			Status:  OperationLogRunning,
+			Message: "Funding transaction broadcast; waiting for confirmation",
+			TxID:    fundingTxID,
+			Details: map[string]string{"txid": fundingTxID},
+		})
 		p.AddResv(resv)
 		if err = p.SaveWalletReservation(resv); err != nil {
 			break
@@ -367,9 +493,9 @@ func (p *Manager) FunderInitReOpenProcess(amt int64, fundingUtxo *TxOutput, memo
 	if c := p.GetChannelByPeerWallet(peerWallet); c != nil {
 		return "", fmt.Errorf("channel exists")
 	}
-	// Preserve the old signed RGB obligation before any reopen request can
+	// Preserve the old signed private asset obligation before any reopen request can
 	// install a fresh channel under the same c- key. Copy, never re-encode.
-	if err := p.preserveSTPRGBClosedChannelSource(channelID); err != nil {
+	if err := p.preserveClosedChannelSource(channelID); err != nil {
 		return "", err
 	}
 

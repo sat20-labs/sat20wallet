@@ -117,7 +117,7 @@ async function fixture({ offline = false, assetAdapter = false, ready = false, d
     if (name === '@/utils/pwaOperationLog') return { beginPwaWalletOperation: async () => null, finishPwaOperation: async () => {} }
     if (name === '@/store') return bundle
     if (name === '@/store/global') return { useGlobalStore }
-    if (name === '@/composables') return { useUnifiedAssets: () => ({ refreshL1Assets: async () => {} }), useL2Assets: () => ({ refreshL2Assets: async () => {} }) }
+    if (name === '@/composables') return { useL1Assets: () => ({ refreshL1Assets: async () => {} }), useL2Assets: () => ({ refreshL2Assets: async () => {} }) }
     if (name === '@/composables/useAssetOperations') return { useAssetOperations: () => ({}) }
     if (name === '@/composables/useNameManager') return { useNameManager: () => ({ currentName: V.ref('Fixture') }) }
     if (name === '@/composables/channelStatus') return { getChannelStatusText: () => 'closed' }

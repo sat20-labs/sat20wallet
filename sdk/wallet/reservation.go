@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"encoding/json"
 	"sync"
 
 	"github.com/sat20-labs/sat20wallet/sdk/common"
@@ -27,6 +28,35 @@ type Reservation interface {
 	InitLocalWallet(walletMgr *Manager) error
 	GetBase() *ReservationBase
 	GetStructInDB() any
+}
+
+// PublicReservationPayload keeps local recovery material out of generic UI
+// and automation surfaces. Protocol pages publish their own redacted views.
+func PublicReservationPayload(reservation Reservation) ([]byte, error) {
+	if private, ok := reservation.(interface{ hideReservationPayload() bool }); ok && private.hideReservationPayload() {
+		return nil, nil
+	}
+	record := reservation.GetStructInDB()
+	switch value := record.(type) {
+	case *SplicingDataInDB:
+		// Return only ordinary lifecycle fields, not a serialized funding or
+		// signing snapshot that could unexpectedly gain further private fields.
+		record = struct {
+			ChannelID           string
+			AssetName           *AssetName
+			Amount              *Decimal
+			NeedSendSplicingTx  bool
+			RecoveredAnchorTxID string
+		}{value.ChannelId, value.AssetName, value.SplicingAmt, value.NeedSendSplicingTx, value.RecoveredAnchorTxId}
+	case *ClosingDataInDB:
+		record = struct {
+			ChannelID       string
+			CloseHeight     int
+			FeeRate         int64
+			SplicingOutTxID string
+		}{value.ChannelId, value.CloseHeight, value.FeeRate, value.SplicingOutTxId}
+	}
+	return json.Marshal(record)
 }
 
 type ReservationBase struct {

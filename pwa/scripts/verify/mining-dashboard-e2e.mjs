@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { createServer as createSocketServer } from 'node:net'
 import { fileURLToPath } from 'node:url'
 import { chromium, expect } from '@playwright/test'
 import { createServer } from 'vite'
@@ -15,13 +16,13 @@ const difficulty = Number(BigInt('0x00000000ffff' + '0'.repeat(52))) / Number(Bi
 let referenceDifficulty = difficulty
 const cases = []
 const mockWallet = [
-  'const state = { status: { running: false, jobs: 0, hashesPerSecond: 0, bestShare: "", currentTarget: "", foundBlocks: [], lastError: "", rewardAddress: "display-fixture-only" }, actions: [], failRead: false };',
+  'const state = { status: { running: false, jobs: 0, hashesPerSecond: 0, bestShare: "", currentTarget: "", foundBlocks: [], lastError: "", rewardAddress: "wallet-fixture", walletRewardAddress: "wallet-fixture" }, actions: [], rewardQueries: [], rewards: [], failRead: false, deferRewards: false, rewardResolvers: [] };',
   'window.__miningTest = state;',
   'const result = () => [undefined, structuredClone(state.status)];',
   'export default {',
   ' getBTCLuckyMiningStatus: async () => state.failRead ? [new Error("display test: disconnected")] : result(),',
-  ' getBTCLuckyRewards: async () => [undefined, []],',
-  ' startBTCLuckyMining: async config => { state.actions.push({ name: "start", config }); Object.assign(state.status, { running: true, jobs: 1, hashesPerSecond: 0, bestShare: "", currentTarget: "", templateId: "" }); return result() },',
+  ' getBTCLuckyRewards: async address => { state.rewardQueries.push(address); const rewards = structuredClone(state.rewards); if (state.deferRewards) await new Promise(resolve => state.rewardResolvers.push(resolve)); return [undefined, rewards] },',
+  ' startBTCLuckyMining: async config => { state.actions.push({ name: "start", config }); Object.assign(state.status, { running: true, rewardAddress: config.rewardAddress || state.status.walletRewardAddress, jobs: 1, hashesPerSecond: 0, bestShare: "", currentTarget: "", templateId: "" }); return result() },',
   ' stopBTCLuckyMining: async () => { state.actions.push({ name: "stop" }); state.status.running = false; state.status.hashesPerSecond = 0; return result() },',
   '};',
 ].join('\n')
@@ -58,11 +59,19 @@ const replacements = {
   '@/components/layout/LayoutHome.vue': 'virtual:mining-ui-layout',
   '@/components/wallet/HomeHeader.vue': 'virtual:mining-ui-header',
 }
+const port = await new Promise((resolvePort, reject) => {
+  const socket = createSocketServer()
+  socket.once('error', reject)
+  socket.listen(0, '127.0.0.1', () => {
+    const port = socket.address().port
+    socket.close(() => resolvePort(port))
+  })
+})
 const server = await createServer({
   root,
   configFile: resolve(root, 'vite.config.ts'),
   logLevel: 'error',
-  server: { host: '127.0.0.1', port: 0 },
+  server: { host: '127.0.0.1', port, strictPort: true },
   plugins: [{
     name: 'mining-ui-display-fixture', enforce: 'pre',
     resolveId(id) { if (sources[id]) return '\0' + id },
@@ -82,6 +91,7 @@ const server = await createServer({
   }],
 })
 let browser, page
+let browserRewardTipReads = 0
 const errors = []
 const check = async (name, fn) => {
   try { await fn(); cases.push({ name, status: 'PASS' }) }
@@ -94,7 +104,10 @@ try {
   page.on('pageerror', error => errors.push(error.message))
   await page.route('**/*', async route => {
     const url = new URL(route.request().url())
-    if (url.hostname === 'fixture.invalid') return route.fulfill({ headers: { 'access-control-allow-origin': '*' }, json: { code: 0, data: { height: 1 } } })
+    if (url.hostname === 'fixture.invalid') {
+      if (url.pathname.endsWith('/bestheight')) browserRewardTipReads++
+      return route.fulfill({ status: 503, headers: { 'access-control-allow-origin': '*' }, json: { code: -1, msg: 'fixture: Bitcoin index unavailable' } })
+    }
     if (url.hostname === 'mempool.space') return route.fulfill({ headers: { 'access-control-allow-origin': '*' }, json: { currentHashrate: 1e18, currentDifficulty: referenceDifficulty } })
     if (url.hostname !== '127.0.0.1') return route.abort()
     return route.continue()
@@ -112,6 +125,81 @@ try {
     await expect(page.getByTestId('mining-live-rate')).toHaveText('0 H/s')
     await expect(page.getByTestId('mining-network-ratio')).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Start', exact: true })).toBeEnabled()
+  })
+  await check('Use the SatoshiNet wallet by default; a custom payout is pinned only while running', async () => {
+    await expect(page.getByTestId('mining-receiving-address')).toHaveAttribute('placeholder', 'wallet-fixture')
+    await expect.poll(() => page.evaluate(() => window.__miningTest.rewardQueries.at(-1))).toBe('wallet-fixture')
+    const address = page.getByTestId('mining-receiving-address')
+    await address.fill('custom-satsnet-fixture')
+    await address.blur()
+    await expect.poll(() => page.evaluate(() => window.__miningTest.rewardQueries.at(-1))).toBe('custom-satsnet-fixture')
+    await page.getByRole('button', { name: 'Start', exact: true }).click()
+    await expect(address).toBeDisabled()
+    const custom = await page.evaluate(() => window.__miningTest.actions.at(-1))
+    assert.equal(custom.config.rewardAddress, 'custom-satsnet-fixture')
+    await page.getByRole('button', { name: 'Stop', exact: true }).click()
+    await expect(address).toBeEnabled()
+    await page.getByTestId('mining-use-wallet-address').click()
+    await expect(address).toHaveValue('')
+    await refresh()
+    await expect.poll(() => page.evaluate(() => window.__miningTest.rewardQueries.at(-1))).toBe('wallet-fixture')
+  })
+  await check('Rewards distinguish mature payouts from credited payouts without Claim', async () => {
+    await page.evaluate(() => {
+      window.__miningTest.rewards = [
+        { fundingUtxo: 'btc-confirmed:0', status: 'confirmed', amount: 100, confirmations: 1, maturity: 100 },
+        { fundingUtxo: 'btc-maturing:0', status: 'immature', amount: 110, confirmations: 33, maturity: 100 },
+        { fundingUtxo: 'btc-settling:0', status: 'settling', amount: 120, confirmations: 100, maturity: 100 },
+        { fundingUtxo: 'btc-credited:0', status: 'settled', amount: 200, receivedAmount: 170, anchorTxId: 'sats-confirmed' },
+      ]
+    })
+    await refresh()
+    await expect(page.getByTestId('mining-reward-status')).toHaveText([
+      'Bitcoin confirmed', 'Waiting for maturity', 'Mature, awaiting automatic payout', 'Credited',
+    ])
+    await expect(page.getByTestId('mining-reward').nth(1)).toContainText('Bitcoin confirmations: 33 / 100')
+    await expect(page.getByTestId('mining-reward-anchor')).toHaveText([
+      'SatoshiNet payout transaction: sats-confirmed',
+    ])
+    await expect(page.getByTestId('mining-reward-received')).toHaveText('Miner received: 170 sats')
+    await expect(page.getByRole('button', { name: 'Claim' })).toHaveCount(0)
+    await page.evaluate(() => window.__miningTest.setLocale('zh'))
+    await expect(page.getByTestId('mining-reward-status').nth(2)).toHaveText('已成熟，等待自动分账')
+    await page.evaluate(() => window.__miningTest.setLocale('en'))
+  })
+  await check('Automatic reward polling does not gate confirmed credits on browser tip requests', async () => {
+    const before = await page.evaluate(() => {
+      window.__miningTest.rewards = [{ fundingUtxo: 'btc-new-credit:0', status: 'settled', amount: 200, receivedAmount: 170, anchorTxId: 'l2-new-credit' }]
+      return window.__miningTest.rewardQueries.length
+    })
+    await page.clock.runFor(15000)
+    await expect.poll(() => page.evaluate(() => window.__miningTest.rewardQueries.length)).toBeGreaterThan(before)
+    await expect(page.getByTestId('mining-reward-anchor')).toHaveText('SatoshiNet payout transaction: l2-new-credit')
+    assert.equal(browserRewardTipReads, 0, 'chain observations live in the SDK, not a separate JS preflight')
+  })
+  await check('An old response cannot reappear after switching payout address away and back', async () => {
+    const credit = anchorTxId => ({ fundingUtxo: anchorTxId + ':0', status: 'settled', amount: 100, receivedAmount: 85, anchorTxId })
+    await page.evaluate(value => {
+      window.__miningTest.rewards = [value]
+      window.__miningTest.deferRewards = true
+    }, credit('old-response'))
+    await refresh()
+    await expect.poll(() => page.evaluate(() => window.__miningTest.rewardResolvers.length)).toBe(1)
+    const address = page.getByTestId('mining-receiving-address')
+    await address.fill('other-receiving-address')
+    await address.blur()
+    await page.getByTestId('mining-use-wallet-address').click()
+    await page.evaluate(value => {
+      window.__miningTest.rewards = [value]
+      window.__miningTest.rewardResolvers.shift()()
+    }, credit('current-response'))
+    await expect.poll(() => page.evaluate(() => window.__miningTest.rewardResolvers.length)).toBe(1)
+    await expect(page.getByText('SatoshiNet payout transaction: old-response')).toHaveCount(0)
+    await page.evaluate(() => {
+      window.__miningTest.deferRewards = false
+      window.__miningTest.rewardResolvers.shift()()
+    })
+    await expect(page.getByTestId('mining-reward-anchor')).toHaveText('SatoshiNet payout transaction: current-response')
   })
   await check('Real page renders samples, binary zero-bit gaps and milestone feedback', async () => {
     await page.getByRole('button', { name: 'Start', exact: true }).click()

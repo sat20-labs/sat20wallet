@@ -10,15 +10,17 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/btcsuite/btcd/txscript"
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerdb "github.com/sat20-labs/indexer/indexer/db"
+	"github.com/sat20-labs/rgb11/consensus"
 	"github.com/sat20-labs/rgb11/invoicing"
 	"github.com/sat20-labs/rgb11/seals"
 	corewallet "github.com/sat20-labs/rgb11/wallet"
 )
 
-// Exercise the actual unchanged compressor across literal/token and stored
-// block boundaries. Random inputs are deterministic codec fixtures, not keys.
+// Exercise both compressors across token and stored block boundaries.
+// Random inputs are deterministic codec fixtures.
 func TestLocalDeflateBound(t *testing.T) {
 	for _, n := range []int{0, 1, 16383, 16384, 16385, 65534, 65535, 65536, 1 << 20} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
@@ -27,19 +29,21 @@ func TestLocalDeflateBound(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, data := range [][]byte{raw, bytes.Repeat([]byte{0x81}, n)} {
-				encoded, err := deflateRecovery(data)
-				if err != nil || len(encoded) > 2*n+64 {
-					t.Fatalf("codec size=%d exceeds bound=%d err=%v", len(encoded), 2*n+64, err)
-				}
-				decoded, err := inflateRecovery(encoded)
-				if n == 0 {
-					if err == nil {
-						t.Fatal("empty recovery unexpectedly accepted")
+				for _, encoding := range []byte{rgb11RecoveryDeflate, rgb11RecoveryBrotli} {
+					encoded, err := compressRecovery(data, encoding)
+					if err != nil || len(encoded) > 2*n+64 {
+						t.Fatalf("encoding=%d size=%d exceeds bound=%d err=%v", encoding, len(encoded), 2*n+64, err)
 					}
-					continue
-				}
-				if err != nil || !bytes.Equal(decoded, data) {
-					t.Fatal("actual compressor round trip failed")
+					decoded, err := decompressRecovery(encoded)
+					if n == 0 {
+						if err == nil {
+							t.Fatal("empty recovery unexpectedly accepted")
+						}
+						continue
+					}
+					if err != nil || !bytes.Equal(decoded, data) {
+						t.Fatalf("encoding=%d compressor round trip failed: %v", encoding, err)
+					}
 				}
 			}
 		})
@@ -109,6 +113,16 @@ func TestLocalBoundRejectsCodecLimits(t *testing.T) {
 				for i := 0; i < 4; i++ {
 					full.ProjectionRecords = append(full.ProjectionRecords, SnapshotRecord{Key: fmt.Sprint(i), Value: make([]byte, rgb11RecoveryMaxFieldSize)})
 				}
+				oversized := make([]byte, rgb11RecoveryMaxRawSize+1)
+				for _, encoding := range []byte{rgb11RecoveryDeflate, rgb11RecoveryBrotli} {
+					encoded, err := compressRecovery(oversized, encoding)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := decompressRecovery(encoded); err == nil {
+						t.Fatalf("encoding=%d decompressed past the raw limit", encoding)
+					}
+				}
 			}
 			if _, _, err := LocalRecoveryBound(&full, &base); err == nil {
 				t.Fatal("oversized complete local data passed capacity")
@@ -146,13 +160,30 @@ func rgb11LocalRows(t *testing.T) ([]SnapshotRecord, string, indexer.AssetName) 
 	output := indexer.NewTxOutput(source.Value)
 	output.OutPointStr, output.OutValue.PkScript = source.OutPoint, append([]byte(nil), source.PkScript...)
 	asset := indexer.AssetInfo{Name: allocation.AssetName, Amount: *allocation.Amount.Clone()}
+	method := allocation.CommitmentMethod
+	if method == "" {
+		method = "genesis"
+	}
+	binding := &CarrierBinding{LogicalAddress: "local-fixture", OutPoint: source.OutPoint,
+		ActualPkScript: bytes.Clone(source.PkScript), CommitmentMethod: method,
+		InternalPubKey: bytes.Clone(allocation.CarrierInternalKey), TapretRoot: bytes.Clone(allocation.TapretRoot),
+		TapretProof: bytes.Clone(allocation.TapretProof)}
+	if txscript.IsPayToTaproot(source.PkScript) {
+		binding.ActualOutputKey = bytes.Clone(source.PkScript[2:])
+	}
+	seal := consensus.TaggedHash(consensus.SecretSealCommitmentTag, allocation.SealDisclosure)
 	proof := &AllocationProof{OutPoint: allocation.OutPoint, AssetName: allocation.AssetName, OperationID: allocation.OperationID,
 		AssignmentType: allocation.AssignmentType, AssignmentIndex: allocation.AssignmentIndex, StateClass: allocation.StateClass,
 		StateData: append([]byte(nil), allocation.StateData...), SealDisclosure: append([]byte(nil), allocation.SealDisclosure...),
-		ConsignmentHash: receipt.ConsignmentHash, ValidationHash: hash, Status: "spending"}
+		ConsignmentHash: receipt.ConsignmentHash, ValidationHash: hash, Status: "spending",
+		SealCommitment: hex.EncodeToString(seal[:]), CarrierBinding: binding}
 	rows, err := AddValidatedConsignmentProjectionSnapshot(nil, source.Consignment, receipt, []ProjectionReplacement{{Output: output, Asset: &asset, Proof: proof}})
 	if err != nil {
 		t.Fatal(err)
+	}
+	local, err := SplitLocalProjection(rows)
+	if err != nil || len(local.Faults) != 0 {
+		t.Fatalf("healthy fixture was not locally valid: %v", err)
 	}
 	return rows, source.OutPoint, allocation.AssetName
 }

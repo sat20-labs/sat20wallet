@@ -15,24 +15,25 @@ type DisplayAsset struct {
 }
 
 type ChannelInfo struct {
-	PendingSplicing string   `json:"pendingSplicing,omitempty"`
-	Version         int      `json:"version"`
-	ChannelId       string   `json:"channelId"`
-	ShortChannelId  uint64   `json:"shortChannelId"`
-	RedeemScript    string   `json:"redeemScript"`
-	ChannelType     int      `json:"type"`
-	Contract        string   `json:"contract"`
-	ChanPoint       string   `json:"chanPoint"`
-	IsInitiator     bool     `json:"initiator"`
-	FundingTime     int64    `json:"fundingTime"`
-	FundingUtxos    []string `json:"fundingUtxos"`
-	StubUtxos       []string `json:"stubUtxos"`
-	PendingUtxos    []string `json:"pendingUtxos"`
-	Address         string   `json:"address"`
-	Status          int      `json:"status"`
-	CsvDelay        int      `json:"csvDelay"`
-	Peer            string   `json:"peer"`
-	Capacity        int64    `json:"capacity"`
+	AssetActionsReady bool     `json:"assetActionsReady"`
+	PendingSplicing   string   `json:"pendingSplicing,omitempty"`
+	Version           int      `json:"version"`
+	ChannelId         string   `json:"channelId"`
+	ShortChannelId    uint64   `json:"shortChannelId"`
+	RedeemScript      string   `json:"redeemScript"`
+	ChannelType       int      `json:"type"`
+	Contract          string   `json:"contract"`
+	ChanPoint         string   `json:"chanPoint"`
+	IsInitiator       bool     `json:"initiator"`
+	FundingTime       int64    `json:"fundingTime"`
+	FundingUtxos      []string `json:"fundingUtxos"`
+	StubUtxos         []string `json:"stubUtxos"`
+	PendingUtxos      []string `json:"pendingUtxos"`
+	Address           string   `json:"address"`
+	Status            int      `json:"status"`
+	CsvDelay          int      `json:"csvDelay"`
+	Peer              string   `json:"peer"`
+	Capacity          int64    `json:"capacity"`
 
 	CommitHeight    int                 `json:"commitHeight"`
 	LastPaymentTxId string              `json:"lastPaymentId"`
@@ -151,24 +152,52 @@ func (p *Manager) GetChannelInfo(channel *Channel) *ChannelInfo {
 
 	channel.Mutex.RLock()
 	walletID := common.WalletId{Id: channel.LocalWalletId, SubAccountId: channel.LocalChanCfg.WalletId}
+	busy := channel.IsBusy()
 	channel.Mutex.RUnlock()
 
+	info.PendingSplicing = p.pendingChannelSplicing(info.ChannelId, walletID)
+	// This is local readiness. Channel overview separately classifies the
+	// account/peer pair as public, which can need a SatoshiNet check.
+	info.AssetActionsReady = info.Contract == "" && info.Status == int(CS_READY) && !busy
+	return info
+}
+
+func (p *Manager) pendingChannelSplicing(channelID string, walletID common.WalletId) string {
 	// Do not hold a channel lock while acquiring the Manager lock.
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
 	for _, resv := range p.splicingChannelMap {
-		if resv == nil || !reservationMatchesChannelContext(resv, info.ChannelId, walletID) {
+		if resv == nil || !reservationMatchesChannelContext(resv, channelID, walletID) {
 			continue
 		}
 		switch {
 		case resv.Status >= RS_SPLICINGIN_STARTED && resv.Status <= RS_SPLICINGIN_ANCHOR_BROADCASTED:
-			info.PendingSplicing = "in"
+			return "in"
 		case resv.Status >= RS_SPLICINGOUT_STARTED && resv.Status <= RS_SPLICINGOUT_BROADCASTED:
-			info.PendingSplicing = "out"
-		}
-		if info.PendingSplicing != "" {
-			break
+			return "out"
 		}
 	}
-	return info
+	return ""
+}
+
+func checkAssetChannelPreviewReady(channel *Channel) error {
+	if channel == nil {
+		return ErrAssetChannelNotReady
+	}
+	channel.Mutex.RLock()
+	defer channel.Mutex.RUnlock()
+	if !channel.IsReady() || channel.IsBusy() {
+		return ErrAssetChannelNotReady
+	}
+	return nil
+}
+
+// Execution checks readiness before entering the operation's own admission path.
+func checkAssetChannelExecutionReady(channel *Channel) error {
+	channel.Mutex.RLock()
+	defer channel.Mutex.RUnlock()
+	if !channel.IsReady() {
+		return ErrAssetChannelNotReady
+	}
+	return nil
 }

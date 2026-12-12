@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -97,7 +98,7 @@ func (p *Manager) beginStorageQuote(ctx context.Context) (*storageQuoteRead, con
 		q.key, err = p.quoteKeyLocked()
 	}
 	if err == nil {
-		q.label = quoteWalletLabel(q.key.walletID, p.walletCatalogLocked())
+		q.label = p.storageQuoteWalletLabelLocked(q.key.walletID)
 		// Only the immutable transport is shared. Local authority reads use
 		// the captured manager namespace, never storeFor's mutable copy.
 		q.reader = &SatsNetDKVSClient{RESTClient: q.store.client.RESTClient, replicaNamespace: q.key.namespace}
@@ -114,6 +115,26 @@ func (p *Manager) beginStorageQuote(ctx context.Context) (*storageQuoteRead, con
 		return nil, nil, err
 	}
 	return q, cancel, nil
+}
+
+// Resolve only the display name, without deriving any subaccount keys.
+func (p *Manager) storageQuoteWalletLabelLocked(id int64) string {
+	label := strconv.FormatInt(id, 10)
+	wallet := p.walletInfoMap[id]
+	if wallet == nil {
+		return label
+	}
+	name := strings.TrimSpace(wallet.Name)
+	if name == "" {
+		position := 0
+		for other := range p.walletInfoMap {
+			if other < id {
+				position++
+			}
+		}
+		name = defaultWalletName(position)
+	}
+	return name + " (" + label + ")"
 }
 
 func (q *storageQuoteRead) paymentSource(v *PaymentQuote) {
@@ -239,10 +260,14 @@ func quoteTransportDown(err error, inURL bool) bool {
 }
 
 func (q *storageQuoteRead) readPolicy() (*AccountFreeLocalPolicy, uint64, bool, error) {
+	return q.readPolicyWithHeight(true)
+}
+
+func (q *storageQuoteRead) readPolicyWithHeight(includeHeight bool) (*AccountFreeLocalPolicy, uint64, bool, error) {
 	// This request-local read-only client may learn an endpoint ID; neither
 	// that ID nor its observed height can change anyone's verification authority.
 	client := q.reader
-	config, err := q.store.storageConfig(q.ctx, client)
+	config, err := q.store.manager.cachedSubscriptionConfig(q.ctx, client)
 	if err != nil {
 		if check := q.current(); check != nil {
 			return nil, 0, false, check
@@ -261,6 +286,9 @@ func (q *storageQuoteRead) readPolicy() (*AccountFreeLocalPolicy, uint64, bool, 
 		return nil, 0, false, err
 	}
 	policy := AccountFreeLocalPolicy(config.FreeLocal)
+	if !includeHeight {
+		return &policy, 0, false, nil
+	}
 	height, err := client.getBestHeightContext(q.ctx)
 	if check := q.current(); check != nil {
 		return nil, 0, false, check

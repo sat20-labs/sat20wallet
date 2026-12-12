@@ -6,7 +6,25 @@ import (
 	"fmt"
 
 	"github.com/btcsuite/btcd/txscript"
+	"github.com/sat20-labs/sat20wallet/sdk/common"
 )
+
+func (p *Manager) closedWithdrawalComplete(w common.Wallet, channelID, parentID string) bool {
+	for _, item := range p.GetLocalActionReservations() {
+		owner, ok := item.(*LocalActionPerformData)
+		if !ok || owner.Action != localActionClosedChannelRecovery || !closedIntentWalletMatches(owner, w) {
+			continue
+		}
+		owner.RLock()
+		intent, err := loadClosedChannelIntent(owner)
+		status := owner.Status
+		owner.RUnlock()
+		if err == nil && status == closedIntentWithdrawn && intent.ChannelID == channelID && intent.OldParentID == parentID {
+			return true
+		}
+	}
+	return false
+}
 
 // A transient UI preview only. Nothing here creates a recovery choice,
 // reserves coins, signs, or broadcasts. C2 revalidates again on explicit action.
@@ -16,6 +34,7 @@ type closedChannelRecoveryOptions struct {
 	ChannelID           string   `json:"channelId"`
 	OldParentID         string   `json:"oldParentId"`
 	HasLocalClosedState bool     `json:"hasLocalClosedState"`
+	CanReopenExisting   bool     `json:"canReopenExisting"`
 	CanWithdraw         bool     `json:"canWithdraw"`
 	WithdrawReason      string   `json:"withdrawReason"`
 	WithdrawFeeSats     int64    `json:"withdrawFeeSats"`
@@ -26,6 +45,7 @@ type closedChannelRecoveryOptions struct {
 }
 
 func (p *Manager) PreviewClosedChannelRecovery(channelID string) (string, error) {
+	review := channelID != ""
 	w, err := p.captureWalletIdentity()
 	if err != nil {
 		return "", err
@@ -104,8 +124,16 @@ func (p *Manager) PreviewClosedChannelRecovery(channelID string) (string, error)
 		}
 	}
 	options.HasLocalClosedState = true
-	rgb := closedWithdrawalHasRGB(stored)
-	if !rgb && !closedWithdrawalUsesInputFacts(stored) && needsWithdrawalFacts(&Channel{ChannelInDB: *stored}) {
+	if review && !options.WithdrawPending {
+		_, _, err := p.prepareClosedReopenFunding(w, channelID, stored, closedReopenExistingFundingOnly)
+		options.CanReopenExisting = err == nil
+	}
+	plan, err := inspectClosedWithdrawal(stored)
+	if err != nil {
+		options.WithdrawReason = err.Error()
+		return result()
+	}
+	if plan.adapter == nil && len(plan.history) == 0 && !closedWithdrawalUsesInputFacts(stored) && needsWithdrawalFacts(&Channel{ChannelInDB: *stored}) {
 		options.WithdrawReason = "This unsupported or mixed-protocol withdrawal package is not supported by this action."
 		return result()
 	}
@@ -143,7 +171,7 @@ func (p *Manager) PreviewClosedChannelRecovery(channelID string) (string, error)
 	}
 	material, err := p.prepareClosedWithdrawal(&Channel{ChannelInDB: *stored, manager: p, localWallet: w.Clone()}, parent, recoveryContext)
 	if err != nil {
-		if rgb {
+		if plan.adapter != nil || len(plan.history) != 0 {
 			options.WithdrawReason = err.Error()
 		}
 		return result()

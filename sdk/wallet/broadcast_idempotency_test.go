@@ -12,11 +12,13 @@ import (
 
 type packageBroadcastHTTP struct {
 	visible      map[string]string
+	getCalls     int
 	postCalls    int
 	postResponse []byte
 }
 
 func (h *packageBroadcastHTTP) SendGetRequest(url *URL) ([]byte, error) {
+	h.getCalls++
 	txid := url.Path[strings.LastIndex(url.Path, "/")+1:]
 	raw, ok := h.visible[txid]
 	if !ok {
@@ -77,6 +79,39 @@ func TestBroadCastHexTxsTreatsVisiblePackageAsSuccess(t *testing.T) {
 	}
 	if http.postCalls != 1 {
 		t.Fatalf("package endpoint calls=%d, want 1", http.postCalls)
+	}
+}
+
+func TestBroadcastAckSkipsLookup(t *testing.T) {
+	btcRaw, btcID := testBroadcastTx(t, 9)
+	satsRaw, satsID := testSatsNetBroadcastTx(t, 10)
+	for _, test := range []struct {
+		name, raw, id string
+		network       transactionNetwork
+	}{
+		{"bitcoin", btcRaw, btcID, transactionNetworkBitcoin},
+		{"satsnet", satsRaw, satsID, transactionNetworkSatsNet},
+	} {
+		t.Run(test.name+"/single", func(t *testing.T) {
+			http := &packageBroadcastHTTP{postResponse: []byte(`{"code":0,"msg":"ok","data":"` + test.id + `"}`)}
+			client := NewIndexerClient("http", "indexer", "testnet", http)
+			if err := client.broadcastHexTx(test.raw, test.id, test.network); err != nil {
+				t.Fatal(err)
+			}
+			if http.postCalls != 1 || http.getCalls != 0 {
+				t.Fatalf("want one broadcast and no transaction lookup; got post=%d get=%d", http.postCalls, http.getCalls)
+			}
+		})
+		t.Run(test.name+"/package", func(t *testing.T) {
+			http := &packageBroadcastHTTP{postResponse: []byte(`{"code":0,"msg":"ok","data":["` + test.id + `"]}`)}
+			client := NewIndexerClient("http", "indexer", "testnet", http)
+			if err := client.broadcastHexTxsContext(context.Background(), []string{test.raw}, test.network); err != nil {
+				t.Fatal(err)
+			}
+			if http.postCalls != 1 || http.getCalls != 0 {
+				t.Fatalf("want one broadcast and no transaction lookup; got post=%d get=%d", http.postCalls, http.getCalls)
+			}
+		})
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,7 +24,9 @@ import (
 	indexerdb "github.com/sat20-labs/indexer/indexer/db"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
+	"github.com/sat20-labs/satoshinet/blockchain"
 	"github.com/sat20-labs/satoshinet/btcec"
+	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	sindexercommon "github.com/sat20-labs/satoshinet/indexer/common"
@@ -31,6 +35,108 @@ import (
 	"github.com/sat20-labs/satoshinet/wire"
 	"github.com/stretchr/testify/require"
 )
+
+const sdkPWAReadinessRoot = "TestSDKPWARealRegtestNodeReadiness"
+const pwaFirstPOSHeight int32 = 1
+const macOfflineGroupEnv = "SAT20_PWA_DARWIN_OFFLINE_GROUP"
+const macOfflineOpeningRoot = "TestSDKPWARealRegtestChannelOpeningOrReadyBrowser"
+const macOfflineForceCloseRoot = "TestPWARegtestRGBOfflineCloseBrowser"
+
+func macOfflineGroupStage(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(macOfflineGroupEnv) == "" {
+		return false
+	}
+	require.Equal(t, "darwin", runtime.GOOS)
+	require.Equal(t, "1", os.Getenv(macOfflineGroupEnv))
+	require.Equal(t, "1", os.Getenv("SAT20_E2E_LOCAL_REAL"))
+	require.True(t, pwaPOSFromFirst(t))
+	require.Empty(t, os.Getenv("SAT20_REAL_SATOSHINET_ATTACH"))
+	require.Empty(t, os.Getenv("SAT20_REAL_PWA_EXISTING_URL"))
+	require.Empty(t, os.Getenv("SAT20_REAL_SDK_WALLET_DIR"))
+	require.Empty(t, os.Getenv("SAT20_REAL_PWA_SHARED_REQUEST"))
+	require.Contains(t, []string{sdkPWAReadinessRoot, "TestSDKPWARealRegtestFreshAccountPreparation",
+		"TestSDKPWARealRegtestL1AssetPreparation", macOfflineOpeningRoot, macOfflineForceCloseRoot}, t.Name())
+	selected := flag.Lookup("test.run")
+	require.NotNil(t, selected)
+	require.Equal(t, "^("+t.Name()+")$", selected.Value.String())
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	require.Equal(t, "/Users/yingfeng/github/sat20wallet/sdk/e2e", cwd)
+	runtimeDir := os.Getenv("SAT20_REAL_REGTEST_RUNTIME")
+	group := filepath.Dir(runtimeDir)
+	batch := filepath.Dir(group)
+	tmp, err := filepath.EvalSymlinks(os.TempDir())
+	require.NoError(t, err)
+	require.Equal(t, tmp, filepath.Dir(batch))
+	require.Equal(t, filepath.Join(batch, "pwa-rgb-offline-force-close", "runtime"), runtimeDir)
+	require.True(t, strings.HasPrefix(filepath.Base(batch), "sat20-pwa-macos-offline-force-close-"))
+	for _, dir := range []string{batch, group, runtimeDir} {
+		info, err := os.Lstat(dir)
+		require.NoError(t, err)
+		require.True(t, info.IsDir() && info.Mode().Perm() == 0o700)
+	}
+	return true
+}
+
+const pwaNodeRoleEnv = "SAT20_REAL_PWA_NODE_ROLE"
+const pwaNodeRoleRoot = "TestPWARegtestNodeRoleBrowser"
+
+// This owned group can test the normal Bootstrap admission configuration
+// without changing the built-in Core, the network code, or the chain registry.
+func pwaNodeRoleAdmission(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(pwaNodeRoleEnv) == "" {
+		return false
+	}
+	require.Equal(t, "1", os.Getenv(pwaNodeRoleEnv))
+	require.Equal(t, "linux", runtime.GOOS, "Settings node roles require the original owned 103 Linux runner")
+	require.Equal(t, "1", os.Getenv("SAT20_E2E_LOCAL_REAL"))
+	require.True(t, pwaPOSFromFirst(t))
+	for _, name := range []string{"SAT20_REAL_SATOSHINET_ATTACH", "SAT20_REAL_PWA_EXISTING_URL",
+		"SAT20_REAL_SDK_WALLET_DIR", "SAT20_REAL_PWA_SHARED_REQUEST", "SAT20_REAL_RGB_CROSS_LAYER",
+		"SAT20_REAL_RGB_REORG", "SAT20_PWA_IAB_REGTEST", "SAT20_PWA_DARWIN_RGB_OWNER"} {
+		require.Empty(t, os.Getenv(name), "role group may only use the original private fixture (%s)", name)
+	}
+	require.Contains(t, []string{sdkPWAReadinessRoot, "TestSDKPWARealRegtestFreshAccountPreparation", pwaNodeRoleRoot}, t.Name())
+	sel := flag.Lookup("test.run")
+	require.NotNil(t, sel)
+	require.Equal(t, "^("+t.Name()+")$", sel.Value.String(), "the role group admits only its exact stage")
+	const scratch = "/data1/dev-tmp/sat20-tests/scratch"
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	// The Go driver starts the binary in its package directory, not the module root.
+	require.Equal(t, "/data1/github/sat20wallet/sdk/e2e", cwd)
+	require.Equal(t, scratch, filepath.Clean(os.TempDir()))
+	run := os.Getenv("SAT20_REAL_REGTEST_RUNTIME")
+	group, batch := filepath.Dir(run), filepath.Dir(filepath.Dir(run))
+	require.Equal(t, filepath.Join(batch, "pwa-node-role-regtest", "runtime"), run)
+	require.Equal(t, scratch, filepath.Dir(batch))
+	require.True(t, strings.HasPrefix(filepath.Base(batch), "sat20-workspace-e2e-"))
+	require.Len(t, strings.TrimPrefix(filepath.Base(batch), "sat20-workspace-e2e-"), 6)
+	for _, dir := range []string{batch, group, run} {
+		info, err := os.Lstat(dir)
+		require.NoError(t, err)
+		require.True(t, info.IsDir(), "the private batch, group and runtime may not be symlinks")
+		require.Zero(t, info.Mode().Perm()&0o077, "the owned Regtest fixture is private to the runner")
+	}
+	require.Equal(t, filepath.Join(group, "bitcoin"), os.Getenv("SAT20_REAL_BITCOIN_DATADIR"))
+	require.Equal(t, filepath.Join(group, "wallets.json"), os.Getenv("SAT20_REAL_TEST_WALLETS"))
+	return true
+}
+
+func pwaPOSFromFirst(t testing.TB) bool {
+	t.Helper()
+	flag := os.Getenv("SAT20_PWA_POS_V2_FROM_FIRST")
+	if flag == "" {
+		return false
+	}
+	require.Equal(t, "1", flag, "the private PWA V2 fixture begins at block 1")
+	require.Equal(t, "1", os.Getenv("SAT20_E2E_LOCAL_REAL"))
+	require.Empty(t, os.Getenv("SAT20_REAL_SATOSHINET_ATTACH"))
+	require.Equal(t, flag, os.Getenv("SATOSHINET_RPCTEST_POS_V2_HEIGHT"))
+	return true
+}
 
 // Keep the default fixture endpoints while allowing an isolated local run.
 func sdkPWARegtestSatoshiNetPortBase(t *testing.T) int {
@@ -55,6 +161,24 @@ func sdkPWARegtestSatoshiNetPortBase(t *testing.T) int {
 // nodes-anchor directory preserves the earlier empty-template diagnostic DB.
 func prepareSDKPWARegtestNodes(t *testing.T) *realSatoshiNet {
 	t.Helper()
+	return preparePWARegtestNodes(t, pwaRegtestNodeHooks{})
+}
+
+type pwaRegtestNodeHooks struct {
+	beforePeer func(*realSatoshiNet)
+	onStop     func(*testHarness)
+}
+
+func preparePWARegtestNodes(t *testing.T, hooks pwaRegtestNodeHooks) *realSatoshiNet {
+	t.Helper()
+	macOffline := macOfflineGroupStage(t)
+	roleAdmission := pwaNodeRoleAdmission(t)
+	if pwaPOSFromFirst(t) {
+		params := &chaincfg.RegressionNetParams
+		previous := params.POSV2Height
+		params.POSV2Height = pwaFirstPOSHeight
+		t.Cleanup(func() { params.POSV2Height = previous })
+	}
 	portBase := sdkPWARegtestSatoshiNetPortBase(t)
 	raw := os.Getenv("SAT20_REAL_L1_INDEXER")
 	if raw == "" {
@@ -109,6 +233,13 @@ func prepareSDKPWARegtestNodes(t *testing.T) *realSatoshiNet {
 		// peers prevent the SDK default from contacting the public testnet.
 		require.NotContains(t, conf, "\npeers:")
 		conf += fmt.Sprintf("\npeers:\n  - %q\n", localBootstrapPeer)
+		if roleAdmission && role == "bootstrap" {
+			require.NotContains(t, conf, "\ncorenodes:")
+			builtIn := hex.EncodeToString(keyFromMnemonic(t, seeds["core"], 0).PubKey().SerializeCompressed())
+			candidate := hex.EncodeToString(keyFromMnemonic(t, seeds["ordinary-1"], 0).PubKey().SerializeCompressed())
+			require.NotEqual(t, builtIn, candidate)
+			conf += fmt.Sprintf("\ncorenodes: [%q, %q]\n", builtIn, candidate)
+		}
 		conf += fmt.Sprintf("\npublic_rpc:\n  browser_allowed_origins: [%q, %q]\n",
 			sdkPWARegtestBrowserOrigin(t), "http://127.0.0.1:3006")
 		require.NoError(t, os.WriteFile(filepath.Join(nodeDir, "conf.yaml"), []byte(conf), 0o600))
@@ -130,13 +261,27 @@ func prepareSDKPWARegtestNodes(t *testing.T) *realSatoshiNet {
 			defer cancel()
 			if err := posPWAStopNode(stopCtx, h); err != nil {
 				t.Errorf("normally stop persistent %s node: %v", h.role, err)
+				return
+			}
+			if hooks.onStop != nil {
+				hooks.onStop(h)
+			}
+			if t.Name() == "TestSDKPWARealRegtestRGBCrossLayerBrowser" && flag.Lookup("sat20-cross-expand") != nil &&
+				flag.Lookup("sat20-cross-expand").Value.String() != "" {
+				t.Logf("cross_expand_node_stopped: %s", h.role)
+			} else if macOffline || t.Name() == sdkPWAReadinessRoot || t.Name() == "TestSDKPWARealRegtestFreshAccountPreparation" ||
+				(t.Name() == sdkPWAOfflineRGBRoot && os.Getenv("SAT20_PWA_DARWIN_RGB_OWNER") == "1") {
+				t.Logf(`readiness_node_exit: {"role":%q,"stage":"final","exit_code":0}`, h.role)
 			}
 		})
 		return h
 	}
 	bootstrap, core := start("bootstrap", portBase), start("core", portBase+10)
-	require.NoError(t, connectNode(core, bootstrap))
 	network := &realSatoshiNet{Bootstrap: bootstrap, Core: core, Nodes: []*testHarness{bootstrap, core}}
+	if hooks.beforePeer != nil {
+		hooks.beforePeer(network)
+	}
+	require.NoError(t, connectNode(core, bootstrap))
 	require.NoError(t, joinBlocks(network.Nodes))
 	for _, node := range network.Nodes {
 		waitSDKPWARegtestManagerHealth(t, node)
@@ -252,7 +397,7 @@ func registerSDKPWARegtestMiner(t *testing.T, manager *wallet.Manager, network *
 		// The reviewed DOGCOIN ticker already exists. Create only the A1 stake
 		// amount through the SDK, then confirm it in the existing Bitcoin Core;
 		// no ticker, UTXO, balance, or L2 registration is inserted by the test.
-		ticker := manager.GetTickerInfoV2(assetName)
+		ticker := manager.GetIndexerClient().GetTickInfo(wallet.ParseAssetString(assetName))
 		require.NotNil(t, ticker, "the current %s stake ticker must already exist", assetName)
 		minted, err := manager.MintAsset_ordx(manager.GetWallet().GetAddress(), ticker, amount, nil, 1)
 		require.NoError(t, err, "SDK mint current stake asset for A1")
@@ -302,6 +447,16 @@ func registerSDKPWARegtestMiner(t *testing.T, manager *wallet.Manager, network *
 // rather than repeating a transaction.
 func prepareSDKPWARegtestCoreDogcoinStake(t *testing.T, issuer *wallet.Manager,
 	network *realSatoshiNet, mine func(string, int)) map[string]string {
+	t.Helper()
+	return prepareCoreDogcoinStake(t, issuer, network, mine, nil)
+}
+
+// stakeBTCRead only observes the already-owned Bitcoin Core. All existing
+// PWA callers keep their real CLI; the native diagnostic has its own Core RPC.
+type stakeBTCRead func(method string, args []any, dst any) error
+
+func prepareCoreDogcoinStake(t *testing.T, issuer *wallet.Manager, network *realSatoshiNet,
+	mine func(string, int), read stakeBTCRead) map[string]string {
 	t.Helper()
 	require.NotNil(t, issuer)
 	require.NotNil(t, network)
@@ -390,7 +545,7 @@ func prepareSDKPWARegtestCoreDogcoinStake(t *testing.T, issuer *wallet.Manager,
 	require.GreaterOrEqual(t, spendableInputTotal, issuerFeeBudget,
 		"ordinary-2's existing unlocked L1 funds must cover both DOGCOIN inscription quotes before broadcasting")
 
-	ticker := issuer.GetTickerInfoV2(assetText)
+	ticker := issuer.GetIndexerClient().GetTickInfo(wallet.ParseAssetString(assetText))
 	coreAssetBefore := issuer.GetAssetBalance(coreAddress, asset)
 	coreAssetBeforeAmt := int64(0)
 	if coreAssetBefore != nil {
@@ -404,9 +559,9 @@ func prepareSDKPWARegtestCoreDogcoinStake(t *testing.T, issuer *wallet.Manager,
 		require.NotNil(t, deployed.CommitTx)
 		require.NotNil(t, deployed.RevealTx)
 		deployTxIDs := []string{deployed.CommitTx.TxID(), deployed.RevealTx.TxID()}
-		confirmSDKPWARegtestL1Transactions(t, issuer, deployTxIDs, mine)
+		confirmPWAStakeL1Txs(t, issuer, deployTxIDs, mine, read)
 		require.Eventually(t, func() bool {
-			ticker = issuer.GetTickerInfoV2(assetText)
+			ticker = issuer.GetIndexerClient().GetTickInfo(wallet.ParseAssetString(assetText))
 			return ticker != nil
 		}, rpcReadyTimeout, 200*time.Millisecond, "real indexer did not recognize the DOGCOIN deploy inscription")
 		t.Logf("real Core stake ticker deployed: commit=%s reveal=%s L1_height=%d fee_rate=%d deploy_quote=%d",
@@ -430,7 +585,7 @@ func prepareSDKPWARegtestCoreDogcoinStake(t *testing.T, issuer *wallet.Manager,
 		require.NotNil(t, minted.CommitTx)
 		require.NotNil(t, minted.RevealTx)
 		mintTxIDs := []string{minted.CommitTx.TxID(), minted.RevealTx.TxID()}
-		confirmSDKPWARegtestL1Transactions(t, issuer, mintTxIDs, mine)
+		confirmPWAStakeL1Txs(t, issuer, mintTxIDs, mine, read)
 		mintReveal := minted.RevealTx
 		mintAddressScript, scriptErr := wallet.GetPkScriptFromAddress(coreAddress)
 		require.NoError(t, scriptErr)
@@ -457,7 +612,7 @@ func prepareSDKPWARegtestCoreDogcoinStake(t *testing.T, issuer *wallet.Manager,
 		require.Equal(t, assetAmount, mintAsset.Amount.Int64())
 		require.Equal(t, uint32(1), mintAsset.BindingSat)
 		require.Eventually(t, func() bool {
-			ticker = issuer.GetTickerInfoV2(assetText)
+			ticker = issuer.GetIndexerClient().GetTickInfo(wallet.ParseAssetString(assetText))
 			return ticker != nil && ticker.TotalMinted == strconv.FormatInt(assetAmount, 10)
 		}, rpcReadyTimeout, 200*time.Millisecond, "real L1 indexer did not confirm the exact DOGCOIN supply")
 		t.Logf("real Core stake DOGCOIN minted: commit=%s reveal=%s outpoint=%s amount=%d binding_sat=1 L1_height=%d fee_rate=%d mint_quote=%d",
@@ -468,7 +623,7 @@ func prepareSDKPWARegtestCoreDogcoinStake(t *testing.T, issuer *wallet.Manager,
 		require.FailNow(t, fmt.Sprintf("refusing to repeat or repair partial DOGCOIN issuance: totalMinted=%d Core=%d", totalMinted, coreAssetBeforeAmt))
 	}
 
-	ticker = issuer.GetTickerInfoV2(assetText)
+	ticker = issuer.GetIndexerClient().GetTickInfo(wallet.ParseAssetString(assetText))
 	require.NotNil(t, ticker)
 	require.Equal(t, strconv.FormatInt(assetAmount, 10), ticker.TotalMinted,
 		"the real indexed supply must exactly equal the Core staking threshold")
@@ -593,8 +748,7 @@ func prepareSDKPWARegtestCoreDogcoinStake(t *testing.T, issuer *wallet.Manager,
 	// The SDK's returned transaction is the Core's actual L1 DOGCOIN transfer.
 	// Confirm the exact transaction before inspecting outputs; do not reissue if
 	// the result is missing from both mempool and indexer.
-	var stakeMempool []string
-	require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &stakeMempool))
+	stakeMempool := readPWAStakePool(t, read)
 	if !containsString(stakeMempool, stakeTxID) {
 		stakeInfo, lookupErr := issuer.GetIndexerClient().GetTxInfo(stakeTxID)
 		require.NoError(t, lookupErr, "look up the one submitted Core stake transaction")
@@ -612,7 +766,12 @@ func prepareSDKPWARegtestCoreDogcoinStake(t *testing.T, issuer *wallet.Manager,
 	require.NoError(t, err)
 	require.NotNil(t, stakeInfo)
 	require.Greater(t, stakeInfo.BlockHeight, int64(0))
-	coreBlockHash := strings.TrimSpace(string(realRegtestBitcoinCLI(t, "getblockhash", strconv.FormatInt(stakeInfo.BlockHeight, 10))))
+	var coreBlockHash string
+	if read != nil {
+		require.NoError(t, read("getblockhash", []any{stakeInfo.BlockHeight}, &coreBlockHash))
+	} else {
+		coreBlockHash = strings.TrimSpace(string(realRegtestBitcoinCLI(t, "getblockhash", strconv.FormatInt(stakeInfo.BlockHeight, 10))))
+	}
 	require.Len(t, coreBlockHash, 64)
 	indexedBlockHash, err := issuer.GetIndexerClient().GetBlockHash(int(stakeInfo.BlockHeight))
 	require.NoError(t, err)
@@ -648,7 +807,7 @@ func prepareSDKPWARegtestCoreDogcoinStake(t *testing.T, issuer *wallet.Manager,
 	require.NoError(t, err, "Core collateral output must carry the live staking asset")
 	require.Equal(t, assetAmount, stakedAsset.Amount.Int64())
 	require.Equal(t, uint32(1), stakedAsset.BindingSat)
-	unspentValue, unspentScript, unspent := bitcoinUnspentAt(t, stakeTxID, uint32(stakeVout))
+	unspentValue, unspentScript, unspent := bitcoinUnspentAtVia(t, stakeTxID, uint32(stakeVout), read)
 	require.True(t, unspent, "the exact Core DOGCOIN stake output must remain unspent")
 	require.Equal(t, assetAmount, unspentValue)
 	require.Equal(t, stakeScript, unspentScript)
@@ -746,7 +905,11 @@ func prepareSDKPWARegtestCoreDogcoinStake(t *testing.T, issuer *wallet.Manager,
 	}
 
 	var l1Height int
-	require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getblockcount"), &l1Height))
+	if read != nil {
+		require.NoError(t, read("getblockcount", nil, &l1Height))
+	} else {
+		require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getblockcount"), &l1Height))
+	}
 	currentStakeAsset := indexercommon.GetStakeAssetName(issuer.GetSyncHeightL1())
 	currentStakeAmount := indexercommon.GetStakeAssetAmt(issuer.GetSyncHeightL1())
 	require.Equal(t, assetText, currentStakeAsset, "the fixture must remain in the same live stake era")
@@ -937,11 +1100,26 @@ func TestPWACoreStakeChild(t *testing.T) {
 func confirmSDKPWARegtestL1Transactions(t *testing.T, manager *wallet.Manager, txids []string,
 	mine func(string, int)) {
 	t.Helper()
+	confirmPWAStakeL1Txs(t, manager, txids, mine, nil)
+}
+
+func readPWAStakePool(t *testing.T, read stakeBTCRead) (pool []string) {
+	t.Helper()
+	if read != nil {
+		require.NoError(t, read("getrawmempool", nil, &pool))
+	} else {
+		require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &pool))
+	}
+	return pool
+}
+
+func confirmPWAStakeL1Txs(t *testing.T, manager *wallet.Manager, txids []string,
+	mine func(string, int), read stakeBTCRead) {
+	t.Helper()
 	require.NotNil(t, manager)
 	require.NotEmpty(t, txids)
 	require.NotNil(t, mine)
-	var mempool []string
-	require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
+	mempool := readPWAStakePool(t, read)
 	for _, txid := range txids {
 		require.Contains(t, mempool, txid,
 			"both SDK inscription transactions must be in the real Bitcoin Core mempool before mining")
@@ -1344,6 +1522,11 @@ func buildRealAnchorSpend(t *testing.T, anchor *wire.MsgTx, witnessScript, recip
 
 func bitcoinUnspentAt(t *testing.T, txid string, vout uint32) (int64, []byte, bool) {
 	t.Helper()
+	return bitcoinUnspentAtVia(t, txid, vout, nil)
+}
+
+func bitcoinUnspentAtVia(t *testing.T, txid string, vout uint32, read stakeBTCRead) (int64, []byte, bool) {
+	t.Helper()
 	var output *struct {
 		Value         float64 `json:"value"`
 		Confirmations int     `json:"confirmations"`
@@ -1351,13 +1534,20 @@ func bitcoinUnspentAt(t *testing.T, txid string, vout uint32) (int64, []byte, bo
 			Hex string `json:"hex"`
 		} `json:"scriptPubKey"`
 	}
-	raw := realRegtestBitcoinCLI(t, "gettxout", txid, strconv.FormatUint(uint64(vout), 10), "true")
-	// bitcoin-cli renders a successful JSON-RPC null result as empty stdout.
-	if result := strings.TrimSpace(string(raw)); result == "" || result == "null" {
-		return 0, nil, false
+	if read != nil {
+		require.NoError(t, read("gettxout", []any{txid, vout, true}, &output))
+		if output == nil { // Native Bitcoin JSON-RPC returns a literal null.
+			return 0, nil, false
+		}
+	} else {
+		raw := realRegtestBitcoinCLI(t, "gettxout", txid, strconv.FormatUint(uint64(vout), 10), "true")
+		// bitcoin-cli renders a successful JSON-RPC null result as empty stdout.
+		if result := strings.TrimSpace(string(raw)); result == "" || result == "null" {
+			return 0, nil, false
+		}
+		require.NoError(t, json.Unmarshal(raw, &output), "decode Bitcoin Core gettxout response")
+		require.NotNil(t, output)
 	}
-	require.NoError(t, json.Unmarshal(raw, &output), "decode Bitcoin Core gettxout response")
-	require.NotNil(t, output)
 	script, err := hex.DecodeString(output.ScriptPubKey.Hex)
 	require.NoError(t, err)
 	return int64(output.Value*100000000 + 0.5), script, output.Confirmations > 0
@@ -1414,9 +1604,10 @@ func pendingAnchorOutpoint(t *testing.T, address string, pkScript []byte) (strin
 	return "", 0, false
 }
 
-func confirmRealAnchorOutput(t *testing.T, manager *wallet.Manager, mineL1 func(address string, blocks int),
+func confirmRealAnchorOutput(t *testing.T, manager, ordinaryB *wallet.Manager, mineL1 func(address string, blocks int),
 	address string, pkScript []byte) (string, string, *wallet.TxOutput) {
 	t.Helper()
+	const anchorValue int64 = 1000000
 	txid, vout, found := existingAnchorOutpoint(t, address, pkScript)
 	if !found {
 		txid, vout, found = pendingAnchorOutpoint(t, address, pkScript)
@@ -1425,9 +1616,14 @@ func confirmRealAnchorOutput(t *testing.T, manager *wallet.Manager, mineL1 func(
 		}
 	}
 	if !found {
+		const fundingValue = anchorValue + 100000
+		prepareRegtestPlainCoins(t, manager, ordinaryB, 1, 0, fundingValue, mineL1)
+		available, _ := manager.GetAssetAmount("", &indexercommon.ASSET_PLAIN_SAT, nil)
+		require.NotNil(t, available)
+		require.GreaterOrEqual(t, available.Int64(), fundingValue, "confirmed SDK plain sats for the L1 anchor and fee")
 		var fee int64
 		var err error
-		txid, fee, err = manager.BatchSendPlainSats(address, 1000000, 1, 2, nil)
+		txid, fee, err = manager.BatchSendPlainSats(address, anchorValue, 1, 2, nil)
 		require.NoError(t, err, "SDK real L1 anchor funding transaction")
 		require.NotEmpty(t, txid)
 		t.Logf("broadcast real L1 funding txid=%s fee=%d", txid, fee)
@@ -1439,7 +1635,7 @@ func confirmRealAnchorOutput(t *testing.T, manager *wallet.Manager, mineL1 func(
 		value, script, unspent = bitcoinUnspentAt(t, txid, vout)
 	}
 	require.True(t, unspent, "real Bitcoin Core must report the anchor output unspent and confirmed")
-	require.Equal(t, int64(1000000), value)
+	require.Equal(t, anchorValue, value)
 	require.Equal(t, pkScript, script)
 	point := fmt.Sprintf("%s:%d", txid, vout)
 	output, err := manager.GetIndexerClient().GetTxOutput(point)
@@ -1497,18 +1693,54 @@ func requireBIP9Active(t *testing.T, network *realSatoshiNet) {
 	}
 }
 
-func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
-	network := prepareSDKPWARegtestNodes(t)
-	// H1/H2/H3 are deliberately generated with their expected transactions.
-	// The shared node starter enables scheduled mining for business journeys;
-	// pause it here before preparing or broadcasting the bootstrap transactions.
-	for _, node := range network.Nodes {
-		require.NoError(t, node.Client.SetGenerate(false, 1))
-		mining, err := node.Client.GetGenerate()
-		require.NoError(t, err)
-		require.False(t, mining, "discrete bootstrap generation requires scheduled mining to be stopped")
+// Capture the scheduled producer's parent before the fixture can submit its
+// transaction. Confirmation can win the race with a mempool observation.
+func readinessBlockWait(t *testing.T, network *realSatoshiNet, expectedHeight int32, scheduled bool) func(string) string {
+	t.Helper()
+	if !scheduled {
+		return func(txid string) string { return mineExpectedSatsNetTx(t, network, txid, expectedHeight) }
 	}
-	ordinaryA, _, mineL1 := prepareSDKPWARegtestAssets(t)
+	parentHash, parentHeight, err := network.Bootstrap.Client.GetBestBlock()
+	require.NoError(t, err)
+	require.Equal(t, expectedHeight-1, parentHeight)
+	parent := blockAtHeight(t, network.Bootstrap, parentHeight)
+	require.Equal(t, *parentHash, parent.BlockHash())
+	submittedAt := time.Now()
+	return func(txid string) string {
+		t.Helper()
+		hash, height, _, _ := waitForScheduledSatsNetTx(t, network, txid, submittedAt,
+			parentHeight, parentHash, parent.Header.Timestamp)
+		require.Equal(t, expectedHeight, height)
+		for _, node := range network.Nodes {
+			tip, tipHeight, err := node.Client.GetBestBlock()
+			require.NoError(t, err)
+			require.Equal(t, expectedHeight, tipHeight)
+			require.Equal(t, hash, tip.String())
+		}
+		block := blockAtHeight(t, network.Bootstrap, expectedHeight)
+		require.Equal(t, hash, block.BlockHash().String())
+		require.NoError(t, blockchain.ValidatePOSWitnessCommitment(btcutil.NewBlock(block), false))
+		return hash
+	}
+}
+
+func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
+	runPWARegtestNodeReadiness(t, pwaRegtestNodeHooks{}, nil)
+}
+
+func runPWARegtestNodeReadiness(t *testing.T, hooks pwaRegtestNodeHooks, beforeClose func(*realSatoshiNet)) {
+	firstPOS := pwaPOSFromFirst(t)
+	network := preparePWARegtestNodes(t, hooks)
+	if !firstPOS {
+		// H1/H2/H3 on the ordinary fixture use discrete generation.
+		for _, node := range network.Nodes {
+			require.NoError(t, node.Client.SetGenerate(false, 1))
+			mining, err := node.Client.GetGenerate()
+			require.NoError(t, err)
+			require.False(t, mining, "discrete bootstrap generation requires scheduled mining to be stopped")
+		}
+	}
+	ordinaryA, ordinaryB, mineL1 := prepareSDKPWARegtestAssets(t)
 	seeds := readSDKPWARegtestMnemonics(t)
 	bootstrapKey := keyFromMnemonic(t, seeds["bootstrap"], 0)
 	coreKey := keyFromMnemonic(t, seeds["core"], 0)
@@ -1525,10 +1757,14 @@ func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
 	_, height, err := network.Bootstrap.Client.GetBestBlock()
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, height, int32(0))
+	if firstPOS {
+		require.Zero(t, height, "the first-block V2 fixture must start at genesis")
+	}
 	var fundingTxID, fundingPoint string
 	var fundingOutput *wallet.TxOutput
 	if height == 0 {
-		fundingTxID, fundingPoint, fundingOutput = confirmRealAnchorOutput(t, ordinaryA, mineL1, anchorAddress, pkScript)
+		waitH1 := readinessBlockWait(t, network, 1, firstPOS)
+		fundingTxID, fundingPoint, fundingOutput = confirmRealAnchorOutput(t, ordinaryA, ordinaryB, mineL1, anchorAddress, pkScript)
 		bootstrapPending := findAnchorTxInMempool(t, network.Bootstrap, fundingPoint)
 		corePending := findAnchorTxInMempool(t, network.Core, fundingPoint)
 		if bootstrapPending != nil && corePending != nil {
@@ -1536,7 +1772,24 @@ func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
 		}
 		var anchorTx *wire.MsgTx
 		var anchorTxID string
-		if bootstrapPending != nil {
+		if firstPOS && bootstrapPending == nil && corePending == nil {
+			for _, node := range network.Nodes {
+				_, tipHeight, err := node.Client.GetBestBlock()
+				require.NoError(t, err)
+				if tipHeight == 0 {
+					continue
+				}
+				require.Equal(t, int32(1), tipHeight)
+				anchorTx = findAnchorTx(t, blockAtHeight(t, node, 1))
+				data, err := wallet.ParseStandardAnchorScript(anchorTx.TxIn[0].SignatureScript)
+				require.NoError(t, err)
+				require.Equal(t, fundingPoint, data.Utxo)
+				break
+			}
+		}
+		if anchorTx != nil {
+			anchorTxID = anchorTx.TxID()
+		} else if bootstrapPending != nil {
 			anchorTx = bootstrapPending
 			anchorTxID = bootstrapPending.TxID()
 			t.Logf("reusing existing bootstrap-mempool anchor txid=%s", anchorTxID)
@@ -1544,12 +1797,17 @@ func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
 			anchorTx = corePending
 			anchorTxID = corePending.TxID()
 			t.Logf("reusing existing core-mempool anchor txid=%s; waiting for bootstrap relay", anchorTxID)
-			requireMempoolTx(t, network.Bootstrap, anchorTxID)
+			if !firstPOS {
+				requireMempoolTx(t, network.Bootstrap, anchorTxID)
+			}
 		} else {
-			ticker := ordinaryA.GetTickerInfoV2(wallet.PLAIN_ASSET.String())
+			ticker := ordinaryA.GetTickerInfo(wallet.ParseAssetString(wallet.PLAIN_ASSET.String()))
 			require.NotNil(t, ticker)
 			bindOutputs, err := ordinaryA.AnchorOutputsActive()
 			require.NoError(t, err)
+			if firstPOS {
+				require.True(t, bindOutputs, "the genesis tip must select the V2 Anchor invoice for H1")
+			}
 			anchorTx, err = wallet.CreateAnchorTx(fundingOutput, &wallet.PLAIN_ASSET, ticker, witnessScript, nil, nil, bindOutputs)
 			require.NoError(t, err)
 			_, err = ordinaryA.SignAnchorTx(anchorTx, bootstrapWallet.SignMessage)
@@ -1559,7 +1817,7 @@ func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
 			require.NoError(t, err, "SDK broadcast of real-L1-funded anchor")
 			require.Equal(t, anchorTxID, broadcastID)
 		}
-		h1Hash := mineExpectedSatsNetTx(t, network, anchorTxID, 1)
+		h1Hash := waitH1(anchorTxID)
 		require.NotEmpty(t, h1Hash)
 	} else {
 		t.Logf("resuming existing nodes-anchor chain at height=%d without a new L1 deposit or H1 anchor", height)
@@ -1568,6 +1826,9 @@ func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
 	// A persistent H1 already carries its real L1 outpoint. Reuse it and check
 	// Core plus the SDK's L1 indexer instead of issuing another deposit.
 	anchorTx := findAnchorTx(t, blockAtHeight(t, network.Bootstrap, 1))
+	if firstPOS {
+		require.NoError(t, sindexercommon.CheckAnchorTxEncoding(anchorTx))
+	}
 	anchorData, err := wallet.ParseStandardAnchorScript(anchorTx.TxIn[0].SignatureScript)
 	require.NoError(t, err)
 	fundingPoint = anchorData.Utxo
@@ -1592,6 +1853,7 @@ func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
 	var h2Hash string
 	if height < 2 {
 		require.Equal(t, int32(1), height, "H2 must follow the confirmed H1 anchor")
+		waitH2 := readinessBlockWait(t, network, 2, firstPOS)
 		recipient, err := wallet.GetPkScriptFromAddress(ordinaryA.GetWallet().GetAddress())
 		require.NoError(t, err)
 		spendTx := findAnchorSpendInMempool(t, network.Bootstrap, anchorTx)
@@ -1601,7 +1863,7 @@ func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
 			require.NoError(t, err, "broadcast the two-operator-signed anchor:0 spend")
 			require.Equal(t, spendTx.TxHash(), *hash)
 		}
-		h2Hash = mineExpectedSatsNetTx(t, network, spendTx.TxID(), 2)
+		h2Hash = waitH2(spendTx.TxID())
 	} else {
 		_, _, _, h2Hash = verifyAnchorHistory(t, network, ordinaryA, witnessScript, fundingPoint, fundingOutput)
 	}
@@ -1611,12 +1873,13 @@ func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
 	var h3Hash string
 	if height < 3 {
 		require.Equal(t, int32(2), height, "H3 must follow the confirmed H2 channel spend")
+		waitH3 := readinessBlockWait(t, network, 3, firstPOS)
 		balance := ordinaryA.GetAssetBalance_SatsNet("", wallet.ParseAssetString(wallet.PLAIN_ASSET.String()))
 		require.NotNil(t, balance, "ordinary-1 must receive the H2 anchor spend")
 		require.Greater(t, balance.Sign(), 0)
 		sendTx, err := ordinaryA.SendAssets_SatsNet(ordinaryA.GetWallet().GetAddress(), wallet.PLAIN_ASSET.String(), "10000", nil)
 		require.NoError(t, err, "ordinary-1 SDK self-send for H3")
-		h3Hash = mineExpectedSatsNetTx(t, network, sendTx.TxID(), 3)
+		h3Hash = waitH3(sendTx.TxID())
 	} else {
 		_, _, _, h2Hash = verifyAnchorHistory(t, network, ordinaryA, witnessScript, fundingPoint, fundingOutput)
 		h3Hash = blockAtHeight(t, network.Bootstrap, 3).BlockHash().String()
@@ -1662,6 +1925,7 @@ func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
 	restartCtx, cancelRestart := context.WithTimeout(context.Background(), rpcReadyTimeout)
 	defer cancelRestart()
 	require.NoError(t, posPWAStopNode(restartCtx, network.Core), "stop Core normally before same-DB restart")
+	t.Log(`readiness_node_exit: {"role":"core","stage":"restart","exit_code":0}`)
 	require.NoError(t, posPWARestartNode(restartCtx, network.Core), "restart Core with its existing database")
 	after, afterHeight, err := network.Core.Client.GetBestBlock()
 	require.NoError(t, err)
@@ -1679,4 +1943,7 @@ func TestSDKPWARealRegtestNodeReadiness(t *testing.T) {
 		return err == nil && mining
 	}, rpcReadyTimeout, 200*time.Millisecond, "scheduled miner did not resume after Core restart")
 	require.True(t, mining, "scheduled miner must be enabled again after restart")
+	if beforeClose != nil {
+		beforeClose(network)
+	}
 }

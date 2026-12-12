@@ -3,15 +3,53 @@ package wallet
 import (
 	"context"
 	"errors"
-	"time"
+	"strings"
 
 	"github.com/sat20-labs/sat20wallet/sdk/account"
+	"github.com/sat20-labs/sat20wallet/sdk/common"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
+type accountBackupWaitScope struct {
+	accountID, network string
+	manager            *dkvsManager
+}
+
+func (p *Manager) backupWaitScopeLocked() accountBackupWaitScope {
+	if p.accountProfile == nil {
+		return accountBackupWaitScope{}
+	}
+	return accountBackupWaitScope{p.accountProfile.AccountID, _chain, p.dkvs}
+}
+
+func (p *Manager) accountBackupChanged() <-chan struct{} {
+	p.accountBackupWakeMu.Lock()
+	defer p.accountBackupWakeMu.Unlock()
+	if p.accountBackupWake == nil {
+		p.accountBackupWake = make(chan struct{})
+	}
+	return p.accountBackupWake
+}
+
+func (p *Manager) signalAccountBackupChange() {
+	p.accountBackupWakeMu.Lock()
+	defer p.accountBackupWakeMu.Unlock()
+	if p.accountBackupWake != nil {
+		close(p.accountBackupWake)
+		p.accountBackupWake = nil
+	}
+}
+
 func (p *Manager) accountBackupDone(targets map[string]uint64) (bool, error) {
+	return p.accountBackupDoneFor(targets, nil)
+}
+
+func (p *Manager) accountBackupDoneFor(targets map[string]uint64, scope *accountBackupWaitScope) (bool, error) {
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
+	if scope != nil && p.backupWaitScopeLocked() != *scope {
+		return false, errAccountSnapshotChanged
+	}
 	if p.accountProfile == nil || !p.accountProfile.RecoveryConfigured || len(p.accountSecret) != 32 {
 		return false, ErrDKVSPathNotSynced
 	}
@@ -37,18 +75,18 @@ func (p *Manager) accountBackupDone(targets map[string]uint64) (bool, error) {
 		return false, err
 	}
 	entries := accountEntryMap(index)
-	values, err := p.listAccountLocal(p.accountProfile.AccountID)
-	if err != nil {
-		return false, err
-	}
-	seen := make(map[string]bool)
-	for _, value := range values {
-		id := value.Provider + "\x00" + value.Scope
-		target, wanted := targets[id]
-		if !wanted {
-			continue
+	for id, target := range targets {
+		provider, scope, ok := strings.Cut(id, "\x00")
+		if !ok {
+			return false, errAccountSnapshotChanged
 		}
-		seen[id] = true
+		value, err := p.readAccountLocal(p.accountProfile.AccountID, provider, scope)
+		if err != nil {
+			return false, err
+		}
+		if value == nil {
+			return false, nil
+		}
 		if accountDeleteConfirmed(value, entries) {
 			// The directory makes this scope non-restorable. Reclaiming its
 			// old blob is housekeeping, not another backup requirement.
@@ -56,6 +94,9 @@ func (p *Manager) accountBackupDone(targets map[string]uint64) (bool, error) {
 		}
 		if value.Restoring {
 			return false, ErrAccountManagedDataImportIncomplete
+		}
+		if hasRGB11ManualReview(value) {
+			return false, rgb11ManualConflict("", "", "")
 		}
 		if value.Conflict {
 			return false, dkvsindexer.ErrWriteConflict
@@ -73,7 +114,7 @@ func (p *Manager) accountBackupDone(targets map[string]uint64) (bool, error) {
 			}
 		}
 	}
-	return len(seen) == len(targets), nil
+	return true, nil
 }
 
 // WaitAccountBackup captures local counters once; later edits do not extend the
@@ -94,18 +135,22 @@ func (p *Manager) WaitAccountBackup(ctx context.Context, provider, scope string)
 	if err := p.ensureAccountModules(catalog, account.ManagedIndex{Version: account.ManagedIndexVersion}); err != nil {
 		return err
 	}
+	p.mutex.RLock()
+	identity := p.backupWaitScopeLocked()
+	p.mutex.RUnlock()
 	targets, err := p.captureAccountBackup(provider, scope)
 	if err != nil {
 		return err
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	p.requestAccountSync()
+	requested := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		done, err := p.accountBackupDone(targets)
+		// Subscribe before checking the durable receipt so a concurrent
+		// confirmation between the check and wait can't be lost.
+		changed := p.accountBackupChanged()
+		done, err := p.accountBackupDoneFor(targets, &identity)
 		// A stale authorization is a definite rejection which the existing
 		// sender refreshes and re-signs. Let that rebase finish within this
 		// wait's original deadline; it is not a content-conflict decision.
@@ -116,10 +161,14 @@ func (p *Manager) WaitAccountBackup(ctx context.Context, provider, scope string)
 		if done {
 			return nil
 		}
+		if !requested {
+			p.requestAccountSync()
+			requested = true
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-changed:
 		}
 	}
 }
@@ -130,8 +179,22 @@ func (p *Manager) captureAccountBackup(provider, scope string) (map[string]uint6
 		p.mutex.RUnlock()
 		return nil, ErrDKVSPathNotSynced
 	}
-	values, err := p.listAccountLocal(p.accountProfile.AccountID)
-	controls, controlErr := p.accountControlKeysLocked()
+	var values []*accountLocalKV
+	var err error
+	if provider == "" {
+		values, err = p.listAccountLocal(p.accountProfile.AccountID)
+	} else {
+		var value *accountLocalKV
+		value, err = p.readAccountLocal(p.accountProfile.AccountID, provider, scope)
+		if value != nil {
+			values = []*accountLocalKV{value}
+		}
+	}
+	var controls map[string]bool
+	var controlErr error
+	if provider == "" || provider == "account" {
+		controls, controlErr = p.accountControlKeysLocked()
+	}
 	p.mutex.RUnlock()
 	if err != nil {
 		return nil, err
@@ -162,7 +225,11 @@ func (p *Manager) accountControlKeysLocked() (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	wrapperKey, err := accountRootWrapperKey(cloneWalletAtAccountZero(root.Wallet))
+	return p.accountControlKeysForRootLocked(cloneWalletAtAccountZero(root.Wallet))
+}
+
+func (p *Manager) accountControlKeysForRootLocked(root common.Wallet) (map[string]bool, error) {
+	wrapperKey, err := accountRootWrapperKey(root)
 	if err != nil {
 		return nil, err
 	}

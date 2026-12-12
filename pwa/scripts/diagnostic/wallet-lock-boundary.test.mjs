@@ -100,7 +100,7 @@ test('WASM wallet and account facades record phases without call data', async ()
     { success: ['dispatch', 'returned'], refused: ['dispatch', 'failed'] })
 })
 
-function walletSessionFixture() {
+function walletSessionFixture(globals = {}) {
   const calls = [], handlers = {}, listeners = []
   const state = { locked: false, hasWallet: true, walletId: '1', accountIndex: 0,
     rootAccountId: 'root-account', address: 'address', pubkey: 'pubkey', network: 'testnet', chain: 'btc',
@@ -111,11 +111,17 @@ function walletSessionFixture() {
   const walletStorage = {
     getValue: (key) => state[key], getState: () => state,
     initializeState: async () => {}, subscribe: (fn) => listeners.push(fn),
-    async setValue(key, value) {
-      if (key === 'locked' && handlers.persistLocked) await handlers.persistLocked(value)
+    apply(key, value) {
       const old = state[key]
       state[key] = value
       for (const listener of listeners) listener(key, value, old)
+    },
+    setRuntimeLocked(value) { this.apply('locked', value) },
+    async persistNetworkForReload(value) { await handlers.writePreference?.('network', value) },
+    async setValue(key, value) {
+      assert.notEqual(key, 'locked', 'lock state must not use the storage write API')
+      await handlers.writePreference?.(key, value)
+      this.apply(key, value)
     },
     async batchUpdate(values) {
       for (const [key, value] of Object.entries(values)) await this.setValue(key, value)
@@ -133,6 +139,10 @@ function walletSessionFixture() {
     './walletStorage': { walletStorage }, './identity-boundary': identity,
     './dapp-grant-model': grantModel,
   })
+  const dappEvents = loadModule('../../lib/dapp-identity-events.ts', {
+    './dapp-grant-model': grantModel, './authorized-origins': grants, './identity-boundary': identity,
+  })
+  dappEvents.installDappIdentityEventCoordinator()
   const wasm = new Proxy({}, { get: (_target, name) => async (...args) => {
     calls.push([name, ...args])
     if (handlers[name]) return handlers[name](...args)
@@ -169,7 +179,8 @@ function walletSessionFixture() {
   }).useApproveStore()
   const store = loadModule('../../store/wallet.ts', {
     pinia: { defineStore: (_name, factory) => factory }, vue,
-    '@/lib/walletStorage': { walletStorage }, '@/types': { Chain: { BTC: 'btc', SATNET: 'satnet' } },
+    '@/lib/walletStorage': { walletStorage }, '@/types': typeEnums,
+    '@/lib/wallet-upgrade-038': { finishWallet038: async () => {}, upgradeWallet038Password: async () => false },
     '@/utils/sat20': walletManager, '@/utils/stp': stp,
     './channel': { useChannelStore: () => ({ invalidateCurrentChannel() {}, getCurrentChannel: async () => {} }) },
     '@/lib/utils': { sendNetworkChangedEvent() {}, sendAccountsChangedEvent() {} },
@@ -180,8 +191,8 @@ function walletSessionFixture() {
     '@/utils/accountManagement': { __esModule: true, default: {
       status: async () => ({ active: true, account_id: 'root-account' }),
     } },
-  }).useWalletStore()
-  return { store, session, identity, grants, approve, calls, handlers, state, passwordPrompt,
+  }, globals).useWalletStore()
+  return { store, session, identity, grants, dappEvents, approve, calls, handlers, state, passwordPrompt,
     wallet: walletManager.default, stp: stp.default }
 }
 
@@ -203,11 +214,12 @@ test('UI lock keeps the runtime, clears credentials/grants and rejects approvals
   assert.equal(await h.grants.getMatchingDappGrant(grant.origin, scope, 'accounts:read'), null)
   assert.throws(() => h.identity.assertWalletIdentityReady(scope.identityGeneration))
   await assert.rejects(h.approve.showApprove({ action: 'signMessage' }), /must be unlocked/)
-  assert.equal(h.calls.length, 0, 'UI lock must not call SDK lock/release/stop')
+  assert.deepEqual(h.calls, [['clearSettingsUTXORelease']], 'UI lock only clears the Settings release challenge')
   const [error] = await h.store.unlockWallet('wrong-password')
   assert.match(error.message, /password is incorrect/)
   assert.equal(h.state.locked, true)
   assert.equal(h.session.isWalletSessionUnlocked(), false)
+  assert.deepEqual(h.calls, [['clearSettingsUTXORelease'], ['unlockWallet', 'wrong-password']])
 })
 
 test('100 UI lock/unlock cycles only re-authenticate the existing runtime', async () => {
@@ -223,9 +235,10 @@ test('100 UI lock/unlock cycles only re-authenticate the existing runtime', asyn
     assert.equal(h.state.locked, false)
     assert.ok(h.identity.assertWalletIdentityReady() > oldGeneration)
     assert.throws(() => h.identity.assertWalletIdentityReady(oldGeneration), /generation changed/)
+    assert.deepEqual(h.calls.slice(i * 3), [
+      ['clearSettingsUTXORelease'], ['unlockWallet', 'correct-password'], ['getWalletCatalog'],
+    ])
   }
-  assert.equal(h.calls.filter(([name]) => name === 'getWalletCatalog').length, 100)
-  assert.deepEqual(h.calls.map(([name]) => name).filter(name => name !== 'getWalletCatalog'), Array(100).fill('unlockWallet'))
 })
 
 test('locked PWA facades refuse signing, export and channel mutation but allow explicit release', async () => {
@@ -243,9 +256,9 @@ test('locked PWA facades refuse signing, export and channel mutation but allow e
     assert.match(error.message, /must be unlocked/, method)
     assert.equal(result, undefined)
   }
-  assert.equal(h.calls.length, 0)
+  assert.deepEqual(h.calls, [['clearSettingsUTXORelease']])
   assert.equal((await h.wallet.release())[0], undefined)
-  assert.equal(h.calls[0][0], 'release')
+  assert.deepEqual(h.calls, [['clearSettingsUTXORelease'], ['release']])
 })
 
 test('lock rejects a signature result after immediate SDK dispatch', async () => {
@@ -289,9 +302,11 @@ test('cold unlock reconciles SDK identity and already-unlocked errors are not au
   assert.equal((await h.store.unlockWallet('correct-password'))[0], undefined)
   assert.equal(h.state.locked, false)
   h.identity.assertWalletIdentityReady()
-  for (const method of ['getWalletAddress', 'getWalletPubkey', 'getWalletCatalog']) {
-    assert.ok(h.calls.some(([name]) => name === method), method)
-  }
+  assert.deepEqual(h.calls, [
+    ['clearSettingsUTXORelease'], ['unlockWallet', 'correct-password'], ['getWalletCatalog'],
+  ])
+  assert.equal(h.state.address, 'address')
+  assert.equal(h.state.pubkey, 'pubkey')
   assert.equal(h.state.walletId, '1')
   assert.equal(h.state.accountIndex, 0)
   assert.equal(h.state.rootAccountId, 'root-account')
@@ -308,16 +323,17 @@ test('cold unlock reconciles SDK identity and already-unlocked errors are not au
   assert.doesNotMatch(wrapperSource, /_isAlreadyUnlocked|async lockWallet/)
 })
 
-test('lock during an unlock storage write cannot reopen the UI', async () => {
+test('lock while an unlock is reading the SDK catalog cannot reopen the UI', async () => {
   const h = walletSessionFixture()
   await h.store.lockWallet()
   let resume
-  h.handlers.persistLocked = (locked) => locked ? undefined : new Promise(resolve => { resume = resolve })
+  h.handlers.getWalletCatalog = () => new Promise(resolve => { resume = resolve })
   const pending = h.store.unlockWallet('correct-password')
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(typeof resume, 'function')
   await h.store.lockWallet()
-  resume()
+  resume({ code: 0, data: { wallets: h.state.wallets, current_wallet_id: '1',
+    current_account_index: 0, root_account_id: 'root-account' } })
   const [error, result] = await pending
   assert.match(error.message, /session changed/)
   assert.equal(result, undefined)
@@ -556,4 +572,445 @@ test('ordinary wallet/account switching and signing do not request a password', 
   await h.store.switchToAccount(0)
   assert.equal((await h.wallet.signMessage('message'))[0], undefined)
   assert.ok(h.calls.filter(([name]) => name === 'switchWallet').every(call => call[2] === ''))
+})
+
+
+test('network reload persists only the target, notifies the old DApp, and preserves the session on write failure', async () => {
+  for (const fail of [true, false]) {
+    const h = walletSessionFixture()
+    const writes = []
+    h.handlers.writePreference = async (key, value) => {
+      writes.push([key, value])
+      if (fail) throw new Error('storage write failed')
+    }
+    const scope = await h.grants.getCurrentDappScope()
+    const origin = 'https://app.example'
+    await h.grants.createDappGrant({ ...scope, origin, createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000, capabilities: ['accounts:read'], sessionOnly: true })
+    const disconnects = []
+    const notified = new Promise(resolve => {
+      h.dappEvents.registerReadyDappIdentitySink(origin, event => { disconnects.push(event.reason); resolve() })
+    })
+    const result = h.store.prepareNetworkReload('mainnet')
+    if (fail) {
+      await assert.rejects(result, /storage write failed/)
+      assert.equal(h.state.network, 'testnet')
+      assert.equal(h.session.isWalletSessionUnlocked(), true)
+      assert.equal(h.store.isSwitchingNetwork.value, false)
+      assert.equal(h.calls.length, 0)
+      assert.deepEqual(disconnects, [])
+    } else {
+      assert.equal(await result, true)
+      await notified
+      assert.deepEqual(disconnects, ['wallet_scope_changed'])
+      assert.equal(h.state.network, 'testnet', 'the outgoing page retains its old identity')
+      assert.equal(h.state.locked, true)
+      assert.equal(h.session.isWalletSessionUnlocked(), false)
+      assert.deepEqual(h.calls, [['clearSettingsUTXORelease'], ['release']])
+    }
+    assert.deepEqual(writes, [['network', 'mainnet']])
+  }
+})
+
+test('regtest runtime fields never open a preferences transaction', async () => {
+  const types = loadModule('../../types/index.ts')
+  let value = JSON.stringify({ version: 1, revision: 1, state: { network: types.Network.TESTNET } })
+  let transactions = 0
+  const { walletStorage } = loadModule('../../lib/walletStorage.ts', {
+    '@/types': types,
+    '@/utils/networkMode': { isRegtestBuild: true, defaultWalletEnv: 'dev', defaultWalletNetwork: types.Network.REGTEST },
+    './storage-adapter': { Storage: {
+      get: async () => ({ value }),
+      update: async ({ update }) => { transactions++; return value = update(value) },
+    } },
+  })
+  await walletStorage.initializeState()
+  walletStorage.setRuntimeLocked(false)
+  await walletStorage.batchUpdate({ hasWallet: true, walletId: '1' })
+  assert.equal(transactions, 0)
+  assert.equal(walletStorage.getValue('locked'), false)
+  assert.equal(walletStorage.getValue('network'), types.Network.REGTEST)
+  await walletStorage.setValue('language', 'zh')
+  assert.equal(transactions, 1)
+  assert.equal(JSON.parse(value).state.network, types.Network.TESTNET)
+  assert.equal(walletStorage.getValue('network'), types.Network.REGTEST)
+})
+
+test('persistent storage is requested once, never rechecked after admission, and denial is not remembered', async () => {
+  const values = new Map()
+  let requests = 0, checks = 0
+  const globals = {
+    localStorage: { getItem: k => values.get(k), setItem: (k, v) => values.set(k, v) },
+    navigator: { storage: { persisted: async () => { checks++; return false },
+      persist: async () => ++requests > 1 } },
+  }
+  const openWallet = () => loadModule('../../lib/walletPersistence.ts', {}, globals).checkWalletPersistence
+  const first = openWallet()
+  assert.equal(await first(), 'denied')
+  assert.equal(await first(), 'denied')
+  const retry = openWallet()
+  assert.equal(await retry(), 'granted')
+  assert.equal(await openWallet()(), 'granted')
+  assert.equal(requests, 2)
+  assert.equal(checks, 2)
+})
+
+test('wallet falls back only when its writable IndexedDB probe succeeds', async () => {
+  for (const [storage, writable, expected, probeCount] of [
+    [{ persisted: async () => true, persist: async () => { throw new Error('already granted') } }, true, 'granted', 0],
+    [{ persist: async () => false }, true, 'best-effort', 1],
+    [undefined, true, 'best-effort', 1],
+    [{ persist: async () => { throw new Error('permission request failed') } }, true, 'best-effort', 1],
+    [{ persist: async () => false }, false, 'unavailable', 1],
+    [undefined, false, 'unavailable', 1],
+  ]) {
+    const values = new Map()
+    const { checkWalletStorage } = loadModule('../../lib/walletPersistence.ts', {}, {
+      navigator: { storage },
+      localStorage: { getItem: k => values.get(k), setItem: (k, v) => values.set(k, v) },
+    })
+    let calls = 0
+    assert.equal(await checkWalletStorage(async () => {
+      calls++
+      if (!writable) throw new Error('database write failed')
+    }), expected)
+    assert.equal(calls, probeCount)
+    assert.equal(values.size, expected === 'granted' ? 1 : 0)
+  }
+})
+
+test('asset cache stores only statistics and skips an unchanged summary', async () => {
+  const assetContext = loadModule('../../lib/assetContext.ts')
+  let stored, writes = 0
+  const cache = loadModule('../../lib/assetSnapshotStorage.ts', {
+    './assetContext': assetContext,
+    './storage-adapter': { Storage: {
+      get: async () => ({ value: stored }),
+      set: async ({ value }) => { stored = value; writes++ },
+    } },
+  })
+  const context = { env: 'dev', network: 'regtest', chain: 'btc', address: 'address', walletId: '1', accountIndex: 0 }
+  const snapshot = cache.buildAssetSnapshotFromAssets([{ Utxos: ['point'], Amount: 5 }], [{ protocol: '', utxos: ['point'], amount: 5 }], 5)
+  await cache.saveAssetSnapshot(context, snapshot)
+  await cache.saveAssetSnapshot(context, { ...snapshot, updatedAt: snapshot.updatedAt + 1 })
+  assert.equal(writes, 1)
+  assert.doesNotMatch(stored, /utxos|point/i)
+  assert.equal((await cache.loadAssetSnapshot(context)).plainList[0].amount, 5)
+})
+
+
+test('network preference for reload is durable without publishing an in-page identity change', async () => {
+  const types = loadModule('../../types/index.ts')
+  let value = JSON.stringify({ version: 1, revision: 1, state: { network: types.Network.TESTNET, language: 'zh' } })
+  const open = () => loadModule('../../lib/walletStorage.ts', {
+    '@/types': types,
+    '@/utils/networkMode': { isRegtestBuild: false, defaultWalletEnv: 'prd', defaultWalletNetwork: types.Network.MAINNET },
+    './storage-adapter': { Storage: {
+      get: async () => ({ value }),
+      update: async ({ update }) => { value = update(value); return value },
+    } },
+  }).walletStorage
+  const oldPage = open()
+  await oldPage.initializeState()
+  const changes = []
+  oldPage.subscribe(key => changes.push(key))
+  await oldPage.persistNetworkForReload(types.Network.MAINNET)
+  assert.equal(oldPage.getValue('network'), types.Network.TESTNET)
+  assert.deepEqual(changes, [])
+  assert.equal(JSON.parse(value).state.locked, undefined)
+  const nextPage = open()
+  await nextPage.initializeState()
+  assert.equal(nextPage.getValue('network'), types.Network.MAINNET)
+  assert.equal(nextPage.getValue('language'), 'zh')
+})
+
+
+test('asset snapshots skip superseded writes per key and continue after a failure', async () => {
+  const assetContext = loadModule('../../lib/assetContext.ts')
+  const stored = new Map()
+  const attempts = []
+  let releaseWrite, startWrite, failWrite, startFailure
+  const started = new Promise(resolve => { startWrite = resolve })
+  const failureStarted = new Promise(resolve => { startFailure = resolve })
+  const cache = loadModule('../../lib/assetSnapshotStorage.ts', {
+    './assetContext': assetContext,
+    './storage-adapter': { Storage: {
+      get: async ({ key }) => ({ value: stored.get(key) }),
+      set: async ({ key, value }) => {
+        const amount = JSON.parse(value).totalSats
+        attempts.push(amount)
+        if (amount === 20) {
+          await new Promise(resolve => { releaseWrite = resolve; startWrite() })
+        }
+        if (amount === 30) {
+          await new Promise(resolve => { failWrite = resolve; startFailure() })
+          throw new Error('snapshot write failed')
+        }
+        stored.set(key, value)
+      },
+    } },
+  })
+  const context = { env: 'dev', network: 'regtest', chain: 'btc', address: 'address', walletId: '1', accountIndex: 0 }
+  const otherAccount = { ...context, accountIndex: 1 }
+  const save = (amount, scope = context) =>
+    cache.saveAssetSnapshot(scope, cache.buildAssetSnapshotFromAssets([], [], amount))
+
+  await save(10)
+  const delayed = save(20)
+  await started
+  const superseded = save(25)
+  const latest = save(10)
+  const duplicate = save(10)
+  await save(7, otherAccount)
+  assert.deepEqual(attempts, [10, 20, 7])
+  releaseWrite()
+  await Promise.all([delayed, superseded, latest, duplicate])
+  assert.deepEqual(attempts, [10, 20, 7, 10])
+  assert.equal(cache.peekAssetSnapshot(context).totalSats, 10)
+  assert.equal((await cache.loadAssetSnapshot(context)).totalSats, 10)
+
+  const failed = save(30)
+  await failureStarted
+  const queued = save(40)
+  failWrite()
+  await Promise.all([failed, queued])
+  assert.deepEqual(attempts, [10, 20, 7, 10, 30, 40])
+  assert.equal((await cache.loadAssetSnapshot(context)).totalSats, 40)
+})
+
+test('account views share reads, follow intervening events, and reuse retry responses', async () => {
+  const callbacks = new Map()
+  const window = {
+    addEventListener: (name, callback) => callbacks.set(name, callback),
+    removeEventListener: name => callbacks.delete(name),
+  }
+  const document = { visibilityState: 'visible', ...window }
+  const wallet = vue.reactive({hasWallet: true, walletId: '1', network: 'testnet', accountIndex: 0})
+  const pending = []
+  const view = (state, extra = {}) => ({state, backup_risk: 'unconfirmed', ...extra})
+  let retries = 0
+  const failures = []
+  const accountSDK = {
+    getAccountView: () => new Promise((resolve, reject) => { pending.push(resolve); failures.push(reject) }),
+    refreshAccount: async () => { retries++; return view('syncing') },
+  }
+  const { useAccountManagementStore } = loadModule('../../store/accountManagement.ts', {
+    vue,
+    pinia: {defineStore: (_, setup) => setup},
+    '@/utils/accountManagement': accountSDK,
+    './wallet': {useWalletStore: () => wallet},
+  }, {window, document})
+  const store = useAccountManagementStore()
+  store.start()
+  const combined = Promise.all([store.refresh(), store.refresh()])
+  await Promise.resolve()
+  assert.equal(pending.length, 1)
+  callbacks.get('visibilitychange')()
+  callbacks.get('sat20:account-status-updated')()
+  callbacks.get('sat20:account-status-updated')()
+  pending[0](view('old'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(pending.length, 2)
+  assert.equal(store.status.value, null)
+  pending[1](view('ready'))
+  await combined
+  await store.retryNow()
+  assert.equal(retries, 1)
+  assert.equal(store.status.value.state, 'syncing')
+  assert.equal(pending.length, 2, 'retry already returned a complete view')
+  const old = store.refresh()
+  await Promise.resolve()
+  wallet.accountIndex = 1
+  await vue.nextTick()
+  assert.equal(pending.length, 4)
+  pending[2](view('old account'))
+  await old
+  assert.notEqual(store.status.value?.state, 'old account')
+  pending[3](view('ready'))
+  await store.refresh()
+  document.visibilityState = 'hidden'
+  callbacks.get('visibilitychange')()
+  document.visibilityState = 'visible'
+  callbacks.get('visibilitychange')()
+  await Promise.resolve()
+  assert.equal(pending.length, 4, 'unchanged view is reused on return')
+
+  document.visibilityState = 'hidden'
+  callbacks.get('visibilitychange')()
+  callbacks.get('sat20:account-status-updated')()
+  callbacks.get('sat20:account-status-updated')()
+  await Promise.resolve()
+  assert.equal(pending.length, 4, 'background events only mark the view dirty')
+  document.visibilityState = 'visible'
+  callbacks.get('visibilitychange')()
+  await Promise.resolve()
+  assert.equal(pending.length, 5, 'one read catches up with both updates')
+  pending[4](view('updated while hidden'))
+  await store.refresh()
+  assert.equal(store.status.value.state, 'updated while hidden')
+
+  callbacks.get('sat20:account-status-updated')()
+  const failedRead = store.refresh()
+  await Promise.resolve()
+  failures[5](new Error('status read failed'))
+  await failedRead
+  assert.equal(store.statusReadFailed.value, true)
+  callbacks.get('visibilitychange')()
+  await Promise.resolve()
+  assert.equal(pending.length, 7, 'returning to the foreground retries a failed read')
+  pending[6](view('recovered'))
+  await store.refresh()
+  assert.equal(store.status.value.state, 'recovered')
+  store.stop()
+})
+
+test('wallet catalog emits an account status update only when its content changes', async () => {
+  const events = []
+  const h = walletSessionFixture({
+    window: { dispatchEvent: event => events.push(event.type) },
+    CustomEvent: class { constructor(type) { this.type = type } },
+  })
+  await h.store.syncWalletCatalog()
+  assert.deepEqual(events, ['sat20:account-status-updated'])
+  events.length = 0
+  const updates = []
+  h.handlers.writePreference = (key) => updates.push(key)
+  await h.store.syncWalletCatalog()
+  assert.deepEqual(events, [])
+  assert.deepEqual(updates, [], 'an unchanged catalog need not be cloned or republished')
+  h.handlers.getWalletCatalog = async () => ({ code: 0, data: {
+    current_wallet_id: '1', current_account_index: 0, root_account_id: 'root-account',
+    wallets: [{ id: '1', name: 'Renamed', fingerprint: 'wallet-fingerprint', accounts: [{
+      index: 0, name: 'Account 1', did: '', address: 'address', pub_key: 'pubkey', account_id: 'root-account',
+    }] }],
+  } })
+  await h.store.syncWalletCatalog()
+  assert.deepEqual(events, ['sat20:account-status-updated'])
+})
+
+test('background catalog yields a stale bridge response without publishing it', async () => {
+  const h = walletSessionFixture()
+  let resume
+  h.handlers.getWalletCatalog = () => new Promise(resolve => { resume = resolve })
+  const result = h.store.syncManagedWalletCatalog()
+  await new Promise(resolve => setImmediate(resolve))
+  const generation = h.identity.beginWalletIdentityTransition()
+  h.identity.completeWalletIdentityTransition(generation)
+  resume({code: 0, data: {wallets: [], current_wallet_id: '2', current_account_index: 0, root_account_id: ''}})
+  assert.equal(await result, false, 'the event may be retried for the new identity')
+  assert.equal(h.state.walletId, '1')
+  assert.equal(h.state.locked, false)
+})
+
+test('background catalog reconciles only catalog events and does not drop a raced identity switch', async () => {
+  const source = readFileSync(new URL('../../entrypoints/popup/App.vue', import.meta.url), 'utf8')
+  const body = source.slice(source.indexOf('const catalogRefreshPending'), source.indexOf('const getWalletStatus'))
+  assert.match(source, /addEventListener\("sat20:wallet-catalog-updated", markManagedWalletCatalogChanged\)/)
+  assert.match(source, /removeEventListener\("sat20:wallet-catalog-updated", markManagedWalletCatalogChanged\)/)
+  assert.doesNotMatch(source, /addEventListener\("sat20:wallet-data-updated"/)
+  const seen = []
+  const pending = []
+  const walletStore = vue.reactive({
+    hasWallet: true, locked: true, isSwitchingWallet: false, isSwitchingAccount: false, isSwitchingNetwork: false,
+    syncManagedWalletCatalog: () => new Promise(resolve => {
+      seen.push('read')
+      pending.push(resolve)
+    }),
+  })
+  const scope = vue.effectScope()
+  try {
+    const { markManagedWalletCatalogChanged } = scope.run(() => loadSource(
+      body + '\nexport {markManagedWalletCatalogChanged}', {}, {walletStore, ref: vue.ref, watch: vue.watch},
+    ))
+    markManagedWalletCatalogChanged()
+    markManagedWalletCatalogChanged()
+    await vue.nextTick()
+    assert.deepEqual(seen, [], 'a locked session must not read the catalog')
+    walletStore.locked = false
+    await vue.nextTick()
+    assert.deepEqual(seen, ['read'])
+    walletStore.isSwitchingAccount = true
+    pending[0](false)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(seen, ['read'])
+    walletStore.isSwitchingAccount = false
+    await vue.nextTick()
+    assert.deepEqual(seen, ['read', 'read'], 'reconcile a discarded read after the switch')
+    pending[1](true)
+    await vue.nextTick()
+  } finally {
+    scope.stop()
+  }
+})
+
+test('confirming the paid storage plan reads account status only once', async () => {
+  const source = readFileSync(new URL('../../entrypoints/popup/pages/wallet/settings/account-management/Index.vue', import.meta.url), 'utf8')
+  const body = source.slice(source.indexOf('const runPaymentAction'), source.indexOf('const cancelStorage'))
+  const calls = []
+  const payment = {value: null}
+  const storage = {value: null}
+  const accountSDK = {confirmStorage: async option => {
+    calls.push('confirm')
+    return {option}
+  }}
+  const accountState = {refresh: async () => { calls.push('refresh') }}
+  const {selectStorage, confirmPayment} = loadSource(
+    'let paymentAction;\n' + body + '\nexport {selectStorage, confirmPayment}', {},
+    {payment, storage, accountSDK, accountState, run: async callback => await callback()},
+  )
+  const option = {id: 'paid', payment: {}}
+  selectStorage(option)
+  assert.deepEqual(calls, [])
+  await confirmPayment()
+  assert.equal(storage.value.option, option)
+  assert.deepEqual(calls, ['confirm', 'refresh'])
+  await confirmPayment()
+  assert.deepEqual(calls, ['confirm', 'refresh'])
+})
+
+test('channel inventory and review affordances are relayed from one SDK overview', async () => {
+  const address = 'local-channel'
+  const rgb = { Protocol: 'rgb11', Type: 'f', Ticker: 'sample@fa12' }
+  const plain = { Protocol: '', Type: '', Ticker: '' }
+  const aggregate = { Protocol: '', Type: '*', Ticker: '' }
+  let active = true
+  let overview = { address, state: 'active', canReviewExpand: true, addressAssets: [
+    { Name: rgb, Amount: '12.03' },
+    { Name: plain, Amount: '777' },
+  ] }
+  const { useChannelStore } = loadModule('../../store/channel.ts', {
+    '@/utils/stp': { __esModule: true, default: {
+      getCurrentChannel: async () => [undefined, active ? { json: JSON.stringify({ address, channelId: address, status: 16 }) } : null],
+      getChannelOverview: async () => [undefined, overview],
+    } },
+    '@/utils/walletViews': {},
+    pinia: { defineStore: (_name, setup) => setup },
+    vue,
+  })
+  const channel = useChannelStore()
+  const assets = () => JSON.parse(JSON.stringify(channel.addressAssets.value))
+  await channel.refreshChannelFunding()
+  assert.equal(channel.fundingError.value, '')
+  assert.equal(channel.fundingView.value.canReviewExpand, true)
+  assert.deepEqual(assets(), [
+    { Name: rgb, Amount: '12.03' },
+    { Name: plain, Amount: '777' },
+  ])
+
+  overview = { address, state: 'active' }
+  await channel.refreshChannelFunding()
+  assert.match(channel.fundingError.value, /Channel assets are unavailable/)
+  assert.deepEqual(assets(), [])
+
+  active = false
+  overview = { address, state: 'pending', addressAssets: [{ Name: aggregate, Amount: '40000' }] }
+  await channel.refreshChannelFunding()
+  assert.equal(channel.fundingError.value, '')
+  assert.deepEqual(assets(), [{ Name: aggregate, Amount: '40000' }])
+  assert.equal(channel.fundingView.value.fundingAction, undefined, 'funded address rows do not imply an allowed action')
+
+  overview = { address, state: 'staked', stakeAsset: 'ordx:f:stake', stakeAmount: '40000', addressAssets: [] }
+  await channel.refreshChannelFunding()
+  assert.equal(channel.fundingView.value.state, 'staked')
+  assert.equal(channel.fundingView.value.stakeAmount, '40000')
 })

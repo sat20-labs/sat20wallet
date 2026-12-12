@@ -11,22 +11,21 @@ import (
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
-// RGB11 assets share the runtime used by every public channel template.
-// Metadata is either derived from local consensus validation or read from the
-// already authenticated L2 registry. L1 indexers never invent RGB metadata.
-func (p *ContractRuntimeBase) contractAssetTicker() *indexer.TickerInfo {
-	if p.stp == nil || p.runtime == nil {
-		return nil
+// A public RGB11 ticker fallback uses only the authenticated L2 registry.
+func (rgb11STPProtocol) fallbackPublicTicker(p *ContractRuntimeBase, name *indexer.AssetName) *indexer.TickerInfo {
+	if manager := p.stp.GetWalletMgr(); manager != nil {
+		return manager.GetSendTickerInfo_SatsNet(name)
 	}
-	name := p.runtime.GetAssetName()
-	info := p.stp.GetTickerInfo(name)
-	if name.Protocol == rgb11wallet.Protocol && info == nil && p.stp.GetWalletMgr() != nil {
-		info = p.stp.GetWalletMgr().GetSendTickerInfo_SatsNet(name)
-	}
-	if info != nil && info.AssetName != *name {
-		return nil
-	}
-	return info
+	return nil
+}
+
+func (rgb11STPProtocol) initializePublicTicker(p *ContractRuntimeBase) {
+	p.N = 0
+	p.publicAssetMetadataInitialized = true
+}
+
+func (rgb11STPProtocol) restorePublicMetadata(p *ContractRuntimeBase) error {
+	return p.restoreRGB11PublicMetadata()
 }
 
 func (p *ContractRuntimeBase) rgb11PublicContract() bool {
@@ -85,7 +84,7 @@ func (p *ContractRuntimeBase) checkRGB11PublicLedgerPrecision(precision int) err
 }
 
 func (p *ContractRuntimeBase) applyRGB11PublicMetadata(metadata *rgb11PublicMetadata) error {
-	if p.rgb11MetadataInitialized && p.Divisibility != metadata.Precision {
+	if p.publicAssetMetadataInitialized && p.Divisibility != metadata.Precision {
 		return fmt.Errorf("RGB11 public genesis precision cannot change")
 	}
 	if err := p.checkRGB11PublicLedgerPrecision(metadata.Precision); err != nil {
@@ -93,7 +92,7 @@ func (p *ContractRuntimeBase) applyRGB11PublicMetadata(metadata *rgb11PublicMeta
 	}
 	p.N, p.Divisibility = 0, metadata.Precision
 	p.dealDivisibility = min(metadata.Precision, DEAL_DIVISIBILITY)
-	p.rgb11MetadataInitialized = true
+	p.publicAssetMetadataInitialized = true
 	return nil
 }
 

@@ -79,8 +79,16 @@ const { network, isSwitchingNetwork } = storeToRefs(walletStore)
 const handleNetworkChange = async (value: any) => {
   if (!value || value === network.value || isSwitchingNetwork.value) return
   if (!await confirmPendingBackupRisk(key => t(key))) return
-  const changed = await walletStore.setNetwork(value as Network)
-  if (changed) restartApp()
+  try {
+    if (await walletStore.prepareNetworkReload(value as Network)) restartApp()
+  } catch (error) {
+    console.error('Network switch failed:', error)
+    toast({
+      title: t('common.error'),
+      description: error instanceof Error ? error.message : t('pwaUi.network.switchFailed'),
+      variant: 'destructive',
+    })
+  }
 }
 
 const { locale, t } = useI18n()

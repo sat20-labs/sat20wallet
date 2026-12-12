@@ -128,6 +128,9 @@ func (ordxSTPRules) ValidateAsset(name *indexer.AssetName, operation STPAssetOpe
 	}
 	switch name.Type {
 	case indexer.ASSET_TYPE_NFT:
+		if operation == STPOpExpand {
+			return fmt.Errorf("Ordinals cannot be added to a channel by expansion")
+		}
 		// The indexer also represents the generic inscription collection with
 		// an empty ticker. Do not apply fungible-token naming rules to it.
 		return nil

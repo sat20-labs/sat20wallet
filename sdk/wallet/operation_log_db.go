@@ -30,6 +30,9 @@ func (m *OperationLogManager) saveLocked(record *OperationLogRecord) error {
 	if err != nil {
 		return err
 	}
+	if record.Action == "account_autopay_fund" {
+		operationAutopayLogEpoch++
+	}
 	return m.db.Write([]byte(operationLogRecordKey(record.ID)), encoded)
 }
 

@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
 func TestRGB11BackupNetworkWaitDoesNotBlockRGBState(t *testing.T) {
@@ -14,10 +16,13 @@ func TestRGB11BackupNetworkWaitDoesNotBlockRGBState(t *testing.T) {
 	defer func() { _chain = oldChain }()
 
 	manager, baselineRemote := newRGB11OnlineLockTestManager(t)
-	remote := &blockedAccountConfigHTTP{
-		rgb11MemoryDKVSHTTP: baselineRemote,
-		started:             make(chan struct{}), release: make(chan struct{}),
+	// A clean, warm account can sync without network; create real backup
+	// work before holding the actual endpoint-bound height response.
+	if err := manager.UpdateWalletName(manager.GetCurrentWalletId(), "RGB lock audit pending backup"); err != nil {
+		t.Fatal(err)
 	}
+	remote := newAccountActiveSyncGateHTTP(baselineRemote, func(req dkvsindexer.ActiveSyncRequest) bool { return req.PageSize == 1 })
+	remote.armed.Store(true)
 	manager.http = remote
 	client, err := manager.accountDKVSClient()
 	if err != nil {
@@ -57,7 +62,10 @@ func TestRGB11BackupNetworkWaitDoesNotBlockRGBState(t *testing.T) {
 	}
 	releaseRemote()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("managed backup did not complete successfully: %v", err)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("managed operation did not finish after network release")
 	}

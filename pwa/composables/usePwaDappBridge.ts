@@ -318,14 +318,10 @@ export function usePwaDappBridge(iframeWindow: () => Window | null, currentUrl: 
     }
 
     if (action === 'listRGB11Tickers') {
-      const result = unwrapTuple(await sat20Wallet.getRGB11View())
+      const result = unwrapTuple(await sat20Wallet.getAssetTickerCatalog('rgb11'))
       assertWalletIdentityReady(identityGeneration)
-      if (!result) throw new Error('RGB wallet view is unavailable')
-      return result.assets.flatMap(info => {
-        const [protocol, type, ticker] = info.asset.split(':')
-        return protocol === 'rgb11' && type === 'f' && /^[0-9a-f]{64}$/.test(ticker)
-          ? [{ ticker, displayName: info.canonical_name || 'RGB' }] : []
-      })
+      if (!result) throw new Error('Asset ticker catalog is unavailable')
+      return result
     }
 
     if (action === 'exportPublicRGB11Contract') {

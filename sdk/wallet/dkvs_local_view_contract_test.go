@@ -190,17 +190,23 @@ func TestDKVSLocalViewContract(t *testing.T) {
 		require.NoError(t, m.SubscribeDKVSPrefix(prefix))
 		_, err = m.syncDKVSOnce()
 		require.NoError(t, err)
+		var casReplied bool
 		h.post = func(ctx context.Context, path string, body []byte) ([]byte, error) {
-			if path == "/v3/dkvs/active/sync" {
+			if casReplied && path == "/v3/dkvs/active/sync" {
 				return nil, &net.DNSError{Err: "ACK received; install unavailable", IsTimeout: true}
 			}
-			return remote.SendDKVSPostContext(ctx, path, body)
+			data, err := remote.SendDKVSPostContext(ctx, path, body)
+			if err == nil && path == "/v3/dkvs/records/batch-cas" {
+				casReplied = true
+			}
+			return data, err
 		}
 		s, err := m.dkvs.primaryStore()
 		require.NoError(t, err)
 		_, err = s.Put(dkvsValueMutation{Key: key, Value: []byte("accepted"), Owner: m.wallet, Signature: dkvsSignatureAccount})
 		require.Error(t, err, "must not report locally visible success before install")
 		putErr := err
+		require.True(t, casReplied, "the CAS must reach the endpoint before install fails")
 		entries, err := core.NewReplicaStore(m.db).LoadOutbox(s.client.replicaNamespace)
 		require.NoError(t, err)
 		require.Len(t, entries, 1, "accepted request must remain durably identifiable")

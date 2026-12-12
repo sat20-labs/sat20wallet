@@ -41,13 +41,14 @@ type ChannelAssignment struct {
 }
 
 type ChannelStep struct {
-	Context     ChannelContext      `json:"context"`
-	Sources     []ChannelFunding    `json:"sources"`
-	Assignments []ChannelAssignment `json:"assignments"`
-	DBCIndex    uint32              `json:"dbc_index"`
-	Tx          []byte              `json:"tx"`
-	Consignment []byte              `json:"consignment"`
-	Reveals     [][]byte            `json:"reveals"`
+	Context          ChannelContext      `json:"context"`
+	Sources          []ChannelFunding    `json:"sources"`
+	Assignments      []ChannelAssignment `json:"assignments"`
+	DBCIndex         uint32              `json:"dbc_index"`
+	Tx               []byte              `json:"tx"`
+	Consignment      []byte              `json:"consignment"`
+	Reveals          [][]byte            `json:"reveals"`
+	localAllocations []ValidatedAllocation
 }
 
 // ChannelPackage retains complete real transitions for the candidate and its
@@ -111,6 +112,58 @@ func ReserveChannelDBC(tx *wire.MsgTx, index int) (*wire.TxOut, error) {
 // balance. Repeated construction by either channel perspective is identical.
 func BuildChannelStep(ctx context.Context, sources []ChannelFunding, tx *wire.MsgTx, dbcIndex uint32,
 	assignments []ChannelAssignment, channel ChannelContext, evidence BitcoinEvidenceProvider) (*ChannelStep, error) {
+	return buildChannelStep(ctx, sources, tx, dbcIndex, assignments, channel, evidence, nil)
+}
+
+// LocalChannelFunding is a prepared, wallet-owned candidate source. A caller
+// must bind it to its existing verified receipt and exact local UTXO scope.
+// It does not establish mined, unspent, external, or settlement authority.
+type LocalChannelFunding func(ChannelFunding) ([]ValidatedAllocation, error)
+
+// CheckSource checks that the candidate source has exact local allocations.
+func (local LocalChannelFunding) CheckSource(source ChannelFunding) error {
+	if local == nil {
+		return ErrValidationReceipt
+	}
+	allocations, err := local(source)
+	if err != nil {
+		return err
+	}
+	_, _, err = localChannelSource(source, allocations)
+	return err
+}
+
+// Build constructs an unsigned local candidate with the same deterministic
+// transition as BuildChannelStep. A nil source result uses the normal verifier.
+func (local LocalChannelFunding) Build(ctx context.Context, sources []ChannelFunding, tx *wire.MsgTx, dbcIndex uint32,
+	assignments []ChannelAssignment, channel ChannelContext, evidence BitcoinEvidenceProvider) (*ChannelStep, error) {
+	return buildChannelStep(ctx, sources, tx, dbcIndex, assignments, channel, evidence, local)
+}
+
+// BuildWithFacts additionally returns local Opouts for spending this exact
+// constructed transaction. It does not alter the protocol package or ledger.
+func (local LocalChannelFunding) BuildWithFacts(ctx context.Context, sources []ChannelFunding, tx *wire.MsgTx, dbcIndex uint32,
+	assignments []ChannelAssignment, channel ChannelContext, evidence BitcoinEvidenceProvider) (*ChannelStep, error) {
+	if local == nil {
+		return nil, ErrValidationReceipt
+	}
+	return buildChannelStep(ctx, sources, tx, dbcIndex, assignments, channel, evidence, local, true)
+}
+
+func (step *ChannelStep) BuiltChannelAllocations() []ValidatedAllocation {
+	if step == nil {
+		return nil
+	}
+	out := append([]ValidatedAllocation(nil), step.localAllocations...)
+	for i := range out {
+		out[i].Amount = *out[i].Amount.Clone()
+	}
+	return out
+}
+
+func buildChannelStep(ctx context.Context, sources []ChannelFunding, tx *wire.MsgTx, dbcIndex uint32,
+	assignments []ChannelAssignment, channel ChannelContext, evidence BitcoinEvidenceProvider,
+	local LocalChannelFunding, collectFacts ...bool) (*ChannelStep, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -149,34 +202,23 @@ func BuildChannelStep(ctx context.Context, sources []ChannelFunding, tx *wire.Ms
 		if !seenInputs[source.OutPoint] || (i > 0 && ordered[i-1].OutPoint == source.OutPoint) {
 			return nil, fmt.Errorf("RGB11 source is absent or duplicated in Bitcoin inputs")
 		}
-		validated, err := ValidateChannelFunding(ctx, source, evidence, nativeproof.Prepared, channel.BitcoinNetwork)
+		name, amount, sourceID, refs, err := channelSourceFacts(ctx, source, evidence, channel.BitcoinNetwork, local)
 		if err != nil {
 			return nil, err
 		}
 		if i == 0 {
-			asset, precision = validated.Asset.Name, validated.Asset.Amount.Precision
-			contractID, err = consensus.ParseContractID(validated.ContractID)
-			if err != nil {
-				return nil, err
-			}
-		} else if asset != validated.Asset.Name || precision != validated.Asset.Amount.Precision {
+			asset, precision, contractID = name, amount.Precision, sourceID
+		} else if sourceID != contractID || asset != name || precision != amount.Precision {
 			return nil, fmt.Errorf("mixed RGB11 contracts require a multi-contract Bitcoin commitment")
 		}
-		total.Add(total, validated.Asset.Amount.Value)
-		point, err := wire.NewOutPointFromString(source.OutPoint)
-		if err != nil {
-			return nil, err
-		}
-		for _, state := range validated.History.HistoricalStates {
-			if state.Outpoint.TxID != [32]byte(point.Hash) || state.Outpoint.Vout != point.Index {
-				continue
-			}
-			if seenRefs[state.Reference] {
+		total.Add(total, amount.Value)
+		for _, ref := range refs {
+			if seenRefs[ref] {
 				return nil, fmt.Errorf("duplicate RGB11 source Opout")
 			}
-			seenRefs[state.Reference] = true
-			inputs = append(inputs, operations.TransitionInput{OperationID: state.Reference.OperationID,
-				AssignmentType: uint16(state.Reference.AssignmentType), Index: state.Reference.Index})
+			seenRefs[ref] = true
+			inputs = append(inputs, operations.TransitionInput{OperationID: ref.OperationID,
+				AssignmentType: uint16(ref.AssignmentType), Index: ref.Index})
 		}
 		container, err := consignment.Decode(source.Consignment)
 		if err != nil {
@@ -234,7 +276,7 @@ func BuildChannelStep(ctx context.Context, sources []ChannelFunding, tx *wire.Ms
 	if assigned.Cmp(total) != 0 {
 		return nil, fmt.Errorf("RGB11 channel assignments do not conserve source quantity")
 	}
-	transition, _, err := operations.BuildTransition(operations.TransitionSpec{ContractID: [32]byte(contractID), Nonce: binary.LittleEndian.Uint64(seed[:8]),
+	transition, transitionFact, err := operations.BuildTransition(operations.TransitionSpec{ContractID: [32]byte(contractID), Nonce: binary.LittleEndian.Uint64(seed[:8]),
 		TransitionType: 10000, Inputs: inputs, Outputs: outputs})
 	if err != nil {
 		return nil, err
@@ -277,8 +319,101 @@ func BuildChannelStep(ctx context.Context, sources []ChannelFunding, tx *wire.Ms
 	if err != nil {
 		return nil, err
 	}
-	return &ChannelStep{Context: channel, Sources: ordered, Assignments: orderedAssignments, DBCIndex: dbcIndex,
-		Tx: encoded, Consignment: raw, Reveals: reveals}, nil
+	step := &ChannelStep{Context: channel, Sources: ordered, Assignments: orderedAssignments, DBCIndex: dbcIndex,
+		Tx: encoded, Consignment: raw, Reveals: reveals}
+	if len(collectFacts) != 0 && collectFacts[0] {
+		// BuildTransition orders concealed assignments by secret bytes,
+		// not by the order of their Bitcoin outputs.
+		sorted := append([][32]byte(nil), terminals...)
+		sort.Slice(sorted, func(i, j int) bool { return bytes.Compare(sorted[i][:], sorted[j][:]) < 0 })
+		indexes := make(map[[32]byte]uint32, len(sorted))
+		for i, terminal := range sorted {
+			if i > 0 && sorted[i-1] == terminal {
+				return nil, ErrValidationReceipt
+			}
+			indexes[terminal] = uint32(i)
+		}
+		op := hex.EncodeToString(transitionFact.OperationID[:])
+		id := unsigned.TxID()
+		for i, assignment := range orderedAssignments {
+			step.localAllocations = append(step.localAllocations, ValidatedAllocation{
+				OutPoint: fmt.Sprintf("%s:%d", id, assignment.OutputIndex), AssetName: asset,
+				Amount: *assignment.Amount.Clone(), OperationID: op, AssignmentType: 4000,
+				AssignmentIndex: indexes[terminals[i]], StateClass: "fungible",
+			})
+		}
+	}
+	return step, nil
+}
+
+func channelSourceFacts(ctx context.Context, source ChannelFunding, evidence BitcoinEvidenceProvider, network string,
+	local LocalChannelFunding) (name indexer.AssetName, amount indexer.Decimal, contract consensus.ContractID, refs []schemas.InputRef, err error) {
+	if local != nil {
+		allocations, lookupErr := local(source)
+		if lookupErr != nil {
+			err = lookupErr
+			return
+		}
+		if allocations != nil {
+			name, amount = source.AssetName, source.Amount
+			contract, refs, err = localChannelSource(source, allocations)
+			return
+		}
+	}
+	validated, err := ValidateChannelFunding(ctx, source, evidence, nativeproof.Prepared, network)
+	if err != nil {
+		return
+	}
+	contract, err = consensus.ParseContractID(validated.ContractID)
+	if err != nil {
+		return
+	}
+	point, err := wire.NewOutPointFromString(source.OutPoint)
+	if err != nil {
+		return
+	}
+	name, amount = validated.Asset.Name, validated.Asset.Amount
+	for _, state := range validated.History.HistoricalStates {
+		if state.Outpoint.TxID == [32]byte(point.Hash) && state.Outpoint.Vout == point.Index {
+			refs = append(refs, state.Reference)
+		}
+	}
+	return
+}
+
+func localChannelSource(source ChannelFunding, allocations []ValidatedAllocation) (consensus.ContractID, []schemas.InputRef, error) {
+	var empty consensus.ContractID
+	id, err := channelFundingContractID(source)
+	if err != nil {
+		return empty, nil, err
+	}
+	contract, err := consensus.ParseContractID(id)
+	if err != nil {
+		return empty, nil, err
+	}
+	refs := make([]schemas.InputRef, 0, len(allocations))
+	amount := new(big.Int)
+	for _, allocation := range allocations {
+		if allocation.OutPoint != source.OutPoint || allocation.AssetName != source.AssetName ||
+			allocation.StateClass != "fungible" || allocation.AssignmentType != 4000 ||
+			allocation.AssignmentIndex > 65535 || allocation.Amount.Precision != source.Amount.Precision ||
+			allocation.Amount.Validate() != nil || allocation.Amount.Sign() <= 0 {
+			return empty, nil, ErrValidationReceipt
+		}
+		op, err := hex.DecodeString(allocation.OperationID)
+		if err != nil || len(op) != 32 {
+			return empty, nil, ErrValidationReceipt
+		}
+		var opID [32]byte
+		copy(opID[:], op)
+		refs = append(refs, schemas.InputRef{OperationID: opID,
+			AssignmentType: uint64(allocation.AssignmentType), Index: uint16(allocation.AssignmentIndex)})
+		amount.Add(amount, allocation.Amount.Value)
+	}
+	if len(refs) == 0 || amount.Cmp(source.Amount.Value) != 0 {
+		return empty, nil, ErrValidationReceipt
+	}
+	return contract, refs, nil
 }
 
 // ValidateChannelPackage reconstructs every committed transition from its
@@ -286,6 +421,19 @@ func BuildChannelStep(ctx context.Context, sources []ChannelFunding, tx *wire.Ms
 // validate the complete final graph. It returns material facts only.
 func ValidateChannelPackage(ctx context.Context, pkg *ChannelPackage, tx *wire.MsgTx,
 	evidence BitcoinEvidenceProvider) (*ChannelPackageValidation, error) {
+	return checkChannelPackage(ctx, pkg, tx, evidence, nil)
+}
+
+// CheckCandidate reconstructs a wallet's own proposal, not a peer's proof or
+// an observed settlement. It shares the complete reconstruction and graph
+// validation; only exact local root inputs use the candidate lookup above.
+func (local LocalChannelFunding) CheckCandidate(ctx context.Context, pkg *ChannelPackage, tx *wire.MsgTx,
+	evidence BitcoinEvidenceProvider) (*ChannelPackageValidation, error) {
+	return checkChannelPackage(ctx, pkg, tx, evidence, local)
+}
+
+func checkChannelPackage(ctx context.Context, pkg *ChannelPackage, tx *wire.MsgTx,
+	evidence BitcoinEvidenceProvider, local LocalChannelFunding) (*ChannelPackageValidation, error) {
 	if _, err := EncodeChannelPackage(pkg); err != nil {
 		return nil, err
 	}
@@ -319,7 +467,7 @@ func ValidateChannelPackage(ctx context.Context, pkg *ChannelPackage, tx *wire.M
 		if err := candidate.Deserialize(reader); err != nil || reader.Len() != 0 {
 			return nil, fmt.Errorf("invalid RGB11 package Bitcoin transaction")
 		}
-		rebuilt, err := BuildChannelStep(ctx, step.Sources, candidate, step.DBCIndex, step.Assignments, step.Context, evidence)
+		rebuilt, err := buildChannelStep(ctx, step.Sources, candidate, step.DBCIndex, step.Assignments, step.Context, evidence, local)
 		if err != nil {
 			return nil, err
 		}

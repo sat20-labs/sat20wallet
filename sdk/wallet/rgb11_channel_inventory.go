@@ -60,11 +60,19 @@ func (p *Manager) validateRGB11SourceSpend(ctx context.Context, local common.Wal
 	if confirmedSpender != "" && mode != nativeproof.Historical {
 		return nil, fmt.Errorf("confirmed RGB11 source spend requires historical validation")
 	}
-	result, err := p.validateRGB11SourceProof(ctx, local, channelID, source, mode)
+	rgb, err := p.stpRGB11Scope(local)
 	if err != nil {
 		return nil, err
 	}
-	rgb, err := p.stpRGB11Scope(local)
+	evidence := rgb.evidence
+	lookup := p.l1IndexerClient.getIndexedTxOutput
+	if handoff := rgb11DepositHandoffFrom(ctx); handoff != nil {
+		if err := handoff.matchesSource(rgb, channelID, source); err != nil {
+			return nil, err
+		}
+		evidence, lookup = handoff.evidence, handoff.source.client.GetTxOutput
+	}
+	result, err := p.checkRGB11SourceProofWithFacts(ctx, local, channelID, source, mode, evidence)
 	if err != nil {
 		return nil, err
 	}
@@ -115,31 +123,31 @@ func (p *Manager) validateRGB11SourceSpend(ctx context.Context, local common.Wal
 			// can only exist on its consumed ancestors; those are checked.
 			continue
 		}
-		output, err := p.l1IndexerClient.GetTxOutput(point)
+		output, err := lookup(point)
 		if err != nil {
 			// Historical RGB validation proves the exact consuming witness.
 			// A UTXO-only indexer may report a spent output using its own error
 			// vocabulary. Accept absence only after independently observing that
 			// exact Bitcoin spend, never on a missing row or RPC failure alone.
-			spent, evidenceErr := rgb.evidence.GetOutspend(point)
+			spent, evidenceErr := evidence.GetOutspend(point)
 			if confirmedSpender != "" && point == source.Output.OutPointStr {
 				if evidenceErr == nil && spent != nil && spent.Spent &&
 					(spent.SpendingTx == "" || spent.SpendingTx == confirmedSpender) {
-					if _, observed := verifyRGB11ExpectedSpend(rgb.evidence, point, confirmedSpender); observed {
+					if _, observed := verifyRGB11ExpectedSpend(evidence, point, confirmedSpender); observed {
 						continue
 					}
 				}
 				return nil, fmt.Errorf("RGB11 historical source is not spent by its confirmed consumer")
 			}
 			if evidenceErr == nil && spent != nil && spent.Spent &&
-				rgb11KnownObservedChannelSpend(rgb.evidence, point, spent.SpendingTx) {
+				rgb11KnownObservedChannelSpend(evidence, point, spent.SpendingTx) {
 				continue
 			}
 			// Core's outspend RPC only names mempool spenders. Once mined,
 			// use the exact consumer from the validated RGB history, then
 			// independently recheck its confirmed transaction and input.
 			if evidenceErr == nil && spent != nil && spent.Spent && spent.SpendingTx == "" {
-				if _, observed := verifyRGB11ExpectedSpend(rgb.evidence, point, historicalSpenders[point]); observed {
+				if _, observed := verifyRGB11ExpectedSpend(evidence, point, historicalSpenders[point]); observed {
 					continue
 				}
 			}
@@ -157,6 +165,15 @@ func (p *Manager) validateRGB11SourceSpend(ctx context.Context, local common.Wal
 // callers retain the inventory and co-asset checks in validateRGB11SourceSpend.
 func (p *Manager) validateRGB11SourceProof(ctx context.Context, local common.Wallet,
 	channelID string, source *RGB11ChannelSource, mode nativeproof.Mode) (*nativeproof.Result, error) {
+	rgb, err := p.stpRGB11Scope(local)
+	if err != nil {
+		return nil, err
+	}
+	return p.checkRGB11SourceProofWithFacts(ctx, local, channelID, source, mode, rgb.evidence)
+}
+
+func (p *Manager) checkRGB11SourceProofWithFacts(ctx context.Context, local common.Wallet,
+	channelID string, source *RGB11ChannelSource, mode nativeproof.Mode, evidence rgb11wallet.BitcoinEvidenceProvider) (*nativeproof.Result, error) {
 	if source == nil || source.Version != 1 || source.ChannelID != channelID || source.Output == nil ||
 		len(source.Output.Assets) != 1 || source.Output.Assets[0].Name.Protocol != rgb11wallet.Protocol ||
 		source.Output.Assets[0].BindingSat != 0 || len(source.PublicProof) == 0 || local == nil {
@@ -173,14 +190,10 @@ func (p *Manager) validateRGB11SourceProof(ctx context.Context, local common.Wal
 	if !bytes.Equal(script, source.Output.OutValue.PkScript) {
 		return nil, fmt.Errorf("RGB11 source does not belong to fixed channel owner")
 	}
-	rgb, err := p.stpRGB11Scope(local)
-	if err != nil {
-		return nil, err
-	}
 	result, err := nativeproof.Validate(source.PublicProof, nativeproof.Source{
 		Outpoint: source.Output.OutPointStr, Value: source.Output.Value(),
 		PkScript: script, Assets: source.Output.Assets, BitcoinNetwork: GetChainParam().Name,
-	}, rgb11wallet.RGB11BitcoinResolver(ctx, rgb.evidence), mode)
+	}, rgb11wallet.RGB11BitcoinResolver(ctx, evidence), mode)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +244,8 @@ func (p *Manager) RegisterRGB11SettlementSource(ctx context.Context, local commo
 // settlement path. Publicly presented new sources retain normal write checks.
 func (p *Manager) registerRGB11SettlementSource(ctx context.Context, local common.Wallet,
 	channelID string, source *RGB11ChannelSource, observed bool) error {
-	if _, err := p.validateRGB11ChannelSource(ctx, local, channelID, source, nativeproof.Current); err != nil {
+	validated, err := p.validateRGB11ChannelSource(ctx, local, channelID, source, nativeproof.Current)
+	if err != nil {
 		return err
 	}
 	if len(source.PrivateWitness) != 0 || len(source.DescendTxIDs) != 0 {
@@ -255,6 +269,14 @@ func (p *Manager) registerRGB11SettlementSource(ctx context.Context, local commo
 	_, err = runRGB11ManagedOperationWithManager(p, ctx, mode,
 		func() (*rgb11Manager, error) { return scope, nil },
 		func(scope *rgb11Manager) (*RGB11ImportResult, error) {
+			if handoff := rgb11DepositHandoffFrom(ctx); handoff != nil {
+				// The exact protected receive and its published pool inventory
+				// join the projection/Locker/checkpoint in one local commit.
+				if err := handoff.matchesSource(scope, channelID, source); err != nil {
+					return nil, err
+				}
+				return scope.importObservedRGB11PoolTransfer(ctx, source, reconcile)
+			}
 			// Qualify before the first write: a new registration must not
 			// authorize its own retry merely by saving an inventory row.
 			if err := p.saveRGB11ChannelSource(source); err != nil {
@@ -266,6 +288,11 @@ func (p *Manager) registerRGB11SettlementSource(ctx context.Context, local commo
 			}
 			return scope.importObservedRGB11PoolTransfer(ctx, stored, reconcile)
 		})
+	if err == nil {
+		if h := rgb11DepositHandoffFrom(ctx); h != nil {
+			h.rememberAnchorFacts(validated)
+		}
+	}
 	return err
 }
 
@@ -350,46 +377,51 @@ func (p *Manager) rgb11SourceRecorded(scope *rgb11Manager, channelID string,
 }
 
 func (p *Manager) saveRGB11ChannelSource(source *RGB11ChannelSource) error {
+	rgb11ChannelInventoryMu.Lock()
+	defer rgb11ChannelInventoryMu.Unlock()
+	key, raw, err := p.prepareRGB11ChannelSourceLocked(source)
+	if err != nil {
+		return err
+	}
+	return p.GetDB().Write(key, raw)
+}
+
+func (p *Manager) prepareRGB11ChannelSourceLocked(source *RGB11ChannelSource) ([]byte, []byte, error) {
 	if p == nil || p.GetDB() == nil {
-		return fmt.Errorf("RGB11 channel inventory database unavailable")
+		return nil, nil, fmt.Errorf("RGB11 channel inventory database unavailable")
 	}
 	seen := make(map[string]bool)
 	for _, id := range source.DescendTxIDs {
 		decoded, err := hex.DecodeString(id)
 		if err != nil || len(decoded) != 32 || hex.EncodeToString(decoded) != id || seen[id] {
-			return fmt.Errorf("invalid or duplicate RGB11 settlement receipt")
+			return nil, nil, fmt.Errorf("invalid or duplicate RGB11 settlement receipt")
 		}
 		seen[id] = true
 	}
-	rgb11ChannelInventoryMu.Lock()
-	defer rgb11ChannelInventoryMu.Unlock()
 	key := rgb11ChannelInventoryKey(source.ChannelID, source.Output.OutPointStr)
 	raw, err := p.GetDB().Read(key)
 	if err == nil {
 		var existing RGB11ChannelSource
 		if json.Unmarshal(raw, &existing) != nil || existing.Output == nil {
-			return fmt.Errorf("invalid persisted RGB11 channel source")
+			return nil, nil, fmt.Errorf("invalid persisted RGB11 channel source")
 		}
 		oldSource, newSource := existing, *source
 		oldSource.DescendTxIDs, newSource.DescendTxIDs = nil, nil
 		oldRaw, _ := json.Marshal(oldSource)
 		newRaw, _ := json.Marshal(newSource)
 		if !bytes.Equal(oldRaw, newRaw) || len(source.DescendTxIDs) < len(existing.DescendTxIDs) {
-			return fmt.Errorf("RGB11 channel source is immutable")
+			return nil, nil, fmt.Errorf("RGB11 channel source is immutable")
 		}
 		for i, id := range existing.DescendTxIDs {
 			if source.DescendTxIDs[i] != id {
-				return fmt.Errorf("RGB11 settlement receipts must retain their exact prefix")
+				return nil, nil, fmt.Errorf("RGB11 settlement receipts must retain their exact prefix")
 			}
 		}
 	} else if !errors.Is(err, indexer.ErrKeyNotFound) {
-		return err
+		return nil, nil, err
 	}
 	raw, err = json.Marshal(source)
-	if err != nil {
-		return err
-	}
-	return p.GetDB().Write(key, raw)
+	return key, raw, err
 }
 
 func (p *Manager) loadRGB11ChannelSource(channelID, outpoint string) (*RGB11ChannelSource, error) {

@@ -2,11 +2,16 @@
   <div>
     <main class="w-full h-screen overflow-hidden flex flex-col" v-if="!loading">
       <div v-if="isForceUpdate || isUpdating" role="alert" class="fixed inset-x-0 top-0 z-[2000] border-b border-border bg-popover p-2 text-sm text-popover-foreground">
-        {{ isUpdating ? $t('setting.updateWaitingOperations') : $t('setting.versionWriteBlocked') }}
+        {{ isUpdating
+          ? $t(isWaitingForOperations ? 'setting.updateWaitingOperations' : 'setting.updateActivating')
+          : $t('setting.versionWriteBlocked') }}
         <button v-if="!isUpdating" class="underline ml-2" @click="checkAndUpdate">{{ $t('setting.checkAndUpdate') }}</button>
       </div>
       <div class="min-h-0 flex-1 overflow-hidden">
-        <RouterView />
+        <WalletStorageGate v-if="needsPersistentStorage" :can-install="!isStandaloneApp()" @install="promptInstall">
+          <RouterView />
+        </WalletStorageGate>
+        <RouterView v-else />
       </div>
       <!-- 全局 Approve 弹窗 -->
       <Approve />
@@ -81,9 +86,10 @@ import walletManager from "@/utils/sat20";
 import Toaster from "@/components/ui/toast-new/Toaster.vue";
 import Approve from "@/entrypoints/popup/pages/wallet/Approve.vue";
 import WalletPasswordDialog from "@/components/common/WalletPasswordDialog.vue";
+import WalletStorageGate from "@/components/wallet/WalletStorageGate.vue";
+import { skipWalletPersistence } from "@/lib/walletPersistence";
 import { useGlobalStore, useWalletStore } from "@/store";
 import { useAccountManagementStore } from "@/store/accountManagement";
-import { toast } from "vue-sonner";
 import { useAppVersion } from "@/composables/useAppVersion";
 import { storeToRefs } from "pinia";
 import { Button } from "@/components/ui/button";
@@ -101,35 +107,13 @@ const walletStore = useWalletStore();
 const accountManagementStore = useAccountManagementStore();
 const globalStore = useGlobalStore();
 const router = useRouter();
-const { checkForUpdates, isForceUpdate, isUpdating, checkAndUpdate } = useAppVersion();
+const { checkForUpdates, isForceUpdate, isUpdating, isWaitingForOperations, checkAndUpdate } = useAppVersion();
 const { autoLockTime } = storeToRefs(globalStore);
 let autoLockTimer: ReturnType<typeof setTimeout> | undefined;
 const installPromptEvent = ref<BeforeInstallPromptEvent | undefined>();
 const showInstallPanel = ref(false);
 const walletSetupPaths = ["/", "/import", "/create", "/restore-account"];
-
-let accountToastId: string | number | undefined;
-let lastNotice = "";
-watch(() => accountManagementStore.identityKey, () => {
-  lastNotice = "";
-  if (accountToastId !== undefined) {
-    toast.dismiss(accountToastId);
-    accountToastId = undefined;
-  }
-});
-watch(() => {
-  const store = accountManagementStore;
-  if (!store.sessionReady || store.loading) return "";
-  return store.readinessKey || (store.status ? `accountManagement.accountState.${store.status.state}` : "");
-}, (key) => {
-  if (!key || key === lastNotice) return;
-  const firstStatus = !lastNotice;
-  lastNotice = key;
-  const isError = accountManagementStore.readinessError;
-  if (firstStatus && !isError) return;
-  const notify = isError ? toast.error : toast.info;
-  accountToastId = notify(t(key), { id: accountToastId, duration: 4500 });
-});
+const needsPersistentStorage = !skipWalletPersistence();
 
 const shouldAutoLock = () => {
   const path = router.currentRoute.value.path;
@@ -270,14 +254,30 @@ const onAppInstalled = () => {
   showInstallPanel.value = false;
 };
 
-const refreshManagedWalletCatalog = () => {
-  if (walletStore.hasWallet && !walletStore.locked && !walletStore.isSwitchingWallet &&
-      !walletStore.isSwitchingAccount && !walletStore.isSwitchingNetwork) {
-    void walletStore.syncWalletCatalog().catch((error) => {
-      console.warn("Failed to refresh managed wallet catalog:", error);
-    });
+const catalogRefreshPending = ref(false);
+let catalogRefreshRunning = false;
+const canRefreshManagedWalletCatalog = () =>
+  walletStore.hasWallet && !walletStore.locked && !walletStore.isSwitchingWallet &&
+  !walletStore.isSwitchingAccount && !walletStore.isSwitchingNetwork;
+const markManagedWalletCatalogChanged = () => { catalogRefreshPending.value = true; };
+watch(() => catalogRefreshPending.value && canRefreshManagedWalletCatalog(), async (ready) => {
+  if (!ready || catalogRefreshRunning) return;
+  catalogRefreshRunning = true;
+  try {
+    // A committed catalog may arrive during a read or identity switch. Keep
+    // one pending refresh and apply it once the session can accept it.
+    while (catalogRefreshPending.value && canRefreshManagedWalletCatalog()) {
+      catalogRefreshPending.value = false;
+      try {
+        if (!await walletStore.syncManagedWalletCatalog()) catalogRefreshPending.value = true;
+      } catch (error) {
+        console.warn("Failed to refresh managed wallet catalog:", error);
+      }
+    }
+  } finally {
+    catalogRefreshRunning = false;
   }
-};
+});
 
 const getWalletStatus = async () => {
   const [err, res] = await walletManager.isWalletExist();
@@ -327,7 +327,7 @@ onMounted(() => {
     showInstallPanel.value = true;
   }
   window.addEventListener("appinstalled", onAppInstalled);
-  window.addEventListener("sat20:wallet-data-updated", refreshManagedWalletCatalog);
+  window.addEventListener("sat20:wallet-catalog-updated", markManagedWalletCatalogChanged);
 
   // 静默检查版本更新（有新版本才提醒）
   setTimeout(() => checkForUpdates(true), 2000);
@@ -343,7 +343,7 @@ onBeforeUnmount(() => {
   clearAutoLockTimer();
   window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
   window.removeEventListener("appinstalled", onAppInstalled);
-  window.removeEventListener("sat20:wallet-data-updated", refreshManagedWalletCatalog);
+  window.removeEventListener("sat20:wallet-catalog-updated", markManagedWalletCatalogChanged);
   activityEvents.forEach((eventName) => {
     window.removeEventListener(eventName, resetAutoLockTimer);
   });

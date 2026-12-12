@@ -1,11 +1,15 @@
 package wallet
 
 import (
-	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"testing"
+
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
 func TestSTPRGBSpliceFactsDoNotRequireUnusedTipEndpoint(t *testing.T) {
+	oldChain := _chain
+	_chain = "regtest"
+	t.Cleanup(func() { _chain = oldChain })
 	observed, sources, _, _ := rgb11ResvEvidenceFixture(t)
 	// Complete actual source raw/status/outspend/UTXO facts are present. Tip
 	// deliberately is not: STP/core consumers in this slice never request it.
@@ -17,7 +21,7 @@ func TestSTPRGBSpliceFactsDoNotRequireUnusedTipEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	facts := newSTPRGBReservationEvidence()
-	if err := manager.querySTPRGBEvidence(facts, [][]byte{inventory}, nil); err != nil {
+	if err := manager.querySTPRGBFunding(facts, [][]byte{inventory}, nil); err != nil {
 		t.Fatalf("unused tip endpoint became an extra STP availability requirement: %v", err)
 	}
 	if err := facts.useView().complete(); err != nil {

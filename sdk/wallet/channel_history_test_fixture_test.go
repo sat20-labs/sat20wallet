@@ -109,8 +109,12 @@ func channelHistoryAnchor(t *testing.T, source string, value int64) *swire.MsgTx
 	require.NoError(t, err)
 	invoice, err := sindexer.StandardAnchorScriptWithSig(source, witness, value, nil, nil)
 	require.NoError(t, err)
-	tx := swire.NewMsgTx(2)
-	tx.AddTxIn(&swire.TxIn{PreviousOutPoint: swire.OutPoint{Index: swire.AnchorTxOutIndex}, SignatureScript: invoice})
+	tx := swire.NewMsgTx(swire.TxVersion)
+	tx.AddTxIn(&swire.TxIn{
+		PreviousOutPoint: swire.OutPoint{Index: swire.AnchorTxOutIndex},
+		Sequence:         swire.AnchorTxOutIndex,
+		SignatureScript:  invoice,
+	})
 	tx.AddTxOut(swire.NewTxOut(value, nil, script))
 	return tx
 }

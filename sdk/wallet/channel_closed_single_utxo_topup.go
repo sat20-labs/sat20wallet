@@ -334,7 +334,7 @@ func (p *Manager) quoteClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext, fe
 		p.channelIdentityMu.RLock()
 		matches := p.closedSingleUTXOIdentityMatches(c)
 		for _, input := range tx.TxIn {
-			if p.isL1RGBInputProtected(input.PreviousOutPoint.String()) {
+			if p.isL1ManagedInputProtected(input.PreviousOutPoint.String()) {
 				matches = false
 			}
 		}
@@ -406,7 +406,7 @@ func closedSingleUTXOTopupResult(record *closedSingleUTXOTopupRecord) string {
 }
 
 func (p *Manager) ConfirmClosedChannelSingleUTXOTopup(rawQuote string) (string, error) {
-	release, gateErr := p.beginAccountWrite(rgb11AccountManagedProviderID, nil)
+	release, gateErr := p.beginChannelAssetWrite("")
 	if gateErr != nil {
 		return "", gateErr
 	}
@@ -609,7 +609,7 @@ func (p *Manager) broadcastClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext
 	matches := p.closedSingleUTXOIdentityMatches(c) && !p.hasPendingLockWithExpand(q.ChannelID)
 	if matches {
 		for _, input := range tx.TxIn {
-			if p.isL1RGBInputProtected(input.PreviousOutPoint.String()) {
+			if p.isL1ManagedInputProtected(input.PreviousOutPoint.String()) {
 				matches = false
 			}
 		}
@@ -727,7 +727,7 @@ func (p *Manager) closedChannelSingleUTXOTopupFunding(w common.Wallet, owner *Lo
 		return nil, closedChannelRecoveryPending(owner, "topup_ascend_state", err)
 	}
 	p.channelIdentityMu.RLock()
-	matches := p.closedSingleUTXOIdentityMatches(c) && !p.isL1RGBInputProtected(outpoint)
+	matches := p.closedSingleUTXOIdentityMatches(c) && !p.isL1ManagedInputProtected(outpoint)
 	p.channelIdentityMu.RUnlock()
 	if !matches {
 		return nil, closedChannelRecoveryPending(owner, "topup_account_or_asset_state", nil)

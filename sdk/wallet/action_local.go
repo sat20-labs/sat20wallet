@@ -450,7 +450,7 @@ func (p *Manager) localActionLockWithExpandRemaining(resv *LocalActionPerformDat
 
 	if amtToExpand.Sign() > 0 {
 		if param.ContractURL == "" {
-			url, err := p.GetTranscendContractWithAssetNameInServer(param.AssetName.String())
+			url, err := p.resolveLockExpandContract(param.AssetName.String())
 			if err != nil {
 				return err
 			}
@@ -527,6 +527,26 @@ func localActionExpandAmount(v any) (*Decimal, error) {
 	default:
 		return nil, fmt.Errorf("invalid parameter Decimal amtToExpand")
 	}
+}
+
+// Keep the established Transcend route; only a missing match permits AMM.
+func (p *Manager) resolveLockExpandContract(asset string) (string, error) {
+	urls, err := p.GetDeployedContractInServer()
+	if err != nil {
+		return "", err
+	}
+	if url := selectTranscendURL(urls, asset); url != "" {
+		return url, nil
+	}
+	if core := p.GetCoreChannelAddr(); core != "" {
+		candidate := GenerateContractURl(core, asset, TEMPLATE_CONTRACT_AMM)
+		for _, url := range urls {
+			if url == candidate {
+				return url, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("can't find transcend contract")
 }
 
 func (p *Manager) localActionInnerStatusLockWithExpand(resv *LocalActionPerformData) error {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { expect } from '@playwright/test'
-import { payments, script, opcodes, networks, Transaction } from 'bitcoinjs-lib'
+import { address, payments, script, opcodes, networks, Transaction } from 'bitcoinjs-lib'
 
 export const requiredPwaMiningCases = [
   'Mining PWA: real WASM hashes a valid Testnet4 template, stops, and reloads configuration',
@@ -25,6 +25,7 @@ export async function runPwaMiningCases(t, fixture) {
   const templateURL = `${l1.Scheme}://${l1.Host}/${proxy}/btc/lucky/template`
   const miningCases = realBitcoin ? requiredPwaRegtestMiningCases : requiredPwaMiningCases
   let rewardAddress
+  let committedPayout
   let found
   let activeTemplate
   let stopped = false
@@ -83,19 +84,13 @@ export async function runPwaMiningCases(t, fixture) {
       const initial = await walletCall(page, 'getBTCLuckyMiningStatus')
       assert.equal(initial.running, false)
       rewardAddress = initial.rewardAddress
-      assert.match(rewardAddress, realBitcoin ? /^bcrt1q[0-9a-z]+$/ : /^tb1q[0-9a-z]+$/)
-      const identityResponse = await fetch(`${l1.Scheme}://${l1.Host}/${proxy}/v3/indexer/pubkey`, {
-        headers: { pubkey: (await walletCall(page, 'getWalletPubkey', 0)).pubKey },
-      })
-      assert.equal(identityResponse.ok, true)
-      const identity = await identityResponse.json()
-      assert.equal(identity.code, 0, identity.msg)
-      assert.ok(identity.pubkey || identity.PubKey, 'L1 indexer must publish its service identity')
-      const keys = [(await walletCall(page, 'getWalletPubkey', 0)).pubKey, identity.pubkey || identity.PubKey]
-        .map(key => Buffer.from(key, 'hex')).sort(Buffer.compare)
-      const redeem = script.compile([opcodes.OP_2, ...keys, opcodes.OP_2, opcodes.OP_CHECKMULTISIG])
-      const expectedReward = payments.p2wsh({ redeem: { output: redeem }, network: bitcoinNetwork }).address
-      assert.equal(rewardAddress, expectedReward, 'mining reward must derive from the wallet and L1 service keys')
+      assert.match(rewardAddress, realBitcoin ? /^bcrt1p[0-9a-z]+$/ : /^tb1p[0-9a-z]+$/)
+      assert.equal(rewardAddress, actor.address, 'the default is the selected wallet SatoshiNet address')
+      assert.equal(initial.walletRewardAddress, rewardAddress)
+      const decoded = address.fromBech32(rewardAddress)
+      assert.equal(decoded.version, 1)
+      committedPayout = Buffer.from(script.compile([opcodes.OP_1, decoded.data]))
+      await expect(page.getByTestId('mining-receiving-address')).toHaveAttribute('placeholder', rewardAddress)
       await expect(page.getByText(rewardAddress, { exact: true })).toBeVisible()
       if (!realBitcoin) {
         const probe = await page.evaluate(async url => {
@@ -112,6 +107,7 @@ export async function runPwaMiningCases(t, fixture) {
         assert.equal(probe.cachedETag, probe.etag)
         activeTemplate = probe.payload.data
         assert.equal(activeTemplate.network, 'testnet4')
+        assert.ok(payments.p2wsh({ address: activeTemplate.public_channel_address, network: bitcoinNetwork }).output)
         assert.equal(activeTemplate.bits, '1d00ffff')
         assert.equal(activeTemplate.target, '00000000ffff0000000000000000000000000000000000000000000000000000')
       }
@@ -127,7 +123,7 @@ export async function runPwaMiningCases(t, fixture) {
         if (realBitcoin && /Wrong type passed|Position 2 \(dummy\)/.test(status.lastSubmitResult || '')) {
           throw new Error(`Core rejected submitblock arguments: ${status.lastSubmitResult}`)
         }
-        if (realBitcoin) return status.foundBlocks?.some(record => record.submitted && record.rewardAddress === rewardAddress)
+        if (realBitcoin) return status.foundBlocks?.some(record => record.submitted && Buffer.from(record.rewardScript || "", "base64").equals(committedPayout))
         return status.running && status.templateId && /^[0-9a-f]{64}$/.test(status.bestShare || '') && status.hashesPerSecond > 0
       }, poll).toBe(true)
       const running = await walletCall(page, 'getBTCLuckyMiningStatus')
@@ -151,7 +147,7 @@ export async function runPwaMiningCases(t, fixture) {
       const finalStatus = await walletCall(page, 'getBTCLuckyMiningStatus')
       const l1Evidence = await evidence()
       if (realBitcoin) {
-        found = finalStatus.foundBlocks.find(record => record.submitted && record.rewardAddress === rewardAddress)
+        found = finalStatus.foundBlocks.find(record => record.submitted && Buffer.from(record.rewardScript || "", "base64").equals(committedPayout))
         assert.ok(found)
         assert.equal(found.submitResult, 'accepted')
         assert.equal(l1Evidence.service.backend, 'bitcoin-core')
@@ -172,7 +168,16 @@ export async function runPwaMiningCases(t, fixture) {
         assert.equal(coinbase.ins[0].index, 0xffffffff)
         const reward = coinbase.outs[found.vout]
         assert.ok(reward)
-        assert.equal(Buffer.from(reward.script).toString('hex'), payments.p2wsh({ redeem: { output: redeem }, network: bitcoinNetwork }).output.toString('hex'))
+        const publicChannel = l1Evidence.service.publicChannelAddress
+        assert.ok(publicChannel, 'the primary template service must publish its public channel')
+        assert.equal(found.publicChannelAddress, publicChannel)
+        const expected = payments.p2wsh({ address: publicChannel, network: bitcoinNetwork }).output
+        assert.deepEqual(Buffer.from(reward.script), Buffer.from(expected))
+        const commitment = script.decompile(coinbase.ins[0].script)
+        assert.equal(commitment.length, 4)
+        assert.equal(Buffer.from(commitment[1]).toString(), 'satoshinet')
+        assert.equal(Buffer.from(commitment[2]).length, 8)
+        assert.deepEqual(Buffer.from(commitment[3]), committedPayout, 'coinbase commits to the selected SatoshiNet payout')
         assert.equal(BigInt(reward.value), BigInt(found.amount))
         assert.ok(BigInt(found.amount) > 0n)
       } else {
@@ -181,7 +186,8 @@ export async function runPwaMiningCases(t, fixture) {
       }
       if (realBitcoin) {
         assert.ok(l1Evidence.foundBlocks.some(record => record.blockHash === found.blockHash &&
-          record.coinbaseTxid === found.coinbaseTxid && record.rewardAddress === rewardAddress && record.submitted),
+          record.coinbaseTxid === found.coinbaseTxid && record.publicChannelAddress === found.publicChannelAddress &&
+          Buffer.from(record.rewardScript || "", "base64").equals(committedPayout) && record.submitted),
         'WASM success lacks independently checked L1 proof-of-work evidence')
         const foundBlocks = page.getByRole('heading', { name: 'Found blocks', exact: true }).locator('../..')
         const blockHash = foundBlocks.getByText(found.blockHash, { exact: true })

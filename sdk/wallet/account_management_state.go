@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -134,6 +135,7 @@ func (p *Manager) accountOperationActive() bool {
 }
 
 func (p *Manager) bumpAccountGenerationLocked() {
+	p.invalidateAccountEcho()
 	p.accountGeneration++
 	if p.accountGeneration == 0 {
 		p.accountGeneration = 1
@@ -226,22 +228,40 @@ func (p *Manager) accountLocalOnlyLocked(service string) bool {
 }
 
 func (p *Manager) GetAccountManagementStatus() AccountManagementStatus {
+	status, _ := p.readAccountStatus(false)
+	return status
+}
+
+func (p *Manager) readAccountStatus(includeRGB bool) (AccountManagementStatus, ModuleView) {
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
-	service, _ := p.accountServiceStateLocked()
+	info, rootErr := p.accountDiscoveryRootInfoLocked()
+	var root common.Wallet
+	if rootErr == nil {
+		root = cloneWalletAtAccountZero(info.Wallet)
+	}
+	status := p.accountStatusForRootLocked(info, root, rootErr)
+	if includeRGB {
+		return status, p.rgbModuleViewLocked(status, info, root, rootErr)
+	}
+	return status, ModuleView{}
+}
+
+func (p *Manager) accountStatusForRootLocked(info *WalletInfo, root common.Wallet, rootErr error) AccountManagementStatus {
+	service, _ := p.accountServiceStateForRootLocked(root, rootErr)
 	localOnly := p.accountLocalOnlyLocked(service)
 	if p.accountProfile == nil {
 		result := AccountManagementStatus{LocalOnly: localOnly, DiscoveryStatus: service}
-		if root, err := p.accountManagementCandidateRootLocked(); err == nil {
-			result.AccountID, _ = dkvsAccountID(cloneWalletAtAccountZero(root.Wallet))
-			result.RootWalletID = root.Id
-			result.RootFingerprint = walletFingerprint(root.Wallet)
+		if rootErr == nil && info.Type == WALLET_TYPE_MNEMONIC && root != nil {
+			result.AccountID, _ = dkvsAccountID(root)
+			result.RootWalletID = info.Id
+			result.RootFingerprint = walletFingerprint(info.Wallet)
 			result.Active = result.AccountID != ""
 		}
 		if p.dkvs != nil {
 			result.LastDKVSSyncErrorCode, result.LastDKVSSyncError, result.LastDKVSSyncErrorAt = p.dkvs.lastSyncErrorStatus()
 		}
-		p.fillAccountStatus(&result)
+		p.fillAccountStatus(&result, nil, root, rootErr)
 		return result
 	}
 	result := AccountManagementStatus{
@@ -255,9 +275,15 @@ func (p *Manager) GetAccountManagementStatus() AccountManagementStatus {
 		RootFingerprint: p.accountProfile.RootFingerprint,
 		PendingChanges:  len(p.accountProfile.Pending), LastRehearsalAt: p.accountProfile.LastRehearsalAt,
 	}
-	if root, err := p.accountManagementRootWalletLocked(); err == nil {
-		result.RootWalletID = root.Id
+	if rootErr == nil {
+		result.RootWalletID = info.Id
 	}
+	loadOutbox := sync.OnceValues(func() ([]*DKVSBatchOutboxEntry, error) {
+		if p.db == nil {
+			return nil, ErrDKVSPathNotSynced
+		}
+		return newDKVSReplicaStore(p.db).LoadOutbox(p.dkvsReplicaNamespace())
+	})
 	if p.dkvs != nil {
 		if state, err := p.GetDKVSSubscriptionStatus(); err == nil {
 			result.DKVSStatus = state.Status
@@ -265,17 +291,17 @@ func (p *Manager) GetAccountManagementStatus() AccountManagementStatus {
 			result.DKVSCacheHeight = state.ViewHeight
 		}
 		result.DKVSWriteAllowed = p.accountProfile.RecoveryConfigured &&
-			p.requireAccountManagedWriteLocked() == nil
+			p.requireAccountManagedWriteWithRootLocked(root, rootErr, true) == nil
 		if p.db == nil {
 			result.DKVSWriteAllowed = false
-		} else if entries, err := newDKVSReplicaStore(p.db).LoadOutbox(p.dkvsReplicaNamespace()); err == nil {
-			result.DKVSPendingRequests = len(entries)
+		} else if outbox, err := loadOutbox(); err == nil {
+			result.DKVSPendingRequests = len(outbox)
 		} else {
 			result.DKVSWriteAllowed = false
 		}
 		result.LastDKVSSyncErrorCode, result.LastDKVSSyncError, result.LastDKVSSyncErrorAt = p.dkvs.lastSyncErrorStatus()
 	}
-	p.fillAccountStatus(&result)
+	p.fillAccountStatus(&result, loadOutbox, root, rootErr)
 	return result
 }
 
@@ -379,21 +405,9 @@ func (p *Manager) managedWalletFromInfoLocked(info *WalletInfo, password string,
 	if err != nil {
 		return account.ManagedWallet{}, err
 	}
-	subAccounts := make([]account.SubAccount, 0, info.Accounts)
-	var spEnabled []uint32
-	for index := uint32(0); index < uint32(info.Accounts); index++ {
-		subAccounts = append(subAccounts, account.SubAccount{
-			Index: index, Name: info.AccountNames[index], DID: info.AccountDIDs[index],
-		})
-		if info.SPEnabled[index] {
-			spEnabled = append(spEnabled, index)
-		}
-	}
-	return account.ManagedWallet{
-		Fingerprint: walletFingerprint(info.Wallet),
-		Name:        info.Name, Type: typ, Secret: material, AccountCount: uint32(info.Accounts),
-		SubAccounts: subAccounts, SPEnabled: spEnabled,
-	}, nil
+	item := managedWalletCatalogMetadata(info, typ)
+	item.Secret = material
+	return item, nil
 }
 
 func (p *Manager) buildInitialManagedStateLocked(password, rootFingerprint string) (account.ManagedState, error) {
@@ -606,7 +620,7 @@ func (p *Manager) LoadAccountManagementStateForRecovery(location AccountIndexerL
 	if err != nil {
 		return nil, err
 	}
-	return p.loadAccountCopies(store, root, locator, secret)
+	return p.loadAccountCopies(store, root, locator, secret, nil)
 }
 
 func (p *Manager) RestoreAccountManagementState(value RecoveredAccountManagementState,
@@ -675,13 +689,27 @@ func (p *Manager) requestAccountSync() {
 	})
 }
 
+func (p *Manager) requestInitialAccountSync() {
+	if p == nil || p.IsServerMode() || p.accountDBFailure() != nil {
+		return
+	}
+	p.ensureDKVSManager().schedule(accountManagedStateJobID, func(store *dkvsStore) error {
+		view := store.manager.captureAccountReplicaView(store.client, newDKVSReplicaStore(p.db), true)
+		return p.refreshAccountServiceFromWatch(store.manager.requestContext(), false, view)
+	})
+}
+
 func (p *Manager) scheduleAccountManagedStateSync() {
 	if p == nil || p.IsServerMode() || p.accountDBFailure() != nil {
 		return
 	}
 	manager := p.ensureDKVSManager()
 	manager.scheduleCoalesced(accountManagedStateJobID, accountManagedBackupQuiet, accountManagedBackupMaximum, func(store *dkvsStore) error {
-		return p.refreshAccountService(store.manager.requestContext(), false)
+		// A business change needs an upload, not another receive of the
+		// entire account. Use the verified replica that Watch maintains.
+		// Cold starts and explicit retries still take the full path.
+		view := store.manager.captureAccountWatchView(store.client, newDKVSReplicaStore(p.db))
+		return p.refreshAccountServiceFromWatch(store.manager.requestContext(), false, view)
 	})
 }
 
@@ -1071,6 +1099,10 @@ func accountManagedACKValue(values []*dkvsValue, key string) *dkvsValue {
 }
 
 func (p *Manager) SyncAccountManagementState(ctx context.Context) error {
+	return p.syncAccountManagementState(ctx, true)
+}
+
+func (p *Manager) syncAccountManagementState(ctx context.Context, reuse bool) error {
 	if p == nil {
 		return ErrDKVSPathNotSynced
 	}
@@ -1080,10 +1112,17 @@ func (p *Manager) SyncAccountManagementState(ctx context.Context) error {
 	if !configured {
 		return ErrDKVSPathNotSynced
 	}
-	err := p.runAccountOperation(ctx, func() error {
+	return p.runAccountOperation(ctx, func() error {
+		if reuse {
+			store, err := p.accountDKVSStore()
+			if err != nil {
+				return err
+			}
+			view := store.manager.captureAccountWatchView(store.client, newDKVSReplicaStore(p.db))
+			return p.syncAccountModulesFromWatch(ctx, view)
+		}
 		return p.syncAccountModules(ctx)
 	})
-	return err
 }
 
 // Caller owns p.mutex. Account management alone interprets service state.
@@ -1091,6 +1130,10 @@ func (p *Manager) SyncAccountManagementState(ctx context.Context) error {
 // backup state. An active account needs its initial verified receive completed
 // and a currently trusted online session for its fixed account entry points.
 func (p *Manager) requireAccountManagedWriteLocked() error {
+	return p.requireAccountManagedWriteWithRootLocked(nil, nil, false)
+}
+
+func (p *Manager) requireAccountManagedWriteWithRootLocked(root common.Wallet, rootErr error, resolved bool) error {
 	if err := p.accountDBFailure(); err != nil {
 		return err
 	}
@@ -1120,11 +1163,17 @@ func (p *Manager) requireAccountManagedWriteLocked() error {
 	if err != nil {
 		return err
 	}
-	root, err := p.accountManagementRootWalletLocked()
-	if err != nil {
-		return err
+	if !resolved {
+		info, err := p.accountManagementRootWalletLocked()
+		if err != nil {
+			return err
+		}
+		root = cloneWalletAtAccountZero(info.Wallet)
 	}
-	wrapperKey, err := accountRootWrapperKey(cloneWalletAtAccountZero(root.Wallet))
+	if rootErr != nil {
+		return rootErr
+	}
+	wrapperKey, err := accountRootWrapperKey(root)
 	if err != nil {
 		return err
 	}

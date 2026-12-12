@@ -50,6 +50,11 @@ func (p *Manager) finishWalletLog(id string, err error, result any) {
 		if errors.As(err, &pending) {
 			update.Status, update.TxID = OperationLogPending, pending.TransactionID
 		}
+		var pendingSend *RGB11SendPendingError
+		if errors.As(err, &pendingSend) && pendingSend.TransferID != "" {
+			update.Status, update.TxID = OperationLogPending, pendingSend.TxID
+			update.Result = map[string]string{"rgb_id": pendingSend.TransferID}
+		}
 	} else {
 		switch value := result.(type) {
 		case string:
@@ -265,6 +270,7 @@ func (p *Manager) GetOperationViews() ([]OperationView, error) {
 	}
 	views := make([]OperationView, 0, len(records))
 	var state *RGB11State
+	var readAssetDetails bool
 	for _, record := range records {
 		view := operationView(record)
 		if record.Action == "inscribe_name" && record.Status == OperationLogSucceeded && record.Result["reveal_txid"] != "" {
@@ -280,15 +286,22 @@ func (p *Manager) GetOperationViews() ([]OperationView, error) {
 			}
 		}
 		if id := record.Result["rgb_id"]; id != "" && record.WalletID == p.GetCurrentWalletId() && record.AccountIndex == p.GetCurrentAccountId() {
-			if state == nil {
+			view.RGBTransferID = id
+			if !readAssetDetails {
+				readAssetDetails = true
 				state, err = p.GetRGB11State()
 				if err != nil {
-					return nil, err
+					Log.Warnf("read operation asset details: %v", err)
 				}
+			}
+			if state == nil {
+				views = append(views, view)
+				continue
 			}
 			transfer, err := p.rgbTransferView(state, id)
 			if err != nil {
-				return nil, err
+				views = append(views, view)
+				continue
 			}
 			view.Status = string(rgbLogStatus(transfer.Status))
 			view.RGBTransferID = transfer.ID
@@ -387,6 +400,7 @@ func (m *OperationLogManager) deleteFinishedLogs(ids map[string]bool) error {
 	}); err != nil {
 		return err
 	}
+	operationAutopayLogEpoch++
 	return batch.Flush()
 }
 

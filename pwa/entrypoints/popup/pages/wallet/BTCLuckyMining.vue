@@ -75,7 +75,7 @@
           <div v-if="networkStats.lastError" class="break-all text-xs text-muted-foreground">{{ networkStats.lastError }}</div>
           <div class="space-y-1">
             <div class="text-xs text-muted-foreground">{{ $t('pwaUi.mining.rewardAddress') }}</div>
-            <div class="break-all rounded-sm bg-muted/70 p-2 text-xs">{{ status.rewardAddress || '-' }}</div>
+            <div class="break-all rounded-sm bg-muted/70 p-2 text-xs">{{ rewardAddress || '-' }}</div>
           </div>
           <div class="rounded-sm border border-border p-3 text-xs">
             <div class="text-muted-foreground">{{ $t('pwaUi.mining.revenueSplit') }}</div>
@@ -86,7 +86,7 @@
               </div>
               <div>
                 <div class="font-medium">10%</div>
-                <div class="mt-1 text-muted-foreground">{{ $t('pwaUi.mining.indexer') }}</div>
+                <div class="mt-1 text-muted-foreground">{{ $t('pwaUi.mining.serviceCore') }}</div>
               </div>
               <div>
                 <div class="font-medium">5%</div>
@@ -132,6 +132,17 @@
           <CardDescription>{{ $t('pwaUi.mining.nextStartOnly') }}</CardDescription>
         </CardHeader>
         <CardContent class="space-y-3">
+          <div class="space-y-1">
+            <Label for="mining-receiving-address">{{ $t('pwaUi.mining.rewardAddress') }}</Label>
+            <Input id="mining-receiving-address" v-model="form.rewardAddress" autocomplete="off" spellcheck="false"
+              data-testid="mining-receiving-address" :disabled="status.running || loading"
+              :placeholder="status.walletRewardAddress || $t('pwaUi.mining.walletAddressDefault')" @change="refreshRewards(true)" />
+            <div class="flex flex-wrap items-center justify-between gap-1">
+              <p class="text-[11px] text-muted-foreground">{{ $t('pwaUi.mining.rewardAddressHint') }}</p>
+              <Button v-if="form.rewardAddress" size="sm" variant="ghost" :disabled="status.running || loading"
+                data-testid="mining-use-wallet-address" @click="useWalletRewardAddress">{{ $t('pwaUi.mining.useWalletAddress') }}</Button>
+            </div>
+          </div>
           <div class="grid grid-cols-2 gap-3">
             <div class="space-y-1">
               <Label>{{ $t('pwaUi.mining.jobs') }}</Label>
@@ -180,21 +191,26 @@
 
       <Card>
         <CardHeader>
-          <CardTitle class="text-base">{{ $t('pwaUi.mining.claimRewards') }}</CardTitle>
-          <CardDescription>{{ $t('pwaUi.mining.claimDescription') }}</CardDescription>
+          <CardTitle class="text-base">{{ $t('pwaUi.mining.rewards') }}</CardTitle>
+          <CardDescription>{{ $t('pwaUi.mining.rewardsDescription') }}</CardDescription>
         </CardHeader>
         <CardContent class="space-y-3">
           <div v-if="rewardError" class="break-all text-xs text-destructive">{{ rewardError }}</div>
-          <div v-if="claimResult" class="break-all text-xs">{{ $t('pwaUi.mining.claimTransaction') }}{{ claimResult }}</div>
-          <div v-if="!rewards.length" class="text-sm text-muted-foreground">{{ $t('pwaUi.mining.noRewards') }}</div>
-          <div v-for="reward in rewards" :key="reward.fundingUtxo" class="space-y-2 rounded-sm border border-border p-3 text-xs">
-            <div class="break-all">{{ reward.fundingUtxo }}</div>
-            <div v-if="reward.status !== 'error'" class="text-muted-foreground">{{ $t('pwaUi.mining.confirmations', { amount: reward.amount, confirmations: reward.confirmations, maturity: reward.maturity }) }}</div>
+          <div v-if="!rewards.length && !rewardError" class="text-sm text-muted-foreground">{{ $t('pwaUi.mining.noRewards') }}</div>
+          <div v-for="reward in rewards" :key="reward.fundingUtxo" class="space-y-2 rounded-sm border border-border p-3 text-xs" data-testid="mining-reward">
+            <div class="font-medium" data-testid="mining-reward-status">{{ rewardState(reward.status) }}</div>
+            <div class="break-all">{{ $t('pwaUi.mining.bitcoinTransaction') }} {{ reward.fundingUtxo }}</div>
+            <div v-if="reward.status !== 'error'" class="text-muted-foreground">{{ $t('pwaUi.mining.grossReward', { amount: reward.amount }) }}</div>
+            <div v-if="reward.status !== 'settled' && reward.status !== 'error' && reward.maturity > 0" class="text-muted-foreground">
+              {{ $t('pwaUi.mining.confirmations', { confirmations: reward.confirmations, maturity: reward.maturity }) }}
+            </div>
+            <div v-if="reward.status === 'settled' && reward.receivedAmount !== undefined" data-testid="mining-reward-received">
+              {{ $t('pwaUi.mining.receivedAmount', { amount: reward.receivedAmount }) }}
+            </div>
             <div v-if="reward.error" class="break-all text-destructive">{{ reward.error }}</div>
-            <div v-if="reward.anchorTxId" class="break-all text-muted-foreground">{{ $t('pwaUi.mining.ascend') }}{{ reward.anchorTxId }}</div>
-            <Button size="sm" :disabled="reward.status !== 'claimable' || !!claiming" @click="claimReward(reward.fundingUtxo)">
-              {{ claiming === reward.fundingUtxo ? $t('pwaUi.mining.cosigning') : rewardState(reward.status) }}
-            </Button>
+            <div v-if="reward.anchorTxId" class="break-all text-muted-foreground" data-testid="mining-reward-anchor">
+              {{ $t('pwaUi.mining.anchorTransaction') }} {{ reward.anchorTxId }}
+            </div>
           </div>
         </CardContent>
       </Card>
@@ -216,26 +232,32 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { useGlobalStore, useWalletStore } from '@/store'
+import { useWalletStore } from '@/store'
 import { Network } from '@/types'
-import { getConfig } from '@/config/wasm'
 import walletManager from '@/utils/sat20'
 
 const { t } = useI18n()
 
 const router = useRouter()
 const walletStore = useWalletStore()
-const globalStore = useGlobalStore()
 const { network } = storeToRefs(walletStore)
 const storageKey = 'btcLuckyMiningConfig'
 const loading = ref(false)
 const sampleAt = ref(0)
 const networkStatsLoading = ref(false)
 const networkStatsFetchedAt = ref(0)
-const rewards = ref<any[]>([])
+interface MiningReward {
+  fundingUtxo: string
+  amount: number
+  receivedAmount?: number
+  confirmations: number
+  maturity: number
+  anchorTxId?: string
+  status: string
+  error?: string
+}
+const rewards = ref<MiningReward[]>([])
 const rewardError = ref('')
-const claiming = ref('')
-const claimResult = ref('')
 const status = reactive<any>({
   enabled: false,
   running: false,
@@ -244,10 +266,14 @@ const status = reactive<any>({
   foundBlocks: [],
 })
 const form = reactive({
+  rewardAddress: '',
   jobs: '1',
   lowPriority: true,
   lowPrioritySleepMs: '100',
 })
+const rewardAddress = computed<string>(() => (status.running ? status.rewardAddress : form.rewardAddress.trim())
+  || status.walletRewardAddress || '')
+const walletScope = computed(() => [network.value, walletStore.walletId, walletStore.accountIndex].join('/'))
 const presets = [
   { key: 'light', icon: 'lucide:leaf', lowPriority: true, sleep: '100' },
   { key: 'balanced', icon: 'lucide:gauge', lowPriority: true, sleep: '20' },
@@ -293,18 +319,22 @@ const applyStatus = (next: any) => {
 let readingStatus = false
 let readingRewards = false
 let forceRewards = false
-let rewardHeights = ''
+let rewardGeneration = 0
 let rewardTimer: number | undefined
+let mounted = true
 
 const refreshStatus = async () => {
   if (readingStatus) return
+  const scope = walletScope.value
   readingStatus = true
   try {
     const [err, data] = await walletManager.getBTCLuckyMiningStatus()
+    if (!mounted || scope !== walletScope.value) return
     if (err) status.lastError = err.message
     else applyStatus(data)
   } finally {
     readingStatus = false
+    if (mounted && scope !== walletScope.value) void refreshStatus()
   }
 }
 
@@ -313,77 +343,75 @@ const refreshRewards = async (force = false) => {
     forceRewards ||= force
     return
   }
+  const generation = rewardGeneration
+  const address = rewardAddress.value
+  const matches = () => mounted && generation === rewardGeneration
   readingRewards = true
   try {
-    if (!force) {
-      const cfg = getConfig(globalStore.env, network.value)
-      const heights = await Promise.all([cfg.IndexerL1, cfg.IndexerL2].map(async endpoint => {
-        const proxy = endpoint.Proxy.replace(/^\/|\/$/g, '')
-        const url = `${endpoint.Scheme}://${endpoint.Host}/${proxy}/bestheight`
-        const tip = await fetchJSON(url)
-        if (tip.code !== 0 || !Number.isInteger(tip.data?.height)) throw new Error(tip.msg || 'Invalid indexer height')
-        return tip.data.height
-      }))
-      const key = [status.rewardAddress, ...heights].join('/')
-      if (key === rewardHeights && !rewardError.value) return
-      rewardHeights = key
-    }
-    const [err, data] = await walletManager.getBTCLuckyRewards()
+    const [err, data] = await walletManager.getBTCLuckyRewards(address)
+    if (!matches()) return
     rewardError.value = err?.message || ''
     if (!err) rewards.value = Array.isArray(data) ? data : []
   } catch (error: any) {
-    rewardError.value = error?.message || String(error)
+    if (matches()) rewardError.value = error?.message || String(error)
   } finally {
     readingRewards = false
-    if (forceRewards) {
+    if (forceRewards && mounted) {
       forceRewards = false
       void refreshRewards(true)
     }
   }
 }
 
-const refreshPage = () => {
-  void refreshStatus()
-  void refreshRewards(true)
+const refreshPage = async () => {
   void refreshNetworkStats(true)
+  await refreshStatus()
+  if (mounted) void refreshRewards(true)
 }
 
 const rewardState = (state: string) => ({
-  unascended: t('pwaUi.mining.awaitAscend'), immature: t('pwaUi.mining.immature'), claimable: t('pwaUi.mining.claim'), spent: t('pwaUi.mining.spent'), error: t('pwaUi.mining.sourceError'),
+  confirmed: t('pwaUi.mining.bitcoinConfirmed'),
+  immature: t('pwaUi.mining.immature'),
+  settling: t('pwaUi.mining.awaitAnchor'),
+  settled: t('pwaUi.mining.rewardSettled'),
+  error: t('pwaUi.mining.sourceError'),
 }[state] || state)
 
-const claimReward = async (utxo: string) => {
-  if (claiming.value) return
-  claiming.value = utxo
-  claimResult.value = ''
-  const [err, txid] = await walletManager.claimBTCLuckyReward(utxo)
-  claiming.value = ''
-  if (err) rewardError.value = err.message
-  else {
-    claimResult.value = typeof txid === 'string' ? txid : String(txid?.txid || txid)
-    await refreshRewards(true)
-  }
+const useWalletRewardAddress = () => {
+  form.rewardAddress = ''
 }
 
 const startMining = async () => {
+  const scope = walletScope.value
   loading.value = true
-  localStorage.setItem(storageKey, JSON.stringify(form))
-  const [err, data] = await walletManager.startBTCLuckyMining({
-    jobs: form.jobs,
-    lowPriority: form.lowPriority,
-    lowPrioritySleep: `${normalizedSleepMs.value}ms`,
-  })
-  loading.value = false
-  if (err) status.lastError = err.message
-  else applyStatus(data)
+  const { jobs, lowPriority, lowPrioritySleepMs } = form
+  localStorage.setItem(storageKey, JSON.stringify({ jobs, lowPriority, lowPrioritySleepMs }))
+  try {
+    const [err, data] = await walletManager.startBTCLuckyMining({
+      jobs,
+      lowPriority,
+      lowPrioritySleep: `${normalizedSleepMs.value}ms`,
+      ...(form.rewardAddress.trim() ? { rewardAddress: form.rewardAddress.trim() } : {}),
+    })
+    if (!mounted || scope !== walletScope.value) return
+    if (err) status.lastError = err.message
+    else applyStatus(data)
+  } finally {
+    loading.value = false
+  }
 }
 
 const stopMining = async () => {
+  const scope = walletScope.value
   loading.value = true
-  const [err, data] = await walletManager.stopBTCLuckyMining()
-  loading.value = false
-  if (err) status.lastError = err.message
-  else applyStatus(data)
+  try {
+    const [err, data] = await walletManager.stopBTCLuckyMining()
+    if (!mounted || scope !== walletScope.value) return
+    if (err) status.lastError = err.message
+    else applyStatus(data)
+  } finally {
+    loading.value = false
+  }
 }
 
 const normalizedSleepMs = computed(() => {
@@ -537,8 +565,21 @@ watch(network, () => {
   void refreshNetworkStats(true)
 })
 
+watch(walletScope, () => {
+  form.rewardAddress = ''
+  Object.assign(status, { enabled: false, running: false, rewardAddress: '', walletRewardAddress: '', foundBlocks: [],
+    jobs: 0, hashesPerSecond: 0, bestShare: '', currentTarget: '', templateId: '', btcHeight: 0, lastTemplateTime: '', lastSubmitResult: '', lastError: '' })
+  void refreshPage()
+})
+
+watch([walletScope, rewardAddress], () => {
+  rewardGeneration++
+  rewards.value = []
+  rewardError.value = ''
+}, { flush: 'sync' })
+
 onMounted(() => {
-  refreshPage()
+  void refreshPage()
   timer = window.setInterval(() => {
     if (status.running) void refreshStatus()
     void refreshNetworkStats()
@@ -547,6 +588,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  mounted = false
   window.clearInterval(timer)
   window.clearInterval(rewardTimer)
 })

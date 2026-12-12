@@ -135,6 +135,7 @@ import {
 } from '@/components/ui/form'
 import { useWalletStore } from '@/store'
 import { getWalletIdentityState, subscribeWalletIdentity } from '@/lib/identity-boundary'
+import { localWalletError } from '@/lib/walletPersistence'
 import { passwordSchema, mnemonicSchema, privateKeySchema } from '@/utils/validation'
 import {KeyRound, Loader2Icon} from 'lucide-vue-next'
 
@@ -218,7 +219,7 @@ const onSubmit = form.handleSubmit(async (values) => {
       return
     }
     if (err) {
-      showToast('destructive', t('common.error'), err)
+      showToast('destructive', t('common.error'), localWalletError(t, err) || t('pwaUi.import.failed'))
       return
     }
     const identity = result
@@ -228,7 +229,7 @@ const onSubmit = form.handleSubmit(async (values) => {
     router.push('/wallet')
   } catch (error: any) {
     if (!request.signal.aborted) {
-      showToast('destructive', t('common.error'), error?.message || t('pwaUi.import.failed'))
+      showToast('destructive', t('common.error'), localWalletError(t, error) || t('pwaUi.import.failed'))
     }
   } finally {
     unsubscribe?.()

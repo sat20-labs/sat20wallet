@@ -51,13 +51,27 @@ func (p *rgb11Manager) checkRGB11OperationSource() error {
 	owner := p.accountManagementOwner()
 	owner.mutex.RLock()
 	defer owner.mutex.RUnlock()
+	if err := p.checkRGB11CatalogIDLocked(owner); err != nil {
+		return err
+	}
+	return owner.checkAccountRestore("wallets", AccountManagedDataGlobalScope)
+}
+
+func (p *rgb11Manager) checkRGB11LocalCatalogIdentity() error {
+	if p == nil || p.wallet == nil || p.status == nil {
+		return ErrRGB11OperationScopeChanged
+	}
+	owner := p.accountManagementOwner()
+	owner.mutex.RLock()
+	defer owner.mutex.RUnlock()
+	return p.checkRGB11CatalogIDLocked(owner)
+}
+
+func (p *rgb11Manager) checkRGB11CatalogIDLocked(owner *Manager) error {
 	info := owner.walletInfoMap[p.status.CurrentWallet]
 	if info == nil || info.Wallet == nil || max(info.Accounts, 1) <= int(p.status.CurrentAccount) ||
 		walletFingerprint(info.Wallet) != walletFingerprint(p.wallet) {
 		return ErrRGB11OperationScopeChanged
-	}
-	if err := owner.checkAccountRestore("wallets", AccountManagedDataGlobalScope); err != nil {
-		return err
 	}
 	return nil
 }

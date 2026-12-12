@@ -10,13 +10,15 @@
       <span v-else class="break-all whitespace-normal">{{ readOnly ? utxo.utxo : displayUtxo }}</span>
       <div v-if="readOnly" class="text-xs text-zinc-400 whitespace-normal mt-1">
         {{ utxo.chain === 'btc' ? 'BTC' : 'SatoshiNet' }} · {{ t(utxo.scope === 'current' ? 'utxoManager.currentScope' : 'utxoManager.unknownScope') }}
+        <div v-if="utxo.verificationPending" class="text-amber-400">{{ t('utxoManager.verificationPending') }}</div>
+        <div v-if="utxo.damaged" class="text-red-400">{{ t('utxoManager.damaged') }}</div>
         <div v-if="utxo.value !== undefined">{{ utxo.value }} sats</div>
         <div v-for="asset in utxo.assets || []" :key="asset.asset" class="break-all">{{ asset.amount }} {{ asset.asset }}</div>
       </div>
     </TableCell>
     <TableCell class="min-w-0 break-words text-sm">
       <span class="block text-xs text-muted-foreground md:hidden">{{ t(showCheckbox ? 'utxoManager.asset' : 'utxoManager.reason') }}</span>
-      {{ utxo.reason === 'manual' ? t('settingsUi.manualLock') : utxo.reason || '-' }}
+      {{ utxo.manualLabel || (utxo.reason === 'manual' ? t('settingsUi.manualLock') : utxo.reason || '-') }}
     </TableCell>
     <TableCell class="min-w-0 whitespace-normal text-sm">
       <span class="block text-xs text-muted-foreground md:hidden">{{ t('utxoManager.lockedTime') }}</span>
@@ -24,10 +26,13 @@
     </TableCell>
     <TableCell class="col-span-2 min-w-0 whitespace-normal">
       <Button v-if="!showCheckbox && !readOnly" size="sm" variant="default" :loading="isUnlocking" @click="handleUnlock">
-        {{ t('utxoManager.unlockBtn') }}
+        {{ t(utxo.category === 'manual' ? 'utxoManager.unlockBtn' : 'utxoManager.reviewRelease') }}
       </Button>
       <div v-else-if="readOnly" class="text-xs text-zinc-400 break-all">
-        {{ t('utxoManager.readOnly') }}
+        <Button v-if="utxo.scope === 'current'" size="sm" variant="outline" :loading="isUnlocking" @click="handleUnlock">
+          {{ t('utxoManager.reviewRelease') }}
+        </Button>
+        <span v-else>{{ t('utxoManager.readOnly') }}</span>
         <RouterLink v-for="id in utxo.transferIDs || []" :key="id" to="/wallet?tab=l1" class="block text-blue-400 underline">
           {{ t('utxoManager.relatedTransfer') }}: {{ id }}
         </RouterLink>

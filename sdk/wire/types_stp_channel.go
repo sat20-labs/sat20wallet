@@ -64,9 +64,10 @@ type FundingCreated struct {
 }
 
 type FundingSigned struct {
-	Id          int64    `json:"id"`
-	CommitSig   [][]byte `json:"commitSig"`
-	DeAnchorSig [][]byte `json:"deAnchorSig"`
+	Id               int64      `json:"id"`
+	CommitSig        [][]byte   `json:"commitSig"`
+	DeAnchorSig      [][]byte   `json:"deAnchorSig"`
+	CommitOtherTxSig [][][]byte `json:"commitOtherTxSig,omitempty"`
 }
 
 type FundingBroadcasted struct {
@@ -182,12 +183,13 @@ type LockReq struct {
 	Sig []byte `json:"msgSig"`
 }
 
+// Channel messages use shared fields across asset protocols. Per-protocol
+// verification material belongs in CommitAssetProofs.
 type CommitSigInfo struct {
 	// RecoveryOnly obtains the counterparty's complete dependent sweeps before
 	// releasing signatures for the parent commitment or its funding ancestors.
 	RecoveryOnly         bool              `json:"recoveryOnly,omitempty"`
 	RecoveryCommitTxID   string            `json:"recoveryCommitTxId,omitempty"`
-	OtherTxs       [][]string        `json:"otherTxs,omitempty"`
 	CommitAssetProofs    map[string][]byte `json:"commitAssetProofs,omitempty"`
 	CommitSig            [][]byte          `json:"commitSig"`
 	CommitDeAnchorSig    [][]byte          `json:"commitDeAnchorSig"`
@@ -195,16 +197,13 @@ type CommitSigInfo struct {
 	CommitNextTxSig      [][][]byte        `json:"commitNextTxSig"`
 	CommitOtherPrevTxSig [][][][]byte      `json:"commitOtherPrevTxSig,omitempty"`
 	CommitOtherTxSig     [][][]byte        `json:"commitOtherTxSig,omitempty"`
-	// RGB recovery is a distinct, optional client package, never a legacy Other.
-	CommitRGBRecoveryPrevTxSig [][][]byte `json:"commitRGBRecoveryPrevTxSig,omitempty"`
-	CommitRGBRecoveryTxSig     [][]byte   `json:"commitRGBRecoveryTxSig,omitempty"`
-	RGBRecoveryTxs             []string   `json:"rgbRecoveryTxs,omitempty"`
 }
 
 type LockResp struct {
 	BaseResp
-	Id      int64 `json:"id"`
-	FeeRate int64 `json:"feeRate"`
+	CoreRecovery *CommitSigInfo `json:"coreRecovery,omitempty"`
+	Id           int64          `json:"id"`
+	FeeRate      int64          `json:"feeRate"`
 
 	// CommitSig
 	CommitSigInfo
@@ -223,13 +222,13 @@ type LockCommitSigAndRevokeReq struct { // CommitSig and RevokeAndAck
 
 type LockCommitSigAndRevokeResp struct { // RevokeAndAck
 	BaseResp
-	RecoveryOnly       bool          `json:"recoveryOnly,omitempty"`
-	RecoveryCommitTxID string        `json:"recoveryCommitTxId,omitempty"`
-	OtherTxs     [][]string    `json:"otherTxs,omitempty"`
-	RGBRecoveryTxs     []string      `json:"rgbRecoveryTxs,omitempty"`
-	Id                 int64         `json:"id"`
-	Rev                *RevokeAndAck `json:"rev"`
-	LockSig            [][]byte      `json:"lockSig"` // 拿到对方的rev后才能生成
+	RecoveryOnly         bool          `json:"recoveryOnly,omitempty"`
+	RecoveryCommitTxID   string        `json:"recoveryCommitTxId,omitempty"`
+	CommitOtherPrevTxSig [][][][]byte  `json:"commitOtherPrevTxSig,omitempty"`
+	CommitOtherTxSig     [][][]byte    `json:"commitOtherTxSig,omitempty"`
+	Id                   int64         `json:"id"`
+	Rev                  *RevokeAndAck `json:"rev"`
+	LockSig              [][]byte      `json:"lockSig"` // 拿到对方的rev后才能生成
 }
 
 type LockAckReq struct {
@@ -266,20 +265,17 @@ type UnlockReq struct {
 
 type UnlockResp struct { // 是否同意更新状态
 	BaseResp
-	Id         int64  `json:"id"`
-	RevealKey  []byte `json:"revealKey"`
-	RevKey     []byte `json:"rev"`
-	NextRevKey []byte `json:"nextRevKey"`
-	FeeRate    int64  `json:"feeRate"`
+	CoreRecovery *CommitSigInfo `json:"coreRecovery,omitempty"`
+	Id           int64          `json:"id"`
+	RevealKey    []byte         `json:"revealKey"`
+	RevKey       []byte         `json:"rev"`
+	NextRevKey   []byte         `json:"nextRevKey"`
+	FeeRate      int64          `json:"feeRate"`
 }
 
 type RevokeAndAck struct {
 	Revocation [32]byte `json:"revocation"` // the preimage to the revocation hash of the prior commitment tx.
 	NextRevKey []byte   `json:"nextRevKey"` // the next commitment point for the next commitment tx
-	// Fully signed recovery packages for the sender's new commitment. Each
-	// group is ordered as previous transactions, the sweep, then successors.
-	OtherTxs [][]string `json:"otherTxs,omitempty"`
-	RGBRecoveryTxs []string   `json:"rgbRecoveryTxs,omitempty"`
 }
 
 type UnlockCommitSigReq struct { // CommitSig
@@ -370,7 +366,6 @@ type RecoverPaymentRevokeAndAckResp struct {
 
 type SplicingInRequest struct {
 	AssetFunding map[string][]byte `json:"assetFunding,omitempty"`
-	AssetEntropy [32]byte          `json:"assetEntropy,omitempty"`
 	MsgHeader
 	ChannelId          string   `json:"channel"`
 	CommitHeight       int      `json:"commitHeight"`
@@ -444,8 +439,6 @@ type SplicingInRevokeAndAckResp struct { // 仅仅简单应答
 
 // splicing out
 type SplicingOutRequest struct {
-	AssetFunding map[string][]byte `json:"assetFunding,omitempty"`
-	AssetEntropy [32]byte          `json:"assetEntropy,omitempty"`
 	MsgHeader
 	ChannelId    string   `json:"channel"`
 	CommitHeight int      `json:"commitHeight"`

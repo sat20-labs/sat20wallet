@@ -42,6 +42,9 @@ func (p *Manager) channelL2FirstOpening(channel string) (bool, error) {
 	if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 		return false, err
 	}
+	if old != nil {
+		return false, nil
+	}
 	ledger, err := p.l2IndexerClient.GetChannelLedger(channel)
 	if err != nil {
 		return false, err
@@ -50,25 +53,10 @@ func (p *Manager) channelL2FirstOpening(channel string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if old == nil {
-		if len(events) != 0 {
-			return false, fmt.Errorf("channel history exists without local recovery material")
-		}
-		for _, entry := range ledger {
-			if entry == nil || entry.Direction != "ascending" || entry.L2TxId == "" {
-				return false, fmt.Errorf("channel history exists without local recovery material")
-			}
-			err := p.rejectBTCLuckyOutput(entry.L2TxId+":0", nil)
-			if errors.Is(err, errBTCLuckyChannelInput) {
-				continue
-			}
-			if err != nil {
-				return false, fmt.Errorf("channel history cannot be classified: %w", err)
-			}
-			return false, fmt.Errorf("channel history exists without local recovery material")
-		}
+	if len(events) != 0 || len(ledger) != 0 {
+		return false, fmt.Errorf("channel history exists without local recovery material")
 	}
-	return old == nil, nil
+	return true, nil
 }
 
 func (p *Manager) EnsureChannelL2DrainedBeforeOpen(channelAddr, pendingDrainTxId string) error {

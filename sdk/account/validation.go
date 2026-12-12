@@ -37,6 +37,38 @@ func normalizeSpace(value string) string {
 }
 
 func NormalizeBackup(value Backup) (Backup, error) {
+	return normalizeBackup(value, true)
+}
+
+// normalizeWalletMaterial implements precisely the canonical backup encoding
+// of a credential. Callers of the size-only path must have authenticated it.
+func normalizeWalletMaterial(typ WalletType, secret []byte) ([]byte, error) {
+	switch typ {
+	case WalletMnemonic:
+		mnemonic := normalizeSpace(string(secret))
+		if !bip39.IsMnemonicValid(mnemonic) {
+			return nil, ErrInvalidBackup
+		}
+		return []byte(mnemonic), nil
+	case WalletPrivateKey:
+		if ValidatePrivateKey(secret) != nil {
+			return nil, ErrInvalidBackup
+		}
+		return append([]byte(nil), secret...), nil
+	default:
+		return nil, ErrInvalidBackup
+	}
+}
+
+// ManagedMaterialSize returns the exact canonical encoded material size
+// without retaining credential bytes. Authentication belongs to the caller.
+func ManagedMaterialSize(typ WalletType, secret []byte) (int, error) {
+	normalized, err := normalizeWalletMaterial(typ, secret)
+	defer zero(normalized)
+	return len(normalized), err
+}
+
+func normalizeBackup(value Backup, verifyMaterial bool) (Backup, error) {
 	if value.Version != BackupVersion || len(value.Wallets) == 0 {
 		return Backup{}, ErrInvalidBackup
 	}
@@ -44,22 +76,22 @@ func NormalizeBackup(value Backup) (Backup, error) {
 	walletNames := map[string]struct{}{}
 	for walletIndex, wallet := range value.Wallets {
 		name := normalizeSpace(wallet.Name)
-		secret := append([]byte(nil), wallet.Secret...)
+		var secret []byte
+		if verifyMaterial {
+			var err error
+			secret, err = normalizeWalletMaterial(wallet.Type, wallet.Secret)
+			if err != nil {
+				return Backup{}, err
+			}
+		}
 		switch wallet.Type {
 		case WalletMnemonic:
-			mnemonic := normalizeSpace(string(secret))
-			zero(secret)
-			if !bip39.IsMnemonicValid(mnemonic) {
-				return Backup{}, ErrInvalidBackup
-			}
-			secret = []byte(mnemonic)
 		case WalletPrivateKey:
-			if ValidatePrivateKey(secret) != nil || wallet.AccountCount != 1 || len(wallet.SubAccounts) != 1 || wallet.SubAccounts[0].Index != 0 || len(wallet.SPEnabled) != 0 {
+			if wallet.AccountCount != 1 || len(wallet.SubAccounts) != 1 || wallet.SubAccounts[0].Index != 0 || len(wallet.SPEnabled) != 0 {
 				zero(secret)
 				return Backup{}, ErrInvalidBackup
 			}
 		default:
-			zero(secret)
 			return Backup{}, ErrInvalidBackup
 		}
 		if name == "" || wallet.AccountCount == 0 || int(wallet.AccountCount) != len(wallet.SubAccounts) {

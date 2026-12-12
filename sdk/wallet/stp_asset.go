@@ -154,7 +154,7 @@ type STPAssetPlan struct {
 	// channel carrier value belongs to the channel initiator in both views of
 	// a commitment; it is distinct from the commitment owner's plain balance.
 	InitiatorPlainSats int64
-	AssetProofs       map[string][]byte
+	AssetProofs        map[string][]byte
 	// ProtocolData is ephemeral planner/verifier state, never wire or DB data.
 	ProtocolData   any
 	FixedPrefix    bool
@@ -207,12 +207,16 @@ type STPAssetOtherSweepPlan struct {
 // STPAssetRegistry is immutable after construction. Its explicit order is part
 // of deterministic transaction construction, not Go map iteration order.
 type STPAssetRegistry struct {
-	ordered []STPAssetProtocol
-	byName  map[string]STPAssetProtocol
+	ordered      []STPAssetProtocol
+	byName       map[string]STPAssetProtocol
+	noticeRoutes map[string]stpAssetNoticeRoute
 }
 
 func NewSTPAssetRegistry(protocols ...STPAssetProtocol) (*STPAssetRegistry, error) {
-	r := &STPAssetRegistry{byName: make(map[string]STPAssetProtocol)}
+	r := &STPAssetRegistry{
+		byName:       make(map[string]STPAssetProtocol),
+		noticeRoutes: make(map[string]stpAssetNoticeRoute),
+	}
 	for _, protocol := range protocols {
 		if protocol == nil {
 			return nil, fmt.Errorf("nil STP asset protocol")
@@ -220,6 +224,17 @@ func NewSTPAssetRegistry(protocols ...STPAssetProtocol) (*STPAssetRegistry, erro
 		name := protocol.Protocol()
 		if _, exists := r.byName[name]; exists {
 			return nil, fmt.Errorf("duplicate STP asset protocol %q", name)
+		}
+		if adapter, ok := protocol.(stpAssetNoticeAdapter); ok {
+			for action, stage := range adapter.assetNoticeStages() {
+				if action == "" || !isAssetNoticeStage(stage) {
+					return nil, fmt.Errorf("invalid STP asset notice route for %q", name)
+				}
+				if _, exists := r.noticeRoutes[action]; exists {
+					return nil, fmt.Errorf("duplicate STP asset notice action %q", action)
+				}
+				r.noticeRoutes[action] = stpAssetNoticeRoute{protocol: name, stage: stage}
+			}
 		}
 		r.byName[name] = protocol
 		r.ordered = append(r.ordered, protocol)
@@ -233,11 +248,6 @@ func (r *STPAssetRegistry) Resolve(asset *indexer.AssetName, operation STPAssetO
 	}
 	protocol, ok := r.byName[asset.Protocol]
 	if !ok {
-		if asset.Protocol == "rgb11" {
-			// Preserve the public error until proof transport, recovery and
-			// settlement verification are implemented by an RGB adapter.
-			return nil, ErrRGB11STPUnavailable
-		}
 		return nil, fmt.Errorf("unsupported STP asset protocol %q", asset.Protocol)
 	}
 	if err := protocol.ValidateAsset(asset, operation); err != nil {
@@ -359,10 +369,31 @@ type stpPlannedAsset struct {
 }
 
 func (p *Manager) planSTPCommitmentAssets(req STPAssetCommitmentRequest) ([]stpPlannedAsset, error) {
-	return p.planSTPCommitmentAssetsWithRGBView(req, nil)
+	return p.planSTPCommitAssetsWithView(req, nil)
 }
 
-func (p *Manager) planSTPCommitmentAssetsWithRGBView(req STPAssetCommitmentRequest, view *stpRGBEvidenceView) ([]stpPlannedAsset, error) {
+// Proof-carrying protocols participate only when this transaction has an
+// allocation or needs to validate a saved funding record. Other planners
+// retain their existing layout/ordering behavior.
+func stpPlansCommitment(registered STPAssetProtocol, req STPAssetCommitmentRequest) bool {
+	if _, proofCarrying := registered.(STPAssetChannelProtocol); !proofCarrying {
+		return true
+	}
+	name := registered.Protocol()
+	if req.Channel.HasProtocolAsset(name) || len(req.Channel.AssetFunding[name]) != 0 {
+		return true
+	}
+	for _, balances := range []map[AssetName]*Decimal{req.LocalBalance, req.RemoteBalance} {
+		for asset, amount := range balances {
+			if asset.Protocol == name && amount.Sign() != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *Manager) planSTPCommitAssetsWithView(req STPAssetCommitmentRequest, view stpAssetEvidenceView) ([]stpPlannedAsset, error) {
 	for name, inputs := range req.Channel.FundingUtxos {
 		protocol, err := STPAssetProtocolFor(&name.AssetName, req.Operation)
 		if err != nil {
@@ -385,7 +416,10 @@ func (p *Manager) planSTPCommitmentAssetsWithRGBView(req STPAssetCommitmentReque
 	}
 	var plans []stpPlannedAsset
 	for _, registered := range stpAssetProtocols.ordered {
-		protocol := stpProtocolWithRGBView(registered, view)
+		if !stpPlansCommitment(registered, req) {
+			continue
+		}
+		protocol := stpProtocolWithAssetView(registered, view)
 		if preparer, ok := protocol.(STPAssetLayoutPreparer); ok {
 			if err := preparer.PrepareLayout(p, req); err != nil {
 				return nil, err
@@ -403,7 +437,10 @@ func (p *Manager) planSTPCommitmentAssetsWithRGBView(req STPAssetCommitmentReque
 	}
 	req.PrefixOutputs = len(req.Tx.TxOut)
 	for _, registered := range stpAssetProtocols.ordered {
-		protocol := stpProtocolWithRGBView(registered, view)
+		if !stpPlansCommitment(registered, req) {
+			continue
+		}
+		protocol := stpProtocolWithAssetView(registered, view)
 		beforeInputs := append([]*wire.TxIn(nil), req.Tx.TxIn...)
 		beforeOutputs := append([]*wire.TxOut(nil), req.Tx.TxOut...)
 		plan, err := protocol.BuildCommitment(p, req)
@@ -479,6 +516,18 @@ func stpRecoveryInputs(commit *ChannelCommitment, balances map[AssetName]*Decima
 	}
 	var result STPAssetRecoveryInputs
 	for _, protocol := range stpAssetProtocols.ordered {
+		if _, proofCarrying := protocol.(STPAssetChannelProtocol); proofCarrying {
+			name, hasBalance := protocol.Protocol(), false
+			for asset, amount := range balances {
+				if asset.Protocol == name && amount.Sign() != 0 {
+					hasBalance = true
+					break
+				}
+			}
+			if !hasBalance && (commit == nil || len(commit.AssetProofs[name]) == 0 && len(commit.RecoveryProofs[name]) == 0) {
+				continue
+			}
+		}
 		inputs, err := protocol.RecoveryInputs(commit, balances)
 		if err != nil {
 			return STPAssetRecoveryInputs{}, err

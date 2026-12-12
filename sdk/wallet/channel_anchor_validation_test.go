@@ -65,6 +65,36 @@ func TestRecoveredAnchorRequiresExistingIndexedSource(t *testing.T) {
 	require.Equal(t, channel, l2.ledger[0].ChannelId)
 }
 
+type countedAnchorTips struct {
+	*channelHistoryRPC
+	bestReads int
+}
+
+func (r *countedAnchorTips) GetBestHeight() int64 {
+	r.bestReads++
+	return r.channelHistoryRPC.GetBestHeight()
+}
+
+func TestRecoveredAnchorReusesTip(t *testing.T) {
+	p, _, l2, _, point := channelHistoryFixture(t)
+	l2.ledger[0].L1Outpoints = []string{point}
+	client := &countedAnchorTips{channelHistoryRPC: l2}
+	p.l2IndexerClient.active = client
+	params := GetChainParam_SatsNet()
+	previous := params.POSV2Height
+	params.POSV2Height = int32(l2.syncHeight + 1)
+	t.Cleanup(func() { params.POSV2Height = previous })
+	anchor := channelHistoryAnchor(t, point, 90)
+	want, err := sindexer.AnchorInvoice(anchor, true)
+	require.NoError(t, err)
+	_, err = p.SignRecoveredChannelAnchorTx(anchor, func(actual []byte) ([]byte, error) {
+		require.Equal(t, want, actual, "the existing synchronized tip selects the activation-bound next invoice")
+		return nil, fmt.Errorf("invoice observed")
+	})
+	require.ErrorContains(t, err, "invoice observed")
+	require.Equal(t, 2, client.bestReads, "only the original two synchronized observations")
+}
+
 func TestRecoveredAnchorRejectsIndexerTipChange(t *testing.T) {
 	p, _, l2, _, point := channelHistoryFixture(t)
 	l2.ledger[0].L1Outpoints = []string{point}

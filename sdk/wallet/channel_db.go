@@ -49,8 +49,8 @@ type ChannelInDB struct {
 	// use a commitment after revocation even if the main reservation is lost.
 	FundingParents  []*wire.MsgTx
 	FundingPrevouts map[string]*wire.TxOut
-	PendingUtxos   map[string]*TxOutput      // key: txId, 还没有广播 (暂时无用)
-	StubUtxos      map[AssetName][]*TxOutput // 某些资产需要预先提供一个stub的utxo，方便做资产的分配。必须是330聪
+	PendingUtxos    map[string]*TxOutput      // key: txId, 还没有广播 (暂时无用)
+	StubUtxos       map[AssetName][]*TxOutput // 某些资产需要预先提供一个stub的utxo，方便做资产的分配。必须是330聪
 	// 如果自身通道没有stub utxo，可以由服务节点提供，但需要支付一定的费用
 	// channel 地址上的资产
 	// 一层，已经被通道管理的utxo，按照通道最终状态分配；还不在通道管理范围的，属于通道发起方
@@ -118,8 +118,8 @@ func (c *ChannelInDB) Clone() *ChannelInDB {
 		AssetFunding:       cloneSTPAssetProofs(c.AssetFunding),
 		AssetEntropy:       c.AssetEntropy,
 		ClosingAssetProofs: cloneSTPAssetProofs(c.ClosingAssetProofs),
-		FundingParents:      cloneSTPBitcoinChain(c.FundingParents),
-		FundingPrevouts:     cloneSTPPrevouts(c.FundingPrevouts),
+		FundingParents:     cloneSTPBitcoinChain(c.FundingParents),
+		FundingPrevouts:    cloneSTPPrevouts(c.FundingPrevouts),
 		PendingUtxos:       make(map[string]*TxOutput),
 		UtxosL2:            make(map[string]*TxOutput_SatsNet),
 		PendingUtxosL2:     make(map[string]*TxOutput_SatsNet),
@@ -131,7 +131,7 @@ func (c *ChannelInDB) Clone() *ChannelInDB {
 		LocalCommitment: &ChannelCommitment{
 			ChannelCommitmentV1: ChannelCommitmentV1{
 				RecoveryFeeIndexes: append([]uint32(nil), c.LocalCommitment.RecoveryFeeIndexes...),
-				RGBClientRecovery:  cloneRGBClientRecovery(c.LocalCommitment.RGBClientRecovery),
+				AuxiliaryRecovery:  cloneAuxiliaryRecovery(c.LocalCommitment.AuxiliaryRecovery),
 				LocalBalance:       make(map[AssetName]*indexer.Decimal),
 				RemoteBalance:      make(map[AssetName]*indexer.Decimal),
 			},
@@ -139,7 +139,7 @@ func (c *ChannelInDB) Clone() *ChannelInDB {
 		RemoteCommitment: &ChannelCommitment{
 			ChannelCommitmentV1: ChannelCommitmentV1{
 				RecoveryFeeIndexes: append([]uint32(nil), c.RemoteCommitment.RecoveryFeeIndexes...),
-				RGBClientRecovery:  cloneRGBClientRecovery(c.RemoteCommitment.RGBClientRecovery),
+				AuxiliaryRecovery:  cloneAuxiliaryRecovery(c.RemoteCommitment.AuxiliaryRecovery),
 				LocalBalance:       make(map[AssetName]*indexer.Decimal),
 				RemoteBalance:      make(map[AssetName]*indexer.Decimal),
 			},

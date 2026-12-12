@@ -36,25 +36,33 @@ type dkvsManager struct {
 	statusCallback           func()
 	observers                []func([]string)
 	pendingNotifies          map[string]struct{}
+	pendingNotifyKeys        map[string]struct{}
+	pendingAccountWatch      *accountWatchView
+	accountAlignedEcho       map[string]*accountScopeResult // Undelivered account notices; guarded by mu.
+	accountEchoEpoch         uint64
 	notifyQueued             bool
 	jobs                     map[string]func(*dkvsStore) error
 	jobDue                   map[string]time.Time
 	jobDeadline              map[string]time.Time
 	clients                  map[string]*SatsNetDKVSClient
 	paths                    map[string]struct{}
-	ready                    map[string]*byte // Session-only grant identity; never persisted.
-	rootOnline               *byte            // Independent of starting the backup worker.
-	onlineEpoch              uint64           // Counts connectivity events, including during a cold check.
-	recheckOnOnline          bool             // One failed discovery can be retried on reconnect.
+	ready                    map[string]*byte  // Session-only grant identity; never persisted.
+	jointReceive             *dkvsJointReceive // Last jointly verified installed vector, guarded by mu.
+	rootOnline               *byte             // Independent of starting the backup worker.
+	onlineEpoch              uint64            // Counts connectivity events, including during a cold check.
+	recheckOnOnline          bool              // One failed discovery can be retried on reconnect.
 	lastSyncErrorCode        string
 	lastSyncError            string
 	lastSyncErrorAt          int64
 	mailboxPollAt            time.Time
 	mailboxPollAccount       string
+	configMu                 sync.Mutex
+	subscriptionConfigs      map[dkvsSubscriptionConfigKey]*dkvsSubscriptionConfig
 	verifyMu                 sync.RWMutex
 	verifyHeight             uint64
 	verifyHeightKnown        bool
 	verifyHeightFromEndpoint bool
+	verifyHeightRevision     uint64 // Orders publication of trusted observations, guarded by verifyMu.
 }
 
 const dkvsUnmanagedReadTimeout = 5 * time.Second
@@ -81,6 +89,7 @@ type dkvsValue struct {
 	Hash        string
 	Signer      []byte
 	record      *swire.DKVSRecord
+	freshACK    bool // Returned only by a fully applied, durably finished fresh account CAS.
 }
 type dkvsValueMutation struct {
 	Key         string
@@ -94,9 +103,13 @@ type dkvsValueMutation struct {
 }
 type dkvsUpdateBuilder func(current map[string]*dkvsValue, nextSequence map[string]uint64) ([]dkvsValueMutation, error)
 type dkvsStore struct {
-	readCtx context.Context // set only on an operation's private store
-	manager *dkvsManager
-	client  *SatsNetDKVSClient
+	readCtx        context.Context // set only on an operation's private store
+	accountWatch   *accountWatchView
+	moduleSnapshot map[string]*dkvsValue // Only valid under the captured account watch view.
+	moduleOutbox   *accountModuleOutbox  // Set only on the operation-private module pass.
+	accountRenewal *accountRenewalEndpoint
+	manager        *dkvsManager
+	client         *SatsNetDKVSClient
 }
 
 var ErrDKVSVerificationHeightRequired = errors.New("DKVS record verification requires a trusted L2 height")
@@ -120,6 +133,7 @@ func (m *dkvsManager) setEndpointVerificationHeight(height uint64, known bool) {
 	}
 	m.verifyMu.Lock()
 	m.verifyHeight, m.verifyHeightKnown, m.verifyHeightFromEndpoint = height, true, true
+	m.verifyHeightRevision++
 	m.verifyMu.Unlock()
 }
 
@@ -135,6 +149,8 @@ func (m *dkvsManager) observeEndpointVerificationHeight(height uint64) {
 		m.verifyHeight = height
 	}
 	m.verifyHeightKnown, m.verifyHeightFromEndpoint = true, true
+	// An equal-height observation also supersedes an in-flight older view.
+	m.verifyHeightRevision++
 }
 func (m *dkvsManager) endpointVerificationHeight() (uint64, bool) {
 	if m == nil {
@@ -152,23 +168,83 @@ func (m *dkvsManager) readEndpointHeight(client *SatsNetDKVSClient, expected str
 	if m == nil || client == nil {
 		return 0, ErrDKVSPathNotSynced
 	}
-	config, err := m.subscriptionEndpointConfig(nil, client)
+	config, err := m.cachedSubscriptionConfig(client.requestContext(), client)
 	if err != nil {
-		return 0, err
-	}
-	if err := m.validateVerificationEndpoint(client, config.EndpointID); err != nil {
 		return 0, err
 	}
 	if expected != "" && expected != config.EndpointID {
 		return 0, dkvsindexer.ErrEndpointMismatch
 	}
-	height, err := client.GetBestHeight()
+	m.verifyMu.RLock()
+	revision := m.verifyHeightRevision
+	m.verifyMu.RUnlock()
+	height, bound, err := m.pinnedEndpointHeight(client.requestContext(), client, config.EndpointID)
 	if err != nil {
 		return 0, err
 	}
-	m.setEndpointVerificationHeight(height, true)
+	if !bound {
+		// A raw pre-subscription height is an input to this request only.
+		// Never use it to expire local data or invalidate registry caches.
+		return client.GetBestHeight()
+	}
+	// Do not let an older response masquerade as a rollback (or undo one).
+	// Keep the cache invalidation and height publication ordered together.
+	// The endpoint request above runs without this lock.
+	m.verifyMu.Lock()
+	defer m.verifyMu.Unlock()
+	if m.verifyHeightRevision != revision {
+		return m.verifyHeight, nil
+	}
+	if m.verifyHeightKnown && m.verifyHeightFromEndpoint && height < m.verifyHeight && m.owner != nil && m.owner.db != nil {
+		if _, err := DeleteAllKeysWithPrefix(m.owner.db, []byte(rgb11NameDBPrefix())); err != nil {
+			return 0, fmt.Errorf("clear RGB11 registered name cache after verified L2 rollback: %w", err)
+		}
+	}
+	m.verifyHeight, m.verifyHeightKnown, m.verifyHeightFromEndpoint = height, true, true
+	m.verifyHeightRevision++
 	return height, nil
 }
+
+// Prefer a small endpoint-bound ActiveSync page over an unlabelled height.
+// Its metadata is checked by GetActivePage. This does not install any records
+// or advance the receive cursor. Without any subscription, report that
+// no bound height is available; the caller owns any request-local fallback.
+func (m *dkvsManager) pinnedEndpointHeight(ctx context.Context, client *SatsNetDKVSClient, endpoint string) (uint64, bool, error) {
+	if m.owner != nil && m.owner.db != nil && client.replicaNamespace != "" {
+		state, err := m.subscriptionStateForClient(client)
+		if err != nil && !errors.Is(err, indexercommon.ErrKeyNotFound) {
+			return 0, false, err
+		}
+		if state != nil {
+			if err := validateDKVSSubscriptionEndpoint(state, endpoint); err != nil {
+				return 0, false, err
+			}
+		}
+		if state != nil && len(state.Prefixes) != 0 {
+			prefix := state.Prefixes[0]
+			request := dkvsindexer.ActiveSyncRequest{
+				Scope: dkvsindexer.ActiveScope{Prefix: prefix}, EndpointID: endpoint,
+				After: state.Generations[prefix], PageSize: 1,
+			}
+			page, err := client.GetActivePage(ctx, request)
+			if request.After != 0 && errors.Is(err, dkvsindexer.ErrStaleGeneration) {
+				// A verified rollback may also have reset the generation.
+				// Ask for metadata without the old generation in that case.
+				request.After = 0
+				page, err = client.GetActivePage(ctx, request)
+			}
+			if err != nil {
+				return 0, false, err
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, false, err
+			}
+			return page.Meta.ViewHeight, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
 func (m *dkvsManager) validateVerificationEndpoint(client *SatsNetDKVSClient, endpointID string) error {
 	if m.owner == nil || m.owner.db == nil || client.replicaNamespace == "" {
 		return nil
@@ -397,6 +473,7 @@ func (m *dkvsManager) requirePathsReady(client *SatsNetDKVSClient, keys []string
 	m.verifyMu.Lock()
 	if !m.verifyHeightKnown {
 		m.verifyHeight, m.verifyHeightKnown, m.verifyHeightFromEndpoint = state.ViewHeight, true, true
+		m.verifyHeightRevision++
 	}
 	m.verifyMu.Unlock()
 	return nil
@@ -573,8 +650,6 @@ func (m *dkvsManager) storeFor(scheme, host, proxy string, http HttpClient) (*dk
 	if err != nil {
 		return nil, err
 	}
-	client.manager = m
-	client.replicaNamespace = m.owner.dkvsReplicaNamespaceFor(scheme, host, proxy)
 	return &dkvsStore{manager: m, client: client}, nil
 }
 func (s *dkvsStore) Get(key string) (*dkvsValue, error) {
@@ -695,6 +770,9 @@ func (s *dkvsStore) updateWithOutboxOrigin(keys []string, builder dkvsUpdateBuil
 	if s == nil || s.manager == nil || s.client == nil {
 		return nil, ErrDKVSPathNotSynced
 	}
+	if s.accountRenewal != nil {
+		return s.manager.updateValuesWithOrigin(nil, s.client, keys, builder, origin, false, s.accountRenewal)
+	}
 	return s.manager.updateValuesWithOrigin(nil, s.client, keys, builder, origin, false)
 }
 func (s *dkvsStore) updateAuthoritativeWithOutboxOrigin(keys []string, builder dkvsUpdateBuilder, origin dkvsOutboxOrigin) ([]*dkvsValue, error) {
@@ -710,10 +788,14 @@ func (s *dkvsStore) Config() (*AccountFreeLocalPolicy, error) {
 	return s.client.GetConfig()
 }
 func (s *dkvsStore) ConfigWithVerificationHeight() (*AccountFreeLocalPolicy, uint64, bool, error) {
+	return s.configWithVerificationHeight(false)
+}
+
+func (s *dkvsStore) configWithVerificationHeight(strict bool) (*AccountFreeLocalPolicy, uint64, bool, error) {
 	if s == nil || s.client == nil {
 		return nil, 0, false, ErrDKVSPathNotSynced
 	}
-	config, err := s.storageConfig(s.client.requestContext(), s.client)
+	config, err := s.storageConfig(s.client.requestContext())
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -728,7 +810,7 @@ func (s *dkvsStore) ConfigWithVerificationHeight() (*AccountFreeLocalPolicy, uin
 	}
 	if height, err := s.manager.readEndpointHeight(s.client, config.EndpointID); err == nil {
 		return &policy, height, true, nil
-	} else if errors.Is(err, dkvsindexer.ErrEndpointMismatch) {
+	} else if errors.Is(err, dkvsindexer.ErrEndpointMismatch) || strict && !quoteTransportDown(err, false) {
 		return nil, 0, false, err
 	}
 	height, known := s.manager.verificationHeight()
@@ -765,6 +847,10 @@ func (s *dkvsStore) ListVerified(prefix string, options dkvsindexer.RecordVerifi
 	if err != nil {
 		return nil, err
 	}
+	return s.verifyListedRecords(prefix, records, options)
+}
+
+func (s *dkvsStore) verifyListedRecords(prefix string, records []*swire.DKVSRecord, options dkvsindexer.RecordVerificationOptions) ([]*dkvsValue, error) {
 	values := make([]*dkvsValue, 0)
 	for _, record := range records {
 		if record == nil || !walletSubscriptionMatches(prefix, record.Key) {
@@ -794,17 +880,18 @@ func (s *dkvsStore) ListMailboxVerified(accountID string, options dkvsindexer.Re
 	if err != nil {
 		return nil, err
 	}
-	values, err := s.ListVerified(target, options)
+	if !s.manager.desiredPrefixContainsKey(s.client, target) {
+		return nil, ErrDKVSPathNotSynced
+	}
+	if err := s.manager.waitDirectoriesReady(s.client, []string{target}); err != nil {
+		return nil, err
+	}
+	messages := target + "/msg"
+	records, err := newDKVSReplicaStore(s.manager.owner.db).ListSubscriptionRecordsUnder(s.client.replicaNamespace, messages)
 	if err != nil {
 		return nil, err
 	}
-	filtered := values[:0]
-	for _, value := range values {
-		if value != nil && strings.HasPrefix(value.Key, target+"/msg/") {
-			filtered = append(filtered, value)
-		}
-	}
-	return filtered, nil
+	return s.verifyListedRecords(messages, records, options)
 }
 func (s *dkvsStore) Refresh(keys ...string) error {
 	if s == nil || s.manager == nil || s.client == nil {
@@ -1008,13 +1095,13 @@ func (m *dkvsManager) putBatchCASLocked(client *SatsNetDKVSClient, mutations []d
 	if len(mutations) == 0 || mutations[0].Record == nil {
 		return nil, dkvsindexer.ErrInvalidRecord
 	}
-	return m.putBatchCASLockedWithOrigin(client, mutations, dkvsOutboxOrigin{Key: mutations[0].Record.Key})
+	return m.putBatchCASLockedWithOrigin(client, mutations, dkvsOutboxOrigin{Key: mutations[0].Record.Key}, nil)
 }
-func (m *dkvsManager) putBatchCASLockedWithOrigin(client *SatsNetDKVSClient, mutations []dkvsindexer.CASMutation, origin dkvsOutboxOrigin) (*DKVSBatchCASResult, error) {
+func (m *dkvsManager) putBatchCASLockedWithOrigin(client *SatsNetDKVSClient, mutations []dkvsindexer.CASMutation, origin dkvsOutboxOrigin, durable *bool, endpoints ...string) (*DKVSBatchCASResult, error) {
 	if m == nil || client == nil || len(mutations) == 0 {
 		return nil, dkvsindexer.ErrInvalidRecord
 	}
-	result, err := client.putRecordBatchCASWithOrigin(mutations, origin)
+	result, err := client.putRecordBatchCASWithOrigin(mutations, origin, durable, endpoints...)
 	if err != nil {
 		return nil, err
 	}
@@ -1140,7 +1227,7 @@ func (m *dkvsManager) accountCASGrant(client *SatsNetDKVSClient) accountCASGrant
 		account: m.ready[accountScope], write: m.ready[scope]}
 }
 
-func (m *dkvsManager) updateValuesWithOrigin(ctx context.Context, client *SatsNetDKVSClient, keys []string, builder dkvsUpdateBuilder, origin dkvsOutboxOrigin, authoritativeFirst bool) ([]*dkvsValue, error) {
+func (m *dkvsManager) updateValuesWithOrigin(ctx context.Context, client *SatsNetDKVSClient, keys []string, builder dkvsUpdateBuilder, origin dkvsOutboxOrigin, authoritativeFirst bool, renewals ...*accountRenewalEndpoint) ([]*dkvsValue, error) {
 	if m == nil || client == nil || len(keys) == 0 || builder == nil {
 		return nil, ErrDKVSPathNotSynced
 	}
@@ -1162,8 +1249,15 @@ func (m *dkvsManager) updateValuesWithOrigin(ctx context.Context, client *SatsNe
 		if origin.Domain == accountKVOutboxDomain {
 			grant = m.accountCASGrant(client)
 		}
+		var endpoint string
+		if len(renewals) != 0 && renewals[0] != nil {
+			if origin.Domain != accountKVOutboxDomain || !renewals[0].matches(&dkvsStore{manager: m, client: client}) {
+				return errAccountSnapshotChanged
+			}
+			endpoint = renewals[0].config.EndpointID
+		}
 		var err error
-		result, err = m.updateValuesCoordinated(client.withRequestContext(ctx), keys, builder, origin)
+		result, err = m.updateValuesCoordinated(client.withRequestContext(ctx), keys, builder, origin, endpoint)
 		if pending, ok := err.(*DKVSRequestPendingError); ok && !pending.Committed && !pending.Durable &&
 			pending.RequestID != "" && grant.write != nil && grant.account != nil {
 			if _, backup := pending.Cause.(*backupSubmitError); backup && m.accountCASGrant(client) == grant {
@@ -1180,7 +1274,7 @@ func (m *dkvsManager) updateValuesWithOrigin(ctx context.Context, client *SatsNe
 	}
 	return result, err
 }
-func (m *dkvsManager) updateValuesCoordinated(client *SatsNetDKVSClient, keys []string, builder dkvsUpdateBuilder, origin dkvsOutboxOrigin) ([]*dkvsValue, error) {
+func (m *dkvsManager) updateValuesCoordinated(client *SatsNetDKVSClient, keys []string, builder dkvsUpdateBuilder, origin dkvsOutboxOrigin, verifiedEndpoint string) ([]*dkvsValue, error) {
 	managedKeys := keys
 	allowed := make(map[string]struct{}, len(keys))
 	for _, key := range keys {
@@ -1264,7 +1358,8 @@ func (m *dkvsManager) updateValuesCoordinated(client *SatsNetDKVSClient, keys []
 			}
 			cas = append(cas, dkvsindexer.CASMutation{Record: record, Precondition: precondition})
 		}
-		result, err := m.putBatchCASLockedWithOrigin(client, cas, origin)
+		var durable bool
+		result, err := m.putBatchCASLockedWithOrigin(client, cas, origin, &durable, verifiedEndpoint)
 		if origin.Domain == accountKVOutboxDomain {
 			Log.Infof("account rebase diagnostic: at_ns=%d manager=%d phase=submit-result key_tag=%s attempt=%d error_code=%s error_type=%T",
 				time.Now().UnixNano(), m.owner.debugID, accountTraceScope(origin.Key), attempt+1, dkvsSyncErrorCode(err), err)
@@ -1317,7 +1412,13 @@ func (m *dkvsManager) updateValuesCoordinated(client *SatsNetDKVSClient, keys []
 		}
 		output := make([]*dkvsValue, 0, len(result.Records))
 		for _, record := range result.Records {
-			output = append(output, cloneDKVSValue(record))
+			value := cloneDKVSValue(record)
+			if value != nil && durable && origin.Domain == accountKVOutboxDomain &&
+				len(cas) == 1 && result.Applied == 1 && len(result.Records) == 1 &&
+				record.Key == origin.Key && dkvsindexer.RecordHash(record) == dkvsindexer.RecordHash(cas[0].Record) {
+				value.freshACK = true
+			}
+			output = append(output, value)
 		}
 		return output, nil
 	}
@@ -1474,6 +1575,9 @@ func (m *dkvsManager) markNotReady(scope string) {
 		return
 	}
 	m.mu.Lock()
+	if m.ready[scope] != nil && strings.HasPrefix(scope, "write\x00") {
+		m.invalidateAccountEchoLocked()
+	}
 	delete(m.ready, scope)
 	m.mu.Unlock()
 }
@@ -1654,6 +1758,10 @@ const dkvsNotificationJobID = "dkvs-notifications"
 var errDKVSJobDeferred = errors.New("DKVS job dependency is not ready")
 
 func (m *dkvsManager) enqueueNotifications(changes []string) {
+	m.enqueueReceivedNotifications(changes, nil)
+}
+
+func (m *dkvsManager) enqueueReceivedNotifications(changes []string, view *accountWatchView) {
 	if m == nil {
 		return
 	}
@@ -1665,6 +1773,13 @@ func (m *dkvsManager) enqueueNotifications(changes []string) {
 	for _, target := range targets {
 		m.pendingNotifies[target] = struct{}{}
 	}
+	if m.pendingNotifyKeys == nil {
+		m.pendingNotifyKeys = make(map[string]struct{})
+	}
+	for _, key := range changes {
+		m.pendingNotifyKeys[key] = struct{}{}
+	}
+	m.pendingAccountWatch = view
 	if !m.notifyQueued {
 		m.notifyQueued = true
 		m.jobs[dkvsNotificationJobID] = func(*dkvsStore) error { m.deliverNotifications(); return nil }
@@ -1681,12 +1796,20 @@ func (m *dkvsManager) deliverNotifications() {
 	for path := range m.pendingNotifies {
 		paths = append(paths, path)
 	}
-	m.pendingNotifies, m.notifyQueued = make(map[string]struct{}), false
+	keys := make([]string, 0, len(m.pendingNotifyKeys))
+	for key := range m.pendingNotifyKeys {
+		keys = append(keys, key)
+	}
+	view := m.pendingAccountWatch
+	m.pendingNotifies, m.pendingNotifyKeys, m.pendingAccountWatch, m.notifyQueued = make(map[string]struct{}), nil, nil, false
 	observers, callback := append([]func([]string){}, m.observers...), m.callback
 	m.mu.Unlock()
 	sort.Strings(paths)
 	for _, observer := range observers {
 		observer(append([]string(nil), paths...))
+	}
+	if m.owner != nil {
+		m.owner.scheduleAccountWatchSync(keys, view)
 	}
 	if callback != nil {
 		callback()
@@ -1704,6 +1827,22 @@ func (m *dkvsManager) schedule(id string, job func(*dkvsStore) error) {
 	m.wakeSync()
 }
 
+func (m *dkvsManager) workerRunning() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.done != nil && !m.stopping
+}
+
+func (m *dkvsManager) scheduleAt(id string, due time.Time, job func(*dkvsStore) error) {
+	m.mu.Lock()
+	previous, pending := m.jobDue[id], m.jobs[id] != nil
+	m.jobs[id], m.jobDue[id] = job, due
+	m.mu.Unlock()
+	if !pending || (!previous.IsZero() && due.Before(previous)) {
+		m.wakeSync()
+	}
+}
+
 // Coalesce a replaceable snapshot job in the existing job map. Every local
 // business mutation has already committed its dirty generation; only the
 // network publication waits for a quiet interval, bounded by the first edit.
@@ -1713,11 +1852,11 @@ func (m *dkvsManager) scheduleCoalesced(id string, quiet, maximum time.Duration,
 	}
 	now := time.Now()
 	m.mu.Lock()
+	previousDue := m.jobDue[id]
 	// A later local notification must not postpone an explicit retry or wait.
 	if _, pending := m.jobs[id]; pending && m.jobDue[id].IsZero() {
 		m.jobs[id] = job
 		m.mu.Unlock()
-		m.wakeSync()
 		return
 	}
 	deadline := m.jobDeadline[id]
@@ -1731,7 +1870,10 @@ func (m *dkvsManager) scheduleCoalesced(id string, quiet, maximum time.Duration,
 	}
 	m.jobs[id], m.jobDue[id] = job, due
 	m.mu.Unlock()
-	m.wakeSync()
+	// The worker already wakes at the earlier deadline if this edit postpones it.
+	if previousDue.IsZero() || due.Before(previousDue) {
+		m.wakeSync()
+	}
 }
 
 func (m *dkvsManager) nextJobDue() time.Time {
@@ -1749,8 +1891,13 @@ func (m *dkvsManager) nextJobDue() time.Time {
 	return earliest
 }
 func (m *dkvsManager) runPendingJobs(store *dkvsStore) error {
+	_, err := m.runDueJobs(store)
+	return err
+}
+
+func (m *dkvsManager) runDueJobs(store *dkvsStore) (bool, error) {
 	if m == nil || store == nil {
-		return nil
+		return false, nil
 	}
 	m.mu.Lock()
 	jobs := make(map[string]func(*dkvsStore) error)
@@ -1771,6 +1918,7 @@ func (m *dkvsManager) runPendingJobs(store *dkvsStore) error {
 	}
 	sort.Strings(ids)
 	var jobErr error
+	ran := false
 	for _, id := range ids {
 		if err := m.owner.accountDBFailure(); err != nil &&
 			(id == accountManagedStateJobID || id == accountRootWrapperJobID || id == "account-module-cleanup") {
@@ -1778,6 +1926,7 @@ func (m *dkvsManager) runPendingJobs(store *dkvsStore) error {
 			continue
 		}
 		job := jobs[id]
+		ran = true
 		if err := job(store); err != nil {
 			if errors.Is(err, ErrAccountDBStopped) {
 				// Recovery resumes from durable state in a fresh Manager, not
@@ -1801,7 +1950,7 @@ func (m *dkvsManager) runPendingJobs(store *dkvsStore) error {
 			// confirmed-change notifications) finish this round.
 		}
 	}
-	return jobErr
+	return ran, jobErr
 }
 func (m *dkvsManager) start() bool {
 	return m.startWorker(false)
@@ -1867,7 +2016,7 @@ func (m *dkvsManager) runDiscovery(session context.Context, stop, done, wake cha
 		m.mu.Unlock()
 		m.owner.mutex.RUnlock()
 		if configured {
-			m.owner.requestAccountSync()
+			m.owner.requestInitialAccountSync()
 		}
 		m.run(stop, done, wake)
 		return
@@ -1898,6 +2047,7 @@ func (m *dkvsManager) stopAndWait() {
 		return
 	}
 	m.mu.Lock()
+	m.invalidateAccountEchoLocked()
 	m.recheckOnOnline = false
 	stop, done := m.stop, m.done
 	if m.cancelRequests != nil {
@@ -2057,6 +2207,7 @@ func (m *dkvsManager) revokeOnlineGrants(disconnected bool) {
 		return
 	}
 	m.mu.Lock()
+	m.invalidateAccountEchoLocked()
 	if disconnected {
 		m.rootOnline = nil
 	}

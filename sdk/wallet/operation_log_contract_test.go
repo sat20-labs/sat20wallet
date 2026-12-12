@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -12,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvs "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 	"github.com/stretchr/testify/require"
 )
@@ -22,9 +24,13 @@ type depositLogNode struct {
 	item     InvokeItem
 	status   string
 	deposit  RGB11ContractDeposit
+	queries  atomic.Int64
+	probes   atomic.Int64
+	acks     atomic.Int64
 }
 
 func (n *depositLogNode) GetContractStatusReq(url string) (string, error) {
+	n.queries.Add(1)
 	if url != n.contract {
 		return "", errOperationLogTestFailure{}
 	}
@@ -34,8 +40,10 @@ func (n *depositLogNode) GetContractStatusReq(url string) (string, error) {
 func (n *depositLogNode) SendActionResultNfty(_ common.Wallet, _ int64, action string, _ int, data string) error {
 	switch action {
 	case "":
+		n.probes.Add(1)
 		return nil // Peer availability probe.
 	case RGB11DepositPrepareAction:
+		n.acks.Add(1)
 		return json.Unmarshal([]byte(data), &n.deposit)
 	default:
 		return errOperationLogTestFailure{}
@@ -51,6 +59,63 @@ func (n *depositLogNode) GetContractInvokeItemByInUtxoReq(url, point string) (st
 	}
 	raw, err := json.Marshal(n.item)
 	return string(raw), err
+}
+
+type depositLogIndexer struct {
+	*rgb11FlowIndexer
+	txOutputReads atomic.Int64
+}
+
+func (p *depositLogIndexer) GetTxOutput(outpoint string) (*TxOutput, error) {
+	p.txOutputReads.Add(1)
+	return p.rgb11FlowIndexer.GetTxOutput(outpoint)
+}
+
+type depositLogEvidence struct {
+	*rgb11AcceptedEvidence
+	lostResponse bool
+	statusReads  atomic.Int64
+	inputReads   atomic.Int64
+	outputReads  atomic.Int64
+	batchWidth   atomic.Int64
+	rawReads     atomic.Int64
+	submissions  atomic.Int64
+}
+
+func (e *depositLogEvidence) GetTxStatus(txid string) (*rgb11wallet.BitcoinTxStatus, error) {
+	e.statusReads.Add(1)
+	return e.rgb11AcceptedEvidence.GetTxStatus(txid)
+}
+
+func (e *depositLogEvidence) GetUTXO(outpoint string) (*rgb11wallet.BitcoinUTXO, error) {
+	e.inputReads.Add(1)
+	return e.rgb11AcceptedEvidence.GetUTXO(outpoint)
+}
+
+func (e *depositLogEvidence) GetUTXOs(outpoints []string) (map[string]*rgb11wallet.BitcoinUTXO, error) {
+	e.outputReads.Add(1)
+	e.batchWidth.Store(int64(len(outpoints)))
+	found := make(map[string]*rgb11wallet.BitcoinUTXO, len(outpoints))
+	for _, outpoint := range outpoints {
+		if observed, err := e.rgb11AcceptedEvidence.GetUTXO(outpoint); err == nil && observed != nil {
+			found[outpoint] = observed
+		}
+	}
+	return found, nil
+}
+
+func (e *depositLogEvidence) GetRawTx(txid string) ([]byte, error) {
+	e.rawReads.Add(1)
+	return e.rgb11AcceptedEvidence.GetRawTx(txid)
+}
+
+func (e *depositLogEvidence) Broadcast(raw []byte) (string, error) {
+	e.submissions.Add(1)
+	txid, err := e.rgb11AcceptedEvidence.Broadcast(raw)
+	if err == nil && e.lostResponse {
+		return "", context.DeadlineExceeded
+	}
+	return txid, err
 }
 
 func TestContractInvokeOperationLogIsSimpleExplicitAction(t *testing.T) {
@@ -169,21 +234,22 @@ func TestContractInvokeOperationLogRecordsFailureWithoutReservation(t *testing.T
 	}
 }
 
-func TestRGB11DepositLog(t *testing.T) {
-	mgr, recipient, issued, evidence, rpc := newRGB11GenericSendFixture(t)
+func TestRGB11LocalOperationsWithRegistryNameConflict(t *testing.T) {
+	mgr, _, issued, _, _ := newRGB11GenericSendFixture(t)
 	previousChain := indexer.CHAIN
 	indexer.CHAIN = "testnet"
 	t.Cleanup(func() { indexer.CHAIN = previousChain })
 
 	// A different contract already owns the candidate short name. The
 	// imported contract still works through its unambiguous native RGB key.
-	other := issued.AssetName
-	other.Ticker = "0" + other.Ticker[1:]
-	if other == issued.AssetName {
-		other.Ticker = "1" + other.Ticker[1:]
+	id, err := rgb11wallet.RGB11ContractIDHex(issued.ContractID)
+	require.NoError(t, err)
+	wrongID := "0" + id[1:]
+	if wrongID == id {
+		wrongID = "1" + id[1:]
 	}
-	conflict := seedRGB11Name(t, mgr, other, "SEND")
-	_, err := mgr.RGB11ChainAsset(&issued.AssetName, false)
+	seedRGB11RegistryName(t, mgr, issued.AssetName, "SEND", wrongID)
+	_, err = mgr.RGB11ChainAsset(&issued.AssetName, false)
 	require.ErrorIs(t, err, dkvs.ErrWriteConflict)
 	localBalance, err := mgr.GetRGB11AssetBalance(&issued.AssetName)
 	require.NoError(t, err)
@@ -197,10 +263,23 @@ func TestRGB11DepositLog(t *testing.T) {
 	require.Len(t, view.Assets, 1)
 	require.Empty(t, view.Assets[0].ChainAsset)
 
-	// For the deposit path, use a fixture where the actual contract holds
-	// the binding. The rejected chain admission above published no local name.
+}
+
+func TestRGB11DepositLog(t *testing.T) {
+	t.Run("first-deposit-registers", func(t *testing.T) { testRGB11DepositLog(t, false, false, true) })
+	t.Run("accepted", func(t *testing.T) { testRGB11DepositLog(t, false, false, false) })
+	t.Run("lost-response", func(t *testing.T) { testRGB11DepositLog(t, true, false, false) })
+	t.Run("observed-without-witness", func(t *testing.T) { testRGB11DepositLog(t, false, true, false) })
+}
+
+func testRGB11DepositLog(t *testing.T, lostResponse, missingWitness, unregistered bool) {
+	t.Helper()
+	mgr, recipient, issued, evidence, rpc := newRGB11GenericSendFixture(t)
+	previousChain := indexer.CHAIN
+	indexer.CHAIN = "testnet"
+	t.Cleanup(func() { indexer.CHAIN = previousChain })
+
 	chainAsset := seedRGB11Name(t, mgr, issued.AssetName, "SEND")
-	require.Equal(t, conflict, chainAsset)
 	key, err := dkvs.RGB11NameKey(chainAsset.Ticker)
 	require.NoError(t, err)
 	remote := mgr.http.(*rgb11MemoryDKVSHTTP)
@@ -218,7 +297,7 @@ func TestRGB11DepositLog(t *testing.T) {
 	reg, err := mgr.VerifyRGB11PublicContract(issued.ContractID, public.ContractConsignmentBase64)
 	require.NoError(t, err)
 	require.Equal(t, chainAsset.String(), reg.AssetName)
-	view, err = mgr.GetRGBView()
+	view, err := mgr.GetRGBView()
 	require.NoError(t, err)
 	require.Len(t, view.Assets, 1)
 	require.Equal(t, chainAsset.String(), view.Assets[0].ChainAsset)
@@ -241,7 +320,11 @@ func TestRGB11DepositLog(t *testing.T) {
 	remote.records[key] = record
 	remote.mu.Unlock()
 
-	mgr.rgbManager.evidence = newRGB11AcceptedEvidence(evidence, rpc)
+	mgr.rgbManager.scopeStates.stopReconciliations()
+	observed := &depositLogEvidence{rgb11AcceptedEvidence: newRGB11AcceptedEvidence(evidence, rpc), lostResponse: lostResponse}
+	mgr.rgbManager.evidence = observed
+	indexed := &depositLogIndexer{rgb11FlowIndexer: rpc}
+	mgr.l1IndexerClient = &IndexerRPCClientMgr{active: indexed}
 	mgr.l2IndexerClient = &IndexerRPCClientMgr{active: rpc}
 	node := &depositLogNode{NodeRPCClient: mgr.serverNode.client}
 	mgr.serverNode.client = node
@@ -258,16 +341,109 @@ func TestRGB11DepositLog(t *testing.T) {
 	node.status = string(status)
 
 	asset, dest := issued.AssetName.String(), recipient.wallet.GetAddress()
+	if missingWitness {
+		deposit, err := mgr.PrepareRGB11ContractDeposit(context.Background(), node.contract, dest, asset, "100", 2)
+		require.NoError(t, err)
+		point, err := wire.NewOutPointFromString(deposit.Source.Output.OutPointStr)
+		require.NoError(t, err)
+		evidence.setStatus(point.Hash.String(), rgb11wallet.BitcoinTxStatus{TxID: point.Hash.String(), InMempool: true})
+		// A positive status without the exact raw witness must fail before
+		// changing this prepared row to an irreversible broadcast attempt.
+		_, err = mgr.ResumeRGB11ContractDeposit(context.Background(), deposit.TransferID)
+		require.ErrorContains(t, err, "unknown test transaction")
+		require.EqualValues(t, 1, node.acks.Load())
+		require.EqualValues(t, 1, observed.statusReads.Load())
+		require.EqualValues(t, 1, observed.rawReads.Load())
+		require.Zero(t, observed.submissions.Load())
+		pending := assertRGB11UnsignedPending(t, mgr.rgbManager, deposit.TransferID)
+		require.Equal(t, "prepared", pending.State.Status)
+
+		// The fallback may observe the exact output before the transaction
+		// status endpoint catches up. It still cannot stand in for the witness.
+		evidence.setStatus(point.Hash.String(), rgb11wallet.BitcoinTxStatus{TxID: point.Hash.String()})
+		out := deposit.Source.Output
+		evidence.mu.Lock()
+		evidence.utxos[point.String()] = &rgb11wallet.BitcoinUTXO{
+			OutPoint: point.String(), Value: out.Value(), PkScript: out.OutValue.PkScript,
+		}
+		evidence.mu.Unlock()
+		_, err = mgr.ResumeRGB11ContractDeposit(context.Background(), deposit.TransferID)
+		require.ErrorContains(t, err, "unknown test transaction")
+		require.EqualValues(t, 1, node.acks.Load())
+		require.EqualValues(t, 2, observed.statusReads.Load())
+		require.EqualValues(t, 1, observed.outputReads.Load())
+		require.EqualValues(t, 2, observed.rawReads.Load())
+		require.Zero(t, observed.submissions.Load())
+		pending = assertRGB11UnsignedPending(t, mgr.rgbManager, deposit.TransferID)
+		require.Equal(t, "prepared", pending.State.Status)
+		return
+	}
 	_, err = mgr.PrepareRGB11ContractDeposit(context.Background(), node.contract, dest, asset, "-1", 2)
 	require.EqualError(t, err, "invalid RGB11 deposit quantity")
 	_, err = mgr.DepositWithContract(dest, asset, "-1", 2)
 	require.EqualError(t, err, "invalid RGB11 deposit quantity")
+	// The public verification above warmed the name cache. Measure the cold
+	// deposit path here; the offline lookup above already covers a warm cache.
+	cachedID, err := mgr.loadRGB11Name(chainAsset.Ticker)
+	require.NoError(t, err)
+	require.Equal(t, reg.ContractID, cachedID)
+	require.NoError(t, mgr.db.Delete(rgb11NameDBKey(key)))
+	remote.mu.Lock()
+	remote.recordGets = make(map[string]int)
+	if unregistered {
+		delete(remote.records, key)
+	}
+	remote.mu.Unlock()
+	registrationCalls := 0
+	if unregistered {
+		mgr.accountServiceNode = NewNode(&rgb11SpliceRegistrationNode{
+			NodeRPCClient: node,
+			register: func(content []byte) error {
+				registrationCalls++
+				require.Equal(t, file, content)
+				seedRGB11RegistryName(t, mgr, chainAsset, "SEND", reg.ContractID)
+				return nil
+			},
+		}, "", SERVER_NODE, nil, nil)
+	}
+	node.queries.Store(0)
+	node.probes.Store(0)
 	txID, err := mgr.DepositWithContract(dest, asset, "100", 2)
 	require.NoError(t, err)
 	require.NotEmpty(t, txID)
+	remote.mu.Lock()
+	nameReads := remote.recordGets[key]
+	remote.mu.Unlock()
+	if unregistered {
+		require.Equal(t, 1, registrationCalls)
+		require.Equal(t, 2, nameReads, "lookup miss followed by authenticated readback")
+	} else {
+		require.Equal(t, 1, nameReads)
+	}
+	require.EqualValues(t, 2, node.queries.Load()) // AMM miss, Transcend hit.
+	require.EqualValues(t, 1, node.probes.Load())
+	require.EqualValues(t, 1, node.acks.Load())
+	require.EqualValues(t, 1, indexed.txOutputReads.Load())
+	require.EqualValues(t, 1, observed.inputReads.Load())
+	require.EqualValues(t, 1, observed.outputReads.Load())
+	require.EqualValues(t, 2, observed.batchWidth.Load()) // recipient and change
+	require.EqualValues(t, 1, observed.submissions.Load())
+	if lostResponse {
+		require.EqualValues(t, 2, observed.statusReads.Load(), "must reobserve after an uncertain broadcast")
+		require.EqualValues(t, 2, observed.rawReads.Load(), "witness and its one parent")
+	} else {
+		require.EqualValues(t, 1, observed.statusReads.Load())
+		require.Zero(t, observed.rawReads.Load())
+		t.Log("deposit submitted with 10 dependent calls: ready, two contract statuses, name, input status, TxOut, ACK, tx status, batched outputs, broadcast")
+	}
 	require.Equal(t, dest, node.deposit.Intent.Recipient)
 	require.Equal(t, chainAsset.String(), node.deposit.Intent.AssetName)
 	require.Equal(t, issued.AssetName, node.deposit.Source.Output.Assets[0].Name)
+	recovered, err := mgr.ResumeRGB11ContractDeposit(context.Background(), node.deposit.TransferID)
+	require.NoError(t, err)
+	require.Equal(t, txID, recovered)
+	require.EqualValues(t, 1, node.acks.Load())
+	require.EqualValues(t, 1, observed.submissions.Load())
 	logs, err := mgr.GetOperationLogs()
 	require.NoError(t, err)
 	deposits := make(map[string]*OperationLogRecord)
@@ -302,10 +478,16 @@ func TestRGB11DepositLog(t *testing.T) {
 
 func seedRGB11Name(t *testing.T, mgr *Manager, asset indexer.AssetName, ticker string) indexer.AssetName {
 	t.Helper()
-	id := asset.Ticker
-	var err error
-	asset.Ticker, err = dkvs.RGB11NameTicker(ticker, id)
+	info, err := loadTickerInfo(mgr.db, &asset)
 	require.NoError(t, err)
+	return seedRGB11RegistryName(t, mgr, asset, ticker, info.ContractID)
+}
+
+func seedRGB11RegistryName(t *testing.T, mgr *Manager, asset indexer.AssetName, ticker, id string) indexer.AssetName {
+	t.Helper()
+	short, err := dkvs.RGB11NameTicker(ticker, id)
+	require.NoError(t, err)
+	require.Equal(t, short, asset.Ticker)
 	key, err := dkvs.RGB11NameKey(asset.Ticker)
 	require.NoError(t, err)
 	value, err := dkvs.RGB11NameValue(id)

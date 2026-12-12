@@ -6,12 +6,14 @@ import (
 	"errors"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
+	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
@@ -192,7 +194,21 @@ func (f *rgb11ConflictFixture) assertImmutable(t *testing.T) {
 
 func TestRGB11ConflictCandidateConfirmed(t *testing.T) {
 	f := newRGB11ConflictFixture(t, false)
+	locker := f.sender.utxoLockerL1
+	lockKey := []byte(GetLockedUtxoKey(locker.network, f.carrier))
+	originalLock, err := f.sender.db.Read(lockKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.publish(t, true)
+	rival := f.rival.TxHash().String()
+	blockHash := strings.Repeat("a", 64)
+	// The old client cursor matches this height and hash, but it did
+	// not consume the external rival's VIN on behalf of this wallet.
+	seedAccountSettlementFrontier(t, f.sender, l1CarrierPoint{Height: 1, Hash: blockHash})
+	f.sender.rgbManager.evidence = &accountSettlementChain{rgb11AddressEvidence: f.evidence,
+		tip: rgb11wallet.BitcoinTip{Height: 1, BlockHash: blockHash}}
+	f.evidence.setStatus(rival, rgb11wallet.BitcoinTxStatus{TxID: rival, Confirmed: true, Confirmations: 1, BlockHeight: 1, BlockHash: blockHash})
 	result, err := f.sender.RefreshRGB11State(context.Background())
 	if !errors.Is(err, ErrRGB11Inconsistent) || result == nil || result.Conflicted != 1 || !reflect.DeepEqual(result.Inconsistent, []string{f.carrier}) {
 		t.Fatalf("confirmed conflict not published correctly: result=%+v err=%v", result, err)
@@ -201,17 +217,52 @@ func TestRGB11ConflictCandidateConfirmed(t *testing.T) {
 		t.Fatal("confirmed conflict journal not committed")
 	}
 	proof, err := f.sender.rgbManager.projectionStore.LoadProof(f.carrier, f.asset)
-	if err != nil || proof.Status != "inconsistent" {
-		t.Fatal("spent carrier not quarantined")
+	if err != nil || proof == nil || proof.Status != "inconsistent" {
+		t.Fatal("confirmed Bitcoin spend without RGB evidence was treated as an RGB transfer")
 	}
-	if f.sender.GetRGB11ConsistencyStatus() != "broken" {
-		t.Fatal("consistency overwritten")
+	assertQuarantine := func() {
+		t.Helper()
+		loaded := NewUtxoLocker(f.sender.db, f.rpc, locker.network)
+		if err := loaded.Init(); err != nil {
+			t.Fatal(err)
+		}
+		spent, unavailable := loaded.l1InputState(f.carrier)
+		durable, err := f.sender.db.Read(lockKey)
+		if spent || !unavailable || err != nil || !bytes.Equal(durable, originalLock) {
+			t.Fatalf("external confirmation did not retain the exact original quarantine: spent=%t unavailable=%t err=%v",
+				spent, unavailable, err)
+		}
+		// Make the stale carrier the indexer's only fee candidate, with
+		// exactly the amount needed. The normal selector must reject it.
+		input := f.originals[f.carrier]
+		if input == nil || input.Value <= 0 {
+			t.Fatal("fixture lacks the conflicted VIN")
+		}
+		prior := f.rpc.plain
+		defer func() { f.rpc.plain = prior }()
+		f.rpc.plain = []*indexerwire.TxOutputInfo{{OutPoint: f.carrier, Value: input.Value, PkScript: bytes.Clone(input.PkScript)}}
+		selected, err := f.sender.SelectUtxosForFeeV2(f.sender.wallet.GetAddress(), nil, input.Value, false, false)
+		if err == nil || len(selected) != 0 {
+			t.Fatalf("ordinary fee selection accepted the quarantined carrier: %v %v", selected, err)
+		}
+		if amount, err := f.sender.GetRGB11AssetBalance(&f.asset); err != nil || amount.Sign() != 0 || f.evidence.broadcastCount != 0 {
+			t.Fatalf("Bitcoin-only confirmation created asset balance or triggered a broadcast: %v", err)
+		}
+		if f.sender.GetRGB11ConsistencyStatus() != "broken" {
+			t.Fatal("consistency overwritten")
+		}
+		f.assertImmutable(t)
 	}
-	f.assertImmutable(t)
+	assertQuarantine()
 	result, err = f.sender.RefreshRGB11State(context.Background())
-	if !errors.Is(err, ErrRGB11Inconsistent) || result == nil || result.Conflicted != 0 || len(result.Inconsistent) != 1 {
+	if !errors.Is(err, ErrRGB11Inconsistent) || result == nil || result.Conflicted != 0 ||
+		!reflect.DeepEqual(result.Inconsistent, []string{f.carrier}) {
 		t.Fatal("repeat refresh lost quarantine")
 	}
+	if journal := f.journal(t); journal.State.Status != "conflicted" || journal.State.AckStatus != "invalidated" {
+		t.Fatal("repeat refresh changed the conflicting journal or ACK")
+	}
+	assertQuarantine()
 }
 func TestRGB11ConflictCandidateFeeOnly(t *testing.T) {
 	f := newRGB11ConflictFixture(t, true)

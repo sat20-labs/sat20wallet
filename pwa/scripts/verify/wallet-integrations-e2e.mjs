@@ -19,8 +19,12 @@ const dappCases = [
   'DApp PWA: authorized Bitcoin PSBT signing preserves exact outputs without broadcasting',
   'DApp PWA: separately authorized broadcast confirms the same signed transaction exactly once',
   'DApp PWA: switching subaccounts and locking invalidate pending signatures',
+  'DApp PWA: private UTXO Settings never expose release, signature or broadcast',
 ]
 export const requiredPwaDappCases = dappCases
+export const regtestPwaDappCases = [
+  'DApp PWA: authorized SatoshiNet PSBT signing preserves exact outputs without broadcasting',
+]
 export const requiredPwaIntegrationCases = [...dappCases, ...requiredPwaRgbCases, ...requiredPwaBiometricCases]
 
 // This is an ordinary DApp client, served on an ephemeral loopback port. It
@@ -54,6 +58,12 @@ export async function createPwaIntegrationDapp(network = 'testnet', port = 0) {
         <button id="broadcast-psbt" type="button">Broadcast signed PSBT</button>
       </fieldset>
       <fieldset>
+        <legend>SatoshiNet PSBT</legend>
+        <label for="sats-psbt">SatoshiNet PSBT hex</label>
+        <textarea id="sats-psbt" rows="5" autocomplete="off" spellcheck="false"></textarea>
+        <button id="sign-sats-psbt" type="button">Sign SatoshiNet PSBT</button>
+      </fieldset>
+      <fieldset>
         <legend>Legacy STP Transcend deployment</legend>
         <p>Requests wallet approval to deploy plain-sat transcend.tc. No existing channel is specified. Confirm the actual fee in the wallet.</p>
         <button id="connect-contract" type="button">Request contract permission</button>
@@ -76,7 +86,7 @@ export async function createPwaIntegrationDapp(network = 'testnet', port = 0) {
       const readCapabilities = ['accounts:read', 'public-key:read', 'network:read'];
       const send = (action, params) => {
         const request = window.pwaAcceptanceClient.begin(action, params);
-        pending.set(request.requestId, action);
+        pending.set(request.requestId, { action, chain: params?.options?.chain });
         status.textContent = 'Waiting for wallet approval: ' + action;
         return request;
       };
@@ -98,9 +108,9 @@ export async function createPwaIntegrationDapp(network = 'testnet', port = 0) {
         if (event.data.type === 'SAT20_DAPP_RESPONSE') {
           const response = event.data;
           responses[response.requestId] = response;
-          const action = pending.get(response.requestId);
+          const { action, chain } = pending.get(response.requestId) || {};
           pending.delete(response.requestId);
-          if (action === 'signPsbt' && response.success && typeof response.result === 'string') {
+          if (action === 'signPsbt' && chain === 'bitcoin' && response.success && typeof response.result === 'string') {
             document.getElementById('signed-psbt').value = response.result;
           }
           status.textContent = response.success ? 'Wallet approved: ' + (action || 'request') : 'Wallet rejected: ' + (action || 'request');
@@ -127,6 +137,11 @@ export async function createPwaIntegrationDapp(network = 'testnet', port = 0) {
         const psbtHex = document.getElementById('unsigned-psbt').value.trim();
         if (!psbtHex) { status.textContent = 'Enter an unsigned PSBT hex first.'; return; }
         send('signPsbt', { psbtHex, options: { chain: 'bitcoin' } });
+      });
+      document.getElementById('sign-sats-psbt').addEventListener('click', event => {
+        const psbtHex = document.getElementById('sats-psbt').value.trim();
+        if (!psbtHex) { status.textContent = 'Enter a SatoshiNet PSBT hex first.'; return; }
+        event.currentTarget.dataset.requestId = send('signPsbt', { psbtHex, options: { chain: 'satsnet' } }).requestId;
       });
       document.getElementById('broadcast-psbt').addEventListener('click', () => {
         const psbtHex = document.getElementById('signed-psbt').value.trim();
@@ -175,7 +190,170 @@ const varString = value => {
   return Buffer.concat([length, bytes])
 }
 
-export async function runPwaDappCases(t, fixture) {
+async function fillDappPrivate(locator, value) {
+  // Do not carry a Playwright call log (which can contain the supplied value)
+  // or the original exception beyond the DApp's private fixture boundary.
+  try { await locator.fill(value) }
+  catch { throw new Error('could not enter the private DApp fixture input') }
+}
+
+async function verifyDappSatsPsbt(fixture, ui) {
+  const { page, frame, dialog, response, denied, approveConnection } = ui
+  const { dappSatsPSBT: sample, dappWallet: actor, dappRecipient: recipient, config } = fixture
+  const hex = (value, length) => typeof value === 'string' && value.length === length && /^[0-9a-f]+$/.test(value)
+  const psbtHex = value => typeof value === 'string' && value.length <= 65536 &&
+    value.length % 2 === 0 && /^70736274ff[0-9a-f]+$/.test(value)
+  assert.ok(config.Chain === 'regtest' && fixture.realBitcoinControl === true && sample &&
+    psbtHex(sample.psbt) && hex(sample.txid, 64), 'SatoshiNet DApp requires the owned Regtest PSBT fixture')
+  assert.ok(actor.address !== recipient?.address && hex(actor.pk_script, 68) && hex(recipient?.pk_script, 68) &&
+    actor.pk_script.startsWith('5120') && recipient.pk_script.startsWith('5120') &&
+    actor.pk_script !== recipient.pk_script, 'SatoshiNet DApp requires distinct funded-owner and recipient scripts')
+  const owned = (raw, path) => {
+    const url = new URL(raw)
+    assert.ok(url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port && !url.username &&
+      !url.password && !url.search && !url.hash && url.pathname.replace(/\/$/, '') === path,
+    'SatoshiNet DApp evidence must use the original loopback Regtest endpoints')
+    return url.origin + path
+  }
+  const index = (endpoint, path) => owned(
+    `${endpoint?.Scheme}://${endpoint?.Host}/${String(endpoint?.Proxy).replace(/^\/+|\/+$/g, '')}`, path)
+  const l1 = index(config.IndexerL1, '/btc/regtest')
+  const l2 = index(config.IndexerL2, '/regtest')
+  const peer = owned(sample.peerIndexer, '/regtest')
+  const controller = owned(fixture.control_url, '')
+  assert.ok(new Set([l1, l2, peer].map(url => new URL(url).origin)).size === 3,
+    'exactly two distinct SatoshiNet indexers and one Bitcoin indexer are required')
+  const jsonPost = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(120000) })
+  const inspect = async (psbt, verify) => {
+    const reply = await fetch(controller + '/inspect-psbt', jsonPost({ psbt, verify }))
+    assert.equal(reply.ok, true, 'independent SatoshiNet script inspector rejected this PSBT')
+    return reply.json()
+  }
+  const transaction = txid => fetch(controller + '/transaction', jsonPost({ txid }))
+  const absent = async () => {
+    const reply = await transaction(sample.txid)
+    assert.ok(reply.status === 404 && (await reply.text()).trim() === 'transaction not observed yet',
+      'SatoshiNet node unexpectedly observed the PSBT transaction or the lookup was unavailable')
+  }
+  const snapshot = async () => {
+    // Existing read-only two-node snapshot; the controller rejects shared or
+    // attached environments for this exact two-pool observation.
+    const reply = await fetch(controller + '/snapshot?market_shared=1', jsonPost({ wait_anchors: false }))
+    assert.equal(reply.ok, true, 'owned Bitcoin and two-node SatoshiNet snapshot is unavailable')
+    const state = await reply.json()
+    assert.ok(state.l1 && Number.isInteger(state.l1.height) && hex(state.l1.hash, 64) &&
+      Array.isArray(state.l1.pending_txids) && Array.isArray(state.l1.confirmed_txids) &&
+      Number.isInteger(state.height) && state.height > 0 && hex(state.hash, 64) &&
+      Array.isArray(state.nodes) && Array.isArray(state.mempool_txids),
+    'snapshot did not attest the original Bitcoin and SatoshiNet nodes')
+    assert.deepEqual(state.nodes.map(node => node.role).sort(), ['bootstrap', 'core'])
+    assert.ok(state.nodes.every(node => node.height === state.height && node.hash === state.hash && node.api_height === state.height))
+    assert.deepEqual(state.market_pending_by_node, [0, 0], 'both owned SatoshiNet mempools must be quiet')
+    assert.deepEqual(state.mempool_txids, [])
+    return state
+  }
+  const plain = assets => assets === null || (Array.isArray(assets) && assets.length === 0)
+  const original = await inspect(sample.psbt, false)
+  assert.ok(original.signatures_verified === false && typeof original.unsigned_tx === 'string' &&
+    original.unsigned_tx.length > 0 && original.inputs?.length === 1 && original.outputs?.length === 2,
+  'unsigned SatoshiNet fixture must decode as one input and two outputs')
+  const unsignedCheck = await fetch(controller + '/inspect-psbt', jsonPost({ psbt: sample.psbt, verify: true }))
+  assert.equal(unsignedCheck.status, 400, 'the original PSBT must not already authenticate the input')
+  const [input] = original.inputs
+  const [payment, change] = original.outputs
+  assert.ok(/^[0-9a-f]{64}:0$/.test(input.outpoint) && input.pk_script === actor.pk_script &&
+    Number.isSafeInteger(input.value) && input.value > 2000 && plain(input.assets) && plain(payment.assets) && plain(change.assets),
+  'PSBT must spend the original confirmed plain owner output')
+  assert.ok(payment.pk_script === recipient.pk_script && payment.value === 2000 &&
+    change.pk_script === actor.pk_script && Number.isSafeInteger(change.value) &&
+    change.value > 0 && change.value < input.value - payment.value,
+  'unsigned payment, change, and positive fee must match the acceptance fixture')
+  const parentID = input.outpoint.split(':')[0]
+  const assertUnspent = async () => {
+    const reply = await transaction(parentID)
+    assert.equal(reply.ok, true, 'node could not read the funding transaction')
+    const parent = await reply.json()
+    assert.ok(parent.txid === parentID && Number.isInteger(parent.confirmations) && parent.confirmations > 0 &&
+      hex(parent.blockhash, 64) && parent.output_sats?.[0] === input.value &&
+      parent.vout?.[0]?.n === 0 && parent.vout[0].scriptPubKey?.hex === input.pk_script,
+    'real SatoshiNet node must attest the exact confirmed input amount and script')
+    for (const base of [l2, peer]) {
+      const lookup = await fetch(base + '/v3/utxo/info/' + encodeURIComponent(input.outpoint), {
+        redirect: 'error', signal: AbortSignal.timeout(30000),
+      })
+      assert.equal(lookup.ok, true, 'owned SatoshiNet indexer input lookup failed')
+      const { code, data } = await lookup.json()
+      assert.ok(code === 0 && data?.UtxoId > 0 && data.Outpoint === input.outpoint && data.Value === input.value &&
+        typeof data.PkScript === 'string' && Buffer.from(data.PkScript, 'base64').toString('hex') === input.pk_script &&
+        plain(data.Assets), 'both owned indexers must still attest the exact unspent input')
+    }
+  }
+
+  const context = page.context()
+  const assertWorkerVisible = async () => {
+    assert.ok(context.serviceWorkers().length === 0 && !await page.evaluate(() => Boolean(navigator.serviceWorker?.controller)),
+      'cannot certify signing-only network traffic behind a service worker')
+  }
+  await assertWorkerVisible()
+  const broadcasts = new Set([l1, l2, peer].flatMap(base =>
+    ['/btc/tx', '/btc/txs', '/v3/bitcoin/tx/broadcast'].map(path => base + path)))
+  let submissions = 0
+  const watch = request => {
+    const url = new URL(request.url())
+    if (request.method() === 'POST' && broadcasts.has(url.origin + url.pathname.replace(/\/$/, ''))) submissions++
+  }
+  context.on('request', watch)
+  try {
+    const before = await snapshot()
+    await assertUnspent()
+    await absent()
+    await approveConnection([...permissions, 'transaction:sign'])
+    const approval = dialog('Sign PSBT')
+    const button = frame.getByRole('button', { name: 'Sign SatoshiNet PSBT', exact: true })
+    await fillDappPrivate(frame.getByRole('textbox', { name: 'SatoshiNet PSBT hex', exact: true }), sample.psbt)
+    let previous
+    const requestApproval = async () => {
+      await button.click()
+      const requestId = await button.getAttribute('data-request-id')
+      assert.ok(/^pwa-client-\d+$/.test(requestId ?? '') && requestId !== previous, 'DApp did not issue a new signing request')
+      previous = requestId
+      await expect(approval).toBeVisible(poll)
+      for (const text of [input.outpoint, `${sample.txid}:0`, `${sample.txid}:1`, actor.address, recipient.address,
+        'Value: 2000', `Value: ${change.value}`]) await expect(approval).toContainText(text, poll)
+      await expect(approval.getByRole('button', { name: 'Confirm', exact: true })).toBeEnabled(poll)
+      assert.equal(await frame.evaluate(id => Object.hasOwn(window.pwaAcceptanceClient.responses, id), requestId), false,
+        'the DApp received a signing reply before the wallet action')
+      return { requestId }
+    }
+    const cancelled = await requestApproval()
+    await approval.getByRole('button', { name: 'Cancel', exact: true }).click()
+    denied(await response(cancelled))
+    await expect(approval).toBeHidden()
+    assert.equal(submissions, 0, 'cancelled SatoshiNet signing requested a broadcast')
+    const requested = await requestApproval()
+    await approval.getByRole('button', { name: 'Confirm', exact: true }).click()
+    const signed = await response(requested)
+    assert.ok(signed.success === true && psbtHex(signed.result) && signed.result !== sample.psbt,
+      'wallet approval did not return a newly signed SatoshiNet PSBT')
+    const verified = await inspect(signed.result, true)
+    assert.ok(verified.signatures_verified === true && verified.txid === sample.txid &&
+      verified.unsigned_tx === original.unsigned_tx,
+    'independent SatoshiNet script execution must verify the same reviewed unsigned transaction')
+    assert.deepEqual(verified.inputs, original.inputs, 'signing changed the confirmed input')
+    assert.deepEqual(verified.outputs, original.outputs, 'signing changed the displayed payment or change')
+    await expect(approval).toBeHidden()
+    await absent()
+    await assertUnspent()
+    assert.deepEqual(await snapshot(), before, 'signing changed Bitcoin or SatoshiNet state')
+    await assertWorkerVisible()
+    assert.equal(submissions, 0, 'SatoshiNet signing requested a Bitcoin or SatoshiNet broadcast')
+  } finally {
+    context.off('request', watch)
+  }
+}
+
+export async function runPwaDappCases(t, fixture, satsOnly = false) {
   const { check, device, walletCall, integrationDapp } = t
   assert.ok(integrationDapp?.origin && integrationDapp.url, 'runner must create the loopback DApp before starting Vite')
   const actor = fixture.dappWallet
@@ -275,14 +453,16 @@ export async function runPwaDappCases(t, fixture) {
     // Import and establish the ordinary cross-origin client even during a
     // focused transaction rerun. All business permissions remain UI actions.
       await page.evaluate(() => { location.hash = '#/import' })
-      await page.getByRole('textbox', { name: 'Recovery Phrase', exact: true }).fill(actor.mnemonic)
-      await page.getByLabel('New Wallet Password', { exact: true }).fill(actor.password)
-      await page.getByLabel('Confirm Password', { exact: true }).fill(actor.password)
+      const fill = satsOnly ? fillDappPrivate : (locator, value) => locator.fill(value)
+      await fill(page.getByRole('textbox', { name: 'Recovery Phrase', exact: true }), actor.mnemonic)
+      await fill(page.getByLabel('New Wallet Password', { exact: true }), actor.password)
+      await fill(page.getByLabel('Confirm Password', { exact: true }), actor.password)
       await page.getByRole('button', { name: 'Import Wallet', exact: true }).click()
       if (fixture.config.Chain === 'regtest') {
         await expect.poll(() => page.evaluate(() => window.__observedRootRecovery ?? null), { timeout: 120000 }).toBeTruthy()
         const recovery = await page.evaluate(() => window.__observedRootRecovery)
         if (recovery.error) {
+          if (satsOnly) throw new Error('SatoshiNet DApp root recovery rejected')
           let message = recovery.error
           for (const secret of [actor.mnemonic, actor.password]) message = message.replaceAll(secret, '[redacted]')
           throw new Error(`real regtest root recovery rejected: ${message}`)
@@ -300,6 +480,11 @@ export async function runPwaDappCases(t, fixture) {
       await frame.waitForFunction(() => Boolean(window.pwaAcceptanceClient))
       await expect.poll(() => frame.evaluate(() => window.pwaAcceptanceClient.events.some(event => event.event === 'ready')), poll).toBe(true)
       assert.notEqual(new URL(page.url()).origin, new URL(frame.url()).origin, 'DApp must be a cross-origin frame')
+    if (satsOnly) {
+      return await check(regtestPwaDappCases[0], () => verifyDappSatsPsbt(fixture, {
+        page, frame, dialog, response, denied, approveConnection,
+      }))
+    }
     await check(dappCases[0], async () => {
       denied(await direct('getAccounts'))
       const cancelled = await begin('requestAccounts', { capabilities: permissions })
@@ -317,6 +502,26 @@ export async function runPwaDappCases(t, fixture) {
         assert.equal(result.success, true)
         assert.deepEqual(result.result, expected)
       }
+    })
+
+    await check(dappCases[9], async () => {
+      if (!(await direct('getAccounts')).success) await approveConnection(permissions)
+      const advertised = await frame.evaluate(() => window.pwaAcceptanceClient.events.find(event => event.event === 'ready')?.payload?.methods ?? [])
+      assert.ok(advertised.includes('getAccounts'), 'ordinary methods are genuinely advertised by the cross-origin client')
+      const before = (await control('snapshot')).l1
+      for (const [method, params] of [
+        ['prepareSettingsUTXORelease', { chain: 'btc', outpoint: `${'f'.repeat(64)}:0` }],
+        ['confirmSettingsUTXORelease', { token: 'unknown confirmation' }],
+        ['clearSettingsUTXORelease', {}],
+      ]) {
+        assert.ok(!advertised.includes(method), `${method} must not be advertised`)
+        const result = await direct(method, params)
+        denied(result)
+        assert.match(result.error.message, /unsupported dapp action/i)
+      }
+      await expect(page.getByRole('dialog')).toHaveCount(0)
+      const after = (await control('snapshot')).l1
+      assert.deepEqual(after.broadcast_count, before.broadcast_count, 'private Settings cannot submit any DApp BTC transaction')
     })
 
     await check(dappCases[2], async () => {
@@ -609,6 +814,10 @@ export async function runPwaIntegrationCases(t, fixture) {
   for (const [run, names] of [[runPwaDappCases, requiredPwaDappCases], [runPwaRgbCases, requiredPwaRgbCases], [runPwaBiometricCases, requiredPwaBiometricCases]]) {
     if (t.selectedCases && !names.some(name => t.selectedCases.includes(name))) continue
     try { await run(t, fixture) } catch (error) { failures.push(error) }
+  }
+  if (t.selectedCases?.some(name => regtestPwaDappCases.includes(name))) {
+    try { await runPwaDappCases(t, fixture, true) }
+    catch { failures.push(new Error('SatoshiNet DApp browser case failed')) }
   }
   if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join('\n'))
 }

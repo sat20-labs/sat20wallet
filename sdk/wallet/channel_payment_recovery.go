@@ -41,13 +41,13 @@ func (p *Manager) RecoverPaymentChannel(channelId, paymentTxId, reason string) (
 	if err != nil {
 		return "", 0, 0, err
 	}
-	rgbEvidence, err := p.PrepareSTPRGBSplicingEvidence(channel, &ASSET_PLAIN_SAT, nil, nil, msg, nil)
+	channelEvidence, err := p.PrepareChannelPaymentEvidence(channel, msg)
 	if err != nil {
 		return "", 0, 0, err
 	}
 	channel.Mutex.Lock()
 	defer channel.Mutex.Unlock()
-	if err := rgbEvidence.ValidateForChannel(channel, msg); err != nil {
+	if err := channelEvidence.ValidateForChannel(channel, msg); err != nil {
 		return "", 0, 0, err
 	}
 	if channel.CommitHeight != req.CommitHeight {
@@ -78,9 +78,9 @@ func (p *Manager) RecoverPaymentChannel(channelId, paymentTxId, reason string) (
 			Reason:          reason,
 		},
 		RevocationInfo: RevocationInfo{
-			RGBEvidence: rgbEvidence,
-			Channel:     channel,
-			FeeRate:     p.GetFeeRate(),
+			ChannelEvidence: channelEvidence,
+			Channel:         channel,
+			FeeRate:         p.GetFeeRate(),
 		},
 		RecoverPaymentReq: req,
 		ReqSig:            sig,

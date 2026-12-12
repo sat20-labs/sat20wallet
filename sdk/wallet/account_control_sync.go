@@ -8,10 +8,41 @@ import (
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
+type accountControlVersion struct {
+	meta *dkvsindexer.ActiveMeta
+	ack  uint64
+}
+
+func (s *dkvsStore) accountControlVersion(key string) (accountControlVersion, error) {
+	prefix, _, err := dkvsManagedPathForKey(key)
+	if err != nil {
+		return accountControlVersion{}, err
+	}
+	db := newDKVSReplicaStore(s.manager.owner.db)
+	meta, err := db.LoadActiveMeta(s.client.replicaNamespace, dkvsindexer.ActiveScope{Prefix: prefix})
+	if err != nil {
+		return accountControlVersion{}, err
+	}
+	ack, err := db.AckGeneration(s.client.replicaNamespace, prefix, meta.EndpointID)
+	return accountControlVersion{meta: meta, ack: ack}, err
+}
+
+func (v accountControlVersion) matches(other accountControlVersion) bool {
+	return v.meta != nil && other.meta != nil && v.ack == other.ack &&
+		v.meta.EndpointID == other.meta.EndpointID && v.meta.Generation == other.meta.Generation &&
+		v.meta.Root == other.meta.Root && v.meta.ViewHeight == other.meta.ViewHeight &&
+		dkvsindexer.SameActiveScope(v.meta.Scope, other.meta.Scope)
+}
+
 // Restore the same immutable recovery package after expiry. No new package ID,
 // questions, shares, guardian ciphertext or activation operation is generated.
 func (p *Manager) syncAccountRecovery(store *dkvsStore, snapshot *accountManagementSyncSnapshot,
 	config accountRootWrapperPayload) error {
+	return p.syncAccountRecoveryFromSnapshot(store, snapshot, config, nil, accountControlVersion{})
+}
+
+func (p *Manager) syncAccountRecoveryFromSnapshot(store *dkvsStore, snapshot *accountManagementSyncSnapshot,
+	config accountRootWrapperPayload, observed *dkvsValue, version accountControlVersion) error {
 	var key string
 	var remote *dkvsValue
 	locator := account.Locator{AccountID: snapshot.profile.AccountID}
@@ -21,15 +52,26 @@ func (p *Manager) syncAccountRecovery(store *dkvsStore, snapshot *accountManagem
 		if err != nil {
 			return err
 		}
-		if err := store.WaitReady(key); err != nil {
-			return err
+		if observed != nil && observed.Key == key {
+			// An ACK or another receive may have replaced the record since
+			// the grouped read. Revalidate the exact record before using it.
+			current, readErr := store.getConfirmedVerified(key, dkvsindexer.RecordVerificationOptions{})
+			currentVersion, versionErr := store.accountControlVersion(key)
+			if readErr == nil && versionErr == nil && current != nil && current.Hash == observed.Hash && version.matches(currentVersion) {
+				remote = current
+			}
 		}
-		if err := store.SyncCurrent(key); err != nil {
-			return err
-		}
-		remote, err = store.Get(key)
-		if err != nil && !errors.Is(err, ErrDKVSRecordNotFound) {
-			return err
+		if remote == nil {
+			if err := store.WaitReady(key); err != nil {
+				return err
+			}
+			if err := store.SyncCurrent(key); err != nil {
+				return err
+			}
+			remote, err = store.Get(key)
+			if err != nil && !errors.Is(err, ErrDKVSRecordNotFound) {
+				return err
+			}
 		}
 		var encoded []byte
 		if remote != nil {

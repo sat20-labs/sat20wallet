@@ -82,13 +82,77 @@ func issuedChannelFunding(t *testing.T) ([]ChannelFunding, *channelPackageFacts)
 	require.NoError(t, err)
 	decoded, err := nativeproof.Decode(proof)
 	require.NoError(t, err)
-	asset, err := NewContractAssetKey(issued.ContractID, indexer.ASSET_TYPE_FT)
+	asset, err := NewContractAssetKey(issued.ContractID, indexer.ASSET_TYPE_FT, "STP")
 	require.NoError(t, err)
 	var sources []ChannelFunding
 	for i, amount := range []int64{3000, 4000} {
 		sources = append(sources, ChannelFunding{OutPoint: fmt.Sprintf("%s:%d", tx.TxID(), i), Value: 1000, PkScript: script, AssetName: asset, Amount: *indexer.NewDecimalWithScale(amount, 2), Consignment: decoded.Consignment})
 	}
 	return sources, &channelPackageFacts{transactions: map[string]*wire.MsgTx{tx.TxID(): tx}, spent: make(map[string]string)}
+}
+
+type localCandidateFacts struct {
+	*channelPackageFacts
+	rootID string
+	reads  int
+}
+
+func (p *localCandidateFacts) GetRawTx(id string) ([]byte, error) {
+	if id == p.rootID {
+		p.reads++
+	}
+	return nil, fmt.Errorf("no saved Bitcoin raw transaction")
+}
+
+func (p *localCandidateFacts) GetTxStatus(id string) (*BitcoinTxStatus, error) {
+	if id == p.rootID {
+		p.reads++
+	}
+	return nil, fmt.Errorf("no saved Bitcoin status")
+}
+
+func TestLocalSpliceCandidateMatches(t *testing.T) {
+	ctx := context.Background()
+	sources, core := issuedChannelFunding(t)
+	root, err := wire.NewOutPointFromString(sources[0].OutPoint)
+	require.NoError(t, err)
+	validator := NewRGB11ValidatorWithReveals()
+	receipt, err := validator.ValidateConsignment(ctx, sources[0].Consignment, core)
+	require.NoError(t, err)
+	allocations := make(map[string][]ValidatedAllocation)
+	for _, allocation := range receipt.Allocations {
+		allocations[allocation.OutPoint] = append(allocations[allocation.OutPoint], allocation)
+	}
+	require.Len(t, allocations[sources[0].OutPoint], 2) // preserve both real genesis Opouts
+	local := LocalChannelFunding(func(source ChannelFunding) ([]ValidatedAllocation, error) {
+		return allocations[source.OutPoint], nil
+	})
+	localOnly := &localCandidateFacts{channelPackageFacts: &channelPackageFacts{}, rootID: root.Hash.String()}
+	tx := wire.NewMsgTx(2)
+	for _, source := range sources {
+		point, err := wire.NewOutPointFromString(source.OutPoint)
+		require.NoError(t, err)
+		tx.AddTxIn(wire.NewTxIn(point, nil, nil))
+	}
+	_, err = ReserveChannelDBC(tx, 0)
+	require.NoError(t, err)
+	tx.AddTxOut(wire.NewTxOut(700, sources[0].PkScript))
+	assignments := []ChannelAssignment{{OutputIndex: 1, Amount: *indexer.NewDecimalWithScale(7000, 2)}}
+	channel := ChannelContext{ChannelID: "channel", Operation: "splice-in", Branch: "funding", Height: 2,
+		Entropy: [32]byte{1, 2, 3}, BitcoinNetwork: "regtest"}
+	coreStep, err := BuildChannelStep(ctx, sources, tx.Copy(), 0, assignments, channel, core)
+	require.NoError(t, err)
+	candidate, err := local.Build(ctx, sources, tx, 0, assignments, channel, localOnly)
+	require.NoError(t, err)
+	require.Equal(t, coreStep, candidate)
+	pkg := &ChannelPackage{Version: 1, Funding: sources, Steps: []ChannelStep{*candidate}}
+	_, err = local.CheckCandidate(ctx, pkg, tx, localOnly)
+	require.NoError(t, err)
+	require.Zero(t, localOnly.reads, "the local candidate must not seek mined genesis evidence")
+	_, err = ValidateChannelPackage(ctx, pkg, tx, localOnly)
+	require.Error(t, err, "the normal verifier must still require independent evidence")
+	_, err = ValidateChannelPackage(ctx, pkg, tx, core)
+	require.NoError(t, err)
 }
 
 func TestSTPChannelPackageRealDeterministicTransitions(t *testing.T) {

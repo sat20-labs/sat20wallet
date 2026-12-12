@@ -43,10 +43,11 @@ func broadcastTxsWithContext(ctx context.Context, client IndexerRPCClient, txs [
 }
 
 type IndexerRPCClientMgr struct {
-	indexers []IndexerRPCClient // 默认第一个是master，第二个是slave
-	active   IndexerRPCClient
-	ticker   *time.Ticker
-	stop     chan struct{}
+	indexers    []IndexerRPCClient // 默认第一个是master，第二个是slave
+	active      IndexerRPCClient
+	ticker      *time.Ticker
+	stop        chan struct{}
+	localAssets *Manager // Bitcoin wallet-local asset index; nil for SatoshiNet
 
 	mutex sync.RWMutex
 }
@@ -116,16 +117,20 @@ func (p *IndexerRPCClientMgr) ping() {
 }
 
 func (p *IndexerRPCClientMgr) selector() IndexerRPCClient {
+	return p.selectIndexer(func(client IndexerRPCClient) error { return client.Ping() })
+}
+
+func (p *IndexerRPCClientMgr) selectIndexer(ping func(IndexerRPCClient) error) IndexerRPCClient {
 	p.mutex.RLock()
 	indexers := utils.CloneSlice(p.indexers)
 	p.mutex.RUnlock()
 
 	for _, client := range indexers {
-		if client.Ping() == nil {
+		if ping(client) == nil {
 			p.mutex.Lock()
 			p.active = client
 			p.mutex.Unlock()
-			Log.Infof("switch to indexer %s", p.active.Host())
+			Log.Infof("switch to indexer %s", client.Host())
 			return client
 		}
 	}
@@ -208,7 +213,48 @@ func (p *IndexerRPCClientMgr) Ping() error {
 	return err
 }
 
+// Channel inventory checks use the public Bitcoin batch and their own custody evidence.
+func (p *IndexerRPCClientMgr) getIndexedTxOutputs(points []string) (map[string]*TxOutput, error) {
+	if len(points) == 0 {
+		return make(map[string]*TxOutput), nil
+	}
+	read := func(client IndexerRPCClient) (map[string]*TxOutput, error) {
+		if batch, ok := client.(interface {
+			getTxOutputs([]string) (map[string]*TxOutput, error)
+		}); ok {
+			return batch.getTxOutputs(points)
+		}
+		outputs := make(map[string]*TxOutput, len(points))
+		for _, point := range points {
+			output, err := client.GetTxOutput(point)
+			if err != nil {
+				return nil, err
+			}
+			if output == nil {
+				return nil, fmt.Errorf("missing expansion output %s", point)
+			}
+			outputs[point] = output
+		}
+		return outputs, nil
+	}
+
+	result, err := read(p.getActiveIndexer())
+	if shouldSwitchIndexer(err) {
+		if client := p.selector(); client != nil {
+			return read(client)
+		}
+	}
+	return result, err
+}
+
 func (p *IndexerRPCClientMgr) GetTxOutput(utxo string) (*TxOutput, error) {
+	if p.localAssets != nil {
+		return p.localAssets.getL1TxOutput(utxo)
+	}
+	return p.getIndexedTxOutput(utxo)
+}
+
+func (p *IndexerRPCClientMgr) getIndexedTxOutput(utxo string) (*TxOutput, error) {
 	result, err := p.getActiveIndexer().GetTxOutput(utxo)
 	if shouldSwitchIndexer(err) {
 		indexer := p.selector()
@@ -377,7 +423,18 @@ func (p *IndexerRPCClientMgr) GetBlock(blockHash string) (string, error) {
 	return result, err
 }
 func (p *IndexerRPCClientMgr) GetAssetSummaryWithAddress(address string) *indexerwire.AssetSummary {
-	return p.getActiveIndexer().GetAssetSummaryWithAddress(address)
+	summary, err := p.getAssetSummary(address)
+	if err != nil {
+		Log.Warnf("L1 asset summary for %s: %v", address, err)
+	}
+	return summary
+}
+func (p *IndexerRPCClientMgr) getAssetSummary(address string) (*indexerwire.AssetSummary, error) {
+	if p.localAssets != nil {
+		summary, _, err := p.localAssets.readOnlineL1AssetSummary(address, true)
+		return summary, err
+	}
+	return p.getActiveIndexer().GetAssetSummaryWithAddress(address), nil
 }
 func (p *IndexerRPCClientMgr) GetIndexerPubKey() ([]byte, error) {
 	result, err := p.getActiveIndexer().GetIndexerPubKey()
@@ -390,13 +447,35 @@ func (p *IndexerRPCClientMgr) GetIndexerPubKey() ([]byte, error) {
 	return result, err
 }
 func (p *IndexerRPCClientMgr) GetUtxoListWithTicker(address string, ticker *swire.AssetName) []*indexerwire.TxOutputInfo {
-	return p.getActiveIndexer().GetUtxoListWithTicker(address, ticker)
+	if p.localAssets != nil && walletL1AssetProtocol(ticker) != nil {
+		rows, err := p.localAssets.indexedTickerOutputs(address, ticker)
+		if err != nil {
+			Log.Warnf("local asset outputs for %s: %v", address, err)
+			return nil
+		}
+		return rows
+	}
+	rows := p.getActiveIndexer().GetUtxoListWithTicker(address, ticker)
+	if p.localAssets != nil && ticker != nil && indexer.IsPlainAsset(ticker) {
+		view, _, err := p.localAssets.l1AddressQuery(address)
+		if err != nil {
+			Log.Warnf("plain Bitcoin outputs for %s: %v", address, err)
+			return nil
+		}
+		plain, err := p.localAssets.classifyL1PlainRows(rows, view)
+		if err != nil {
+			Log.Warnf("plain Bitcoin outputs for %s: %v", address, err)
+			return nil
+		}
+		return plain
+	}
+	return p.mergeAssetRows(rows)
 }
 func (p *IndexerRPCClientMgr) GetAllUtxosWithAddress(address string) []*indexerwire.TxOutputInfo {
-	return p.getActiveIndexer().GetAllUtxosWithAddress(address)
+	return p.mergeAssetRows(p.getActiveIndexer().GetAllUtxosWithAddress(address))
 }
 func (p *IndexerRPCClientMgr) GetUtxoListWithBRC20Ticker(address string, ticker *swire.AssetName, invalid bool) []*indexerwire.TxOutputInfo {
-	return p.getActiveIndexer().GetUtxoListWithBRC20Ticker(address, ticker, invalid)
+	return p.mergeAssetRows(p.getActiveIndexer().GetUtxoListWithBRC20Ticker(address, ticker, invalid))
 }
 func (p *IndexerRPCClientMgr) GetUtxosWithAddress(address string) (map[string]*wire.TxOut, error) {
 	result, err := p.getActiveIndexer().GetUtxosWithAddress(address)
@@ -450,7 +529,24 @@ func coinbaseCandidates(client IndexerRPCClient, address string) ([]string, erro
 }
 
 func (p *IndexerRPCClientMgr) GetUnusableUtxosWithAddress(address string) ([]*TxOutput, error) {
-	return p.getActiveIndexer().GetUnusableUtxosWithAddress(address)
+	rows, err := p.getActiveIndexer().GetUnusableUtxosWithAddress(address)
+	if err != nil || p.localAssets == nil {
+		return rows, err
+	}
+	result := make([]*TxOutput, 0, len(rows))
+	for _, row := range rows {
+		if row == nil {
+			return nil, fmt.Errorf("missing unusable output for %s", address)
+		}
+		held, err := p.localAssets.utxoLockerL1.mayHaveRGB11Carrier(row.OutPointStr)
+		if err != nil {
+			return nil, err
+		}
+		if !held {
+			result = append(result, row)
+		}
+	}
+	return result, nil
 }
 func (p *IndexerRPCClientMgr) GetFeeRate() int64 {
 	return p.getActiveIndexer().GetFeeRate()
@@ -530,6 +626,13 @@ func (p *IndexerRPCClientMgr) BroadCastTxs_SatsNet(tx []*swire.MsgTx) error {
 	return err
 }
 func (p *IndexerRPCClientMgr) GetTickInfo(assetName *swire.AssetName) *indexer.TickerInfo {
+	if p.localAssets != nil && walletL1AssetProtocol(assetName) != nil {
+		info, err := p.localAssets.localRGB11TickerInfo(assetName)
+		if err != nil {
+			return nil
+		}
+		return info
+	}
 	return p.getActiveIndexer().GetTickInfo(assetName)
 }
 func (p *IndexerRPCClientMgr) AllowDeployTick(assetName *swire.AssetName) error {

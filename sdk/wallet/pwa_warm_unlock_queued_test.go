@@ -16,7 +16,16 @@ func TestPWAWarmUnlockAndIdentitySwitchDuringRGBNetworkWait(t *testing.T) {
 	defer func() { _chain = old }()
 	manager, syncedRemote, _, _ := accountTTLNoopFixture(t)
 	manager.accountBackgroundWG.Wait()
-	remote := &blockedAccountConfigHTTP{rgb11MemoryDKVSHTTP: syncedRemote, started: make(chan struct{}), release: make(chan struct{})}
+	mailboxID, err := accountWalletID(manager.wallet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailboxPrefix, err := mailboxSubscriptionTarget(mailboxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := newAccountActiveSyncGateHTTP(syncedRemote, func(req dkvsindexer.ActiveSyncRequest) bool { return req.Scope.Prefix == mailboxPrefix })
+	remote.armed.Store(true)
 	var once sync.Once
 	release := func() { once.Do(func() { close(remote.release) }) }
 	defer release()
@@ -28,7 +37,7 @@ func TestPWAWarmUnlockAndIdentitySwitchDuringRGBNetworkWait(t *testing.T) {
 	client.Http = remote
 	rgbDone := make(chan error, 1)
 	go func() {
-		_, err := manager.syncRootRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
+		_, err := manager.SyncConfiguredRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
 		rgbDone <- err
 	}()
 	select {

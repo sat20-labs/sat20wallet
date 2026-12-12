@@ -5,12 +5,15 @@ import (
 	"compress/flate"
 	"io"
 
+	"github.com/andybalholm/brotli"
 	strict "github.com/sat20-labs/rgb11/strict_encoding"
 )
 
 const (
 	rgb11RecoveryMagic        = "R11K"
 	rgb11RecoveryCodecVersion = uint8(1)
+	rgb11RecoveryDeflate      = byte(1)
+	rgb11RecoveryBrotli       = byte(2)
 	rgb11RecoveryMaxRawSize   = 4 * 1024 * 1024
 	rgb11RecoveryMaxRecords   = 16 * 1024
 	rgb11RecoveryMaxFieldSize = 1024 * 1024
@@ -132,13 +135,22 @@ func decodeRecoveryRaw(raw []byte) (*RecoveryPackage, error) {
 	return normalizeRecoveryPackage(packageValue)
 }
 
-func deflateRecovery(raw []byte) ([]byte, error) {
+func compressRecovery(raw []byte, encoding byte) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.WriteString(rgb11RecoveryMagic)
-	buf.WriteByte(rgb11RecoveryCodecVersion)
-	writer, err := flate.NewWriter(&buf, flate.BestCompression)
-	if err != nil {
-		return nil, err
+	buf.WriteByte(encoding)
+	var writer io.WriteCloser
+	switch encoding {
+	case rgb11RecoveryDeflate:
+		legacy, err := flate.NewWriter(&buf, flate.BestCompression)
+		if err != nil {
+			return nil, err
+		}
+		writer = legacy
+	case rgb11RecoveryBrotli:
+		writer = brotli.NewWriterLevel(&buf, 6)
+	default:
+		return nil, ErrRGB11Inconsistent
 	}
 	if _, err := writer.Write(raw); err != nil {
 		_ = writer.Close()
@@ -150,14 +162,23 @@ func deflateRecovery(raw []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func inflateRecovery(value []byte) ([]byte, error) {
+func decompressRecovery(value []byte) ([]byte, error) {
 	if len(value) <= len(rgb11RecoveryMagic)+1 ||
-		string(value[:len(rgb11RecoveryMagic)]) != rgb11RecoveryMagic ||
-		value[len(rgb11RecoveryMagic)] != rgb11RecoveryCodecVersion {
+		string(value[:len(rgb11RecoveryMagic)]) != rgb11RecoveryMagic {
 		return nil, ErrRGB11Inconsistent
 	}
-	reader := flate.NewReader(bytes.NewReader(value[len(rgb11RecoveryMagic)+1:]))
-	defer reader.Close()
+	compressed := bytes.NewReader(value[len(rgb11RecoveryMagic)+1:])
+	var reader io.Reader
+	switch value[len(rgb11RecoveryMagic)] {
+	case rgb11RecoveryDeflate:
+		legacy := flate.NewReader(compressed)
+		defer legacy.Close()
+		reader = legacy
+	case rgb11RecoveryBrotli:
+		reader = brotli.NewReader(compressed)
+	default:
+		return nil, ErrRGB11Inconsistent
+	}
 	raw, err := io.ReadAll(io.LimitReader(reader, rgb11RecoveryMaxRawSize+1))
 	if err != nil || len(raw) == 0 || len(raw) > rgb11RecoveryMaxRawSize {
 		return nil, ErrRGB11Inconsistent
@@ -179,7 +200,7 @@ func EncodeRecoveryPackageWithSize(value *RecoveryPackage) ([]byte, int, error) 
 	if err != nil {
 		return nil, 0, err
 	}
-	encoded, err := deflateRecovery(raw)
+	encoded, err := compressRecovery(raw, rgb11RecoveryBrotli)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -187,7 +208,7 @@ func EncodeRecoveryPackageWithSize(value *RecoveryPackage) ([]byte, int, error) 
 }
 
 func DecodeRecoveryPackage(value []byte) (*RecoveryPackage, error) {
-	raw, err := inflateRecovery(value)
+	raw, err := decompressRecovery(value)
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +216,11 @@ func DecodeRecoveryPackage(value []byte) (*RecoveryPackage, error) {
 	if err != nil {
 		return nil, err
 	}
-	canonical, err := EncodeRecoveryPackage(packageValue)
+	canonicalRaw, err := encodeRecoveryRaw(packageValue)
+	if err != nil || !bytes.Equal(canonicalRaw, raw) {
+		return nil, ErrRGB11Inconsistent
+	}
+	canonical, err := compressRecovery(canonicalRaw, value[len(rgb11RecoveryMagic)])
 	if err != nil || !bytes.Equal(canonical, value) {
 		return nil, ErrRGB11Inconsistent
 	}

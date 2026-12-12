@@ -3,20 +3,16 @@ import { useToast } from '@/components/ui/toast-new'
 import { storeToRefs } from 'pinia'
 import { useWalletStore } from '@/store'
 import { useChannelStore } from '@/store/channel'
-import { useL1Store } from '@/store/l1'
 import { useAssetOperations } from '@/composables/useAssetOperations'
 import walletManager from '@/utils/sat20'
 import satsnetStp, { parseLockExpandRequiredAmount } from '@/utils/stp'
-import { sleep } from 'radash'
 import { useQueryClient } from '@tanstack/vue-query'
 import { useI18n } from 'vue-i18n'
 import { toast as sonner } from 'vue-sonner'
-import type { CodedWasmError } from '@/utils/wasmError'
 
 export function useAssetActions() {
   const walletStore = useWalletStore()
   const channelStore = useChannelStore()
-  const l1Store = useL1Store()
   const queryClient = useQueryClient()
   const { toast } = useToast()
   const { t } = useI18n()
@@ -28,12 +24,16 @@ export function useAssetActions() {
 
   const refreshL1Assets = () => {
     queryClient.invalidateQueries({ queryKey: ['summary-l1'] })
-    queryClient.invalidateQueries({ queryKey: ['ns-l1'] })
-    queryClient.invalidateQueries({ queryKey: ['rgb11-state'] })
   }
 
   const refreshL2Assets = () => {
     queryClient.invalidateQueries({ queryKey: ['summary-l2'] })
+  }
+
+  const refreshChannelAfterSubmission = () => {
+    void channelStore.getCurrentChannel().catch((error) => {
+      console.warn('Channel refresh after submission failed', error)
+    })
   }
 
   // 错误处理函数
@@ -42,11 +42,6 @@ export function useAssetActions() {
       title: t('common.error'),
       description: message,
     })
-  }
-
-  const checkChannel = async (chanid: string) => {
-    const [err, result] = await satsnetStp.getChannelStatus(chanid)
-    return !(err || result !== 16)
   }
 
   const splicingIn = async ({
@@ -58,26 +53,22 @@ export function useAssetActions() {
     asset_name,
   }: any): Promise<void> => {
     loading.value = true
-    const [err] = await satsnetStp.splicingIn(chanid?.toString(), asset_name, utxos, feeUtxos, feeRate, amt)
-    if (err) {
-      handleError(err.message)
-      loading.value = false
+    const id = sonner.loading(t('pwaUi.assetActions.submittingSpliceIn'))
+    try {
+      const [err, result] = await satsnetStp.splicingIn(chanid?.toString(), asset_name, utxos, feeUtxos, feeRate, amt)
+      if (err) throw err
+      if (!result?.txId) throw new Error(t('walletComponents.operationFailed'))
+
+    } catch (error) {
+      sonner.error(error instanceof Error ? error.message : t('walletComponents.operationFailed'), { id })
       return
+    } finally {
+      loading.value = false
     }
+
+    sonner.success(t('pwaUi.assetActions.spliceInSubmitted'), { id, duration: 5000 })
     refreshL1Assets()
-    let refreshFailed = false
-    try { await channelStore.getCurrentChannel() } catch (error) {
-      if (!asset_name.startsWith('rgb11:')) throw error
-      // A successful submission must not become a retryable transaction error.
-      refreshFailed = true
-    }
-    toast({
-      title: t('common.success'),
-      description: t(refreshFailed ? 'rgb11Transfer.crossLayerSubmittedRefreshFailed'
-        : asset_name.startsWith('rgb11:') ? 'rgb11Transfer.crossLayerSubmitted' : 'pwaUi.assetActions.spliceIn'),
-      duration: 1500,
-    })
-    loading.value = false
+    refreshChannelAfterSubmission()
   }
 
   const splicingOut = async ({
@@ -88,65 +79,38 @@ export function useAssetActions() {
     asset_name,
   }: any): Promise<void> => {
     loading.value = true
-    const feeUtxos = l1Store.plainList?.[0]?.utxos || []
-    const [err] = await satsnetStp.splicingOut(chanid, toAddress, asset_name, feeUtxos, feeRate, amt)
-    if (err) {
-      handleError(err.message)
+    try {
+      const [err] = await satsnetStp.splicingOut(chanid, toAddress, asset_name, [], feeRate, amt)
+      if (err) {
+        handleError(err.message)
+        return
+      }
+      toast({
+        title: t('common.success'),
+        description: t('pwaUi.assetActions.spliceOut'),
+        duration: 1500,
+      })
+      refreshL1Assets()
+      refreshChannelAfterSubmission()
+    } finally {
       loading.value = false
-      return
     }
-    refreshL1Assets()
-    let refreshFailed = false
-    try { await channelStore.getCurrentChannel() } catch (error) {
-      if (!asset_name.startsWith('rgb11:')) throw error
-      // A successful submission must not become a retryable transaction error.
-      refreshFailed = true
-    }
-    toast({
-      title: t('common.success'),
-      description: t(refreshFailed ? 'rgb11Transfer.crossLayerSubmittedRefreshFailed'
-        : asset_name.startsWith('rgb11:') ? 'rgb11Transfer.crossLayerSubmitted' : 'pwaUi.assetActions.spliceOut'),
-      duration: 1500,
-    })
-    loading.value = false
   }
 
-
-  // Deposit 操作
-  const deposit = async ({
-    toAddress,
-    asset_name,
-    amt,
-    utxos = [],
-    fees = [],
-  }: any) => {
+  const deposit = async ({ toAddress, asset_name, amt, utxos = [], fees = [] }: any) => {
     loading.value = true
-    //console.log('UseAssetAction deposit:', toAddress, asset_name, amt, utxos, fees)
-    const [err] = await walletManager.deposit(
-      toAddress,
-      asset_name,
-      amt,
-      utxos,
-      fees,
-      btcFeeRate.value
-    )
-    if (err) {
-      toast({
-        title: t('common.error'),
-        description: err.message,
-        duration:1500,
-      })
+    try {
+      const [err] = await walletManager.deposit(toAddress, asset_name, amt, utxos, fees, btcFeeRate.value)
+      if (err) {
+        handleError(err.message)
+        return
+      }
+      toast({ title: t('common.success'), description: t('pwaUi.assetActions.deposit'), duration: 1500 })
+      refreshL1Assets()
+      refreshChannelAfterSubmission()
+    } finally {
       loading.value = false
-      return
     }
-    loading.value = false
-    refreshL1Assets()
-    await channelStore.getCurrentChannel()
-    toast({
-      title: t('common.success'),
-      description: t('pwaUi.assetActions.deposit'),
-      duration:1500,
-    })
   }
 
   // Withdraw 操作
@@ -170,12 +134,7 @@ export function useAssetActions() {
       )
       if (err) throw err
     } catch (error) {
-      const code = (error as CodedWasmError | undefined)?.code
-      const description = code === 'RGB_WITHDRAW_ROOT_REQUIRED'
-        ? t('rgb11Transfer.withdrawRootRequired')
-        : code === 'RGB_WITHDRAW_ROOT_UNREGISTERED'
-          ? t('rgb11Transfer.withdrawRootUnregistered')
-          : error instanceof Error ? error.message : String(error)
+      const description = error instanceof Error ? error.message : String(error)
       sonner.error(t('common.error'), {
         id,
         description,
@@ -186,97 +145,75 @@ export function useAssetActions() {
       loading.value = false
     }
 
-    sonner.success(t(asset_name.startsWith('rgb11:') ? 'rgb11Transfer.crossLayerSubmitted' : 'pwaUi.assetActions.withdraw'), {
+    sonner.success(t('pwaUi.assetActions.withdraw'), {
       id,
       duration: 4500,
     })
     refreshL2Assets()
     refreshL1Assets()
-    void channelStore.getCurrentChannel().catch((error) => console.warn('Withdrawal channel refresh failed', error))
+    refreshChannelAfterSubmission()
+  }
+
+  const refreshAfterChannelTransfer = () => {
+    refreshL2Assets()
+    refreshChannelAfterSubmission()
   }
 
   const unlockUtxo = async ({ chanid, amt, feeUtxos = [], asset_name }: any) => {
     loading.value = true
-    const status = await checkChannel(chanid)
-    if (!status) {
-      handleError(t('pwaUi.assetActions.channelUnconfirmed'))
+    try {
+      const [err] = await satsnetStp.unlockFromChannel(chanid, asset_name, amt, feeUtxos)
+      if (err) {
+        handleError(err.message === 'channel is not ready' ? t('pwaUi.assetActions.channelUnconfirmed') : err.message)
+        return
+      }
+      toast({ title: t('common.success'), description: t('pwaUi.assetActions.unlock'), duration: 1500 })
+      refreshAfterChannelTransfer()
+    } finally {
       loading.value = false
-      return
     }
-    const [err] = await satsnetStp.unlockFromChannel(chanid, asset_name, amt, feeUtxos)
-    if (err) {
-      handleError(err.message)
-      loading.value = false
-      return
-    }
-    await sleep(1000)
-    await channelStore.getCurrentChannel()
-    refreshL2Assets()
-    toast({
-      title: t('common.success'),
-      description: t('pwaUi.assetActions.unlock'),
-      duration: 1500,
-    })
-    loading.value = false
   }
 
   const lockUtxo = async ({ chanid, amt, feeUtxos = [], asset_name }: any) => {
     loading.value = true
-    const [err] = await satsnetStp.lockToChannel(chanid, asset_name, amt, [], feeUtxos)
-    if (err) {
-      const expandRequiredAmount = parseLockExpandRequiredAmount(err.message)
-      if (expandRequiredAmount === undefined) {
-        handleError(err.message)
+    try {
+      const [err] = await satsnetStp.lockToChannel(chanid, asset_name, amt, [], feeUtxos)
+      if (err) {
+        const expandRequiredAmount = parseLockExpandRequiredAmount(err.message)
+        if (expandRequiredAmount === undefined) handleError(err.message)
+        return { ok: false as const, error: err.message, expandRequiredAmount }
       }
+      toast({ title: t('common.success'), description: t('pwaUi.assetActions.lock'), duration: 1500 })
+      refreshAfterChannelTransfer()
+      return { ok: true as const }
+    } finally {
       loading.value = false
-      return { ok: false as const, error: err.message, expandRequiredAmount }
     }
-    await channelStore.getCurrentChannel()
-    refreshL2Assets()
-    toast({
-      title: t('common.success'),
-      description: t('pwaUi.assetActions.lock'),
-      duration: 1500,
-    })
-    loading.value = false
-    return { ok: true as const }
   }
 
   const lockUtxoWithExpand = async ({ chanid, amt, asset_name, feeRate = btcFeeRate.value }: any) => {
     loading.value = true
-    const [err, result] = await satsnetStp.lockToChannelWithExpand(chanid, asset_name, amt, feeRate)
-    if (err) {
-      handleError(err.message)
-      loading.value = false
-      return { ok: false as const, error: err.message }
-    }
-
-    const reservationId = result?.id ?? null
-    const lockTxId = result?.lockTxId ?? null
     try {
-      await channelStore.getCurrentChannel()
-      await refreshL2Assets()
-    } catch (refreshError) {
-      // The WASM call already submitted the operation. A refresh failure must
-      // not turn it into a retryable error and risk a duplicate reservation.
-      console.warn('Channel refresh failed after lock-with-expand submission:', refreshError)
-    }
-    toast({
-      title: t('tools.messages.txSubmitted'),
-      description: reservationId !== null
-        ? t('assetOperationDialog.lockExpandSubmittedWithId', { id: reservationId })
-        : t('assetOperationDialog.lockExpandSubmitted'),
-      duration: 3000,
-    })
-    loading.value = false
-    return {
-      ok: true as const,
-      status: 'pending' as const,
-      reservationId,
-      lockTxId,
+      const [err, result] = await satsnetStp.lockToChannelWithExpand(chanid, asset_name, amt, feeRate)
+      if (err) {
+        handleError(err.message)
+        return { ok: false as const, error: err.message }
+      }
+      const reservationId = result?.id ?? null
+      const lockTxId = result?.lockTxId ?? null
+      toast({
+        title: t('tools.messages.txSubmitted'),
+        description: reservationId !== null
+          ? t('assetOperationDialog.lockExpandSubmittedWithId', { id: reservationId })
+          : t('assetOperationDialog.lockExpandSubmitted'),
+        duration: 3000,
+      })
+      refreshAfterChannelTransfer()
+      return { ok: true as const, status: 'pending' as const, reservationId, lockTxId }
+    } finally {
+      loading.value = false
     }
   }
-
 
   // L1 发送操作
   const l1Send = async ({ toAddress, asset_name, amt }: any) => {

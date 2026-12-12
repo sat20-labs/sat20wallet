@@ -43,7 +43,8 @@ func rgbClosedWithdrawalBoundaryFixture(t *testing.T) (*Channel, *wire.MsgTx) {
 	channel.RemoteCommitment.RecoveryProofs = nil
 	channel.RemoteCommitment.Others, channel.RemoteCommitment.NextTxs = nil, nil
 	channel.RemoteCommitment.DeAnchorTx = swire.NewMsgTx(2)
-	channel.RemoteCommitment.RGBClientRecovery = &CommitmentTx{CommitTx: child,
+	channel.RemoteCommitment.AuxiliaryRecovery = make(map[string]*CommitmentTx)
+	channel.RemoteCommitment.AuxiliaryRecovery["rgb11"] = &CommitmentTx{CommitTx: child,
 		AssetProofs: map[string][]byte{rgb11wallet.Protocol: childProof}}
 	return channel, parent
 }
@@ -65,8 +66,8 @@ func TestRGBClosedWithdrawalPackageRejectsMissingOrForeignMaterial(t *testing.T)
 		name   string
 		mutate func(*Channel, *wire.MsgTx)
 	}{
-		{"missing_child", func(c *Channel, _ *wire.MsgTx) { c.RemoteCommitment.RGBClientRecovery = nil }},
-		{"missing_child_proof", func(c *Channel, _ *wire.MsgTx) { c.RemoteCommitment.RGBClientRecovery.AssetProofs = nil }},
+		{"missing_child", func(c *Channel, _ *wire.MsgTx) { delete(c.RemoteCommitment.AuxiliaryRecovery, "rgb11") }},
+		{"missing_child_proof", func(c *Channel, _ *wire.MsgTx) { c.RemoteCommitment.AuxiliaryRecovery["rgb11"].AssetProofs = nil }},
 		{"missing_main_proof", func(c *Channel, _ *wire.MsgTx) { c.RemoteCommitment.AssetProofs = nil }},
 		{"missing_l2_burn", func(c *Channel, _ *wire.MsgTx) { c.RemoteCommitment.DeAnchorTx = nil }},
 		{"foreign_parent", func(_ *Channel, p *wire.MsgTx) { p.LockTime++ }},
@@ -76,15 +77,15 @@ func TestRGBClosedWithdrawalPackageRejectsMissingOrForeignMaterial(t *testing.T)
 		{"other_branch", func(c *Channel, _ *wire.MsgTx) {
 			c.RemoteCommitment.Others = []*CommitmentTx{{CommitTx: wire.NewMsgTx(2)}}
 		}},
-		{"nil_input", func(c *Channel, _ *wire.MsgTx) { c.RemoteCommitment.RGBClientRecovery.CommitTx.TxIn[0] = nil }},
+		{"nil_input", func(c *Channel, _ *wire.MsgTx) { c.RemoteCommitment.AuxiliaryRecovery["rgb11"].CommitTx.TxIn[0] = nil }},
 		{"foreign_input", func(c *Channel, _ *wire.MsgTx) {
-			c.RemoteCommitment.RGBClientRecovery.CommitTx.TxIn[0].PreviousOutPoint.Hash[0] ^= 1
+			c.RemoteCommitment.AuxiliaryRecovery["rgb11"].CommitTx.TxIn[0].PreviousOutPoint.Hash[0] ^= 1
 		}},
 		{"missing_dependency", func(c *Channel, _ *wire.MsgTx) {
-			c.RemoteCommitment.RGBClientRecovery.CommitTx.TxIn[0].PreviousOutPoint.Index = 100000
+			c.RemoteCommitment.AuxiliaryRecovery["rgb11"].CommitTx.TxIn[0].PreviousOutPoint.Index = 100000
 		}},
 		{"expanded_child", func(c *Channel, _ *wire.MsgTx) {
-			c.RemoteCommitment.RGBClientRecovery.NextTxs = []*wire.MsgTx{wire.NewMsgTx(2)}
+			c.RemoteCommitment.AuxiliaryRecovery["rgb11"].NextTxs = []*wire.MsgTx{wire.NewMsgTx(2)}
 		}},
 	}
 	for _, test := range tests {
@@ -101,7 +102,7 @@ func TestRGBClosedWithdrawalPackageRejectsMissingOrForeignMaterial(t *testing.T)
 func TestRGBClosedWithdrawalNeverFallsBackToOrdinaryOther(t *testing.T) {
 	manager, current, _, client := closedWithdrawalBoundsFixture(t, false)
 	current.AssetFunding = map[string][]byte{rgb11wallet.Protocol: {1}}
-	current.RemoteCommitment.RGBClientRecovery = nil
+	delete(current.RemoteCommitment.AuxiliaryRecovery, "rgb11")
 	if err := manager.SaveChannelToDB(current); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +132,7 @@ func TestRGBClosedWithdrawalRejectsForeignProofContextAndPrefix(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			channel, parent := rgbClosedWithdrawalBoundaryFixture(t)
-			recovery := channel.RemoteCommitment.RGBClientRecovery
+			recovery := channel.RemoteCommitment.AuxiliaryRecovery["rgb11"]
 			pkg, err := rgb11wallet.DecodeChannelPackage(recovery.AssetProofs[rgb11wallet.Protocol])
 			if err != nil {
 				t.Fatal(err)

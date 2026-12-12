@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/gob"
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/wire"
@@ -17,7 +16,7 @@ import (
 // These are isolated metadata, quantity and persistence regression tests. They
 // do not assert ownership, invent indexer balances or replace RGB11 proofs.
 func precisionSeparationAsset() indexer.AssetName {
-	return indexer.AssetName{Protocol: "rgb11", Type: indexer.ASSET_TYPE_FT, Ticker: strings.Repeat("a", 64)}
+	return indexer.AssetName{Protocol: "rgb11", Type: indexer.ASSET_TYPE_FT, Ticker: "precision@aaaa"}
 }
 
 func TestRGBPrecisionSeparationAssetNames(t *testing.T) {
@@ -140,7 +139,7 @@ func TestRGBPrecisionSeparationMetadataRestore(t *testing.T) {
 			p := precisionSeparationRuntime(t)
 			output := precisionSeparationValidatedSource(t, precision)
 			p.AssetName = output.Assets[0].Name
-			p.RGBPrecision = precision
+			p.AssetDependencies = map[string][]byte{p.AssetName.Protocol: (rgb11LaunchPoolIdentity{precision: precision}).encode()}
 			if err := p.initializeRGB11PublicMetadata(output); err != nil {
 				t.Fatal(err)
 			}
@@ -148,8 +147,8 @@ func TestRGBPrecisionSeparationMetadataRestore(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if p.N != 0 || p.Divisibility != precision || !p.rgb11MetadataInitialized || p.GetAssetNameV2().N != 0 {
-				t.Fatalf("new RGB metadata initialization mixed binding and precision: N=%d precision=%d known=%t", p.N, p.Divisibility, p.rgb11MetadataInitialized)
+			if p.N != 0 || p.Divisibility != precision || !p.publicAssetMetadataInitialized || p.GetAssetNameV2().N != 0 {
+				t.Fatalf("new RGB metadata initialization mixed binding and precision: N=%d precision=%d known=%t", p.N, p.Divisibility, p.publicAssetMetadataInitialized)
 			}
 			oldRoot := CalcContractRuntimeBaseMerkleRoot(&p.ContractRuntimeBase)
 			encoded, err := EncodeToBytes(&p.LaunchPoolContractRunTimeInDB)
@@ -162,15 +161,15 @@ func TestRGBPrecisionSeparationMetadataRestore(t *testing.T) {
 			}
 			restored.init()
 			restored.db = p.db
-			if restored.rgb11MetadataInitialized {
+			if restored.publicAssetMetadataInitialized {
 				t.Fatal("gob unexpectedly persisted the transient known-precision marker")
 			}
-			if err := restored.restoreRGB11PublicMetadata(); err != nil {
+			if err := restored.restorePublicAssetMetadata(); err != nil {
 				t.Fatal(err)
 			}
 			p = &restored
-			if p.N != 0 || p.Divisibility != precision || !p.rgb11MetadataInitialized || p.GetAssetNameV2().N != 0 {
-				t.Errorf("restored RGB binding/precision/known state is wrong: N=%d precision=%d known=%t", p.N, p.Divisibility, p.rgb11MetadataInitialized)
+			if p.N != 0 || p.Divisibility != precision || !p.publicAssetMetadataInitialized || p.GetAssetNameV2().N != 0 {
+				t.Errorf("restored RGB binding/precision/known state is wrong: N=%d precision=%d known=%t", p.N, p.Divisibility, p.publicAssetMetadataInitialized)
 			}
 			if !bytes.Equal(oldRoot, CalcContractRuntimeBaseMerkleRoot(&p.ContractRuntimeBase)) {
 				t.Error("new RGB metadata restore changed the authenticated runtime root")
@@ -186,10 +185,10 @@ func TestRGBPrecisionSeparationMetadataRestore(t *testing.T) {
 	}
 	t.Run("unknown-stays-unknown", func(t *testing.T) {
 		p := precisionSeparationRuntime(t)
-		if err := p.restoreRGB11PublicMetadata(); err != nil {
+		if err := p.restorePublicAssetMetadata(); err != nil {
 			t.Fatal(err)
 		}
-		if p.rgb11MetadataInitialized {
+		if p.publicAssetMetadataInitialized {
 			t.Fatal("missing metadata was invented as known zero precision")
 		}
 	})
@@ -201,7 +200,7 @@ func TestRGBPrecisionSeparationMetadataRestore(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := CalcContractRuntimeBaseMerkleRoot(&p.ContractRuntimeBase)
-		if err := p.restoreRGB11PublicMetadata(); err != nil {
+		if err := p.restorePublicAssetMetadata(); err != nil {
 			t.Fatalf("legacy protocol read RGB11 metadata: %v", err)
 		}
 		if p.N != 100 || p.Divisibility != 0 || !bytes.Equal(before, CalcContractRuntimeBaseMerkleRoot(&p.ContractRuntimeBase)) {

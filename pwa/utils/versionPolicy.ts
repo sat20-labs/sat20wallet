@@ -15,7 +15,7 @@ export class VersionPolicy {
   remote: VersionRelease | null = null
   blocked = false
   updating = false
-  active = 0
+  activeWrites = 0
   private waiters: (()=>void)[]=[]
   constructor(readonly local: string, readonly build: string, private changed: ()=>void=()=>{}) {}
   isNew(info: VersionRelease) {
@@ -32,18 +32,31 @@ export class VersionPolicy {
       (info.forceUpdate && this.isNew(info))
     this.changed();return true
   }
-  assertAllowed(readOnly: boolean) {
-    if(!readOnly&&(this.blocked||this.updating))throw Error('PWA update required before a new wallet operation')
+  assertAllowed(readOnly: boolean, allowBeforeUpdate = false) {
+    if (!readOnly && (this.updating || (this.blocked && !allowBeforeUpdate))) {
+      throw Error('PWA update required before a new wallet operation')
+    }
   }
-  begin(readOnly: boolean) {
-    this.assertAllowed(readOnly)
-    this.active++;this.changed();let ended=false
-    return ()=>{if(ended)return;ended=true;this.active--;this.changed();if(!this.active){for(const done of this.waiters.splice(0))done()}}
+  begin(readOnly: boolean, allowBeforeUpdate = false) {
+    this.assertAllowed(readOnly, allowBeforeUpdate)
+    if (readOnly) return () => {}
+    this.activeWrites++
+    this.changed()
+    let ended = false
+    return () => {
+      if (ended) return
+      ended = true
+      this.activeWrites--
+      this.changed()
+      if (!this.activeWrites) {
+        for (const done of this.waiters.splice(0)) done()
+      }
+    }
   }
   async waitForUpdate(signal?: AbortSignal) {
     signal?.throwIfAborted()
     this.updating=true;this.changed()
-    if (!this.active) return
+    if (!this.activeWrites) return
     await new Promise<void>((resolve, reject) => {
       const done = () => {
         signal?.removeEventListener('abort', abort)

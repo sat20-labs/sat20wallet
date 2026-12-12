@@ -56,8 +56,8 @@ func (p *Manager) scheduleRootAccountDKVSServices(accountID string) {
 		if p.dkvs != nil {
 			ctx = p.dkvs.requestContext()
 		}
-		_, err := p.syncRootRGB11AddressMailbox(ctx,
-			dkvsindexer.RecordVerificationOptions{})
+		_, err := p.syncRootRGB11Mailbox(ctx,
+			dkvsindexer.RecordVerificationOptions{}, true)
 		if mailboxWaitingForAccount(err) {
 			return nil
 		}
@@ -109,16 +109,15 @@ func (p *Manager) pollRootAccountMailboxIfDue(client *SatsNetDKVSClient) (bool, 
 		return false, nil
 	}
 	ctx := p.dkvs.requestContext()
-	_, err = p.syncRootRGB11AddressMailbox(ctx,
-		dkvsindexer.RecordVerificationOptions{})
-	if mailboxWaitingForAccount(err) {
+	result, err := p.syncRootRGB11Mailbox(ctx, dkvsindexer.RecordVerificationOptions{}, true)
+	if mailboxWaitingForAccount(err) || errors.Is(err, ErrDKVSPathNotSynced) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
 	p.dkvs.markMailboxPolled(accountID)
-	return true, nil
+	return result != nil && (result.Received != 0 || result.ACKs != 0), nil
 }
 
 func (p *Manager) scheduleMailboxRefreshForChanges(paths []string) {

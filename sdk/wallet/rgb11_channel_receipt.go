@@ -9,7 +9,6 @@ import (
 	"github.com/sat20-labs/rgb11/seals"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
-	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 	"github.com/sat20-labs/satoshinet/anchortx/nativeproof"
 )
 
@@ -17,7 +16,7 @@ import (
 // inventory. Private channel packages, entropy, revocation material and wallet
 // recovery state never cross this boundary.
 func (p *Manager) ExportRGB11SettlementReceipt(ctx context.Context, local common.Wallet,
-	channelID, outpoint string) (*wwire.RGB11ChannelSettlementReceipt, error) {
+	channelID, outpoint string) (*RGB11ChannelSettlementReceipt, error) {
 	source, err := p.loadRGB11ChannelSource(channelID, outpoint)
 	if err != nil {
 		return nil, err
@@ -25,7 +24,7 @@ func (p *Manager) ExportRGB11SettlementReceipt(ctx context.Context, local common
 	if err := p.ValidateRGB11ChannelReceipt(ctx, local, channelID, source); err != nil {
 		return nil, err
 	}
-	return &wwire.RGB11ChannelSettlementReceipt{Version: 1,
+	return &RGB11ChannelSettlementReceipt{Version: 1,
 		PrivateWitness: append([]byte(nil), source.PrivateWitness...), SourceOutpoint: source.Output.OutPointStr,
 		PublicProof: append([]byte(nil), source.PublicProof...), DescendTxIDs: append([]string(nil), source.DescendTxIDs...)}, nil
 }
@@ -35,7 +34,7 @@ func (p *Manager) ExportRGB11SettlementReceipt(ctx context.Context, local common
 // A receiving pool owner does not trust the sender's amount, indexer balances,
 // acknowledgement, or assertions about which private states were released.
 func (p *Manager) RegisterRGB11SettlementReceipt(ctx context.Context, local common.Wallet,
-	channelID string, receipt *wwire.RGB11ChannelSettlementReceipt) error {
+	channelID string, receipt *RGB11ChannelSettlementReceipt) error {
 	source, err := p.rgb11ChannelSourceFromReceipt(ctx, local, channelID, receipt)
 	if err != nil {
 		return err
@@ -47,7 +46,7 @@ func (p *Manager) RegisterRGB11SettlementReceipt(ctx context.Context, local comm
 }
 
 func (p *Manager) rgb11ChannelSourceFromReceipt(ctx context.Context, local common.Wallet,
-	channelID string, receipt *wwire.RGB11ChannelSettlementReceipt) (*RGB11ChannelSource, error) {
+	channelID string, receipt *RGB11ChannelSettlementReceipt) (*RGB11ChannelSource, error) {
 	if receipt == nil || receipt.Version != 1 || local == nil || len(receipt.PublicProof) == 0 ||
 		len(receipt.PrivateWitness) > 10_000 || len(receipt.DescendTxIDs) > 4096 {
 		return nil, fmt.Errorf("invalid RGB11 settlement receipt")

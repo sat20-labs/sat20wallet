@@ -27,6 +27,11 @@ func (p *Manager) ValidateRGB11DepositAnchor(ctx context.Context, contract Contr
 
 func (p *Manager) validateRGB11DepositAnchor(ctx context.Context, contract ContractRuntime, tx *swire.MsgTx,
 	mode nativeproof.Mode) error {
+	return p.checkRGB11DepositAnchorProof(ctx, contract, tx, mode, nil)
+}
+
+func (p *Manager) checkRGB11DepositAnchorProof(ctx context.Context, contract ContractRuntime, tx *swire.MsgTx,
+	mode nativeproof.Mode, dispatch *rgb11DepositDispatch) error {
 	if contract == nil || tx == nil || len(tx.TxIn) != 1 || len(tx.TxOut) == 0 {
 		return fmt.Errorf("invalid RGB11 contract deposit anchor")
 	}
@@ -62,7 +67,8 @@ func (p *Manager) validateRGB11DepositAnchor(ctx context.Context, contract Contr
 		return err
 	}
 	id, err := dkvs.VerifyRGB11Name(proof.NameRecord, name.Ticker)
-	if err != nil || id != result.Asset.Name.Ticker {
+	resultID, idErr := rgb11wallet.RGB11ContractIDHex(result.ContractID)
+	if err != nil || idErr != nil || id != resultID || result.Asset.Name != name {
 		return ErrRGB11PublicIdentityMismatch
 	}
 	material, err = nativeproof.BuildRGB11(proof.Consignment, proof.Reveals)
@@ -93,7 +99,11 @@ func (p *Manager) validateRGB11DepositAnchor(ctx context.Context, contract Contr
 	if err != nil {
 		return err
 	}
-	if err := validateObservedRGB11Deposit(scope.evidence, &deposit, true); err != nil {
+	if dispatch == nil {
+		if err := validateObservedRGB11Deposit(scope.evidence, &deposit, true); err != nil {
+			return err
+		}
+	} else if err := dispatch.observe(scope, contract.URL(), data.Utxo, raw, &deposit, tx); err != nil {
 		return err
 	}
 	script, err := GetPkScriptFromAddress(deposit.Intent.Recipient)
@@ -112,6 +122,18 @@ func (p *Manager) validateRGB11DepositAnchor(ctx context.Context, contract Contr
 		}
 	}
 	return nil
+}
+
+func (p *Manager) prepareRGB11DepositDispatch(ctx context.Context, contract ContractRuntime,
+	tx *swire.MsgTx) (stpDepositDispatch, error) {
+	if !p.IsServerMode() {
+		return nil, p.ValidateRGB11DepositAnchor(ctx, contract, tx)
+	}
+	proof := &rgb11DepositDispatch{owner: p, epoch: p.l1CarrierReorgEpoch.Load()}
+	if err := p.checkRGB11DepositAnchorProof(ctx, contract, tx, nativeproof.Current, proof); err != nil {
+		return nil, err
+	}
+	return proof.checkDispatch, nil
 }
 
 // A block replay may encounter a deposit whose RGB carrier has already been
@@ -184,10 +206,18 @@ func (p *Manager) CreateRGB11DepositAnchor(ctx context.Context, contract Contrac
 	if err != nil {
 		return nil, err
 	}
-	validated, err := p.validateRGB11ChannelSource(ctx, contract.GetRuntimeBase().GetLocalWallet(),
-		contract.Address(), source, nativeproof.Current)
-	if err != nil {
-		return nil, err
+	h := rgb11DepositHandoffFrom(ctx)
+	validated := p.consumeDepositAnchorFacts(ctx, h, contract, destAddr, source)
+	if validated == nil {
+		if h != nil {
+			// No deposit handoff authority enters fallback validation/signing.
+			ctx = context.WithValue(ctx, rgb11DepositHandoffKey{}, (*rgb11DepositHandoff)(nil))
+		}
+		validated, err = p.validateRGB11ChannelSource(ctx, contract.GetRuntimeBase().GetLocalWallet(),
+			contract.Address(), source, nativeproof.Current)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(output.Assets) != 1 || output.Assets[0].Name != validated.Asset.Name ||
 		output.Assets[0].Amount.Cmp(&validated.Asset.Amount) != 0 || output.Value() != validated.Value {
@@ -198,7 +228,11 @@ func (p *Manager) CreateRGB11DepositAnchor(ctx context.Context, contract Contrac
 		return nil, err
 	}
 	mappedAsset := validated.Asset
-	material, err := p.rgb11NamedProof(assetName.AssetName, validated.Asset.Name.Ticker, source.PublicProof)
+	contractID, err := rgb11wallet.RGB11ContractIDHex(validated.ContractID)
+	if err != nil {
+		return nil, err
+	}
+	material, err := p.rgb11NamedProof(assetName.AssetName, contractID, source.PublicProof)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +271,11 @@ func (p *Manager) CreateRGB11DepositAnchor(ctx context.Context, contract Contrac
 	if err := sindexer.SetNativeAssetProof(tx, material); err != nil {
 		return nil, err
 	}
-	if _, err := p.SignAnchorTx(tx, contract.GetRuntimeBase().GetLocalWallet().SignMessage); err != nil {
+	sign, err := p.rgb11DepositAnchorSigner(ctx, contract, output.OutPointStr, contract.GetRuntimeBase().GetLocalWallet().SignMessage)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.SignAnchorTx(tx, sign); err != nil {
 		return nil, err
 	}
 	return tx, nil

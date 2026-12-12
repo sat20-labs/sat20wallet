@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 
+	"github.com/sat20-labs/sat20wallet/sdk/common"
 	contractcommon "github.com/sat20-labs/satoshinet/contract"
 )
 
@@ -50,7 +50,7 @@ func (p *Manager) GetGuardianContact(password string) (*ExportFile, error) {
 }
 
 func (p *Manager) GetAccountView(ctx context.Context) (*AccountView, error) {
-	s := p.GetAccountManagementStatus()
+	s, rgb := p.readAccountStatus(true)
 	view := &AccountView{Active: s.Active, AccountID: s.AccountID, State: s.AccountState, RecoveryMode: s.RecoveryMode,
 		DiscoveryStatus: s.DiscoveryStatus, Locator: s.PublicLocator, BackupState: s.BackupState,
 		LastRehearsalAt: s.LastRehearsalAt, ErrorCode: s.LastDKVSSyncErrorCode}
@@ -59,7 +59,7 @@ func (p *Manager) GetAccountView(ctx context.Context) (*AccountView, error) {
 	} else if s.ManagedDataDirty || s.PendingChanges > 0 || s.BackupState == "pending" {
 		view.BackupRisk = "unconfirmed"
 	}
-	view.Modules = []ModuleView{p.rgbModuleView(s)}
+	view.Modules = []ModuleView{rgb}
 	if s.ActivationPending {
 		view.State = "activating"
 	}
@@ -76,14 +76,7 @@ func (p *Manager) GetAccountView(ctx context.Context) (*AccountView, error) {
 	if !s.RecoveryConfigured {
 		return view, nil
 	}
-	// Funding status checks local payment intent before querying AUTOPAY.
-	funding, fundingErr := p.GetAccountAutopayFundingStatus()
-	if fundingErr == nil && funding.Required {
-		view.Autopay = p.paymentView(funding)
-	} else if fundingErr != nil && s.StorageMode == AccountStoragePaid {
-		// Payment availability must not hide this device's backup risk.
-		view.Autopay = &PaymentView{Status: "error", ErrorCode: fundingErr.Error()}
-	}
+	view.Autopay = p.localAccountAutopayView(s)
 	return view, nil
 }
 func (p *Manager) RefreshAccount(ctx context.Context) (*AccountView, error) {
@@ -102,21 +95,22 @@ func (p *Manager) RefreshAccount(ctx context.Context) (*AccountView, error) {
 	return p.GetAccountView(ctx)
 }
 func (p *Manager) paymentSource(q *PaymentQuote) {
-	status := p.GetAccountManagementStatus()
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
 	q.Network = p.GetChain()
-	q.SourceWallet = quoteWalletLabel(status.RootWalletID, p.GetWalletCatalog())
-	if root, err := p.accountManagementRootWallet(); err == nil {
-		q.SourceAddress = PublicKeyToP2TRAddress_SatsNet(root.GetPubKey())
+	var root *WalletInfo
+	if p.accountProfile == nil {
+		root, _ = p.accountManagementCandidateRootLocked()
+	} else {
+		root, _ = p.accountManagementRootWalletLocked()
 	}
-}
-func quoteWalletLabel(id int64, catalog []WalletCatalogEntry) string {
-	label := strconv.FormatInt(id, 10)
-	for _, w := range catalog {
-		if w.ID == id {
-			return w.Name + " (" + label + ")"
+	q.SourceWallet = p.storageQuoteWalletLabelLocked(0)
+	if root != nil {
+		q.SourceWallet = p.storageQuoteWalletLabelLocked(root.Id)
+		if wallet := cloneWalletAtAccountZero(root.Wallet); wallet != nil {
+			q.SourceAddress = PublicKeyToP2TRAddress_SatsNet(wallet.GetPubKey())
 		}
 	}
-	return label
 }
 func storageOption(raw AccountStorageOption, source func(*PaymentQuote)) StorageOption {
 	result := StorageOption{ID: raw.ID, Available: raw.Available, RecordCount: raw.RecordCount, TTLBlocks: raw.TTLBlocks, AnnualCost: raw.EstimatedAnnualCost}
@@ -163,7 +157,12 @@ func (p *Manager) getStorageOptions(ctx context.Context, count uint64, selected 
 	if count == 0 {
 		count = accountDefaultRecordCount
 	}
-	options, err := p.buildStorageOptions(q.readPolicy, q.current, selected, count, quotePaid)
+	readPolicy := q.readPolicy
+	if !quotePaid || selected == AccountStorageTemporary {
+		// The free confirmation gets the authoritative height when it grants storage.
+		readPolicy = func() (*AccountFreeLocalPolicy, uint64, bool, error) { return q.readPolicyWithHeight(false) }
+	}
+	options, err := p.buildStorageOptions(readPolicy, q.current, selected, count, quotePaid)
 	if err != nil {
 		return nil, err
 	}
@@ -237,15 +236,28 @@ func (p *Manager) paymentQuote(s *AccountAutopayFundingStatus) PaymentQuote {
 	return q
 }
 func (p *Manager) paymentView(s *AccountAutopayFundingStatus) *PaymentView {
-	state := "ready"
-	if s.NeedsFunding {
-		state = "needs_funding"
-	}
-	if s.FundingPending {
+	state := "unverified"
+	switch {
+	case s.FundingPending:
 		state = "pending"
+	case s.FundingError != "":
+		state = "failed"
+	case s.NeedsFunding:
+		state = "needs_funding"
+	case s.Ready:
+		state = "ready"
 	}
-	quote := p.paymentQuote(s)
-	return &PaymentView{Status: state, Balance: s.Balance, ExpiryHeight: s.EstimatedExpiryHeight, Quote: &quote, TxID: s.FundingTransactionID, CanFund: s.CanFund || s.FundingCanResume, ErrorCode: s.FundingError}
+	canFund := s.CanFund || s.FundingCanResume
+	var quote *PaymentQuote
+	if canFund {
+		value := p.paymentQuote(s)
+		quote = &value
+	}
+	reason := s.FundingError
+	if state == "unverified" && reason == "" {
+		reason = s.Message
+	}
+	return &PaymentView{Status: state, Balance: s.Balance, ExpiryHeight: s.EstimatedExpiryHeight, Quote: quote, TxID: s.FundingTransactionID, CanFund: canFund, ErrorCode: reason}
 }
 func (p *Manager) FundAutopay(ctx context.Context, confirmed PaymentQuote) (*PaymentView, error) {
 	status, err := p.GetAccountAutopayFundingStatus()
@@ -269,20 +281,13 @@ func (p *Manager) FundAutopay(ctx context.Context, confirmed PaymentQuote) (*Pay
 	return view, nil
 }
 
-func (p *Manager) rgbModuleView(status AccountManagementStatus) ModuleView {
+func (p *Manager) rgbModuleViewLocked(status AccountManagementStatus, info *WalletInfo, root common.Wallet, rootErr error) ModuleView {
 	view := ModuleView{Name: "rgb11", CanWrite: status.WriteAllowed && (status.AccountState == "local" || status.AccountState == "ready")}
-	catalog, err := p.GetWalletCatalogSnapshot()
+	scope, err := p.selectedAccountRGBScopeLocked(info, root, rootErr)
 	if err != nil {
 		view.CanWrite = false
 		view.ErrorCode = "WALLET_UNAVAILABLE"
 		return view
-	}
-	scope := ""
-	for _, w := range catalog.Wallets {
-		if w.ID == catalog.CurrentWalletID {
-			scope = fmt.Sprintf("%s/%s/%d", p.GetChain(), w.Fingerprint, catalog.CurrentAccountIndex)
-			break
-		}
 	}
 	if scope == "" {
 		view.CanWrite = false
@@ -296,4 +301,27 @@ func (p *Manager) rgbModuleView(status AccountManagementStatus) ModuleView {
 		}
 	}
 	return view
+}
+
+// Keep the root/selection checks from the catalog snapshot, without deriving
+// every wallet's child addresses and keys merely to render this badge.
+func (p *Manager) selectedAccountRGBScopeLocked(info *WalletInfo, root common.Wallet, rootErr error) (string, error) {
+	if p.status == nil {
+		return "", ErrAccountManagementWalletUnavailable
+	}
+	if rootErr != nil && p.wallet != nil {
+		return "", rootErr
+	}
+	if p.accountProfile == nil && info != nil && info.Type != WALLET_TYPE_MNEMONIC && info.Type != WALLET_TYPE_PRIVKEY && p.wallet != nil {
+		return "", ErrAccountRootRequired
+	}
+	if rootErr == nil && (p.accountProfile != nil || info.Type != WALLET_TYPE_PRIVKEY) {
+		if _, err := dkvsAccountID(root); err != nil {
+			return "", err
+		}
+	}
+	if info := p.walletInfoMap[p.status.CurrentWallet]; info != nil {
+		return fmt.Sprintf("%s/%s/%d", p.GetChain(), walletFingerprint(info.Wallet), p.status.CurrentAccount), nil
+	}
+	return "", nil
 }

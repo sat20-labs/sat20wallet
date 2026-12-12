@@ -113,7 +113,7 @@ func runNativeIfaceInvalid(t *testing.T, f *nativeIfaceChain) {
 				check(err)
 				// The old Runes case rejects an absent indexed ticker before the
 				// typed mint method. The ORDX fractional amount is bridge-only.
-				require.Nil(t, m.GetTickerInfoV2("runes:f:missing"))
+				require.Nil(t, m.GetIndexerClient().GetTickInfo(wallet.ParseAssetString("runes:f:missing")))
 				unchanged()
 				_, err = m.InscribeName("invalid/name", 1)
 				check(err)
@@ -130,7 +130,7 @@ func runNativeIfaceInvalid(t *testing.T, f *nativeIfaceChain) {
 					func() error { _, e := m.PrepareRGBConsignment(ctx, "missing-request", []byte("invalid")); return e },
 					func() error { _, e := m.ImportRGBContract(ctx, []byte("invalid-contract")); return e },
 					func() error {
-						_, e := m.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Recipients: []wallet.RGBRecipient{{Destination: "invalid", Asset: "missing", Amount: "-1"}}, FeeRate: 1})
+						_, e := m.PrepareRGBTransfer(ctx, wallet.RGBSendRequest{Invoices: []string{"invalid"}, FeeRate: 1})
 						return e
 					},
 					func() error {

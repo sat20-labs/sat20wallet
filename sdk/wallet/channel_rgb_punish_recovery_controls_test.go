@@ -28,29 +28,29 @@ func TestSTPRGBPunishRecoveryChecksEachOldBinding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			old.RGBClientRecovery.CommitTx = child
+			old.AuxiliaryRecovery["rgb11"].CommitTx = child
 			switch scenario.name {
 			case "wrong-server-role":
 				f.channel.IsInitiator = false
 			case "missing-parent-proof":
 				delete(old.AssetProofs, "rgb11")
 			case "missing-proof":
-				old.RGBClientRecovery.AssetProofs = nil
+				old.AuxiliaryRecovery["rgb11"].AssetProofs = nil
 			case "foreign-parent":
 				child.TxIn[0].PreviousOutPoint.Hash[0]++
 			case "missing-signature":
 				child.TxIn[0].Witness[1] = nil
 			case "foreign-proof":
-				old.RGBClientRecovery.AssetProofs["rgb11"] = []byte("foreign RGB11 package")
+				old.AuxiliaryRecovery["rgb11"].AssetProofs["rgb11"] = []byte("foreign RGB11 package")
 			}
-			before, err := EncodeToBytes(old.RGBClientRecovery)
+			before, err := EncodeToBytes(old.AuxiliaryRecovery["rgb11"])
 			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err := f.manager.verifiedPunishRGBClientRecovery(f.channel, nil); err == nil || !strings.Contains(err.Error(), scenario.want) {
 				t.Fatalf("wrong binding gate for %s: %v", scenario.name, err)
 			}
-			after, err := EncodeToBytes(old.RGBClientRecovery)
+			after, err := EncodeToBytes(old.AuxiliaryRecovery["rgb11"])
 			if err != nil || !bytes.Equal(before, after) {
 				t.Fatal("validation generated or changed recovery signature/proof bytes")
 			}

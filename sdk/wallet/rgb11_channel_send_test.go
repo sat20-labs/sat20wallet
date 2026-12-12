@@ -73,21 +73,23 @@ func (p *rgb11ChannelRecordingPeer) SendSigReq(req *wwire.SignRequest,
 			req.ChannelId, req.Reason, req.CommitHeight)
 	}
 
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(req.MoreData, &fields); err != nil {
+	var envelope wwire.RemoteSignMoreData_Contract
+	if err := json.Unmarshal(req.MoreData, &envelope); err != nil {
 		return nil, fmt.Errorf("decode channel request fields: %w", err)
 	}
-	var txs []*wwire.TxSignInfo
-	if err := json.Unmarshal(fields["tx1"], &txs); err != nil || len(txs) != 1 || txs[0] == nil {
-		return nil, fmt.Errorf("channel request has no transaction: %w", err)
+	txs := envelope.Tx
+	if len(txs) != 1 || txs[0] == nil {
+		return nil, errors.New("channel request must contain one transaction")
 	}
-	var witness []byte
-	if err := json.Unmarshal(fields["witness"], &witness); err != nil || !bytes.Equal(witness, p.witness) {
-		return nil, fmt.Errorf("channel request witness mismatch: %w", err)
+	if !bytes.Equal(envelope.Witness, p.witness) {
+		return nil, errors.New("channel request witness mismatch")
 	}
-	var proof wwire.RGB11SigningProof
-	if err := json.Unmarshal(fields["rgb11"], &proof); err != nil || len(proof.Consignment) == 0 {
-		return nil, fmt.Errorf("channel request RGB11 proof missing: %w", err)
+	dependency, err := rgbSignFromWire(&envelope)
+	if err != nil {
+		return nil, fmt.Errorf("decode RGB11 signing dependency: %w", err)
+	}
+	if dependency.Proof == nil || len(dependency.Proof.Consignment) == 0 {
+		return nil, errors.New("channel request RGB11 proof missing")
 	}
 
 	tx, err := DecodeMsgTx(txs[0].Tx)
@@ -101,10 +103,10 @@ func (p *rgb11ChannelRecordingPeer) SendSigReq(req *wwire.SignRequest,
 	if p.rebuild == nil {
 		return nil, errors.New("missing RGB11 proof validator")
 	}
-	// RebuildRGB11TxOutput is the same read-only proof check used by the STP
+	// rebuildRGB11TxOutput is the same read-only proof check used by the STP
 	// peer path. The surrounding STP contract AllowPeerAction authorization is
 	// intentionally outside this SDK mock and is reported as uncovered.
-	if _, _, err := p.rebuild.RebuildRGB11TxOutput(tx, &proof); err != nil {
+	if _, _, err := p.rebuild.rebuildRGB11TxOutput(tx, dependency.Proof, false); err != nil {
 		return nil, fmt.Errorf("validate RGB11 proof: %w", err)
 	}
 	if p.prev == nil {

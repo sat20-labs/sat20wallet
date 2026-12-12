@@ -705,6 +705,15 @@ func newExpectedRawSpendFixture(t *testing.T, background bool) rgb11ExpectedRawS
 		t.Fatalf("balance=%v err=%v", balance, err)
 	}
 	source := rgb11GenericFixtureSource(t, sender, imported)
+	// Bring the source proof up to the fixture's already-confirmed chain
+	// state before testing the spending transaction's unknown status.
+	if _, err := sender.RefreshRGB11State(context.Background()); err != nil {
+		t.Fatalf("refresh confirmed source before preparing spend: %v", err)
+	}
+	proof, err := sender.rgbManager.projectionStore.LoadProof(source, imported.AssetName)
+	if err != nil || proof == nil || proof.Status != "settled" || proof.Confirmations != 6 {
+		t.Fatalf("expected the settled six-confirmation source before preparing spend: proof=%+v err=%v", proof, err)
+	}
 	ownedScript, err := AddrToPkScript(sender.wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		t.Fatal(err)
@@ -718,6 +727,7 @@ func newExpectedRawSpendFixture(t *testing.T, background bool) rgb11ExpectedRawS
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedRGB11ProxyFlowAnchor(t, sender, chain)
 	prepared, err := sender.PrepareRGB11Transfer(context.Background(), RGB11SendRequest{
 		Invoice: request.Invoice, FeeRate: 2, MinConfirmations: 1,
 	})

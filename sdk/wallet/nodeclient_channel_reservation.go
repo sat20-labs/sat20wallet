@@ -25,8 +25,7 @@ func (p *NodeClient) prepareCommitRecovery(info *RevocationInfo,
 	if info == nil || info.Channel == nil {
 		return fmt.Errorf("missing commitment recovery context")
 	}
-	if !needsRecoveryExchange(info.Channel, info.Channel.RemoteCommitment) &&
-		!hasSTPRGBClientRecoveryContext(info.Channel, info.Channel.RemoteCommitment) {
+	if !needsRecoveryExchange(info.Channel, info.Channel.RemoteCommitment) {
 		return nil
 	}
 	manager := info.Channel.manager
@@ -56,6 +55,7 @@ func (p *NodeClient) SendUnlockReservationReq(info *PaymentReservation) error {
 	info.RevealPrivKey = resp.RevealKey
 	info.RemoteNextRevKey = resp.NextRevKey
 	info.RemoteRevKey = resp.RevKey
+	info.CoreRecovery = resp.CoreRecovery
 	info.FeeRate = resp.FeeRate
 	return nil
 }
@@ -65,23 +65,7 @@ func (p *NodeClient) SendUnlockReq(info *PaymentReservation) error {
 }
 
 func (p *NodeClient) SendUnlockCommitSigReservationReq(info *PaymentReservation) error {
-	if err := p.prepareCommitRecovery(&info.RevocationInfo, func(prepared *wwire.CommitSigInfo) (*wwire.CommitSigInfo, error) {
-		req := &wwire.UnlockCommitSigReq{ChannelId: info.Channel.ChannelId, Id: info.Id,
-			CommitSigInfo: *prepared, RevKey: info.LocalRevKey, NextRevKey: info.LocalNextRevKey}
-		var err error
-		req.Sig, err = signRPCMessage(info.LocalWallet(), req)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := p.SendChannelUnlockCommitSigReq(req)
-		if err != nil {
-			return nil, err
-		}
-		if resp.Id != info.Id || resp.Rev != nil {
-			return nil, fmt.Errorf("invalid recovery-only unlock response")
-		}
-		return &resp.CommitSigInfo, nil
-	}); err != nil {
+	if err := info.Channel.manager.AcceptCoreRecovery(info); err != nil {
 		return err
 	}
 	req := &wwire.UnlockCommitSigReq{
@@ -230,6 +214,7 @@ func (p *NodeClient) SendLockReservationReq(info *PaymentReservation) error {
 	info.FeeRate = resp.FeeRate
 	info.RemoteNextRevKey = resp.NextRevKey
 	info.RemoteRevKey = resp.RevKey
+	info.CoreRecovery = resp.CoreRecovery
 	info.LocalCommitInfo.CommitSigInfo = resp.CommitSigInfo
 	info.Channel.LocalCommitment.CommitSig = resp.CommitSig
 	info.Channel.LocalCommitment.DeAnchorSig = resp.CommitDeAnchorSig
@@ -241,23 +226,7 @@ func (p *NodeClient) SendLockReq(info *PaymentReservation) error {
 }
 
 func (p *NodeClient) SendLockCommitSigAndRevokeReservationReq(info *PaymentReservation) error {
-	if err := p.prepareCommitRecovery(&info.RevocationInfo, func(prepared *wwire.CommitSigInfo) (*wwire.CommitSigInfo, error) {
-		req := &wwire.LockCommitSigAndRevokeReq{ChannelId: info.Channel.ChannelId, Id: info.Id, CommitSigInfo: *prepared}
-		var err error
-		req.Sig, err = signRPCMessage(info.LocalWallet(), req)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := p.SendChannelLockCommitSigAndRevokeReq(req)
-		if err != nil {
-			return nil, err
-		}
-		if resp.Id != info.Id || resp.Rev != nil || len(resp.LockSig) != 0 {
-			return nil, fmt.Errorf("invalid recovery-only lock response")
-		}
-		return &wwire.CommitSigInfo{RecoveryOnly: resp.RecoveryOnly, RecoveryCommitTxID: resp.RecoveryCommitTxID,
-			OtherTxs: resp.OtherTxs, RGBRecoveryTxs: resp.RGBRecoveryTxs}, nil
-	}); err != nil {
+	if err := info.Channel.manager.AcceptCoreRecovery(info); err != nil {
 		return err
 	}
 	rev, err := info.Channel.manager.RevokeCurrentCommitment(&info.RevocationInfo)
@@ -456,6 +425,7 @@ func (p *NodeClient) SendSplicingInReq(info *SplicingReservation) error {
 }
 
 func (p *NodeClient) SendSplicingInCommitSigReq(info *SplicingReservation) error {
+	mark := spliceInTimer(info.AssetName != nil && stpFundingAdmission(&info.AssetName.AssetName) != nil)
 	if err := p.prepareCommitRecovery(&info.RevocationInfo, func(prepared *wwire.CommitSigInfo) (*wwire.CommitSigInfo, error) {
 		req := &wwire.SplicingInCommitSigReq{ChannelId: info.Channel.ChannelId, Id: info.Id,
 			CommitSigInfo: *prepared, RevKey: info.LocalRevKey, NextRevKey: info.LocalNextRevKey}
@@ -464,7 +434,9 @@ func (p *NodeClient) SendSplicingInCommitSigReq(info *SplicingReservation) error
 		if err != nil {
 			return nil, err
 		}
+		mark("prepare_recovery_request")
 		resp, err := p.SendChannelSplicingInCommitSigReq(req)
+		mark("peer_recovery_sig")
 		if err != nil {
 			return nil, err
 		}
@@ -475,6 +447,7 @@ func (p *NodeClient) SendSplicingInCommitSigReq(info *SplicingReservation) error
 	}); err != nil {
 		return err
 	}
+	mark("verify_save_recovery")
 	req := &wwire.SplicingInCommitSigReq{
 		ChannelId:       info.Channel.ChannelId,
 		Id:              info.Id,
@@ -490,6 +463,7 @@ func (p *NodeClient) SendSplicingInCommitSigReq(info *SplicingReservation) error
 	req.Sig = sig
 
 	resp, err := p.SendChannelSplicingInCommitSigReq(req)
+	mark("peer_commit_sig")
 	if err != nil {
 		return err
 	}
@@ -552,6 +526,10 @@ func (p *NodeClient) SendSplicingOutReq(info *SplicingReservation) error {
 }
 
 func (p *NodeClient) SendSplicingOutCommitSigReq(info *SplicingReservation) error {
+	return p.sendSpliceOutCommitSig(info, nil)
+}
+
+func (p *NodeClient) sendSpliceOutCommitSig(info *SplicingReservation, before func() error) error {
 	if err := p.prepareCommitRecovery(&info.RevocationInfo, func(prepared *wwire.CommitSigInfo) (*wwire.CommitSigInfo, error) {
 		req := &wwire.SplicingOutCommitSigReq{ChannelId: info.Channel.ChannelId, Id: info.Id,
 			CommitSigInfo: *prepared, RevKey: info.LocalRevKey, NextRevKey: info.LocalNextRevKey}
@@ -585,8 +563,9 @@ func (p *NodeClient) SendSplicingOutCommitSigReq(info *SplicingReservation) erro
 	}
 	req.Sig = sig
 
-	resp, err := p.SendChannelSplicingOutCommitSigReq(req)
-	if err != nil {
+	var resp wwire.SplicingOutCommitSigResp
+	if err := p.postChannelProtocolBefore(wwire.STP_SPLICING_OUT_COMMITSIG, req, &resp,
+		"SendChannelSplicingOutCommitSigReq", before); err != nil {
 		return err
 	}
 	info.RemoteRev = resp.Rev

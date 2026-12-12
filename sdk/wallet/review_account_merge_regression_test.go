@@ -67,19 +67,11 @@ func TestAccountFirstWalletSchedulesInitialBackup(t *testing.T) {
 	manager, remote, client, _ := newAccountGroup(t)
 	_, _, err := manager.CreateWallet("password")
 	require.NoError(t, err)
+	discoverInactiveAccount(t, manager)
 	manager.dkvs.mu.Lock()
 	_, queued := manager.dkvs.jobs[accountManagedStateJobID]
-	if queued {
-		manager.dkvs.jobDue[accountManagedStateJobID] = time.Now().Add(-time.Millisecond)
-	}
 	manager.dkvs.mu.Unlock()
-	require.True(t, queued, "initial local edit did not schedule its background check")
-	_, err = manager.syncDKVSOnce()
-	require.NoError(t, err, "real online discovery precedes the inactive background check")
-	manager.dkvs.mu.Lock()
-	_, queued = manager.dkvs.jobs[accountManagedStateJobID]
-	manager.dkvs.mu.Unlock()
-	require.False(t, queued, "unactivated background check did not finish")
+	require.False(t, queued, "an inactive wallet must not queue a backup upload")
 	require.True(t, manager.GetAccountManagementStatus().LocalOnly)
 	require.True(t, client.accountBound(manager.accountProfile.AccountID))
 	root, err := manager.accountManagementRootWallet()
@@ -92,10 +84,10 @@ func TestAccountFirstWalletSchedulesInitialBackup(t *testing.T) {
 	activateSyncFixture(t, manager, remote, "password")
 	require.NoError(t, manager.StartDKVSSync())
 	t.Cleanup(manager.StopDKVSSync)
-	ctx, cancel := context.WithTimeout(context.Background(), accountManagedBackupQuiet+5*time.Second)
-	defer cancel()
-	require.NoError(t, manager.WaitAccountManagedDataReady(ctx))
-	require.False(t, manager.GetAccountManagementStatus().ManagedDataDirty)
+	require.Eventually(t, func() bool {
+		state := manager.GetAccountManagementStatus()
+		return !state.ManagedDataDirty && state.PendingChanges == 0
+	}, accountManagedBackupQuiet+5*time.Second, 50*time.Millisecond, "activation should schedule and complete the initial backup without a foreground sync")
 	value, err := manager.readAccountLocal(manager.accountProfile.AccountID, "wallets", AccountManagedDataGlobalScope)
 	require.NoError(t, err)
 	require.NotNil(t, value)

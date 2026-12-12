@@ -40,6 +40,12 @@ const (
 
 const legacySTPStatusKey = "status"
 
+var (
+	ErrWalletRecordMissing = errors.New("local wallet record is missing")
+	ErrWalletRecordRead    = errors.New("could not read local wallet data")
+	ErrWalletPassword      = snacl.ErrInvalidPassword
+)
+
 const (
 	bitcoinTestnet4InitialBlockHashWindow = 144
 	defaultInitialBlockHashWindow         = 7
@@ -62,6 +68,8 @@ type Status struct {
 	SyncHeightL1            int
 	BlockHashMapL1          map[int]string
 	BlockHashMapL2          map[int]string
+	L1BranchRecovery        *l1BranchRecovery
+	L1PendingEffects        *l1ApplyObligation
 	MaxFeeRateL1            int64
 	HasStaked               bool
 	ContractSubAccountIndex uint32
@@ -82,6 +90,8 @@ type statusOnDisk struct {
 	SyncHeightL1            int
 	BlockHashMapL1          map[int]string
 	BlockHashMapL2          map[int]string
+	L1BranchRecovery        *l1BranchRecovery
+	L1PendingEffects        *l1ApplyObligation
 	MaxFeeRateL1            int64
 	HasStaked               bool
 	ContractSubAccountIndex uint32
@@ -180,8 +190,17 @@ func (p *Manager) initDB() error {
 		p.addResvLocked(resv)
 	}
 
-	p.utxoLockerL1.Init()
-	p.utxoLockerL2.Init()
+	if err := p.utxoLockerL1.Init(); err != nil {
+		return err
+	}
+	if err := p.utxoLockerL2.Init(); err != nil {
+		return err
+	}
+	// The L1 locker loads claims atomically saved with current channel and
+	// contract records. Never decode business state again to reconstruct them.
+	// The dedicated local consumer checks its durable branch after startup.
+	// Until then an exact previously confirmed spend is never a new input,
+	// even if a stale indexer temporarily reports it unspent.
 
 	p.repair()
 
@@ -238,14 +257,17 @@ func loadWallet(db db.KVDB, id int64) (*WalletInDB, error) {
 	buf, err := db.Read([]byte(getWalletDBKey(id)))
 	if err != nil {
 		Log.Infof("Read %s failed. %v", getWalletDBKey(id), err)
-		return nil, err
+		if errors.Is(err, indexer.ErrKeyNotFound) {
+			return nil, fmt.Errorf("%w: %w", ErrWalletRecordMissing, err)
+		}
+		return nil, fmt.Errorf("%w: %w", ErrWalletRecordRead, err)
 	}
 
 	var result WalletInDB
 	err = DecodeFromBytes(buf, &result)
 	if err != nil {
 		Log.Errorf("DecodeFromBytes failed. %v", err)
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrWalletRecordRead, err)
 	}
 
 	return &result, nil
@@ -312,6 +334,8 @@ func resetStatusChainState(status *Status, chain string) {
 	status.SyncHeightL2 = -1
 	status.BlockHashMapL1 = make(map[int]string)
 	status.BlockHashMapL2 = make(map[int]string)
+	status.L1BranchRecovery = nil
+	status.L1PendingEffects = nil
 	status.Unlock()
 }
 
@@ -479,6 +503,9 @@ func (p *Manager) saveAccountSelectionLocked(walletID int64, accountID uint32) e
 	if err := p.db.Write([]byte(DB_KEY_STATUS), encoded); err != nil {
 		return err
 	}
+	if p.status.CurrentWallet != walletID || p.status.CurrentAccount != accountID {
+		p.invalidateAccountEcho()
+	}
 	p.status.CurrentWallet, p.status.CurrentAccount = walletID, accountID
 	return nil
 }
@@ -503,6 +530,8 @@ func snapshotStatusLocked(status *Status) statusOnDisk {
 		SyncHeightL1:            status.SyncHeightL1,
 		BlockHashMapL1:          cloneIntStringMap(status.BlockHashMapL1),
 		BlockHashMapL2:          cloneIntStringMap(status.BlockHashMapL2),
+		L1BranchRecovery:        cloneL1BranchRecovery(status.L1BranchRecovery),
+		L1PendingEffects:        cloneL1ApplyObligation(status.L1PendingEffects),
 		MaxFeeRateL1:            status.MaxFeeRateL1,
 		HasStaked:               status.HasStaked,
 		ContractSubAccountIndex: status.ContractSubAccountIndex,
@@ -524,6 +553,8 @@ func decodeStatusFromBytes(buf []byte, status *Status) error {
 			SyncHeightL1:            onDisk.SyncHeightL1,
 			BlockHashMapL1:          onDisk.BlockHashMapL1,
 			BlockHashMapL2:          onDisk.BlockHashMapL2,
+			L1BranchRecovery:        onDisk.L1BranchRecovery,
+			L1PendingEffects:        onDisk.L1PendingEffects,
 			MaxFeeRateL1:            onDisk.MaxFeeRateL1,
 			HasStaked:               onDisk.HasStaked,
 			ContractSubAccountIndex: onDisk.ContractSubAccountIndex,
@@ -565,6 +596,8 @@ func applyStatusSnapshot(dst, src *Status) {
 		SyncHeightL1:            src.SyncHeightL1,
 		BlockHashMapL1:          cloneIntStringMap(src.BlockHashMapL1),
 		BlockHashMapL2:          cloneIntStringMap(src.BlockHashMapL2),
+		L1BranchRecovery:        cloneL1BranchRecovery(src.L1BranchRecovery),
+		L1PendingEffects:        cloneL1ApplyObligation(src.L1PendingEffects),
 		MaxFeeRateL1:            src.MaxFeeRateL1,
 		HasStaked:               src.HasStaked,
 		ContractSubAccountIndex: src.ContractSubAccountIndex,
@@ -583,6 +616,8 @@ func applyStatusSnapshot(dst, src *Status) {
 	dst.SyncHeightL1 = snapshot.SyncHeightL1
 	dst.BlockHashMapL1 = snapshot.BlockHashMapL1
 	dst.BlockHashMapL2 = snapshot.BlockHashMapL2
+	dst.L1BranchRecovery = snapshot.L1BranchRecovery
+	dst.L1PendingEffects = snapshot.L1PendingEffects
 	dst.MaxFeeRateL1 = snapshot.MaxFeeRateL1
 	dst.HasStaked = snapshot.HasStaked
 	dst.ContractSubAccountIndex = snapshot.ContractSubAccountIndex
@@ -682,11 +717,90 @@ func (p *Manager) SaveStatus() error {
 // locker state. Publish height and hash together only after the status write
 // succeeds, keeping the shared Status object unchanged on failure.
 func (p *Manager) SaveBlockMonitorProgress(l1 bool, height int, hash string, hashWindow int) error {
+	return p.saveBlockMonitorProgress(l1, height, hash, hashWindow, false, nil)
+}
+
+// SaveL1BranchRollback publishes the verified ancestor and completed Core
+// rollback together, in the existing checkpoint's DB write.
+func (p *Manager) SaveL1BranchRollback(height int, hash string, hashWindow int) error {
+	return p.saveBlockMonitorProgress(true, height, hash, hashWindow, true, nil)
+}
+
+// L1MonitorIdleRevision is sampled before inspecting local block work.
+func (p *Manager) L1MonitorIdleRevision() uint64 {
+	return p.l1CarrierPublicationGeneration.Load()
+}
+
+// SaveIdleL1MonitorProgress never fast-forwards across local work that was
+// published after the caller's empty-work observation.
+func (p *Manager) SaveIdleL1MonitorProgress(height, hashWindow int, idleRevision uint64) error {
+	return p.saveBlockMonitorProgress(true, height, "", hashWindow, false, &idleRevision)
+}
+
+func (p *Manager) saveBlockMonitorProgress(l1 bool, height int, hash string, hashWindow int, branchRollback bool, idleRevision *uint64) error {
+	var blockReceipt *coreSpliceApply
+	defer func() {
+		if blockReceipt != nil {
+			p.applySpliceBlockOutputs(blockReceipt.pendingCtx, blockReceipt.block, blockReceipt.epoch, blockReceipt.pending)
+		}
+	}()
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
+	if l1 {
+		p.l1CarrierFrontierMu.Lock()
+		defer p.l1CarrierFrontierMu.Unlock()
+		if idleRevision != nil && *idleRevision != p.l1CarrierPublicationGeneration.Load() {
+			return ErrL1BlockApplyDeferred
+		}
+	}
 	p.status.Lock()
 	defer p.status.Unlock()
 	onDisk := snapshotStatusLocked(p.status)
+	if pending := onDisk.L1PendingEffects; l1 && pending != nil {
+		if !pending.Block.valid() || int(pending.Block.Height) != onDisk.SyncHeightL1+1 ||
+			onDisk.BlockHashMapL1[onDisk.SyncHeightL1] != pending.ParentHash {
+			return fmt.Errorf("invalid L1 application obligation")
+		}
+		if !branchRollback && (idleRevision != nil ||
+			height != int(pending.Block.Height) || hash != pending.Block.Hash ||
+			p.l1CarrierApplyActive != 0 || p.l1CarrierAppliedEffect != pending.Block) {
+			return fmt.Errorf("L1 application obligation has not completed for %s", pending.Block)
+		}
+		onDisk.L1PendingEffects = nil
+	}
+	var spliceChanges map[string]coreSpliceTrack
+	var seenSplice *coreSpliceApply
+	if branchRollback {
+		fork := onDisk.L1BranchRecovery
+		ancestor := l1CarrierPoint{Height: int64(height), Hash: hash}
+		if fork == nil || !ancestor.valid() || ancestor.Height >= fork.OldTip.Height ||
+			p.status.BlockHashMapL1[height] != hash {
+			return fmt.Errorf("invalid L1 recovery checkpoint")
+		}
+		if !fork.EarliestAncestor.valid() || ancestor.Height < fork.EarliestAncestor.Height {
+			fork.EarliestAncestor = ancestor
+		}
+		fork.RolledBack = true
+		if p.IsServerMode() {
+			var err error
+			if spliceChanges, err = p.coreSpliceRewind(ancestor, p.status.BlockHashMapL1); err != nil {
+				return err
+			}
+		}
+	} else if l1 && idleRevision == nil && p.coreSpliceApplied != nil {
+		seen := p.coreSpliceApplied
+		if seen.block == (l1CarrierPoint{Height: int64(height), Hash: hash}) && seen.epoch == p.l1CarrierReorgEpoch.Load() &&
+			p.l1CarrierApplyActive == 0 && height == onDisk.SyncHeightL1+1 &&
+			onDisk.BlockHashMapL1[onDisk.SyncHeightL1] == seen.parent {
+			var err error
+			if spliceChanges, err = p.checkCoreSpliceApply(seen); err != nil {
+				return err
+			}
+			if len(seen.pending) != 0 {
+				seenSplice = seen
+			}
+		}
+	}
 	progress, hashes := &onDisk.SyncHeightL2, &onDisk.BlockHashMapL2
 	if l1 {
 		progress, hashes = &onDisk.SyncHeightL1, &onDisk.BlockHashMapL1
@@ -710,11 +824,18 @@ func (p *Manager) SaveBlockMonitorProgress(l1 bool, height int, hash string, has
 	if err != nil {
 		return err
 	}
-	if err := p.db.Write([]byte(DB_KEY_STATUS), buf); err != nil {
+	if err := p.saveCoreSpliceProgress(buf, spliceChanges); err != nil {
 		return err
 	}
+	blockReceipt = seenSplice // only after successful authoritative ACK
 	if l1 {
+		p.coreSpliceApplied = nil
 		p.status.SyncHeightL1, p.status.BlockHashMapL1 = *progress, *hashes
+		p.status.L1PendingEffects = onDisk.L1PendingEffects
+		p.l1CarrierAppliedEffect = l1CarrierPoint{}
+		if branchRollback {
+			p.status.L1BranchRecovery = onDisk.L1BranchRecovery
+		}
 	} else {
 		p.status.SyncHeightL2, p.status.BlockHashMapL2 = *progress, *hashes
 	}
@@ -835,28 +956,45 @@ func (p *Manager) loadWalletSecret(w *WalletInfo, password string) (string, erro
 }
 
 func (p *Manager) loadWalletSecretBytes(w *WalletInfo, password string) ([]byte, error) {
+	stored, err := p.readWalletRecord(w)
+	if err != nil {
+		return nil, err
+	}
+	return p.decryptWalletSecretBytes(stored, password)
+}
+
+func (p *Manager) readWalletRecord(w *WalletInfo) (*WalletInDB, error) {
 	if w == nil {
-		return nil, fmt.Errorf("wallet is unavailable")
+		return nil, ErrWalletRecordMissing
 	}
 	stored, err := loadWallet(p.db, w.Id)
 	if err != nil {
 		return nil, err
 	}
 	if stored.Id != w.Id || stored.Type != w.Type {
-		return nil, fmt.Errorf("persisted wallet identity changed")
+		return nil, fmt.Errorf("%w: persisted wallet identity changed", ErrWalletRecordRead)
 	}
-	return p.decryptWalletSecretBytes(stored, password)
+	return stored, nil
 }
 
 func (p *Manager) refreshWalletCredentialCacheLocked(password string) error {
+	return p.refreshWalletCredentialCacheExceptLocked(password, nil)
+}
+
+// alreadyRead was authenticated by this unlock under the same wallet lock.
+func (p *Manager) refreshWalletCredentialCacheExceptLocked(password string, alreadyRead *WalletInDB) error {
 	stored := make(map[int64]*WalletInDB, len(p.walletInfoMap))
 	for id, info := range p.walletInfoMap {
-		value, err := loadWallet(p.db, id)
+		if alreadyRead != nil && id == alreadyRead.Id {
+			stored[id] = alreadyRead
+			continue
+		}
+		value, err := p.readWalletRecord(info)
 		if err != nil {
 			return err
 		}
-		if info == nil || value.Id != id || value.Type != info.Type {
-			return fmt.Errorf("persisted wallet identity changed")
+		if value.Id != id {
+			return fmt.Errorf("%w: persisted wallet identity changed", ErrWalletRecordRead)
 		}
 		secret, err := p.decryptWalletSecretBytes(value, password)
 		zeroBytes(secret)
@@ -865,11 +1003,15 @@ func (p *Manager) refreshWalletCredentialCacheLocked(password string) error {
 		}
 		stored[id] = value
 	}
+	p.applyWalletCredentialCacheLocked(stored)
+	return nil
+}
+
+func (p *Manager) applyWalletCredentialCacheLocked(stored map[int64]*WalletInDB) {
 	for id, value := range stored {
 		p.walletInfoMap[id].Mnemonic = append([]byte(nil), value.Mnemonic...)
 		p.walletInfoMap[id].Salt = append([]byte(nil), value.Salt...)
 	}
-	return nil
 }
 
 // Prepared catalog entries have not been committed yet. Only those snapshot
@@ -877,14 +1019,17 @@ func (p *Manager) refreshWalletCredentialCacheLocked(password string) error {
 func (p *Manager) decryptWalletSecretBytes(w *WalletInDB, password string) ([]byte, error) {
 	key, err := p.restoreSnaclKey(w.Salt, password)
 	if err != nil {
+		if errors.Is(err, ErrWalletPassword) {
+			return nil, err
+		}
 		Log.Errorf("restoreSnaclKey failed. %v", err)
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrWalletRecordRead, err)
 	}
 
 	mnemonic, err := key.Decrypt(w.Mnemonic)
 	if err != nil {
 		Log.Errorf("Decrypt failed. %v", err)
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrWalletRecordRead, err)
 	}
 
 	return mnemonic, nil
@@ -979,11 +1124,11 @@ func DeleteAllLockedUtxo(db db.KVDB, network string) error {
 }
 
 // 暂时不考虑地址
-func loadAllLockedUtxoFromDB(db db.KVDB, network string) map[string]*LockedUtxo {
-	prefix := []byte(GetDBKeyPrefix() + DB_KEY_LOCKEDUTXO + network)
+func loadAllLockedUtxoFromDB(db db.KVDB, network string) (map[string]*LockedUtxo, error) {
+	prefix := []byte(GetDBKeyPrefix() + DB_KEY_LOCKEDUTXO + network + "-")
 
 	result := make(map[string]*LockedUtxo, 0)
-	db.BatchRead(prefix, false, func(k, v []byte) error {
+	err := db.BatchRead(prefix, false, func(k, v []byte) error {
 		_, utxo, err := ParseLockedUtxoKey(string(k))
 		if err != nil {
 			Log.Errorf("ParseLockedUtxoKey failed. %v", err)
@@ -1001,7 +1146,7 @@ func loadAllLockedUtxoFromDB(db db.KVDB, network string) map[string]*LockedUtxo 
 		return nil
 	})
 
-	return result
+	return result, err
 }
 
 // 暂时不考虑地址
@@ -1109,12 +1254,26 @@ func ParseTickerInfoKey(key string) (string, error) {
 }
 
 func saveTickerInfo(db db.KVDB, ticker *indexer.TickerInfo) error {
+	if ticker == nil {
+		return fmt.Errorf("missing ticker metadata")
+	}
+	if ticker.AssetName.Protocol == "rgb11" {
+		rgb11TickerWriteMu.Lock()
+		defer rgb11TickerWriteMu.Unlock()
+		batch, err := NewAtomicWriteBatch(db)
+		if err != nil {
+			return err
+		}
+		defer batch.Close()
+		if err := stageRGB11TickerInfo(db, batch, ticker); err != nil {
+			return err
+		}
+		return batch.Flush()
+	}
 	buf, err := EncodeToBytes(ticker)
 	if err != nil {
-		Log.Errorf("saveTickerInfo EncodeToBytes failed. %v", err)
 		return err
 	}
-
 	err = db.Write([]byte(GetTickerInfoKey(ticker.AssetName.String())), buf)
 	if err != nil {
 		Log.Errorf("saveRuneInfo failed. %v", err)
@@ -1125,6 +1284,9 @@ func saveTickerInfo(db db.KVDB, ticker *indexer.TickerInfo) error {
 }
 
 func loadTickerInfo(db db.KVDB, name *swire.AssetName) (*indexer.TickerInfo, error) {
+	if name.Protocol == "rgb11" {
+		return loadRGB11TickerInfo(db, name)
+	}
 	key := GetTickerInfoKey(name.String())
 
 	buf, err := db.Read([]byte(key))
@@ -1259,49 +1421,154 @@ func cloneFundingReservationForRuntime(resv *FundingReservation) *FundingReserva
 // data. Existing runtimes and unfinished operations retain their ownership.
 // The caller holds channelIdentityMu while unlocking the wallet catalog.
 func (p *Manager) initializeLocalReadyChannels() error {
+	return p.initializeLocalChannels(false)
+}
+
+// DeferChannelStartupRestore is configured before unlock by the embedded STP
+// service, which may need to migrate legacy channel records before restoration.
+func (p *Manager) DeferChannelStartupRestore() {
+	p.deferChannelStartupRestore = true
+}
+
+// RestoreSTPChannels restores all active states after STP's DB migration,
+// before STP starts its monitors. The SDK owns the live channel registry.
+func (p *Manager) RestoreSTPChannels() error {
+	p.channelIdentityMu.Lock()
+	defer p.channelIdentityMu.Unlock()
 	p.mutex.RLock()
 	initialized := p.localReadyChannelsInitialized
 	p.mutex.RUnlock()
 	if initialized {
 		return nil
 	}
-	channels, err := p.LoadAllChannelInDBFromDB()
+	p.restorePendingChannelRuntime()
+	return p.initializeLocalChannels(true)
+}
+
+func (p *Manager) restorePendingChannelRuntime() {
+	p.rehydratePendingFundingRuntime()
+	p.rehydratePendingClosingRuntime()
+	if err := p.rehydratePendingSplicingRuntime(); err != nil {
+		Log.Warningf("restore pending splicing channels failed: %v", err)
+	}
+	if err := p.rehydratePendingLocalActionRuntime(); err != nil {
+		Log.Warningf("restore pending local action channels failed: %v", err)
+	}
+	if err := p.rehydratePendingPaymentRuntime(); err != nil {
+		Log.Warningf("restore pending payment channels failed: %v", err)
+	}
+}
+
+func (p *Manager) initializeLocalChannels(includeInFlight bool) error {
+	p.mutex.RLock()
+	initialized := p.localReadyChannelsInitialized
+	p.mutex.RUnlock()
+	if initialized {
+		return nil
+	}
+	channels, refs, err := p.loadStartupChannelSnapshots()
 	if err != nil {
 		return err
 	}
 	var initializationErrors []error
 	for id, stored := range channels {
-		if stored.Status != CS_READY || p.GetChannel(id) != nil {
+		if stored.Status <= CS_CLOSED || (!includeInFlight && (stored.Status != CS_READY || p.GetChannel(id) != nil)) {
 			continue
 		}
-		wallet := p.FindWalletById(stored.LocalWalletId)
-		if stored.LocalWalletId == 0 {
-			wallet = p.findWalletByChannelLocalKey(&Channel{ChannelInDB: *stored})
+		current := p.GetChannel(id)
+		recoveredCommitment, pendingReady := false, false
+		if stored.Status == CS_READY && current == nil {
+			pending, err := p.inspectSTPReadyJournals(stored)
+			if errors.Is(err, errInvalidSTPReadyJournal) {
+				Log.Warningf("quarantine channel %s at startup: %v", id, err)
+				continue
+			}
+			if err != nil {
+				initializationErrors = append(initializationErrors, fmt.Errorf("channel %s recovery read: %w", id, err))
+				continue
+			}
+			pendingReady = pending
+			if pending && !includeInFlight {
+				Log.Warningf("channel %s requires signed recovery before READY installation", id)
+				continue
+			}
 		}
-		if wallet == nil {
+		if includeInFlight {
+			recovered, err := p.LoadSTPRevocationRecovery(stored)
+			if err != nil {
+				initializationErrors = append(initializationErrors, fmt.Errorf("channel %s recovery: %w", id, err))
+				continue
+			}
+			if recovered != nil {
+				stored = recovered
+				recoveredCommitment = true
+			}
+			if current != nil && !recoveredCommitment {
+				continue
+			}
+		}
+
+		owner := p.FindWalletById(stored.LocalWalletId)
+		if stored.LocalWalletId == 0 || (includeInFlight && owner == nil) {
+			owner = p.findWalletByChannelLocalKey(&Channel{ChannelInDB: *stored})
+		} else if owner != nil {
+			owner = owner.Clone()
+			owner.SetSubAccount(stored.LocalChanCfg.WalletId)
+		}
+		if owner == nil {
 			initializationErrors = append(initializationErrors, fmt.Errorf("channel %s local wallet is unavailable", id))
 			continue
 		}
-		wallet = wallet.Clone()
-		wallet.SetSubAccount(stored.LocalChanCfg.WalletId)
 		if stored.LocalChanCfg.PaymentKey == nil || stored.RemoteChanCfg.PaymentKey == nil ||
-			!stored.LocalChanCfg.PaymentKey.IsEqual(wallet.GetPaymentPubKey()) {
+			!stored.LocalChanCfg.PaymentKey.IsEqual(owner.GetPaymentPubKey()) {
 			initializationErrors = append(initializationErrors, fmt.Errorf("channel %s local wallet key mismatch", id))
 			continue
 		}
 		expectedID, err := GetP2WSHaddress(stored.LocalChanCfg.PaymentKey.SerializeCompressed(),
 			stored.RemoteChanCfg.PaymentKey.SerializeCompressed())
-		if err != nil || expectedID != id {
+		if err != nil || expectedID != id || stored.ChannelId != id {
 			initializationErrors = append(initializationErrors, fmt.Errorf("channel %s payment keys do not match channel id", id))
 			continue
 		}
-		channel := &Channel{ChannelInDB: *stored, manager: p,
-			localWallet: wallet, PeerRPC: p.GetPeerNodeClient(stored)}
+		channel := current
 		p.mutex.Lock()
-		if p.channelMap[id] != nil || p.rejectUnfinishedChannelLifecycleLocked(id,
-			wallet.GetWalletId(), wallet.GetPaymentPubKey().SerializeCompressed()) != nil {
+		if p.channelMap[id] != current || (!includeInFlight && p.rejectUnfinishedChannelLifecycleLocked(id,
+			owner.GetWalletId(), owner.GetPaymentPubKey().SerializeCompressed()) != nil) {
 			p.mutex.Unlock()
 			continue
+		}
+		if includeInFlight && channel == nil {
+			channel = p.pendingStartupChannelLocked(stored)
+		}
+		// Keep the same object and data for an already restored operation.
+		if channel == nil {
+			channel = &Channel{ChannelInDB: *stored, manager: p,
+				localWallet: owner.Clone(), PeerRPC: p.GetPeerNodeClient(stored)}
+			if !recoveredCommitment {
+				channel.setRGBOwnerRef(refs[id].owner)
+			}
+			if includeInFlight {
+				channel.LocalWalletId = owner.GetId()
+			}
+			if !recoveredCommitment && channel.Status == CS_READY {
+				if old := refs[id].legacy; !pendingReady && old != ([32]byte{}) {
+					if err := p.compactLegacyRGBReady(channel, old); err != nil {
+						p.mutex.Unlock()
+						initializationErrors = append(initializationErrors, fmt.Errorf("channel %s local RGB owner: %w", id, err))
+						continue
+					}
+				}
+				channel.stripOwnedRGBLive()
+			}
+		} else if channel.localWallet == nil || channel.localWallet.GetWalletId() != owner.GetWalletId() {
+			p.mutex.Unlock()
+			initializationErrors = append(initializationErrors, fmt.Errorf("channel %s in-flight wallet mismatch", id))
+			continue
+		} else if recoveredCommitment {
+			// Apply the verified journal overlay to the same runtime object.
+			channel.ChannelInDB = *stored
+			channel.setRGBOwnerRef([32]byte{})
+			channel.LocalWalletId = owner.GetId()
 		}
 		p.installChannelLocked(channel)
 		p.mutex.Unlock()
@@ -1309,12 +1576,27 @@ func (p *Manager) initializeLocalReadyChannels() error {
 			tower.CleanCurrentRemoteCommitTx(channel)
 		}
 	}
+	p.reconcileReadyOpenChannelOperationLogs(channels)
 	if len(initializationErrors) == 0 {
 		p.mutex.Lock()
 		p.localReadyChannelsInitialized = true
 		p.mutex.Unlock()
 	}
+	// A bad record must not block recovery of other installed channels.
+	p.startSTPChannelMaterialRestore()
 	return errors.Join(initializationErrors...)
+}
+
+// pendingStartupChannelLocked reuses the exact operation generation when a
+// funding/closing reservation already restored it without publishing it.
+func (p *Manager) pendingStartupChannelLocked(stored *ChannelInDB) *Channel {
+	if resv := p.closingChannelMap[stored.UpdateTime]; resv != nil && resv.ChannelId == stored.ChannelId && resv.Channel != nil {
+		return resv.Channel
+	}
+	if resv := p.fundingChannelMap[stored.FundingTime]; resv != nil && resv.ChannelId == stored.ChannelId && resv.Channel != nil {
+		return resv.Channel
+	}
+	return nil
 }
 
 // rehydratePendingFundingRuntime restores only restart-safe open-channel
@@ -1330,6 +1612,9 @@ func (p *Manager) rehydratePendingFundingRuntime() {
 
 	channelCache := make(map[string]*Channel)
 	for id, original := range reservations {
+		if original == nil || original.Channel != nil {
+			continue
+		}
 		replacement := cloneFundingReservationForRuntime(original)
 		if replacement == nil {
 			continue
@@ -1438,12 +1723,16 @@ func (p *Manager) loadPendingSplicingChannel(resv *SplicingReservation) (*Channe
 	if !accountExists {
 		return nil, fmt.Errorf("splicing wallet account is unavailable")
 	}
-	stored, err := p.LoadChannelInDB(resv.ChannelId)
+	var ref [32]byte
+	stored, err := loadChannelWithRef(p.db, resv.ChannelId, &ref)
 	if err != nil {
 		return nil, err
 	}
 	if stored.ChannelId != resv.ChannelId || stored.Status != CS_READY || stored.UpdateTime != resv.Id {
 		return nil, fmt.Errorf("channel %s identity, READY state or splicing generation mismatch", resv.ChannelId)
+	}
+	if err := p.requireSTPReadyJournals(stored); err != nil {
+		return nil, err
 	}
 	if stored.LocalWalletId != resv.WalletId.Id || stored.LocalChanCfg.WalletId != resv.WalletId.SubAccountId {
 		return nil, fmt.Errorf("channel %s wallet/account does not match splicing reservation", resv.ChannelId)
@@ -1474,8 +1763,10 @@ func (p *Manager) loadPendingSplicingChannel(resv *SplicingReservation) (*Channe
 			return nil, fmt.Errorf("splicing prerequisite transaction is missing")
 		}
 	}
-	return &Channel{ChannelInDB: *stored, manager: p, localWallet: wallet,
-		PeerRPC: p.GetPeerNodeClient(stored)}, nil
+	channel := &Channel{ChannelInDB: *stored, manager: p, localWallet: wallet,
+		PeerRPC: p.GetPeerNodeClient(stored)}
+	channel.setRGBOwnerRef(ref)
+	return channel, nil
 }
 
 func (p *Manager) rehydratePendingClosingRuntime() {
@@ -1513,6 +1804,10 @@ func (p *Manager) rehydratePendingClosingRuntime() {
 				continue
 			}
 			p.DelResvWithId(id)
+			continue
+		}
+		if err := dropRGBCoopMirror(replacement, channel); err != nil {
+			Log.Warnf("restore cooperative RGB proof owner %d failed. %v", id, err)
 			continue
 		}
 		replacement.Channel = channel
@@ -1595,6 +1890,12 @@ func (p *Manager) rehydratePendingLocalActionRuntime() error {
 				id, param.ChannelId))
 			continue
 		}
+		if channel.Status == CS_READY {
+			if err := p.requireSTPReadyJournals(&channel.ChannelInDB); err != nil {
+				recoveryErrors = append(recoveryErrors, fmt.Errorf("restore local action %d channel %s: %w", id, param.ChannelId, err))
+				continue
+			}
+		}
 
 		p.mutex.RLock()
 		current, stillPending := p.localActionPerformMap[id]
@@ -1615,11 +1916,10 @@ func (p *Manager) rehydratePendingLocalActionRuntime() error {
 	return errors.Join(recoveryErrors...)
 }
 
-// rehydratePendingRemoteActionRuntime restores only the signer captured by an
-// active initiator reservation. The request payment key is authoritative for
-// signing, while the persisted wallet/account id prevents the same key from
-// being rebound to another catalog identity.
-func (p *Manager) rehydratePendingRemoteActionRuntime() error {
+// rehydratePendingRemoteActionRuntime restores the saved local identity.
+// For an initiator, ReqPubKey must match the local signer. For a responder,
+// ReqPubKey belongs to the peer; use the saved local wallet/account instead.
+func (p *Manager) rehydratePendingRemoteActionRuntime(includeResponders bool) error {
 	p.mutex.RLock()
 	reservations := make(map[int64]*RemoteActionPerformReservation, len(p.remoteActionPerformMap))
 	for id, reservation := range p.remoteActionPerformMap {
@@ -1636,13 +1936,20 @@ func (p *Manager) rehydratePendingRemoteActionRuntime() error {
 			continue
 		}
 		resv.Mutex().RLock()
-		active := resv.IsInitiator && resv.Status > RS_CLOSED
+		active := needsRemoteActionSignerRecovery(resv, includeResponders)
+		initiator, expected := resv.IsInitiator, resv.WalletId
 		resv.Mutex().RUnlock()
 		if !active {
 			continue
 		}
 
-		signer, err := p.findRemoteActionSigningWallet(resv)
+		var signer common.Wallet
+		var err error
+		if initiator {
+			signer, err = p.findRemoteActionSigningWallet(resv)
+		} else {
+			signer, err = p.findRemoteActionResponderWallet(expected)
+		}
 		if err != nil {
 			recoveryErrors = append(recoveryErrors,
 				fmt.Errorf("restore remote action %d signer: %w", id, err))
@@ -1654,13 +1961,48 @@ func (p *Manager) rehydratePendingRemoteActionRuntime() error {
 		stillActive = stillActive && current == resv
 		p.mutex.RUnlock()
 		resv.Mutex().Lock()
-		stillActive = stillActive && resv.IsInitiator && resv.Status > RS_CLOSED
+		stillActive = stillActive && resv.IsInitiator == initiator && resv.WalletId == expected &&
+			needsRemoteActionSignerRecovery(resv, includeResponders)
 		if stillActive {
 			resv.SetLocalWallet(signer)
 		}
 		resv.Mutex().Unlock()
 	}
 	return errors.Join(recoveryErrors...)
+}
+
+func needsRemoteActionSignerRecovery(resv *RemoteActionPerformReservation, includeResponders bool) bool {
+	if resv.IsInitiator {
+		return resv.Status > RS_CLOSED
+	}
+	if !includeResponders {
+		return false
+	}
+	switch resv.Status {
+	case RS_PERFORM_ACTION_STARTED, RS_PERFORM_ACTION_TX_BROADCASTED,
+		RS_PERFORM_ACTION_TX_CONFIRMED, RS_PERFORM_ACTION_RUN_STARTED:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Manager) findRemoteActionResponderWallet(expected common.WalletId) (common.Wallet, error) {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	info := p.walletInfoMap[expected.Id]
+	if expected.Id == 0 || info == nil || info.Wallet == nil {
+		return nil, fmt.Errorf("persisted responder wallet %d is unavailable", expected.Id)
+	}
+	if uint64(expected.SubAccountId) >= uint64(max(info.Accounts, 1)) {
+		return nil, fmt.Errorf("persisted responder wallet %d account %d is unavailable", expected.Id, expected.SubAccountId)
+	}
+	w := info.Wallet.Clone()
+	w.SetSubAccount(expected.SubAccountId)
+	if w.GetWalletId() != expected || w.GetPaymentPubKey() == nil {
+		return nil, fmt.Errorf("persisted responder wallet %d account %d cannot sign", expected.Id, expected.SubAccountId)
+	}
+	return w, nil
 }
 
 func (p *Manager) findRemoteActionSigningWallet(resv *RemoteActionPerformReservation) (common.Wallet, error) {
@@ -1760,7 +2102,8 @@ func (p *Manager) loadPendingClosingChannel(channelID string, reservationID int6
 	if channelID == "" {
 		return nil, false, fmt.Errorf("closing reservation has empty channel id")
 	}
-	stored, err := p.LoadChannelInDB(channelID)
+	var ref [32]byte
+	stored, err := loadChannelWithRef(p.db, channelID, &ref)
 	if err != nil {
 		return nil, false, fmt.Errorf("load channel %s: %w", channelID, err)
 	}
@@ -1782,14 +2125,17 @@ func (p *Manager) loadPendingClosingChannel(channelID string, reservationID int6
 		(stored.Status < CS_CLOSING_STARTED || stored.Status > CS_CLOSE_FORCELY_SWEEP_CONFIRMED) {
 		return nil, false, fmt.Errorf("channel %s status %d is not a restart-safe closing state", channelID, stored.Status)
 	}
-	return NewChannel(stored, p), false, nil
+	channel := NewChannel(stored, p)
+	channel.setRGBOwnerRef(ref)
+	return channel, false, nil
 }
 
 func (p *Manager) loadPendingFundingChannel(channelID string, reservationID int64, walletID common.WalletId) (*Channel, error) {
 	if channelID == "" {
 		return nil, fmt.Errorf("funding reservation has empty channel id")
 	}
-	stored, err := p.LoadChannelInDB(channelID)
+	var ref [32]byte
+	stored, err := loadChannelWithRef(p.db, channelID, &ref)
 	if err != nil {
 		return nil, fmt.Errorf("load channel %s: %w", channelID, err)
 	}
@@ -1803,6 +2149,11 @@ func (p *Manager) loadPendingFundingChannel(channelID string, reservationID int6
 	if stored.FundingTime != reservationID {
 		return nil, fmt.Errorf("channel %s funding generation %d does not match reservation %d",
 			channelID, stored.FundingTime, reservationID)
+	}
+	if stored.Status == CS_READY {
+		if err := p.requireSTPReadyJournals(stored); err != nil {
+			return nil, err
+		}
 	}
 	if walletID.Id != 0 && stored.LocalWalletId != 0 && stored.LocalWalletId != walletID.Id {
 		return nil, fmt.Errorf("channel %s local wallet %d does not match reservation wallet %d",
@@ -1818,7 +2169,9 @@ func (p *Manager) loadPendingFundingChannel(channelID string, reservationID int6
 			return nil, fmt.Errorf("channel %s local wallet cannot be recovered from its payment key", channelID)
 		}
 	}
-	return NewChannel(stored, p), nil
+	channel := NewChannel(stored, p)
+	channel.setRGBOwnerRef(ref)
+	return channel, nil
 }
 
 func (p *Manager) SaveWalletReservation(resv Reservation) error {

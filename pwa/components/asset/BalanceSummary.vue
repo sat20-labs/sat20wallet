@@ -1,83 +1,79 @@
 <template>
   <div class="space-y-4 relative mt-2">
     <!-- Total Balance -->
-    <div class="text-center relative group">
-      <p class="text-base font-bold text-zinc-500">{{ $t('balanceSummary.totalBalance') }}</p>
-      <h2 class="text-3xl font-semibold text-zinc-300" @mouseenter="balanceMouseEnter"
+    <div v-if="!publicChannel" class="text-center relative group">
+      <p class="text-base font-bold text-zinc-500">{{ $t(selectedChain === 'channel' ? 'walletChannel.shareLabel' : 'balanceSummary.totalBalance') }}</p>
+      <h2 data-testid="wallet-balance-total" class="text-3xl font-semibold text-zinc-300" @mouseenter="balanceMouseEnter"
         @mouseleave="showDetails = false">
-        {{ formatMaybeHidden(formatBalance(btcBalance.total, props.selectedChain, network)) }}
+        {{ selectedChain === 'channel'
+          ? (channel ? formatMaybeHidden(`${formatBalance(btcBalance.total, network, false)} / ${formatBalance(channelStore.channelSats, network)}`) : '—')
+          : formatMaybeHidden(formatBalance(btcBalance.total, network)) }}
       </h2>
+      <p v-if="selectedChain.toLowerCase() === 'bitcoin' && l1Store.publicStatus === 'cached'" class="text-xs text-zinc-500">
+        {{ $t('balanceSummary.cachedPublicBalance') }}
+      </p>
+
+      <p v-if="selectedChain.toLowerCase() === 'bitcoin' && l1Store.localStatus === 'unavailable'" class="text-xs text-amber-400">
+        {{ $t('balanceSummary.localAssetsUnavailable') }}
+      </p>
 
       <!-- Balance Details (显示在悬停时) -->
-      <div v-if="showDetails"
+      <div v-if="showDetails && selectedChain !== 'channel'"
         class="absolute left-1/2 transform -translate-x-1/2 w-60 mt-2 p-4 bg-zinc-800 border border-zinc-700 rounded-lg shadow-lg space-y-2 z-10">
         <div class="flex justify-between">
           <span class="text-sm text-muted-foreground">{{ $t('balanceSummary.available') }}</span>
-          <span class="text-sm text-zinc-400">{{ formatMaybeHidden(formatBalance(abailableSats.availableAmt, props.selectedChain, network))
+          <span class="text-sm text-zinc-400">{{ formatMaybeHidden(formatBalance(displayedAvailable, network))
           }}</span>
         </div>
         <div class="flex justify-between">
           <span class="text-sm text-muted-foreground">{{ $t('balanceSummary.unavailable') }}</span>
-          <span class="text-sm text-zinc-400">{{ formatMaybeHidden(formatBalance(btcBalance.total - Number(abailableSats.availableAmt), props.selectedChain, network)) }}</span>
+          <span class="text-sm text-zinc-400">{{ formatMaybeHidden(formatBalance(displayedUnavailable, network)) }}</span>
 
         </div>
         <div class="flex justify-between">
           <span class="text-sm text-muted-foreground">{{ $t('balanceSummary.total') }}</span>
-          <span class="text-sm text-zinc-400">{{ formatMaybeHidden(formatBalance(btcBalance.total, props.selectedChain, network)) }}</span>
+          <span class="text-sm text-zinc-400">{{ formatMaybeHidden(formatBalance(btcBalance.total, network)) }}</span>
         </div>
 
       </div>
 
       <!-- Action Buttons -->
       <div class="grid grid-cols-4 gap-2 mt-4">
-        <Button v-for="button in filteredButtons" :key="button.label" variant="outline"
-          class="flex flex-col h-16 items-center py-2 bg-zinc-700/40 hover:bg-zinc-700 border border-zinc-700 rounded-lg"
+        <Button v-for="button in filteredButtons" :key="button.label" :disabled="selectedChain === 'channel' && (button.action === 'history' ? !props.mempoolUrl : channel?.assetActionsReady !== true)" variant="outline"
+          class="h-auto min-h-16 min-w-0 rounded-lg border border-zinc-700 bg-zinc-700/40 px-1 py-2 text-xs text-zinc-300 hover:bg-zinc-700"
           @click="handleAction(button.action)">
-          <Icon :icon="button.icon" class="w-5 h-5 mb-1" />
-          <span class="text-xs text-zinc-300">{{ $t(`balanceSummary.${button.label}`) }}</span>
+          <ChannelActionLabel :action="button.action" :icon="button.icon" :label="$t(`balanceSummary.${button.label}`)" stacked />
         </Button>
       </div>
 
       <!-- Asset Operation Dialog -->
-      <AssetOperationDialog v-model:open="showDialog" :title="translatedOperationTitle"
+      <AssetOperationDialog v-model:open="showDialog" :title="$t('assetOperationDialog.sendAsset')"
         :description="operationDescription" :amount="operationAmount" :address="operationAddress" :chain="selectedChain"
-        :max-amount="maxAmount" :operation-type="operationType" :asset-type="selectedAsset?.type"
+        :max-amount="maxAmount" operation-type="send" :asset-type="selectedAsset?.type"
         :asset-ticker="selectedAsset?.label" :asset-key="selectedAsset?.key ?? '::'" :network-fee="sendNetworkFee"
-        :total-spend="sendTotalSpend" @update:amount="operationAmount = $event"
+        :total-spend="sendTotalSpend" :prepare-send="selectedChain === 'bitcoin' ? prepareNativeBitcoinSend : undefined"
+        advanced-send @update:amount="operationAmount = $event"
         @update:address="operationAddress = $event" @confirm="handleOperationConfirm" />
-      <LockWithExpandConfirmDialog v-if="pendingLockExpand" v-model:open="showLockExpandDialog"
-        :asset-key="pendingLockExpand.assetName" :asset-ticker="pendingLockExpand.assetTicker"
-        :requested-amount="pendingLockExpand.amount" :available-amount="pendingLockExpand.availableAmount"
-        :btc-fee-rate="btcFeeRate" :busy="assetActionLoading" @confirm="confirmLockWithExpand" />
     </div>
-
-    <!-- Receive Address Dialog -->
-    <ReceiveQRcode v-if="showReceiveDialog" :address="receiveAddress" :account-name="receiveAccountName" :chain="selectedChain"
-      @close="showReceiveDialog = false" />
 
   </div>
 
 </template>
 
 <script setup lang="ts">
-import { useTranscendingModeStore } from '@/store'
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch, nextTick, onScopeDispose } from 'vue'
 import { storeToRefs } from 'pinia'
 import { openLink } from '@/utils/browser'
-import { generateMempoolUrl } from '@/utils'
 import { Button } from '@/components/ui/button'
-import { Icon } from '@iconify/vue'
 import { useChannelStore, useL1Store, useL2Store, useWalletStore } from '@/store'
 import { useAssetActions } from '@/composables/useAssetActions'
 import AssetOperationDialog from '@/components/wallet/AssetOperationDialog.vue'
-import LockWithExpandConfirmDialog from '@/components/wallet/LockWithExpandConfirmDialog.vue'
-import ReceiveQRcode from '@/components/wallet/ReceiveQRCode.vue'
+import ChannelActionLabel from '@/components/asset/ChannelActionLabel.vue'
 import { useToast } from '@/components/ui/toast-new'
-import { Chain } from '@/types/index'
 import { useGlobalStore } from '@/store/global'
 import { useI18n } from 'vue-i18n'
 import sat20 from '@/utils/sat20'
-import { useQuery } from '@tanstack/vue-query'
+import { onlineManager, useQuery } from '@tanstack/vue-query'
 import { assetContextKey } from '@/lib/assetContext'
 import { validateSendDispatch } from '@/utils/sendAmount'
 
@@ -89,11 +85,8 @@ const walletStore = useWalletStore()
 const channelStore = useChannelStore()
 const globalStore = useGlobalStore()
 
-const { deposit, withdraw, splicingIn, splicingOut, unlockUtxo, lockUtxo, lockUtxoWithExpand, l1Send, l2Send, handleError, loading: assetActionLoading } = useAssetActions()
+const { l1Send, l2Send, handleError } = useAssetActions()
 
-const showReceiveDialog = ref(false)
-const receiveAddress = ref('') // QRCode address
-const receiveAccountName = ref('')
 // Props
 const props = defineProps<{
   selectedChain: string | 'bitcoin' | 'channel' | 'satoshinet'
@@ -104,19 +97,11 @@ const props = defineProps<{
 const showDialog = ref(false)
 const operationAmount = ref('')
 const operationAddress = ref('')
-const transcendingModeStore = useTranscendingModeStore()
-const operationType = ref<OperationType | undefined>()
+type CrossAction = 'deposit' | 'withdraw' | 'lock' | 'unlock' | 'splicing_in' | 'splicing_out'
+type WalletAction = CrossAction | 'send' | 'history'
+const emit = defineEmits<{ (event: 'asset-action', action: CrossAction, asset: any): void }>()
 const selectedAsset = ref<any>(null)
 const openedSendScope = ref('')
-const showLockExpandDialog = ref(false)
-const pendingLockExpand = ref<null | {
-  chanid: string
-  amount: string
-  assetName: string
-  assetTicker?: string
-  availableAmount: string
-}>(null)
-const { selectedTranscendingMode } = storeToRefs(transcendingModeStore)
 const { address, network, btcFeeRate, walletId, accountIndex } = storeToRefs(walletStore)
 const { env, hideBalance } = storeToRefs(globalStore)
 const abailableSats = ref<{
@@ -126,28 +111,19 @@ const abailableSats = ref<{
   availableAmt: 0,
   lockedAmt: 0
 })
-const { channel } = storeToRefs(channelStore)
-
-type OperationType =
-  | 'send'
-  | 'deposit'
-  | 'withdraw'
-  | 'lock'
-  | 'unlock'
-  | 'splicing_in'
-  | 'splicing_out'
+const { channel, fundingView } = storeToRefs(channelStore)
+const publicChannel = computed(() => selectedChain.value === 'channel' && fundingView.value?.state === 'public')
 
 // 按钮配置
-const buttons = [
-  { label: 'Receive', icon: 'lucide:qr-code', action: 'receive', modes: ['poolswap', 'lightning'], chains: ['Bitcoin', 'SatoshiNet'] },
-  { label: 'Send', icon: 'lucide:send', action: 'send', modes: ['poolswap', 'lightning'], chains: ['Bitcoin', 'SatoshiNet'] },
-  { label: 'Deposit', icon: 'lucide:arrow-down-right', action: 'deposit', modes: ['poolswap'], chains: ['Bitcoin'] },
-  { label: 'Withdraw', icon: 'lucide:arrow-up-right', action: 'withdraw', modes: ['poolswap'], chains: ['SatoshiNet'] },
-  { label: 'Splicing in', icon: 'lets-icons:sign-in-squre', action: 'splicing_in', modes: ['lightning'], chains: ['Bitcoin'] },
-  { label: 'Splicing out', icon: 'lets-icons:sign-out-squre', action: 'splicing_out', modes: ['lightning'], chains: ['Channel'] },
-  { label: 'Lock', icon: 'lucide:lock', action: 'lock', modes: ['lightning'], chains: ['SatoshiNet'] },
-  { label: 'Unlock', icon: 'lucide:unlock', action: 'unlock', modes: ['lightning'], chains: ['Channel'] },
-  { label: 'History', icon: 'lucide:clock', action: 'history', modes: ['poolswap', 'lightning'], chains: ['Bitcoin', 'Channel', 'SatoshiNet'] },
+const buttons: { label: string, icon?: string, action: WalletAction, chains: string[] }[] = [
+  { label: 'Send', icon: 'lucide:send', action: 'send', chains: ['Bitcoin', 'SatoshiNet'] },
+  { label: 'Splicing in', action: 'splicing_in', chains: ['Bitcoin'] },
+  { label: 'Deposit', action: 'deposit', chains: ['Bitcoin'] },
+  { label: 'Splicing out', action: 'splicing_out', chains: ['Channel'] },
+  { label: 'Lock', icon: 'lucide:lock', action: 'lock', chains: ['SatoshiNet'] },
+  { label: 'Withdraw', action: 'withdraw', chains: ['SatoshiNet'] },
+  { label: 'Unlock', icon: 'lucide:unlock', action: 'unlock', chains: ['Channel'] },
+  { label: 'History', icon: 'lucide:clock', action: 'history', chains: ['Bitcoin', 'Channel', 'SatoshiNet'] },
 ]
 
 // 查询方法
@@ -160,9 +136,16 @@ const availableSatsContextKey = computed(() => assetContextKey({
   address: address.value || '',
 }))
 const selectedChain = computed(() => (props.selectedChain || 'bitcoin').toLowerCase())
+const nativeOnline = ref(onlineManager.isOnline())
+onScopeDispose(onlineManager.subscribe(online => { nativeOnline.value = online }))
+const nativeBitcoinOffline = () => selectedChain.value === 'bitcoin' && !onlineManager.isOnline()
+const unavailableNativeBalance = () => new Error(t('assetOperationDialog.amountErrors.unavailable'))
 const sendScope = () => `${walletStore.rootAccountId}|${availableSatsContextKey.value}`
 // This entry sends native sats only; other assets use AssetList's precision lookup.
 const isNativeSats = (asset: any) => asset?.protocol === '' && asset.key === '::' && asset.id === '::' && asset.type === '*'
+// This is an operation identity, not an asset row or a balance snapshot.
+const bitcoinSendAsset = Object.freeze({ id: '::', key: '::', label: 'sats', type: '*', protocol: '' })
+const nativeSendAsset = () => selectedChain.value === 'bitcoin' ? bitcoinSendAsset : btcBalance.value.assets[0]
 // The current SDK's CalcFee_SatsNet returns DEFAULT_FEE_SATSNET for native sends.
 const SATOSHINET_NATIVE_SEND_FEE_SATS = 10n
 const exactSats = (value: unknown) => {
@@ -179,8 +162,11 @@ const fetchAbailableSats = async () => {
   if (props.selectedChain.toLowerCase() === 'channel') {
     return { contextKey, balance: { availableAmt: channelStore.totalSats, lockedAmt: 0 } }
   }
-  const handler = props.selectedChain.toLowerCase() === 'bitcoin' ? sat20.getAssetAmount : sat20.getAssetAmount_SatsNet
+  const bitcoin = selectedChain.value === 'bitcoin'
+  if (bitcoin && !onlineManager.isOnline()) throw unavailableNativeBalance()
+  const handler = bitcoin ? sat20.getAssetAmount : sat20.getAssetAmount_SatsNet
   const [err, res] = await handler.bind(sat20)(queryAddress, '::')
+  if (bitcoin && !onlineManager.isOnline()) throw unavailableNativeBalance()
   console.log('fetchAbailableSats', err, res);
   if (err || !res) {
     throw err || new Error(t('walletComponents.emptyAmount'))
@@ -195,15 +181,23 @@ const fetchAbailableSats = async () => {
 }
 
 // useQuery 低频获取，鼠标查看详情时会立即刷新一次。
-const { data: abailableSatsQuery, refetch: refetchAbailableSats } = useQuery({
+const {
+  data: abailableSatsQuery, isError: availableSatsFailed, isFetching: availableSatsFetching, isPaused: availableSatsPaused,
+  refetch: refetchAbailableSats,
+} = useQuery(computed(() => ({
   queryKey: [
     'abailableSats',
     availableSatsContextKey,
   ],
   queryFn: fetchAbailableSats,
+  // Do not suspend an explicit local gate on connectivity changes. The
+  // native fetch itself refuses to start offline and can be retried by the user.
+  ...(selectedChain.value === 'bitcoin'
+    ? { retry: false as const, networkMode: 'always' as const, refetchOnReconnect: true }
+    : {}),
   refetchInterval: 60 * 1000,
-  enabled: computed(() => !!address.value),
-})
+  enabled: !!address.value,
+})))
 console.log('abailableSatsQuery', abailableSatsQuery);
 
 watch(availableSatsContextKey, () => {
@@ -222,16 +216,29 @@ watch(abailableSatsQuery, (val) => {
   }
 }, { immediate: true, deep: true })
 
+// The WASM read does not take a browser abort signal. In Bitcoin, join the
+// already-running strict fetch rather than discarding it for another GET.
+const fetchCurrentAvailableSats = () => selectedChain.value === 'bitcoin'
+  ? refetchAbailableSats({ cancelRefetch: false })
+  : refetchAbailableSats()
+
+watch(() => l1Store.plainList[0]?.amount, () => {
+  if (selectedChain.value === 'bitcoin' && address.value && !nativeBitcoinOffline()) void fetchCurrentAvailableSats()
+})
+
 // balanceMouseEnter 立即刷新
 const balanceMouseEnter = async () => {
   await nextTick()
   showDetails.value = true;
-  refetchAbailableSats()
+  if (!nativeBitcoinOffline()) void fetchCurrentAvailableSats()
 }
 
 const refreshSendBalance = async () => {
   const scope = sendScope()
-  const result = await refetchAbailableSats()
+  const bitcoin = selectedChain.value === 'bitcoin'
+  if (bitcoin && (!onlineManager.isOnline() || availableSatsPaused.value)) return undefined
+  const result = await fetchCurrentAvailableSats()
+  if (bitcoin && (!onlineManager.isOnline() || result?.isError || result?.isPaused)) return undefined // cached data is not this strict read
   const payload = result?.data
   const availableAmt = payload?.contextKey === availableSatsContextKey.value
     ? exactSats(payload.balance.availableAmt) : undefined
@@ -239,7 +246,10 @@ const refreshSendBalance = async () => {
   sendBalanceSnapshot.value = { scope, availableAmt }
   return availableAmt
 }
+const nativeBitcoinAvailabilityUnverified = computed(() => selectedChain.value === 'bitcoin' &&
+  (!nativeOnline.value || availableSatsFailed.value || availableSatsFetching.value || availableSatsPaused.value))
 const exactAvailableSendSats = computed(() => {
+  if (nativeBitcoinAvailabilityUnverified.value) return undefined
   const snapshot = sendBalanceSnapshot.value
   return snapshot?.scope === sendScope() ? snapshot.availableAmt : undefined
 })
@@ -251,66 +261,17 @@ const availableSendSats = computed(() => {
   return available >= SATOSHINET_NATIVE_SEND_FEE_SATS
     ? String(available - SATOSHINET_NATIVE_SEND_FEE_SATS) : '0'
 })
-const sendNetworkFee = computed(() => operationType.value === 'send' && selectedChain.value === 'satoshinet'
+const sendNetworkFee = computed(() => selectedChain.value === 'satoshinet'
   ? String(SATOSHINET_NATIVE_SEND_FEE_SATS) : undefined)
 const sendTotalSpend = computed(() => {
   if (sendNetworkFee.value === undefined || !/^\d+$/.test(operationAmount.value)) return undefined
   return String(BigInt(operationAmount.value) + SATOSHINET_NATIVE_SEND_FEE_SATS)
 })
-if (!selectedTranscendingMode.value || !props.selectedChain) {
-  console.warn('Props missing: selectedTranscendingMode or selectedChain is undefined. Using default values.')
-}
-// 过滤按钮
-const filteredButtons = computed(() => {
-  return buttons.filter(
-    button =>
-      button.modes.includes(selectedTranscendingMode.value) &&
-      button.chains.map(chain => chain.toLowerCase()).includes(selectedChain.value)
-  )
-})
-
-
-// Computed Properties
-const translatedOperationTitle = computed(() => {
-  switch (operationType.value) {
-    case 'send':
-      return t('assetOperationDialog.sendAsset')
-    case 'deposit':
-      return t('assetOperationDialog.depositAsset')
-    case 'withdraw':
-      return t('assetOperationDialog.withdrawAsset')
-    case 'lock':
-      return t('assetOperationDialog.lockAsset')
-    case 'unlock':
-      return t('assetOperationDialog.unlockAsset')
-    case 'splicing_in':
-      return t('assetOperationDialog.splicingIn')
-    case 'splicing_out':
-      return t('assetOperationDialog.splicingOut')
-    default:
-      return t('assetOperationDialog.assetOperation')
-  }
-})
-const showAddress = computed(() => {
-  if (selectedChain.value === 'bitcoin') {
-    return address.value
-  } else if (selectedChain.value === 'channel') {
-    return channel.value?.channelId || address.value
-  } else if (selectedChain.value === 'satoshinet') {
-    return address.value
-  }
-  return address.value // 默认返回空字符串
-})
-const maxAmount = computed(() => {
-  if (operationType.value === 'send') return availableSendSats.value
-  if (!selectedAsset.value) return ''
-  const asset = selectedAsset.value
-  if (asset.type === '*') {
-    return String(abailableSats.value.availableAmt)
-  }
-  return Number(asset.amount).toString()
-})
-console.log('maxAmount', selectedAsset, maxAmount, abailableSats);
+const filteredButtons = computed(() => buttons.filter(button =>
+  button.chains.some(chain => chain.toLowerCase() === selectedChain.value) &&
+  (!publicChannel.value || button.action === 'history')
+))
+const maxAmount = availableSendSats
 
 const operationDescription = computed(() => {
   if (!selectedAsset.value) return ''
@@ -324,26 +285,11 @@ const operationDescription = computed(() => {
 })
 
 // Handle Action
-const handleAction = async (action: string) => {
-  const asset = btcBalance.value.assets[0] // Assume the first asset is selected
-
-
-  if (action === 'receive') {
-    const account = walletStore.accounts?.find(item => item.index === accountIndex.value)
-    if (!account) {
-      handleError(t('walletComponents.accountUnavailable'))
-      return
-    }
-    receiveAddress.value = address.value ?? '' // Use the address from the store or fallback to an empty string
-    receiveAccountName.value = account.did || account.name
-    showReceiveDialog.value = true
-    return
-  }
-
+const handleAction = async (action: WalletAction) => {
   if (action === 'history') {
-    if (mempoolUrl.value) {
+    if (props.mempoolUrl) {
       try {
-        await openLink(mempoolUrl.value) // 使用统一的链接打开函数
+        await openLink(props.mempoolUrl) // 使用统一的链接打开函数
       } catch (error) {
         console.error('打开历史记录链接失败:', error)
         handleError(t('walletComponents.historyFailed'))
@@ -353,31 +299,54 @@ const handleAction = async (action: string) => {
     }
     return
   }
+  const asset = action === 'send' ? nativeSendAsset() : null
   if (action === 'send' && (!isNativeSats(asset) || !['bitcoin', 'satoshinet'].includes(selectedChain.value))) {
     handleError(t('walletComponents.satsUnavailable'))
     return
   }
-  if (action === 'send' && sendBalanceSnapshot.value?.scope !== sendScope()) {
+  let amount = abailableSats.value.availableAmt
+  const bitcoinFunding = selectedChain.value === 'bitcoin' && (action === 'deposit' || action === 'splicing_in')
+  if (action === 'send' || bitcoinFunding) {
+    const scope = sendScope()
     try {
-      if (await refreshSendBalance() === undefined) {
-        handleError(t('assetOperationDialog.amountErrors.unavailable'))
-        return
-      }
+      if (nativeBitcoinOffline()) throw unavailableNativeBalance()
+      const available = exactAvailableSendSats.value ?? await refreshSendBalance()
+      if (scope !== sendScope()) return
+      if (available === undefined) throw unavailableNativeBalance()
+      amount = available
     } catch {
-      handleError(t('assetOperationDialog.amountErrors.unavailable'))
+      if (scope === sendScope()) handleError(t('assetOperationDialog.amountErrors.unavailable'))
       return
     }
+  }
+  if (action !== 'send') {
+    emit('asset-action', action, {
+      id: '::', key: '::', label: 'BTC', type: '*', protocol: '', precision: 0, amount,
+    })
+    return
   }
   console.log('action', action);
   console.log('action', asset);
 
   selectedAsset.value = asset
-  operationType.value = action as OperationType
-  if (action === 'send') openedSendScope.value = sendScope()
+  openedSendScope.value = sendScope()
 
   operationAmount.value = '' // 重置金额
   operationAddress.value = '' // 重置地址
   showDialog.value = true
+}
+
+const prepareNativeBitcoinSend = async (destination: string, asset: string, amount: string, feeRate: string) => {
+  // The existing BIP352 path uses the Silent Payment SDK, not a Bitcoin-address preview.
+  if (/^(sp1|tsp1)/i.test(destination.trim())) return {}
+  if (nativeBitcoinOffline()) throw unavailableNativeBalance()
+  const [error, preview] = await sat20.previewAssetSend(destination, asset, amount, feeRate)
+  if (error) throw error
+  if (!preview || preview.mode !== 'basic' || preview.previewId) {
+    if (preview?.previewId) void sat20.discardAssetSendPreview(preview.previewId).catch(() => {})
+    throw new Error(t('assetOperationDialog.sendPreviewUnavailable'))
+  }
+  return preview
 }
 
 // Handle Operation Confirm
@@ -387,110 +356,31 @@ const handleOperationConfirm = async () => {
     return
   }
 
-  if (operationType.value === 'send' && !operationAddress.value) {
-    toast({ title: t('walletComponents.error'), description: t('walletComponents.validAddress'), variant: 'destructive', duration: 600 })
+  if (!operationAddress.value) {
+    handleError(t('walletComponents.validAddress'))
     return
   }
-
-  if (operationType.value === 'send') {
-    try {
-      if (await refreshSendBalance() === undefined) {
-        handleError(t('assetOperationDialog.amountErrors.unavailable'))
-        return
-      }
-    } catch {
+  try {
+    if (await refreshSendBalance() === undefined) {
       handleError(t('assetOperationDialog.amountErrors.unavailable'))
       return
     }
-    const error = !isNativeSats(selectedAsset.value) || !isNativeSats(btcBalance.value.assets[0])
+    const error = !isNativeSats(selectedAsset.value) || !isNativeSats(nativeSendAsset())
       ? 'unavailable'
       : validateSendDispatch(operationAmount.value, 0, availableSendSats.value, openedSendScope.value, sendScope())
     if (error) { handleError(t(`assetOperationDialog.amountErrors.${error}`)); return }
-  }
 
-  const asset = selectedAsset.value
-  const amount = operationAmount.value
-  const chanid = channel.value?.channelId
-  const toAddress = operationType.value === 'send' ? operationAddress.value : address.value
-
-  try {
-    switch (operationType.value) {
-      case 'send':
-        if (selectedChain.value === 'bitcoin') {
-          await l1Send({ toAddress, asset_name: asset.id, amt: amount })
-        } else {
-          await l2Send({ toAddress, asset_name: asset.id, amt: amount })
-        }
-        break
-      case 'deposit':
-        await deposit({ toAddress, asset_name: asset.key, amt: amount, utxos: [], fees: [], })
-        break
-      case 'withdraw':
-        await withdraw({ toAddress, asset_name: asset.id, amt: amount, utxos: [], fees: [] })
-        break
-      case 'splicing_in':
-        await splicingIn({ chanid, amt: amount, asset_name: asset.id })
-        break
-      case 'splicing_out':
-        await splicingOut({ chanid, toAddress, amt: amount, asset_name: asset.id })
-        break
-      case 'lock':
-        const lockResult = await lockUtxo({ chanid, amt: amount, asset_name: asset.id })
-        if (!lockResult.ok) {
-          if (lockResult.expandRequiredAmount !== undefined && chanid) {
-            pendingLockExpand.value = {
-              chanid,
-              amount,
-              assetName: asset.id,
-              assetTicker: asset.label,
-              availableAmount: lockResult.expandRequiredAmount,
-            }
-            showDialog.value = false
-            showLockExpandDialog.value = true
-          }
-          return
-        }
-        break
-      case 'unlock':
-        await unlockUtxo({ chanid, amt: amount, asset_name: asset.id })
-        break
-      default:
-        handleError(t('walletComponents.unsupportedOperation'))
-    }
-
-    // Reset dialog state
+    const send = selectedChain.value === 'bitcoin' ? l1Send : l2Send
+    await send({ toAddress: operationAddress.value, asset_name: selectedAsset.value.id, amt: operationAmount.value })
+    showDialog.value = false
     selectedAsset.value = null
-    operationType.value = undefined
     operationAmount.value = ''
     operationAddress.value = ''
-    showDialog.value = false
   } catch (error) {
     console.error('Operation error:', error)
     handleError(t('walletComponents.operationFailed'))
   }
 }
-
-const confirmLockWithExpand = async () => {
-  const pending = pendingLockExpand.value
-  if (!pending) return
-  const succeeded = await lockUtxoWithExpand({
-    chanid: pending.chanid,
-    amt: pending.amount,
-    asset_name: pending.assetName,
-    feeRate: btcFeeRate.value,
-  })
-  if (!succeeded?.ok) return
-  showLockExpandDialog.value = false
-  pendingLockExpand.value = null
-  selectedAsset.value = null
-  operationType.value = undefined
-  operationAmount.value = ''
-  operationAddress.value = ''
-}
-
-watch(showLockExpandDialog, (open) => {
-  if (!open && !assetActionLoading.value) pendingLockExpand.value = null
-})
 
 // BTC Balance
 console.log('btcBalance', props.selectedChain);
@@ -505,13 +395,25 @@ const btcBalance = computed(() => {
   return { total: store.totalSats, assets: btcAssets }
 })
 
+const displayedAvailable = computed(() => {
+  if (props.selectedChain.toLowerCase() !== 'bitcoin') return abailableSats.value.availableAmt
+  if (l1Store.localStatus === 'unavailable' || nativeBitcoinAvailabilityUnverified.value) return null
+  const result = abailableSatsQuery.value
+  return result?.contextKey === availableSatsContextKey.value ? exactSats(result.balance.availableAmt) : null
+})
+const displayedUnavailable = computed(() => {
+  const total = btcBalance.value.total
+  const available = displayedAvailable.value
+  return total == null || available == null ? null : total - Number(available)
+})
+
 // Format Balance
-const formatBalance = (balance: number | string, chain: string, _network: string) => {
+const formatBalance = (balance: number | string | null | undefined, network: string, showUnit = true) => {
+  if (balance == null) return '—'
   const numericBalance = typeof balance === 'string' ? parseFloat(balance) : balance
   const formattedBalance = (numericBalance / 1e8).toFixed(8)
-  //const unit = chain.toLowerCase() === 'bitcoin' ? 'tBTC' : chain.toLowerCase() === 'channel' ? 'cBTC' : 'sBTC'
-  const unit = _network === 'regtest' ? 'rBTC' : _network === 'testnet' ? 'tBTC' : 'BTC'
-  return `${formattedBalance} ${unit}`
+  const unit = network === 'regtest' ? 'rBTC' : network === 'testnet' ? 'tBTC' : 'BTC'
+  return showUnit ? `${formattedBalance} ${unit}` : formattedBalance
 }
 
 
@@ -545,29 +447,6 @@ const formatMaybeHidden = (value: string) => {
   return hideBalance.value ? '••••••••' : value
 }
 
-const mempoolUrl = computed(() => {
-  if (props.selectedChain === 'bitcoin') {
-    return generateMempoolUrl({
-      network: network.value,
-      path: `address/${showAddress.value}`,
-    })
-  } else if (props.selectedChain === 'channel') {
-    return generateMempoolUrl({
-      network: network.value,
-      path: `address/${showAddress.value}`,
-      chain: Chain.BTC,
-      env: env.value,
-    })
-  } else if (props.selectedChain === 'satoshinet') {
-    return generateMempoolUrl({
-      network: network.value,
-      path: `address/${showAddress.value}`,
-      chain: Chain.SATNET,
-      env: env.value,
-    })
-  }
-  return '' // 默认返回空字符串，防止未匹配的情况
-})
 </script>
 
 <style scoped>

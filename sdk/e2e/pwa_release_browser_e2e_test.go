@@ -16,17 +16,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The production build runs in a copy, with current production WASM and its
-// matching Go runtime. The checkout's public/, generated/ and dist/ are untouched.
+// Build current production WASM and its matching Go runtime from this checkout,
+// writing release outputs only to the owned test directory.
 func TestPWAProductionReleaseE2E(t *testing.T) {
-	runPWAReleaseE2E(t, false)
+	runPWAReleaseE2E(t, false, "")
 }
 
 func TestPWARegtestReleaseE2E(t *testing.T) {
-	runPWAReleaseE2E(t, true)
+	runPWAReleaseE2E(t, true, "")
 }
 
-func runPWAReleaseE2E(t *testing.T, regtest bool) {
+func runPWAReleaseE2E(t *testing.T, regtest bool, fundedFixture string) {
 	_, source, _, ok := runtime.Caller(0)
 	require.True(t, ok)
 	sdk := filepath.Dir(filepath.Dir(source))
@@ -47,8 +47,30 @@ func runPWAReleaseE2E(t *testing.T, regtest bool) {
 			args = append(args, "--page-errors-only")
 		}
 	}
+	if fundedFixture != "" {
+		require.True(t, regtest)
+		args = append(args, "--owned-funded")
+	}
 	command := exec.CommandContext(ctx, "node", args...)
 	command.Dir = filepath.Join(sdk, "..", "pwa")
+	if fundedFixture != "" {
+		command.Env = append(os.Environ(), "SAT20_PWA_FUNDED_RELEASE_FIXTURE="+fundedFixture)
+		evidence := filepath.Join(os.Getenv("SAT20_REAL_REGTEST_RUNTIME"), "pwa-browser-evidence")
+		require.NoError(t, os.MkdirAll(evidence, 0o700))
+		log, err := os.CreateTemp(evidence, "pwa-release-funded-*.jsonl")
+		require.NoError(t, err)
+		defer log.Close()
+		path := log.Name()
+		command.Stdout = log
+		command.Stderr = log
+		done := e2ePhase(t, "pwa_browser")
+		err = command.Run()
+		done()
+		require.NoError(t, log.Close(), "could not close funded release evidence; private JSON log: %s", path)
+		require.NoError(t, err, "funded Regtest release runner failed; private JSON log: %s", path)
+		t.Logf("funded Regtest release runner exit=0; private JSON log: %s", path)
+		return
+	}
 	var output bytes.Buffer
 	command.Stdout = io.MultiWriter(&output, os.Stdout)
 	command.Stderr = command.Stdout

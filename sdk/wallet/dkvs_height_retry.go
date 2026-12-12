@@ -10,10 +10,14 @@ import (
 // explicit height refusal permits changing its signed bytes. The original CAS
 // and prefix generations remain authoritative throughout all attempts.
 func (p *SatsNetDKVSClient) submitDKVSBatch(mutations []dkvs.CASMutation, endpointID, requestID string,
-	authorization *dkvs.WalletWriteAuthorization, entry *DKVSBatchOutboxEntry) (*dkvs.WriteResult, error) {
+	authorization *dkvs.WalletWriteAuthorization, entry *DKVSBatchOutboxEntry, unsubmitted ...bool) (*dkvs.WriteResult, error) {
+	knownUnsubmitted := len(unsubmitted) != 0 && unsubmitted[0]
 	for attempt := 0; ; attempt++ {
-		backup := entry != nil && entry.OriginDomain == accountKVOutboxDomain
-		result, err := p.sendDKVSBatch(mutations, endpointID, requestID, authorization, backup)
+		result, err := p.sendDKVSBatch(mutations, endpointID, requestID, authorization, entry)
+		if deferred := accountTombstoneWireDeferral(err); deferred != nil {
+			deferred.unsubmitted = knownUnsubmitted
+			return nil, err
+		}
 		if !IsDKVSErrorCode(err, dkvs.ErrorCodeHeightTooLow) {
 			return result, err
 		}
@@ -31,6 +35,9 @@ func (p *SatsNetDKVSClient) submitDKVSBatch(mutations []dkvs.CASMutation, endpoi
 			}
 		}
 		mutations, requestID, authorization = next, nextID, proof
+		// The prior request received a definite refusal; its replacement
+		// has never crossed the transport boundary.
+		knownUnsubmitted = true
 	}
 }
 

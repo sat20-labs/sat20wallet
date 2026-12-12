@@ -135,11 +135,6 @@ func (p *Manager) ensureAccountModules(catalog AccountManagedDataCatalog, index 
 	if p.accountProfile == nil || p.accountGeneration != generation || !reflect.DeepEqual(current, catalog) {
 		return errAccountSnapshotChanged
 	}
-	batch, err := NewAtomicWriteBatch(p.db)
-	if err != nil {
-		return err
-	}
-	defer batch.Close()
 	registered := accountEntryMap(index)
 	// WaitBackup may enter without a freshly fetched directory. Retain the
 	// explicit deletion intents from the complete local directory as well.
@@ -162,18 +157,31 @@ func (p *Manager) ensureAccountModules(catalog AccountManagedDataCatalog, index 
 			}
 		}
 	}
-	ensure := func(provider, scope string) error {
-		if entry, ok := registered[provider+"\x00"+scope]; ok && entry.Deleted {
-			return nil
+	// Resolve missing rows before opening a write transaction. The Manager
+	// gate keeps this check and the eventual staging in the same catalog.
+	var missing []account.ManagedEntry
+	for _, entry := range entries {
+		if stored, ok := registered[entry.Provider+"\x00"+entry.Scope]; ok && stored.Deleted {
+			continue
 		}
-		value, err := p.readAccountLocal(catalog.AccountID, provider, scope)
-		if err != nil || value != nil {
+		value, err := p.readAccountLocal(catalog.AccountID, entry.Provider, entry.Scope)
+		if err != nil {
 			return err
 		}
-		return p.stageAccountChange(batch, provider, scope)
+		if value == nil {
+			missing = append(missing, entry)
+		}
 	}
-	for _, entry := range entries {
-		if err := ensure(entry.Provider, entry.Scope); err != nil {
+	if len(missing) == 0 {
+		return nil
+	}
+	batch, err := NewAtomicWriteBatch(p.db)
+	if err != nil {
+		return err
+	}
+	defer batch.Close()
+	for _, entry := range missing {
+		if err := p.stageAccountChange(batch, entry.Provider, entry.Scope); err != nil {
 			return err
 		}
 	}
@@ -181,16 +189,39 @@ func (p *Manager) ensureAccountModules(catalog AccountManagedDataCatalog, index 
 }
 
 func (p *Manager) primeAccountImports(index account.ManagedIndex) (bool, error) {
+	var checkRemoval bool
+	for _, entry := range index.Entries {
+		if entry.Deleted && entry.Provider == rgb11AccountManagedProviderID {
+			checkRemoval = true
+			break
+		}
+	}
+	if checkRemoval {
+		p.rgbReservationMu.RLock()
+		defer p.rgbReservationMu.RUnlock()
+	}
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	if p.accountProfile == nil {
 		return false, ErrDKVSPathNotSynced
 	}
-	batch, err := NewAtomicWriteBatch(p.db)
-	if err != nil {
-		return false, err
+	var disputed map[string]bool
+	if checkRemoval {
+		affected := make(map[string]bool)
+		for _, entry := range index.Entries {
+			if entry.Deleted {
+				if scope := p.accountRGB11RemovalStorage(entry.Provider, entry.Scope); scope != "" && !p.pendingAccountScopeAdd(entry.Scope) {
+					affected[scope] = true
+				}
+			}
+		}
+		var err error
+		disputed, err = p.disputedRGB11RemovalScopes(affected, []string{GetDBKeyPrefix()})
+		if err != nil {
+			return false, err
+		}
 	}
-	defer batch.Close()
+	var staged []*accountLocalKV
 	needed := false
 	for i, entry := range index.Entries {
 		value, err := p.readAccountLocal(p.accountProfile.AccountID, entry.Provider, entry.Scope)
@@ -204,6 +235,27 @@ func (p *Manager) primeAccountImports(index account.ManagedIndex) (bool, error) 
 			index.Entries[i] = entry
 		}
 		if entry.Deleted {
+			if held, err := p.spliceModuleHeld(entry.Provider, entry.Scope); err != nil {
+				return false, err
+			} else if held {
+				continue // keep the verified remote directory, not its destructive local intent
+			}
+			if checkRemoval && disputed[p.accountRGB11RemovalStorage(entry.Provider, entry.Scope)] {
+				if value == nil {
+					value = &accountLocalKV{Version: 1, AccountID: p.accountProfile.AccountID, Network: p.cfg.Chain,
+						Provider: entry.Provider, Scope: entry.Scope, Key: entry.Key, Codec: entry.Codec}
+				}
+				if retainDisputedRGB11Module(value) {
+					staged = append(staged, value)
+				}
+				continue
+			}
+			if hasRGB11ManualReview(value) {
+				// A signed backup directory is not proof that either RGB
+				// transaction was cancelled. Do not adopt a local deletion
+				// intent or permit asynchronous blob cleanup.
+				continue
+			}
 			// Adopt the verified deletion locally before any physical cleanup.
 			// Old devices must not wait for blob I/O to learn this directory fact.
 			if value != nil && value.Deleted {
@@ -219,10 +271,8 @@ func (p *Manager) primeAccountImports(index account.ManagedIndex) (bool, error) 
 			value.Generation++
 			value.Key, value.Codec, value.Deleted = entry.Key, entry.Codec, true
 			value.Captured = value.Generation
-			value.LastError, value.Conflict, value.Restoring = "", false, false
-			if err := p.writeAccountLocal(batch, value); err != nil {
-				return false, err
-			}
+			value.LastError, value.LastErrorCode, value.Conflict, value.Restoring = "", "", false, false
+			staged = append(staged, value)
 			continue
 		}
 		if value != nil {
@@ -232,6 +282,17 @@ func (p *Manager) primeAccountImports(index account.ManagedIndex) (bool, error) 
 		needed = true
 		value = &accountLocalKV{Version: 1, AccountID: p.accountProfile.AccountID, Network: p.cfg.Chain,
 			Provider: entry.Provider, Scope: entry.Scope, Key: entry.Key, Codec: entry.Codec, Generation: 1, Restoring: true}
+		staged = append(staged, value)
+	}
+	if len(staged) == 0 {
+		return needed, nil
+	}
+	batch, err := NewAtomicWriteBatch(p.db)
+	if err != nil {
+		return false, err
+	}
+	defer batch.Close()
+	for _, value := range staged {
 		if err := p.writeAccountLocal(batch, value); err != nil {
 			return false, err
 		}
@@ -274,6 +335,24 @@ func (s *dkvsStore) rememberAccountModule(secret []byte, accountID string, entry
 	}
 	s.manager.rememberDirectories([]string{prefix})
 	return nil
+}
+
+// These three directory versions are already authenticated by the caller.
+// Only unchanged copies of the verified old tombstone can be superseded;
+// an independent local delete remains a normal three-way delete.
+func rgb11MirrorDirReactivations(base, local, remote account.ManagedIndex) map[string]account.ManagedEntry {
+	b, l := accountEntryMap(base), accountEntryMap(local)
+	result := make(map[string]account.ManagedEntry)
+	for id, active := range accountEntryMap(remote) {
+		if active.Provider != rgb11AccountManagedProviderID || active.Deleted {
+			continue
+		}
+		before, localCopy := b[id], l[id]
+		if before.Deleted && before == localCopy && active.Key == before.Key && active.Codec == before.Codec {
+			result[id] = active
+		}
+	}
+	return result
 }
 
 func (p *Manager) publishAccountIndex(store *dkvsStore, snapshot *accountManagementSyncSnapshot,
@@ -324,6 +403,15 @@ func (p *Manager) publishAccountIndex(store *dkvsStore, snapshot *accountManagem
 		return err
 	}
 	entries := accountEntryMap(index)
+	// A newer authoritative directory can restore an RGB row whose older
+	// tombstone was only mirrored while the real local wallet stayed live.
+	// Do not let that unchanged mirror count as a local deletion in the
+	// generic merge, even when this pass cannot resolve the RGB payload.
+	var reactivated map[string]account.ManagedEntry
+	if remote != nil && remote.record != nil && local != nil && local.Baseline != nil &&
+		remote.record.Seq > local.Baseline.Seq {
+		reactivated = rgb11MirrorDirReactivations(base, localIndex, remoteIndex)
+	}
 	p.mutex.RLock()
 	values, err := p.listAccountLocal(snapshot.profile.AccountID)
 	newScopes := make(map[string]bool)
@@ -339,13 +427,17 @@ func (p *Manager) publishAccountIndex(store *dkvsStore, snapshot *accountManagem
 		return err
 	}
 	for _, value := range values {
+		id := value.Provider + "\x00" + value.Scope
+		if active, ok := reactivated[id]; ok && !value.Deleted && active.Key == value.Key && active.Codec == value.Codec {
+			entries[id] = active // accept directory fact only, not a conflict verdict
+			continue
+		}
 		if value.Provider == "account" || value.Key == "" || value.Confirmed == 0 && !value.Deleted {
 			continue
 		}
 		if !value.Deleted && failedKeys[value.Key] {
 			continue
 		}
-		id := value.Provider + "\x00" + value.Scope
 		if existing, ok := entries[id]; ok && existing.Deleted && !newScopes[id] {
 			continue
 		}

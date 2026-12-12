@@ -168,6 +168,25 @@ func TestRGB11SharedChangeE2E(t *testing.T) {
 	require.Equal(t, proofA, assertOnOutput(reloaded, change[0], a.AssetName, 9))
 	require.Equal(t, proofB, assertOnOutput(reloaded, change[0], b.AssetName, 10))
 	t.Logf("Reopened wallet and validated the original A=9 and B=10 proofs on %s", change[0])
+
+	review, err := reloaded.PrepareSettingsUTXORelease("btc", change[0])
+	require.NoError(t, err)
+	require.True(t, review.DiscardRGB)
+	require.NoError(t, reloaded.ConfirmSettingsUTXORelease(review.Token, true))
+	store := reloaded.rgbManager.projectionStore
+	detached, err := store.LoadPendingTransfer(prepared.State.TransferID)
+	require.NoError(t, err, "the settled journal must still decode after deleting its last preserved seal")
+	require.Empty(t, detached.ChangeSeals)
+	require.Empty(t, detached.PreservedChanges)
+	_, err = store.LoadObject(pending.PreservedChanges[0].ObjectHash)
+	require.NoError(t, err, "discard removes the local binding and preserves the shared object")
+	_, err = reloaded.RefreshRGB11State(ctx)
+	require.NoError(t, err)
+	require.False(t, reloaded.IsLocked("", change[0]))
+	assertBalance(reloaded, a.AssetName, 0)
+	assertBalance(reloaded, b.AssetName, 0)
+	assertBalance(receiver, a.AssetName, 1)
+	require.Equal(t, 1, chain.broadcastCount())
 }
 
 func TestRGB11SharedRejectList(t *testing.T) {

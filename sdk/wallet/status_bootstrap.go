@@ -66,7 +66,11 @@ func (p *Manager) bootstrapStatusTip(generation uint64, targetChain string, l1 b
 		return
 	}
 	p.status.Lock()
-	if p.status.CurrentChain != "" && p.status.CurrentChain != targetChain {
+	if p.status.CurrentChain != "" && p.status.CurrentChain != targetChain ||
+		l1 && (p.status.SyncHeightL1 >= 0 || p.status.L1BranchRecovery != nil) ||
+		!l1 && p.status.SyncHeightL2 >= 0 {
+		// A real block consumer can publish while these initial network
+		// reads are in flight. Never overwrite acknowledged/recovery work.
 		p.status.Unlock()
 		return
 	}

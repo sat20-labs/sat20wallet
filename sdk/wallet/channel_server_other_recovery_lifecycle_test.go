@@ -126,7 +126,7 @@ func TestSTPLocalServerForceCloseRetainsOtherWithoutPublishingIt(t *testing.T) {
 	if !bytes.Equal(before, serverOtherLifecycleStoredBytes(t, loaded.LocalCommitment)) {
 		t.Fatal("DB close/reopen or LoadChannel changed the pre-signed Other package bytes")
 	}
-	if loaded.LocalCommitment.RGBClientRecovery != nil {
+	if loaded.LocalCommitment.AuxiliaryRecovery["rgb11"] != nil {
 		t.Fatal("non-RGB server recovery was moved into the RGB-only field")
 	}
 	main := loaded.LocalCommitment.CommitTx

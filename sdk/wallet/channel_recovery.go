@@ -100,3 +100,24 @@ func classifyRebuildFundingUtxo(ledger []*sindexer.ChannelLedgerEntry, utxo stri
 
 	return "no channel ledger evidence", false
 }
+
+// Rebuild reuses an existing Anchor; historical channel membership alone
+// cannot authorize it. The ledger lists confirmed indexer records. Keep its
+// looser history classification for blocking an unsafe fresh Open preview.
+func hasExactRebuildAnchor(channel, point string, ledger []*sindexer.ChannelLedgerEntry) bool {
+	if channel == "" || point == "" {
+		return false
+	}
+	for _, entry := range ledger {
+		if entry == nil || entry.ChannelId != channel || entry.Direction != "ascending" ||
+			entry.L2TxId == "" || entry.L2Height < 0 {
+			continue
+		}
+		for _, indexed := range entry.L1Outpoints {
+			if point == indexed {
+				return true
+			}
+		}
+	}
+	return false
+}

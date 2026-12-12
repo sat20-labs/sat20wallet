@@ -24,9 +24,6 @@ func (p *Manager) SyncChannel(reason string, client NodeRPCClient) error {
 	localWallet := p.wallet.Clone()
 	p.mutex.RUnlock()
 	p.channelIdentityMu.RUnlock()
-	if err := p.rejectPendingChannelLifecycleSync(localWallet); err != nil {
-		return err
-	}
 	return p.syncChannelForWallet(context.Background(), reason, client, localWallet)
 }
 
@@ -36,21 +33,26 @@ func (p *Manager) syncChannelForWallet(ctx context.Context, reason string, clien
 	if err := p.rejectPendingChannelLifecycleSync(localWallet); err != nil {
 		return err
 	}
+	// Sync is also explicit recovery for a legacy or reorganized local
+	// commitment, even when the peer has no higher commitment to send.
+	var priorRepairErr error
+	if id, err := p.channelIDForWallet(localWallet); err == nil {
+		if current := p.GetChannel(id); current != nil {
+			priorRepairErr = p.recoverSTPChannelMaterial(current)
+		}
+	}
+	// A broken old snapshot must not prevent adopting a healthy, newer one.
 	channelData, err := p.requestChannelSync(ctx, reason, client, localWallet)
 	if err != nil {
-		return err
+		return errors.Join(err, priorRepairErr)
 	}
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := p.rejectPendingChannelLifecycleSync(localWallet); err != nil {
-		return err
-	}
-
 	if err := p.rebuildChannelFromPeerChanInfoForWallet(channelData, localWallet); err != nil {
 		Log.Errorf("RebuildChannelFromPeerChanInfo failed. %v", err)
-		return err
+		return errors.Join(err, priorRepairErr)
 	}
 	return nil
 }
@@ -198,6 +200,9 @@ func (p *Manager) rebuildChannelFromPeerChanInfoForWallet(peerChannelInDB []byte
 		return err
 	}
 
+	if err := p.recoverSTPChannelMaterial(c); err != nil {
+		return err
+	}
 	if err := p.replaceChannelFromPeer(c, localWallet); err != nil {
 		return err
 	}
@@ -250,14 +255,32 @@ func (p *Manager) replaceChannelFromPeer(channel *Channel, localWallet common.Wa
 			return fmt.Errorf("peer commit height %d must be greater than local %d; skip sync",
 				channel.CommitHeight, localHeight)
 		}
-		if err := p.SaveChannelInDB(&channel.ChannelInDB); err != nil {
+		if channel.Status == CS_READY {
+			// A higher peer state cannot bury damaged local signing evidence
+			// by changing the funding generation. Healthy pending journals
+			// retain the original peer synchronization behavior.
+			if local != nil && local.Status == CS_READY {
+				if _, err := p.inspectSTPReadyJournals(local); err != nil {
+					return fmt.Errorf("existing channel recovery remains unreadable: %w", err)
+				}
+			}
+			if err := p.requireSTPReadyJournals(&channel.ChannelInDB); err != nil {
+				return err
+			}
+		}
+		// The peer snapshot is validated as detached input above; persist the
+		// ordinary local channel and its input claims atomically, with its RGB
+		// material owned by the local RGB store rather than the channel row.
+		if err := p.saveRuntimeChannel(channel, canStoreRGBChan(&channel.ChannelInDB)); err != nil {
 			return err
 		}
 		if channel.Status == CS_READY {
+			channel.stripOwnedRGBLive()
 			if current != nil {
 				// Preserve the runtime pointer for operations already waiting on
 				// its mutex; they must see the new state when they acquire it.
 				current.ChannelInDB = channel.ChannelInDB
+				current.rgbOwnerRef.Store(channel.rgbOwnerRef.Load())
 				current.PeerRPC = channel.PeerRPC
 				current.localWallet = channel.localWallet
 				channel = current

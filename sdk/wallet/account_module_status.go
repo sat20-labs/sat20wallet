@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/sat20-labs/sat20wallet/sdk/common"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
@@ -17,6 +18,8 @@ type AccountModuleStatus struct {
 	LastError     string `json:"last_error,omitempty"`
 	LastErrorCode string `json:"last_error_code,omitempty"`
 }
+
+const accountManualReviewRequired = "MANUAL_REVIEW_REQUIRED"
 
 func (p *Manager) listAccountLocal(accountID string) ([]*accountLocalKV, error) {
 	var values []*accountLocalKV
@@ -39,7 +42,7 @@ func (p *Manager) listAccountLocal(accountID string) ([]*accountLocalKV, error) 
 }
 
 // Caller owns the profile read gate. This function performs local reads only.
-func (p *Manager) fillAccountStatus(status *AccountManagementStatus) {
+func (p *Manager) fillAccountStatus(status *AccountManagementStatus, loadOutbox func() ([]*DKVSBatchOutboxEntry, error), root common.Wallet, rootErr error) {
 	if err := p.accountDBFailure(); err != nil {
 		status.AccountState, status.BackupState = "error", "pending"
 		status.WriteAllowed, status.DKVSWriteAllowed = false, false
@@ -74,17 +77,21 @@ func (p *Manager) fillAccountStatus(status *AccountManagementStatus) {
 		status.AccountState, status.WriteAllowed = "error", false
 		return
 	}
-	outbox, err := newDKVSReplicaStore(p.db).LoadOutbox(p.dkvsReplicaNamespace())
+	outbox, err := loadOutbox()
 	if err != nil {
 		status.AccountState, status.WriteAllowed = "error", false
 		return
 	}
-	entries, err := p.confirmedAccountEntries()
+	entries, err := p.confirmedAccountEntriesFromRows(values)
 	if err != nil {
 		status.AccountState, status.WriteAllowed = "error", false
 		return
 	}
-	controls, err := p.accountControlKeysLocked()
+	if rootErr != nil {
+		status.AccountState, status.WriteAllowed = "error", false
+		return
+	}
+	controls, err := p.accountControlKeysForRootLocked(root)
 	if err != nil {
 		status.AccountState, status.WriteAllowed = "error", false
 		return
@@ -174,8 +181,14 @@ func (p *Manager) fillAccountStatus(status *AccountManagementStatus) {
 			}
 		case value.Restoring:
 			module.BackupState, module.WriteAllowed, module.LastErrorCode = "restoring", false, "RESTORE_INCOMPLETE"
+		case hasRGB11ManualReview(value):
+			module.BackupState, module.LastErrorCode = "conflict", accountManualReviewRequired
+			module.WriteAllowed = module.WriteAllowed && !value.Conflict
 		case value.Conflict:
 			module.BackupState, module.WriteAllowed = "conflict", false
+			if value.LastError != "" && value.LastErrorCode != "" {
+				module.LastErrorCode = value.LastErrorCode
+			}
 		case module.LastError != "" || module.LastErrorCode != "":
 			module.BackupState = "error"
 		}

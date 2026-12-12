@@ -53,6 +53,9 @@ type closedFundingReturnIndexer struct{ IndexerRPCClient }
 
 func (*closedFundingReturnIndexer) GetBestHeight() int64 { return 1000 }
 
+// These funding replay fixtures use an ordinary, unstaked channel.
+func (*closedFundingReturnIndexer) IsMinerNode([]byte) (bool, error) { return false, nil }
+
 type closedFundingReturnClient struct {
 	NodeRPCClient
 	manager                                 *Manager

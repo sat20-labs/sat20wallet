@@ -16,8 +16,6 @@ import (
 
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
-	coreconsignment "github.com/sat20-labs/rgb11/consignment"
-	"github.com/sat20-labs/rgb11/strict_types"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
@@ -248,7 +246,7 @@ func buildRGB11DiscardPlan(target RGB11DiscardTarget,
 	if err != nil || matched.Record.Key != expectedKey {
 		return nil, errors.New("target mailbox key mismatch")
 	}
-	container, tx, err := rgb11DiscardWitness(matched.Payload.Body)
+	container, tx, err := rgb11DecodeEmbeddedWitness(matched.Payload.Body)
 	if err != nil || container.Armor == nil || container.Armor.ID != target.TransferID ||
 		tx.TxHash().String() != target.WitnessTxID {
 		return nil, errors.New("target consignment or witness mismatch")
@@ -405,25 +403,6 @@ func rgb11DiscardFingerprint(plan RGB11DiscardPlan) (string, error) {
 	}
 	digest := sha256.Sum256(raw)
 	return hex.EncodeToString(digest[:]), nil
-}
-
-func rgb11DiscardWitness(raw []byte) (*coreconsignment.Container, *wire.MsgTx, error) {
-	container, err := coreconsignment.Decode(raw)
-	if err != nil {
-		return nil, nil, err
-	}
-	bundles, ok := container.Value.Field("bundles")
-	bundles = bundles.Unwrap()
-	if !ok || len(bundles.Items) == 0 {
-		return nil, nil, errors.New("consignment has no witness bundle")
-	}
-	witness, ok := bundles.Items[len(bundles.Items)-1].Unwrap().Field("tx")
-	witness = witness.Unwrap()
-	if !ok || witness.Kind != strict_types.ValueStruct {
-		return nil, nil, errors.New("latest witness is not embedded")
-	}
-	tx, err := rgb11DiscardStrictTx(witness)
-	return container, tx, err
 }
 
 func splitDiscardOutpoint(outpoint string) (string, uint32, error) {

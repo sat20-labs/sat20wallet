@@ -11,11 +11,18 @@ import (
 
 // ErrRGB11ContractRetry prevents a temporary proof or persistence failure
 // from advancing the public contract's block cursor past an authenticated input.
-var ErrRGB11ContractRetry = errors.New("RGB11 contract input is awaiting validation")
+var ErrRGB11ContractRetry = ErrL1InvokeRetry
+
+var (
+	_ stpProofBackedPublicSettlement = rgb11STPProtocol{}
+	_ stpPublicAssetMetadata         = rgb11STPProtocol{}
+	_ stpPublicTickerLookup          = rgb11STPProtocol{}
+	_ stpPublicDepositLedger         = rgb11STPProtocol{}
+)
 
 // Materialization precedes the ledger cursor update and runtime mutex. RPC or
 // proof failures remain retryable and cannot silently skip a deposit block.
-func (p *ContractRuntimeBase) materializeRGB11ContractInvokes(data *InvokeDataInBlock) error {
+func (protocol rgb11STPProtocol) preparePublicL1Invokes(p *ContractRuntimeBase, data *InvokeDataInBlock) error {
 	if data == nil || !p.rgb11PublicContract() || p.stp == nil || p.stp.GetWalletMgr() == nil {
 		return nil
 	}
@@ -30,20 +37,39 @@ func (p *ContractRuntimeBase) materializeRGB11ContractInvokes(data *InvokeDataIn
 			continue
 		}
 		outpoint := fmt.Sprintf("%s:%d", invoke.Tx.TxID(), invoke.InvokeVout)
-		receipt, err := p.stp.GetWalletMgr().MaterializeRGB11ContractInput(context.Background(), p.runtime, outpoint)
+		var anchor *rgb11DepositHandoff
+		receipt, err := p.stp.GetWalletMgr().materializeRGB11ContractInput(context.Background(), p.runtime, outpoint, data, invoke, &anchor)
 		if errors.Is(err, ErrRGB11ContractInputNotFound) {
 			continue
 		}
 		if err != nil {
 			return fmt.Errorf("%w: %s: %v", ErrRGB11ContractRetry, outpoint, err)
 		}
-		receipt.Output.UtxoId = indexer.ToUtxoId(data.Height, invoke.TxIndex, invoke.InvokeVout)
-		invoke.rgb11ContractInput, invoke.TxOutput, invoke.Invoker = receipt, receipt.Output, receipt.Recipient
 		encoded, err := (&InvokeParam{Action: INVOKE_API_DEPOSIT}).Encode()
 		if err != nil {
 			return err
 		}
+		receipt.Output.UtxoId = indexer.ToUtxoId(data.Height, invoke.TxIndex, invoke.InvokeVout)
+		invoke.authenticatedAssetInput = &authenticatedContractInput{
+			protocol: protocol.Protocol(), contractURL: p.URL(), outpoint: outpoint,
+			recipient: receipt.Recipient, invokeParam: string(encoded), output: receipt.Output, depositAnchor: anchor,
+		}
+		invoke.TxOutput, invoke.Invoker = receipt.Output, receipt.Recipient
 		invoke.InvokeParam = &sindexer.ContractInvokeData{ContractPath: p.URL(), InvokeParam: encoded}
 	}
 	return nil
+}
+
+func (rgb11STPProtocol) reconcilePublicSettlements(p *ContractRuntimeBase) {
+	p.reconcileRGB11ContractBlock()
+}
+
+func (rgb11STPProtocol) loadPublicInvokeOutput(p *ContractRuntimeBase, item *SwapHistoryItem) *TxOutput {
+	source, err := p.stp.GetWalletMgr().loadRGB11ChannelSource(p.ChannelAddr, item.InUtxo)
+	if err != nil || source == nil || source.Output == nil {
+		return nil
+	}
+	output := source.Output.Clone()
+	output.UtxoId = item.UtxoId
+	return output
 }

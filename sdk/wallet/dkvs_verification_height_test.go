@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -156,5 +157,16 @@ func TestAccountStorageConfirmUsesSharedEndpointHeightEntry(t *testing.T) {
 	}
 	if got := authorization.Summary.EstimatedExpiryHeight; got != 10667 {
 		t.Fatalf("confirmed expiry=%d, want 10667", got)
+	}
+}
+
+func TestAccountFreeStorageAvailabilitySkipsBestHeight(t *testing.T) {
+	manager := newAccountStorageHeightTestManager(t, 7200, 0, errors.New("preview must not read height"), 39420)
+	options, err := manager.GetStorageAvailability(context.Background())
+	if err != nil || len(options) != 1 || !options[0].Available || options[0].TTLBlocks != 7200 {
+		t.Fatalf("free storage preview: %+v, %v", options, err)
+	}
+	if height, known := manager.dkvs.endpointVerificationHeight(); known {
+		t.Fatalf("preview populated verified height %d", height)
 	}
 }

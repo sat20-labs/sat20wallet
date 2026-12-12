@@ -179,9 +179,9 @@ func (b rgb11SendBundle) localChange(witness strict_types.Value) (rgb11wallet.Lo
 	return change, nil
 }
 
-func (p *rgb11Manager) checkRGB11PreparedChange(ctx context.Context, txid string, change rgb11wallet.LocalChange) error {
+func (p *rgb11Manager) checkRGB11PreparedChange(ctx context.Context, txid string, change rgb11wallet.LocalChange, reads *rgb11PrepareReads) error {
 	validator := rgb11wallet.NewRGB11ValidatorWithReveals(change.Seals...)
-	prepared, err := rgb11wallet.ValidatePreparedWith(ctx, validator, change.Consignment, p.rgbManager.evidence)
+	prepared, err := rgb11wallet.ValidatePreparedWith(ctx, validator, change.Consignment, p.prepareBitcoinEvidence(reads))
 	if err != nil {
 		return err
 	}
@@ -193,7 +193,8 @@ func (p *rgb11Manager) checkRGB11PreparedChange(ctx context.Context, txid string
 }
 
 func buildRGB11PSBT(tx *wire.MsgTx, prevFetcher txscript.PrevOutputFetcher,
-	bundles []rgb11SendBundle, tree *anchors.MPCTree) (*psbt.Packet, *wire.MsgTx, []byte, error) {
+	bundles []rgb11SendBundle, tree *anchors.MPCTree, selected []rgb11SpendAllocation,
+	claims map[string]string) (*psbt.Packet, *wire.MsgTx, []byte, error) {
 	packet, err := CreatePsbt(tx, prevFetcher, nil)
 	if err != nil {
 		return nil, nil, nil, err
@@ -253,6 +254,9 @@ func buildRGB11PSBT(tx *wire.MsgTx, prevFetcher txscript.PrevOutputFetcher,
 		}
 	}
 	var encoded bytes.Buffer
+	if err := bindRGB11SpendInputs(packet, selected, claims); err != nil {
+		return nil, nil, nil, err
+	}
 	if err := packet.Serialize(&encoded); err != nil {
 		return nil, nil, nil, err
 	}

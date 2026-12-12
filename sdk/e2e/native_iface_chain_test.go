@@ -89,7 +89,7 @@ func newNativeIfaceChain(t *testing.T) *nativeIfaceChain {
 	require.Len(t, fundingBlock.Tx, 1)
 	key := keyFromMnemonic(t, seeds["core"], 0)
 	const flushPeriod = 12
-	l1 := newLuckyIndexerWithFlush(t, core, hex.EncodeToString(key.PubKey().SerializeCompressed()), flushPeriod)
+	l1 := newLuckyIndexerWithFlush(t, core, hex.EncodeToString(key.PubKey().SerializeCompressed()), "", flushPeriod)
 	l1.startWithin(t, 15*time.Minute)
 	waitLuckyIndexer(t, l1, core)
 	l1Ready()

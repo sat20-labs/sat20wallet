@@ -3,10 +3,10 @@
     <L1AssetsTabs
       :model-value="selectedType"
       :assets="assets"
-      :mode="mode"
       @update:model-value="$emit('update:selectedType', $event)"
       @splicing_in="$emit('splicing_in', $event)"
       @send="$emit('send', $event)"
+      @send-invoice="$emit('send-invoice', $event)"
       @receive="$emit('receive', $event)"
       @refresh="$emit('refresh')"
       @issue-rgb11="$emit('issue-rgb11')"
@@ -29,8 +29,6 @@ interface Asset {
   type?: string
 }
 
-type TranscendingMode = 'poolswap' | 'lightning'
-
 const props = defineProps({
   selectedType: {
     type: String,
@@ -40,11 +38,6 @@ const props = defineProps({
     type: Array as PropType<Asset[]>,
     required: true,
     default: () => []
-  },
-  mode: {
-    type: String as PropType<TranscendingMode>,
-    required: false,
-    default: 'poolswap'
   }
 })
 
@@ -58,5 +51,5 @@ watch(() => props.selectedType, (newType) => {
   console.log('L1Card - Selected type changed:', newType)
 })
 
-defineEmits(['update:selectedType', 'splicing_in', 'send', 'receive', 'deposit', 'refresh', 'issue-rgb11', 'import-rgb11'])
+defineEmits(['update:selectedType', 'splicing_in', 'send', 'send-invoice', 'receive', 'deposit', 'refresh', 'issue-rgb11', 'import-rgb11'])
 </script>

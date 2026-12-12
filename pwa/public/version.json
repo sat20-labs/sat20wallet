@@ -1,14 +1,14 @@
 {
   "version": "0.1.46",
-  "buildId": "20261126T121057Z",
-  "commit": "f37e7ab68c76",
-  "releaseNotes": "Check RGB withdrawal eligibility before signing",
+  "buildId": "20261211T015415Z",
+  "commit": "f458f0bb2d79",
+  "releaseNotes": "Show per-asset channel expansion progress and results",
   "forceUpdate": false,
   "minVersion": "0.1.0",
-  "publishedAt": "2026-11-26T12:10:57.066Z",
+  "publishedAt": "2026-12-11T01:54:15.764Z",
   "serviceWorker": {
     "schemaVersion": 1,
-    "releaseId": "0.1.46-20261126T121057Z",
+    "releaseId": "0.1.46-20261211T015415Z",
     "killSwitch": false
   }
 }

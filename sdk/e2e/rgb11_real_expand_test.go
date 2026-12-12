@@ -5,6 +5,7 @@ package e2e
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -19,11 +20,39 @@ import (
 )
 
 func TestSDKPWARealRegtestRGBExpand(t *testing.T) {
+	continuation := readCrossExpandRequest(t)
+	var baseline *crossExpandBaseline
+	if continuation != nil {
+		baseline = continuation.load(t)
+		for _, role := range []string{"bootstrap", "core"} {
+			require.DirExists(t, filepath.Join(baseline.Runtime, "nodes-anchor", role, "data"),
+				"resume requires the original on-disk SatoshiNet node data")
+		}
+	}
 	configureSDKPWARegtestPOSV2(t)
 	network := prepareSDKPWARegtestNodes(t)
 	// The browser advances ordinary-2's channel in its own wallet store.
-	manager, _, mineL1 := prepareSDKPWARegtestAssets(t)
+	var manager, peer *wallet.Manager
+	var mineL1 func(string, int)
+	if continuation == nil {
+		manager, _, mineL1 = prepareSDKPWARegtestAssets(t)
+	} else {
+		manager, peer, mineL1 = prepareSDKPWARegtestAssets(t, true)
+	}
+	checkBaseline := func() {
+		t.Helper()
+		current, err := sampleCrossExpand(t.Context(), continuation, network, manager, peer, baseline.Stake)
+		require.NoError(t, err, "no Expand action is allowed before the same owned baseline is re-established")
+		require.True(t, current != nil && *baseline == *current, "CrossLayer's protected baseline changed before Expand")
+	}
+	if continuation != nil {
+		checkBaseline() // read both stores before starting the ordinary-1 runtime
+	}
 	attachRGB11RegtestWallet(t, manager, network)
+	if continuation != nil {
+		checkBaseline()
+		t.Log("cross_expand_baseline_reopened")
+	}
 	channel := ensureRGB11RegtestChannel(t, manager, network, mineL1)
 	ensureRGB11RegtestAccountManagement(t, manager)
 	if !manager.GetAccountManagementStatus().RecoveryConfigured {
@@ -40,7 +69,10 @@ func TestSDKPWARealRegtestRGBExpand(t *testing.T) {
 	require.Len(t, issued.OutPoints, 1)
 	name, err := manager.RGB11ChainAsset(&issued.AssetName, true)
 	require.NoError(t, err)
-	require.Equal(t, "rgb11:f:xpnd@"+issued.AssetName.Ticker[60:], name.String())
+	id, err := rgb11.RGB11ContractIDHex(issued.ContractID)
+	require.NoError(t, err)
+	require.Equal(t, "rgb11:f:xpnd@"+id[len(id)-4:], name.String())
+	require.Equal(t, issued.AssetName, *name)
 	contract, err := manager.ExportRGB11Contract(issued.ContractID)
 	require.NoError(t, err)
 	client, ok := manager.GetIndexerRPCClient().(*wallet.IndexerRPCClientMgr)
@@ -87,18 +119,21 @@ func TestSDKPWARealRegtestRGBExpand(t *testing.T) {
 	inventory, err := rgb11.EncodeChannelInventory([]rgb11.ChannelFunding{funding})
 	require.NoError(t, err)
 	asset := &wallet.AssetName{AssetName: *name}
-	channel.Mutex.Lock()
 	err = manager.AcceptSTPChannelFunding(channel, asset, []*wallet.TxOutput{carrier},
 		map[string][]byte{rgb11.Protocol: inventory}, entropy)
-	channel.Mutex.Unlock()
 	require.NoError(t, err)
 	proof, err := rgb11.EncodeChannelPackage(&rgb11.ChannelPackage{Version: 1,
 		Funding: []rgb11.ChannelFunding{source}, Steps: []rgb11.ChannelStep{*step}})
 	require.NoError(t, err)
-	require.NoError(t, manager.ImportSTPChannelSettlement(tx, map[string][]byte{rgb11.Protocol: proof}))
-	anchorID, expanded, _, err := manager.ExpandChannel(channel.ChannelId, name.String(), funding.OutPoint, "", nil)
+	anchorID, expanded, reservationID, err := manager.ExpandChannel(channel.ChannelId, name.String(), funding.OutPoint, "", nil)
 	require.NoError(t, err)
 	require.Equal(t, "10", expanded)
+	require.Positive(t, reservationID)
+	committed, err := manager.LoadChannelInDB(channel.ChannelId)
+	require.NoError(t, err)
+	require.NotNil(t, committed)
+	require.Equal(t, height+1, committed.CommitHeight, "the exact expansion commitment must already be durable")
+	require.NoError(t, manager.ImportSTPChannelSettlement(tx, map[string][]byte{rgb11.Protocol: proof}))
 	hash, err := chainhash.NewHashFromStr(anchorID)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {

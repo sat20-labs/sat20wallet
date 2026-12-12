@@ -154,7 +154,7 @@ func TestRGBManualInvoiceTransfer(t *testing.T) {
 	const amount = "200.25"
 	sourceOutpoint := rgb11GenericFixtureSource(t, sender, imported)
 
-	contractFiles, err := sender.ExportRGBContract(imported.AssetName.String())
+	contractFiles, err := sender.ExportRGBContract(imported.ContractID)
 	if err != nil || len(contractFiles) != 2 {
 		t.Fatalf("export public contract files: files=%+v err=%v", contractFiles, err)
 	}
@@ -188,7 +188,7 @@ func TestRGBManualInvoiceTransfer(t *testing.T) {
 	}
 
 	prepared, err := sender.PrepareRGBTransfer(ctx, RGBSendRequest{
-		Recipients: []RGBRecipient{{Destination: invoice.Invoice}}, FeeRate: 2,
+		Invoices: []string{invoice.Invoice}, FeeRate: 2,
 	})
 	if err != nil || prepared == nil {
 		t.Fatalf("prepare public invoice transfer: view=%+v err=%v", prepared, err)

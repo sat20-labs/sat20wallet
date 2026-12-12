@@ -2,15 +2,18 @@ package wallet
 
 import (
 	"context"
+	"errors"
+	"slices"
+
 	"github.com/sat20-labs/sat20wallet/sdk/account"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
-	"slices"
 )
 
 // cancelUnpublishedRGB11Transfer is used only by an explicit OOB cancel after
-// the ordinary account merge reports a conflict. It never publishes a local
-// loser over the selected account state. The complete local recovery delta must
-// consist solely of this prepared batch, absent from both confirmed baselines.
+// the ordinary account merge reports a conflict. Inspect the precise local
+// intent and verified remote copy so the caller can review the right input.
+// A remote withdrawal/omission is not a proof that no delivery or Bitcoin
+// broadcast occurred; do not discard the local delta here.
 func (p *Manager) cancelUnpublishedRGB11Transfer(transferID string) error {
 	ctx := context.Background()
 	return p.runAccountOperation(ctx, func() error {
@@ -67,7 +70,7 @@ func (p *Manager) cancelUnpublishedRGB11Transfer(transferID string) error {
 		if err != nil {
 			return err
 		}
-		current, backup, err := manager.readRGB11StrictViews(walletID, true)
+		_, backup, err := manager.readRGB11StrictViews(walletID, true)
 		if err != nil {
 			return err
 		}
@@ -144,57 +147,28 @@ func (p *Manager) cancelUnpublishedRGB11Transfer(transferID string) error {
 			for _, private := range batch {
 				if published.TransferID == private.State.TransferID || published.WitnessTxID == private.State.WitnessTxID ||
 					published.ConsignmentHash == private.State.ConsignmentHash {
-					return ErrRGB11OutOfBandRequired
+					point := ""
+					if len(private.State.InputOutPoints) != 0 {
+						point = private.State.InputOutPoints[0]
+					}
+					return errors.Join(ErrRGB11OutOfBandRequired, rgb11ManualConflict(private.State.WitnessTxID, "", point))
 				}
-				if rgb11TransferKeepsInputsLocked(published) && slices.ContainsFunc(published.InputOutPoints, func(point string) bool {
-					return slices.Contains(private.State.InputOutPoints, point)
-				}) {
-					return ErrRGB11ManagedOperationActive
+				if rgb11TransferKeepsInputsLocked(published) {
+					for _, point := range private.State.InputOutPoints {
+						if slices.Contains(published.InputOutPoints, point) {
+							return errors.Join(ErrRGB11ManagedOperationActive,
+								rgb11ManualConflict(private.State.WitnessTxID, published.WitnessTxID, point))
+						}
+					}
 				}
 			}
 		}
-		// Re-read both the directory and this module after validation.
-		latest, err := store.GetAuthoritative(module.Key)
-		if err != nil {
-			return err
+		// Where the other device only withdrew (or its delivery/broadcast
+		// status is unknowable), neither copy is positive chain evidence.
+		point := ""
+		if len(batch[0].State.InputOutPoints) != 0 {
+			point = batch[0].State.InputOutPoints[0]
 		}
-		if latest.Hash != dataValue.Hash {
-			return errAccountSnapshotChanged
-		}
-		latestIndex, err := store.GetAuthoritative(indexKey)
-		if err != nil {
-			return err
-		}
-		if latestIndex.Hash != indexValue.Hash {
-			return errAccountSnapshotChanged
-		}
-		baseSnapshot, err := baseRecovery.WalletSnapshot()
-		if err != nil {
-			return err
-		}
-		selectedSnapshot, err := selected.WalletSnapshot()
-		if err != nil {
-			return err
-		}
-		// Preserve all previously shared responsibilities and immutable identities.
-		if _, err := rgb11wallet.MergeSelectedRecoverySnapshot(baseSnapshot, selectedSnapshot); err != nil {
-			return err
-		}
-		p.mutex.RLock()
-		live, readErr := p.readAccountLocal(snapshot.profile.AccountID, module.Provider, module.Scope)
-		unchanged := readErr == nil && live != nil && live.Generation == local.Generation &&
-			!live.Restoring && !live.Deleted && p.accountSyncSnapshotCurrentLocked(snapshot)
-		p.mutex.RUnlock()
-		if !unchanged {
-			return errAccountSnapshotChanged
-		}
-		// Drop only the proven private delta, atomically restoring its confirmed
-		// baseline and locks. Normal sync can then select even a newer remote CAS:
-		// local == base, so a concurrent remote revision cannot strand this scope
-		// in a second opaque three-way conflict after the private ID is gone.
-		if _, err := manager.applyRGB11CandidateSnapshot(ctx, current, baseSnapshot); err != nil {
-			return err
-		}
-		return nil
+		return rgb11ManualConflict(batch[0].State.WitnessTxID, "", point)
 	})
 }

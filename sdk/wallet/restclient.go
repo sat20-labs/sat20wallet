@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -58,7 +59,8 @@ type IndexerRPCClient interface {
 	Host() string
 	Ping() error
 
-	GetTxOutput(utxo string) (*TxOutput, error)              // 索引器接口，被花费后就找不到数据
+	// The wallet's L1 index may return a partial output together with ErrL1OutputLocalOnly.
+	GetTxOutput(utxo string) (*TxOutput, error)
 	GetAscendData(utxo string) (*sindexer.AscendData, error) // TODO 因为Decimal json序列化的修改，索引器暂时将资产列表清空，因为前端还没用到
 	GetChannelLedger(channel string) ([]*sindexer.ChannelLedgerEntry, error)
 	GetChannelStateEvents(channel string) ([]*sindexer.ChannelStateEvent, error)
@@ -176,6 +178,46 @@ func (p *IndexerClient) GetTxOutput(utxo string) (*TxOutput, error) {
 	}
 
 	return result.Data.ToTxOutput(), nil
+}
+
+// getTxOutputs reads the L1 indexer's batched equivalent of GetTxOutput.
+func (p *IndexerClient) getTxOutputs(points []string) (map[string]*TxOutput, error) {
+	const batchSize = 100
+	outputs := make(map[string]*TxOutput, len(points))
+	for start := 0; start < len(points); start += batchSize {
+		batch := points[start:min(start+batchSize, len(points))]
+		body, err := json.Marshal(&indexerwire.UtxosReq{Utxos: batch})
+		if err != nil {
+			return nil, err
+		}
+		raw, err := p.Http.SendPostRequest(p.GetUrl("/v3/utxos/info"), body)
+		if err != nil {
+			return nil, err
+		}
+		var result indexerwire.TxOutputListRespV3
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return nil, err
+		}
+		if result.Code != 0 {
+			return nil, fmt.Errorf("%s", result.Msg)
+		}
+		requested := make(map[string]bool, len(batch))
+		for _, point := range batch {
+			requested[point] = true
+		}
+		for _, item := range result.Data {
+			if item == nil || !requested[item.OutPoint] || outputs[item.OutPoint] != nil {
+				return nil, fmt.Errorf("invalid expansion output in Bitcoin indexer response")
+			}
+			outputs[item.OutPoint] = item.ToTxOutput()
+		}
+		for _, point := range batch {
+			if outputs[point] == nil {
+				return nil, fmt.Errorf("missing expansion output %s", point)
+			}
+		}
+	}
+	return outputs, nil
 }
 
 // GetAscendData identifies an explicitly absent mapping with ErrKeyNotFound.
@@ -350,6 +392,8 @@ func (p *IndexerClient) IsMinerNode(pubkey []byte) (bool, error) {
 	return result.Data, nil
 }
 
+var errMinerInfoNotFound = errors.New("not found")
+
 func (p *IndexerClient) GetMinerInfo(pubkey []byte) (*sindexerwire.MinerInfo, error) {
 	url := p.GetUrl("/v3/miner/info/" + hex.EncodeToString(pubkey))
 	rsp, err := p.Http.SendGetRequest(url)
@@ -365,6 +409,9 @@ func (p *IndexerClient) GetMinerInfo(pubkey []byte) (*sindexerwire.MinerInfo, er
 	}
 
 	if result.Code != 0 {
+		if result.Code == -1 && result.Msg == "not found" {
+			return nil, errMinerInfoNotFound
+		}
 		Log.Errorf("%v response message %s", url, result.Msg)
 		return nil, fmt.Errorf("%s", result.Msg)
 	}
@@ -638,26 +685,52 @@ func (p *IndexerClient) GetIndexerPubKey() ([]byte, error) {
 }
 
 func (p *IndexerClient) GetUtxoListWithTicker(address string, ticker *swire.AssetName) []*indexerwire.TxOutputInfo {
+	result, err := p.getUtxoListWithTickerResponse(address, ticker)
+	if err != nil {
+		Log.Errorf("get UTXO list: %v", err)
+		return nil
+	}
+	return result.Data
+}
+
+// GetCompleteL1PlainOutputs returns every output in the indexer's plain set.
+func (p *IndexerClient) GetCompleteL1PlainOutputs(address string) ([]*indexerwire.TxOutputInfo, error) {
+	result, err := p.getUtxoListWithTickerResponse(address, &ASSET_PLAIN_SAT)
+	if err != nil {
+		return nil, err
+	}
+	if result.Data == nil || result.Start == nil || *result.Start != 0 ||
+		result.Total == nil || *result.Total != uint64(len(result.Data)) {
+		return nil, fmt.Errorf("incomplete classified Bitcoin output list")
+	}
+	return result.Data, nil
+}
+
+type l1TickerOutputsResponse struct {
+	indexerwire.BaseResp
+	Start *int64                      `json:"start"`
+	Total *uint64                     `json:"total"`
+	Data  []*indexerwire.TxOutputInfo `json:"data"`
+}
+
+func (p *IndexerClient) getUtxoListWithTickerResponse(address string, ticker *swire.AssetName) (*l1TickerOutputsResponse, error) {
 	url := p.GetUrl("/v3/address/asset/" + address + "/" + ticker.String())
 	rsp, err := p.Http.SendGetRequest(url)
 	if err != nil {
-		Log.Errorf("SendGetRequest %v failed. %v", url, err)
-		return nil
+		return nil, fmt.Errorf("%v: %w", url, err)
 	}
 
 	// Unmarshal the response.
-	var result indexerwire.UtxosWithAssetRespV3
+	var result l1TickerOutputsResponse
 	if err := json.Unmarshal(rsp, &result); err != nil {
-		Log.Errorf("Unmarshal failed. %v\n%s", err, string(rsp))
-		return nil
+		return nil, fmt.Errorf("%v: %w", url, err)
 	}
 
 	if result.Code != 0 {
-		Log.Errorf("%v response message %s", url, result.Msg)
-		return nil
+		return nil, fmt.Errorf("%v: %s", url, result.Msg)
 	}
 
-	return result.Data
+	return &result, nil
 }
 
 func (p *IndexerClient) GetAllUtxosWithAddress(address string) []*indexerwire.TxOutputInfo {
@@ -1451,18 +1524,41 @@ func (p *IndexerClient) BroadcastBitcoinTx(rawTx []byte) (string, error) {
 }
 
 func (p *IndexerClient) postBitcoinEvidence(path string, request, response any) error {
+	return p.postBitcoinEvidenceCtx(nil, path, request, response)
+}
+
+func (p *IndexerClient) postBitcoinEvidenceCtx(ctx context.Context, path string, request, response any) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	encoded, err := json.Marshal(request)
 	if err != nil {
 		return err
 	}
-	rsp, err := p.Http.SendPostRequest(p.GetUrl(path), encoded)
+	var rsp []byte
+	if transport, ok := p.Http.(ContextHttpClient); ctx != nil && ok {
+		rsp, err = transport.SendPostRequestContext(ctx, p.GetUrl(path), encoded)
+	} else {
+		rsp, err = p.Http.SendPostRequest(p.GetUrl(path), encoded)
+	}
 	if err != nil {
 		return err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if err := json.Unmarshal(rsp, response); err != nil {
 		return err
 	}
 	switch value := response.(type) {
+	case *indexerwire.BitcoinTxEvidenceResp:
+		if value.Code != 0 {
+			return fmt.Errorf("%s", value.Msg)
+		}
+	case *indexerwire.BitcoinOutpointEvidenceResp:
+		if value.Code != 0 {
+			return fmt.Errorf("%s", value.Msg)
+		}
 	case *indexerwire.BitcoinUTXOStatusResp:
 		if value.Code != 0 {
 			return fmt.Errorf("%s", value.Msg)
@@ -1472,6 +1568,10 @@ func (p *IndexerClient) postBitcoinEvidence(path string, request, response any) 
 			return fmt.Errorf("%s", value.Msg)
 		}
 	case *indexerwire.BitcoinTxStatusResp:
+		if value.Code != 0 {
+			return fmt.Errorf("%s", value.Msg)
+		}
+	case *spliceTxStatusResp:
 		if value.Code != 0 {
 			return fmt.Errorf("%s", value.Msg)
 		}

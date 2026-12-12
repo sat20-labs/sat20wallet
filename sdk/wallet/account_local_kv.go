@@ -37,6 +37,7 @@ type accountLocalKV struct {
 	Conflict      bool
 	ConflictValue []byte
 	LastError     string
+	LastErrorCode string
 }
 
 func accountLocalPrefix(accountID string) []byte {
@@ -179,6 +180,11 @@ func (p *Manager) checkAccountWriteLocked(provider, scope string) error {
 	if value != nil && value.Restoring {
 		return ErrAccountManagedDataImportIncomplete
 	}
+	// A rejected automatic catalog deletion does not disable channel and
+	// other local wallet operations. The catalog sync itself remains conflicted.
+	if hasAccountCatalogManualRemoval(value) {
+		return nil
+	}
 	return p.accountModuleWriteError(value)
 }
 
@@ -244,14 +250,15 @@ func (p *Manager) saveAccountKVLocked(batch indexer.WriteBatch, accountID, key s
 	if value == nil {
 		value = &accountLocalKV{Version: 1, AccountID: accountID, Network: p.cfg.Chain, Provider: "account", Scope: key, Key: key, Codec: "v1"}
 	}
-	if !bytes.Equal(value.Value, encoded) {
-		if value.Generation == ^uint64(0) {
-			return fmt.Errorf("account change counter overflow")
-		}
-		value.Generation++
-		value.Value = bytes.Clone(encoded)
-		value.Captured = value.Generation
+	if bytes.Equal(value.Value, encoded) {
+		return p.accountDBFailure()
 	}
+	if value.Generation == ^uint64(0) {
+		return fmt.Errorf("account change counter overflow")
+	}
+	value.Generation++
+	value.Value = bytes.Clone(encoded)
+	value.Captured = value.Generation
 	return p.writeAccountLocal(batch, value)
 }
 

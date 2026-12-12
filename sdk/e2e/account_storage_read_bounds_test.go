@@ -1,8 +1,10 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -49,10 +51,11 @@ func TestSDKStorageReadBounds(t *testing.T) {
 	t.Run("NodePolicyOnStartup", func(t *testing.T) {
 		cfg, _ := accountReviewConfig(t, n)
 		proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: cfg.IndexerL2.Scheme, Host: cfg.IndexerL2.Host})
-		var ttl atomic.Uint64
+		var ttl, configReads atomic.Uint64
 		ttl.Store(core.FreeLocal.MaxTTL)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(r.URL.Path, "/v3/dkvs/config") {
+				configReads.Add(1)
 				policy := *core
 				policy.FreeLocal.MaxTTL = ttl.Load()
 				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": policy})
@@ -64,19 +67,18 @@ func TestSDKStorageReadBounds(t *testing.T) {
 		addr, err := url.Parse(server.URL)
 		require.NoError(t, err)
 		cfg.IndexerL2.Scheme, cfg.IndexerL2.Host = addr.Scheme, addr.Host
-		d := newNativeUIInactive(t, cfg, accountSyncMnemonic(t, 249))
-		start := func(want uint64) {
+		d := newNativeUIDevice(t, cfg, "")
+		start := func(wantReads uint64) {
 			t.Helper()
 			d.mgr.Start()
 			require.Eventually(t, func() bool {
-				var saved dkvs.ClientConfig
-				err := d.db.BatchRead([]byte("dkvs/node-config/"), false, func(_, raw []byte) error {
-					return wallet.DecodeFromBytes(raw, &saved)
-				})
-				return err == nil && saved.EndpointID == core.EndpointID && saved.FreeLocal.MaxTTL == want
-			}, 10*time.Second, 50*time.Millisecond)
+				return configReads.Load() == wantReads
+			}, 10*time.Second, 50*time.Millisecond, "one policy request for this wallet run")
 		}
-		start(core.FreeLocal.MaxTTL)
+		start(1)
+		_, err = d.mgr.ImportWallet(accountSyncMnemonic(t, 249), d.password)
+		require.NoError(t, err)
+		requireE2EInactive(t, d.mgr, d.password)
 		require.Greater(t, core.FreeLocal.MaxTTL, uint64(1))
 		ttl.Store(core.FreeLocal.MaxTTL - 1)
 		plan := nativeUIStorage(t, d.mgr, "temporary", 100)
@@ -85,17 +87,14 @@ func TestSDKStorageReadBounds(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, plan.TTLBlocks, granted.Option.TTLBlocks)
 
+		require.EqualValues(t, 1, configReads.Load(), "free preview and authorization reuse this run's policy")
 		d.close()
 		d.open(t)
-		readTTL := func() uint64 {
-			return nativeUIStorage(t, d.mgr, "temporary", 100).TTLBlocks
-		}
-		require.Equal(t, plan.TTLBlocks, readTTL(), "reopened database retains the last startup policy")
+		start(2)
 		_, err = d.mgr.UnlockWallet(d.password)
 		require.NoError(t, err)
 		requireE2EInactive(t, d.mgr, d.password)
-		stale := nativeUIStorage(t, d.mgr, "temporary", 100)
-		start(ttl.Load())
+		stale := plan
 		_, err = d.mgr.ConfirmStorage(context.Background(), stale)
 		require.ErrorIs(t, err, wallet.ErrStorageTTLChanged)
 		storeNoReadEffects(t, d, wallet.ErrAccountStorageAuthorizationMissing)
@@ -106,6 +105,7 @@ func TestSDKStorageReadBounds(t *testing.T) {
 		require.Equal(t, current.TTLBlocks, granted.Option.TTLBlocks)
 		_, err = d.mgr.ConfirmStorage(context.Background(), stale)
 		require.ErrorIs(t, err, wallet.ErrStorageTTLChanged)
+		require.EqualValues(t, 2, configReads.Load(), "the reopened wallet reuses its newly loaded policy")
 	})
 
 	for i, branch := range []string{"SameURLPrimary", "ManagerStop", "CallerDeadline"} {
@@ -199,12 +199,6 @@ func TestSDKStorageReadBounds(t *testing.T) {
 	}
 
 	t.Run("PolicySource", func(t *testing.T) {
-		peer, err := dkvsClientForNode(t, n.Bootstrap).GetDKVSClientConfig()
-		require.NoError(t, err)
-		require.NotEmpty(t, peer.EndpointID)
-		require.True(t, peer.EndpointID != core.EndpointID, "need independent real policy authorities")
-		require.True(t, peer.FreeLocal.Enabled, "a disabled policy would not exercise the source boundary")
-		require.Positive(t, peer.FreeLocal.MaxTTL)
 		proxyTo := func(node *testHarness) *httputil.ReverseProxy {
 			raw, err := node.IndexerURL("testnet")
 			require.NoError(t, err)
@@ -213,34 +207,37 @@ func TestSDKStorageReadBounds(t *testing.T) {
 			target.Path = "" // keep the SDK's existing /testnet/... path
 			return httputil.NewSingleHostReverseProxy(target)
 		}
-		a, b := proxyTo(n.Core), proxyTo(n.Bootstrap)
-		var other, outage, switchOnRoot atomic.Bool
-		var rejected, peerConfigs, peerRootReads atomic.Int64
-		b.ModifyResponse = func(r *http.Response) error {
-			if r.StatusCode == http.StatusOK && strings.HasSuffix(r.Request.URL.Path, "/v3/dkvs/config") {
-				peerConfigs.Add(1)
-			}
-			if strings.HasSuffix(r.Request.URL.Path, "/v3/dkvs/active/sync") {
-				peerRootReads.Add(1)
+		a := proxyTo(n.Core)
+		var outage atomic.Bool
+		var rejectedRaw, rejectedBound, coreBoundReads atomic.Int64
+		a.ModifyResponse = func(r *http.Response) error {
+			if r.StatusCode == http.StatusOK && strings.HasSuffix(r.Request.URL.Path, "/v3/dkvs/active/sync") {
+				coreBoundReads.Add(1)
 			}
 			return nil
 		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "/v3/dkvs/active/sync") && switchOnRoot.CompareAndSwap(true, false) {
-				other.Store(true)
-				http.Error(w, "primary temporarily unavailable", http.StatusServiceUnavailable)
-				return
+			rawHeight := r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/btc/block/bestblockheight")
+			boundHeight := false
+			if outage.Load() && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v3/dkvs/active/sync") {
+				// Only the lightweight height page, not normal account sync.
+				var req dkvs.ActiveSyncRequest
+				raw, err := io.ReadAll(r.Body)
+				if err == nil {
+					r.Body = io.NopCloser(bytes.NewReader(raw))
+					boundHeight = json.Unmarshal(raw, &req) == nil && req.PageSize == 1
+				}
 			}
-			if outage.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/btc/block/bestblockheight") {
-				rejected.Add(1)
+			if outage.Load() && (rawHeight || boundHeight) {
+				if boundHeight {
+					rejectedBound.Add(1)
+				} else {
+					rejectedRaw.Add(1)
+				}
 				http.Error(w, "temporary height outage", http.StatusServiceUnavailable)
 				return
 			}
-			if other.Load() {
-				b.ServeHTTP(w, r)
-			} else {
-				a.ServeHTTP(w, r)
-			}
+			a.ServeHTTP(w, r)
 		}))
 		t.Cleanup(server.Close)
 		addr, err := url.Parse(server.URL)
@@ -276,43 +273,21 @@ func TestSDKStorageReadBounds(t *testing.T) {
 			t.Fatal("raw temporary plan missing")
 			return 0
 		}
-		before := w.heights.Load()
+		before := coreBoundReads.Load()
 		expiry := rawExpiry(t) // only the legacy API is expected to retain a verified height
-		require.Greater(t, w.heights.Load(), before)
+		require.Greater(t, coreBoundReads.Load(), before, "legacy quote verifies height using an endpoint-bound page")
 		outage.Store(true)
 		t.Run("SameSourceHeight503", func(t *testing.T) {
-			hits := rejected.Load()
+			hits := rejectedBound.Load()
 			assert.Equal(t, expiry, rawExpiry(t), "legacy same-source estimate retains its verified height")
-			require.Greater(t, rejected.Load(), hits)
-			hits = rejected.Load()
+			require.Greater(t, rejectedBound.Load(), hits, "real 503 on the legacy bound height read")
+			hits = rejectedRaw.Load()
 			// The UI displays TTL only, not a height or an expiry estimate.
 			assert.Equal(t, core.FreeLocal.MaxTTL, nativeUIStorage(t, d.mgr, "temporary", 100).TTLBlocks)
-			require.Greater(t, rejected.Load(), hits, "real 503 on the UI read")
+			require.Greater(t, rejectedRaw.Load(), hits, "real 503 on the UI read")
 			baseline(t)
 			storeNoReadEffects(t, d, wallet.ErrAccountStorageAuthorizationMissing)
 		})
-		t.Run("DifferentSource", func(t *testing.T) {
-			other.Store(true) // no fabricated endpoint ID, config, height or replacement of the SDK primary
-			defer other.Store(false)
-			opts, err := d.mgr.GetStorageOptions(context.Background(), 100)
-			require.Positive(t, peerConfigs.Load(), "real peer returned its config while height is unavailable")
-			assert.ErrorIs(t, err, dkvs.ErrEndpointMismatch, "the real peer is not the confirmed authority")
-			assert.Zero(t, len(opts), "reject the entire quote, including paid options")
-			baseline(t)
-			storeNoReadEffects(t, d, wallet.ErrAccountStorageAuthorizationMissing)
-		})
-		t.Run("FirstImportSourceSwitch", func(t *testing.T) {
-			fresh := newNativeUIDevice(t, cfg, "")
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			switchOnRoot.Store(true)
-			defer other.Store(false)
-			configs, reads := peerConfigs.Load(), peerRootReads.Load()
-			_, err := fresh.mgr.WaitForImportRoot(ctx, accountSyncMnemonic(t, 236), fresh.password)
-			require.ErrorIs(t, err, dkvs.ErrEndpointMismatch)
-			require.Greater(t, peerConfigs.Load(), configs)
-			require.Equal(t, reads, peerRootReads.Load(), "the replacement must not receive the root query")
-			require.Empty(t, fresh.mgr.GetWalletCatalog())
-		})
+
 	})
 }

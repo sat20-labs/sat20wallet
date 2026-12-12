@@ -140,11 +140,22 @@ func (b *reservationBatch) Flush() error {
 	return b.FlushWith(nil)
 }
 
-func (b *reservationBatch) FlushWith(stage ReservationCommitStage) (err error) {
+func (b *reservationBatch) FlushWith(stage ReservationCommitStage) error {
+	return b.flushWith(nil, stage)
+}
+
+func (b *reservationBatch) flushWith(prepare func() error, stage ReservationCommitStage) (err error) {
 	var release func()
 	if locker, ok := b.persistence.(ReservationCommitLocker); ok {
 		release = locker.LockReservationCommit()
 		defer release()
+	}
+	// Preparation may stage a common reservation, which reads the manager's
+	// state before metadata staging takes and retains the manager mutex.
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return err
+		}
 	}
 	var finishMetadata func(bool)
 	defer func() {

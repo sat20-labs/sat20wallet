@@ -32,7 +32,7 @@ func TestClosedAssetRestoreSummaryOrderCannotChangeAssetPriority(t *testing.T) {
 					if n != 1 {
 						out.Assets[0].BindingSat = 0
 					}
-					addClosedAssetPipelineOutput(t, base, out, byte(10+n), false)
+					addClosedAssetPipelineOutput(t, base, out, byte(10+n))
 					outputs[name.String()] = []*indexerwire.TxOutputInfo{out.ToAssetsInUtxo()}
 				}
 			}
