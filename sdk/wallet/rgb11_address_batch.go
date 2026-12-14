@@ -27,7 +27,7 @@ func (p *rgb11Manager) setRGB11AddressSendState(state *rgb11wallet.TransferState
 	if state == nil || endpoint == nil {
 		return ErrRGB11Inconsistent
 	}
-	sender, err := accountWalletID(p.wallet)
+	sender, err := accountWalletID(p.scopeAccount().Wallet)
 	if err != nil {
 		return err
 	}
@@ -73,7 +73,7 @@ func (p *rgb11Manager) prepareRGB11AddressBatch(ctx context.Context, requests []
 	capable := make(map[bindingID]bool)
 	bindings := make(map[string]bindingID)
 	mayGroup := len(groupDirect) != 0 && groupDirect[0] && p.channelSend == nil
-	if err := p.accountManagementOwner().watchAccountMailbox(p.wallet); err != nil {
+	if err := p.accountManagementOwner().watchAccountMailbox(p.scopeAccount().Wallet); err != nil {
 		return nil, err
 	}
 	for i, request := range requests {

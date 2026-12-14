@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 
@@ -107,7 +107,7 @@ func TestRGB11DirectReplayChain(t *testing.T) {
 	}
 
 	if lock := recipient.utxoLockerL1.GetLockedUtxoList()[allocation.OutPoint]; lock == nil || lock.Reason != sdkcommon.UtxoLockRGB ||
-		!recipient.rgbManager.isL1SendInputProtected(allocation.OutPoint) {
+		!recipient.rgbManager.Manager.isL1SendInputProtected(allocation.OutPoint) {
 		t.Fatalf("recovered Direct carrier is selectable: %+v", lock)
 	}
 }
@@ -384,4 +384,88 @@ func TestDirectSpentSibling(t *testing.T) {
 	require.Zero(t, probe.siblingReads.Load())
 	require.Zero(t, probe.tips.Load())
 	t.Logf("offline Direct received %s RGB, own=%s sibling=%s confirmed spender=%s", after.Sub(before), own, sibling.String(), child.TxID())
+}
+
+// These fixtures simulate a separately persisted, incomplete settlement.
+// Live settlement always commits proofs and reservations together.
+func (p *rgb11Manager) finalizeRGB11PendingChangeReservation(pending *rgb11wallet.PendingTransfer) error {
+	activeOwners, err := p.rgb11ActiveInputOwners(pending.State.TransferID)
+	if err != nil {
+		return err
+	}
+	locks := p.Manager.utxoLockerL1.GetLockedUtxoList()
+	changes := make([]string, 0)
+	for _, outpoint := range rgb11PendingChangeOutpoints(pending) {
+		if lock := locks[outpoint]; lock != nil && lock.ReservationID != "" &&
+			lock.ReservationID != pending.ReservationID && activeOwners[outpoint] == lock.ReservationID {
+			continue
+		}
+		changes = append(changes, outpoint)
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	if pending.ReservationID == "" {
+		return fmt.Errorf("%w: pending RGB11 reservation has no owner", ErrRGB11Inconsistent)
+	}
+	return p.Manager.utxoLockerL1.FinalizeReservation(changes, pending.ReservationID, sdkcommon.UtxoLockRGB)
+}
+
+func (p *rgb11Manager) rgb11ActiveInputOwners(exclude string) (map[string]string, error) {
+	transfers, err := p.rgbIndexedTransfers("active", "")
+	if err != nil {
+		return nil, err
+	}
+	owners := make(map[string]string)
+	for _, state := range transfers {
+		if state == nil || state.TransferID == exclude || !rgb11TransferKeepsInputsLocked(state) {
+			continue
+		}
+		pending, err := p.projectionStore.LoadPendingTransfer(state.TransferID)
+		if err != nil {
+			return nil, err
+		}
+		if pending.ReservationID == "" {
+			continue
+		}
+		if err := validateRGB11PendingTransaction(pending); err != nil {
+			return nil, err
+		}
+		for _, outpoint := range state.InputOutPoints {
+			if owner := owners[outpoint]; owner != "" && owner != pending.ReservationID {
+				return nil, fmt.Errorf("%w: RGB11 input has multiple reservation owners: %s",
+					ErrRGB11Inconsistent, outpoint)
+			}
+			owners[outpoint] = pending.ReservationID
+		}
+	}
+	return owners, nil
+}
+
+func (p *rgb11Manager) rgb11ExpectedInputs() (map[string]string, error) {
+	transfers, err := p.projectionStore.ListTransfers()
+	if err != nil {
+		return nil, err
+	}
+	expected := make(map[string]string)
+	for _, state := range transfers {
+		if !rgb11TransferHasExpectedSpend(state) {
+			continue
+		}
+		pending, err := p.projectionStore.LoadPendingTransfer(state.TransferID)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateRGB11PendingTransaction(pending); err != nil {
+			return nil, err
+		}
+		for _, outpoint := range state.InputOutPoints {
+			if txid := expected[outpoint]; txid != "" && txid != state.WitnessTxID {
+				return nil, fmt.Errorf("%w: RGB11 input %s is reserved by multiple transactions",
+					ErrRGB11Inconsistent, outpoint)
+			}
+			expected[outpoint] = state.WitnessTxID
+		}
+	}
+	return expected, nil
 }

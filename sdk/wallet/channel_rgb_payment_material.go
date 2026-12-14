@@ -212,7 +212,7 @@ func (p *Manager) installSettledSpliceWitness(f *stpRGBReservationEvidence, sour
 	if err != nil {
 		return false
 	}
-	record, err := p.readRGB11SpliceRecipient(rgb11SpliceRecipientKey(source), complete.Receipt)
+	record, err := readRGB11SpliceRecipient(rgb11SpliceRecipientKey(source), complete.Receipt)
 	if err != nil || channel != "" && record.Channel != channel {
 		return false
 	}
@@ -433,7 +433,7 @@ func (p *Manager) rewindSTPChannelWitnesses(commonHeight int64) error {
 	return nil
 }
 
-func (rgb11STPProtocol) prepareChannelMaterialRestore(p *Manager, channel *Channel) (stpAssetEvidenceView, error) {
+func (p *Manager) prepareChannelMaterialRestore(channel *Channel) (stpAssetEvidenceView, error) {
 	channel.Mutex.RLock()
 	f, inventories, packages, err := captureSTPRGBEvidence(channel, nil, nil, nil, nil, nil, nil)
 	channel.Mutex.RUnlock()

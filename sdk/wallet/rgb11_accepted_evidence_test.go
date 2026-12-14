@@ -147,7 +147,7 @@ func logRGB11BroadcastState(t testing.TB, phase string, manager *Manager,
 	}
 	t.Logf("rgb-broadcast-diag phase=%s has_witness=%t unsigned_match=%t input_counts_match=%t",
 		phase, tx.HasWitness(), sameRGB11UnsignedTx(tx, packet.UnsignedTx), len(packet.Inputs) == len(tx.TxIn))
-	walletScript, scriptErr := AddrToPkScript(runtime.wallet.GetAddress(), GetChainParam())
+	walletScript, scriptErr := AddrToPkScript(runtime.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	for i, input := range tx.TxIn {
 		point := input.PreviousOutPoint.String()
 		hasProof, bindingOK, rootOK := false, false, false

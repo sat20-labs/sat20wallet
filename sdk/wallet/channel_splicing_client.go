@@ -527,34 +527,6 @@ func (p *Manager) funderInitSpliceOutWithEvidence(channel *Channel, destAddr str
 	return splicingTxID, resv.Id, err
 }
 
-// SaveSpliceInSnapshot uses the existing owner-local codec for the final
-// ordinary private RGB state. The public/channel backup wire remains the
-// original snapshot while legacy consumers transition to detached reads.
-func (p *Manager) SaveSpliceInSnapshot(resv *SplicingReservation) error {
-	if resv == nil || resv.Channel == nil {
-		return fmt.Errorf("splicing channel is missing")
-	}
-	c := resv.Channel
-	if resv.InReq == nil || resv.InReq.Reason == SPLICING_REASON_REMOTE ||
-		len(resv.InReq.PreTxInputs) != 0 || resv.AssetName == nil {
-		return p.SaveChannelToDB(c)
-	}
-	// Expansion negotiates an existing carrier over the same STP messages.
-	// A plain expansion can still advance a commitment holding prior RGB.
-	compact := canStoreRGBChan(&c.ChannelInDB) || hasRGBOwnerMaterial(c)
-	if resv.NeedSendSplicingTx {
-		compact = useRGBSpliceSnapshot(c, resv.AssetName) || c.rgbOwnerRef.Load() != nil
-	}
-	if !compact {
-		return p.SaveChannelToDB(c)
-	}
-	if err := p.saveRuntimeChannel(c, true, resv.ChannelEvidence.useView()); err != nil {
-		return err
-	}
-	p.backupChannel(c)
-	return nil
-}
-
 func (p *Manager) AllowSplicingIn(resv *SplicingReservation, utxos, fees []string, needStub int, stubValue int64) error {
 	if err := p.CheckSTPBaseInputs(fees); err != nil {
 		return err
@@ -579,19 +551,10 @@ func (p *Manager) AllowSplicingIn(resv *SplicingReservation, utxos, fees []strin
 	if resv.Inscribe != nil {
 		info := GenerateBRC20TransferOutput(resv.Inscribe.RevealTx, &resv.AssetName.AssetName, resv.Amt)
 		assetInputs = []*TxOutput{info}
-	} else if rgb, ok := view.(*stpRGBEvidenceView); ok && rgb.facts.spliceAdmission != nil {
-		assetInputs, err = rgb.facts.spliceAdmission.readInputs(utxos)
+	} else {
+		assetInputs, err = p.readSpliceInInputs(view, utxos)
 		if err != nil {
 			return err
-		}
-	} else {
-		for _, utxo := range utxos {
-			info, err := p.GetIndexerClient().GetTxOutput(utxo)
-			if err != nil {
-				Log.Errorf("AllowSplicingIn: GetTxOutput %s failed, %v", utxo, err)
-				return err
-			}
-			assetInputs = append(assetInputs, info)
 		}
 	}
 
@@ -611,15 +574,30 @@ func (p *Manager) AllowSplicingIn(resv *SplicingReservation, utxos, fees []strin
 	return p.AllowSplicingInV2(resv, assetInputs, feeInputs, needStub, stubValue)
 }
 
+func (p *Manager) readSpliceInInputs(view stpAssetEvidenceView, points []string) ([]*TxOutput, error) {
+	if inputs, admitted, err := admittedSpliceInputs(view, points); admitted || err != nil {
+		return inputs, err
+	}
+	var inputs []*TxOutput
+	for _, point := range points {
+		output, err := p.GetIndexerClient().GetTxOutput(point)
+		if err != nil {
+			Log.Errorf("AllowSplicingIn: GetTxOutput %s failed, %v", point, err)
+			return nil, err
+		}
+		inputs = append(inputs, output)
+	}
+	return inputs, nil
+}
+
 func (p *Manager) AllowSplicingInV2(resv *SplicingReservation, utxos, fees []*TxOutput, needStub int, stubValue int64) error {
 	assetName := resv.AssetName
 	protocol, err := STPAssetProtocolFor(&assetName.AssetName, STPOpSpliceIn)
 	if err != nil {
 		return err
 	}
-	// Pure legacy planners can operate without a runtime channel. They do
-	// not acquire an RGB evidence requirement.
-	if _, private := protocol.(stpChannelEvidenceAdapter); private || resv.ChannelEvidence != nil {
+	// Planners for indexed assets can operate without a runtime channel.
+	if _, private := protocol.(STPAssetFundingProtocol); private || resv.ChannelEvidence != nil {
 		view, viewErr := reservationAssetEvidenceView(&resv.RevocationInfo)
 		if viewErr != nil {
 			return viewErr

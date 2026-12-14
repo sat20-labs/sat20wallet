@@ -12,24 +12,17 @@ var (
 	_ rgb11wallet.ReservationCommitLocker = (*rgb11SnapshotReservations)(nil)
 )
 
-func (p *rgb11Manager) rgb11ReservationOwner() *Manager {
-	if p.accountOwner != nil {
-		return p.accountOwner
-	}
-	return p.Manager
-}
-
 // The scope managers are lightweight views, not independent databases. Use
 // the real account owner so a background/root scope commit cannot bypass the
 // selected scope's coherent reservation read.
 func (p *rgb11Manager) LockReservationCommit() func() {
-	owner := p.rgb11ReservationOwner()
+	owner := p.accountManagementOwner()
 	owner.rgbReservationMu.Lock()
 	return owner.rgbReservationMu.Unlock
 }
 
 func (p *rgb11Manager) LockReservationRead() func() {
-	owner := p.rgb11ReservationOwner()
+	owner := p.accountManagementOwner()
 	owner.rgbReservationMu.RLock()
 	return owner.rgbReservationMu.RUnlock
 }

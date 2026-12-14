@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -36,10 +37,11 @@ func (p *Manager) AllowClose(resv *ClosingReservation) error {
 }
 
 func (p *Manager) CreateCoopCloseTx(channel *Channel, toDAOPkScript, revealKey []byte,
-	feeRate int64, owner ...*ChannelReservationEvidence) (*wire.MsgTx, []*InscribeResv, error) {
-	var view stpAssetEvidenceView
-	if len(owner) != 0 && owner[0] != nil {
-		view = owner[0].useView()
+	feeRate int64) (*wire.MsgTx, []*InscribeResv, error) {
+	channel.closePlan = nil
+	view, err := p.closingAssetView(channel)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	remotePubKey := channel.RemoteChanCfg.PaymentKey
@@ -123,15 +125,61 @@ func (p *Manager) CreateCoopCloseTx(channel *Channel, toDAOPkScript, revealKey [
 	if err := completeSTPAssetView(view); err != nil {
 		return nil, nil, err
 	}
+	if view != nil {
+		plan := &closingAssetPlan{tx: closingTx.TxHash(), view: view, proofs: make(map[string][32]byte)}
+		for protocol, raw := range channel.ClosingAssetProofs {
+			plan.proofs[protocol] = sha256.Sum256(raw)
+		}
+		channel.closePlan = plan
+	}
 	PrintJsonTx(closingTx, "co-closing")
 	Log.Infof("closeTx(%d->%d): feeRate=%d, requiredFee=%d", len(closingTx.TxIn), len(closingTx.TxOut), feeRate, requiredFee)
 	return closingTx, inscribes, nil
 }
 
+// The candidate only exists until the signed close is saved. Check it again
+// before releasing either signature, including after the second peer message.
+type closingAssetPlan struct {
+	tx     [32]byte
+	proofs map[string][32]byte
+	view   stpAssetEvidenceView
+}
+
+func (r *ClosingReservation) CheckCoopClose() error {
+	if err := r.matchClosePlan(); err != nil || r.Channel.closePlan == nil {
+		return err
+	}
+	return completeSTPAssetView(r.Channel.closePlan.view)
+}
+
+// Once both signatures have been exchanged, persist the exact accepted
+// transaction and its proofs even if the live index has moved meanwhile.
+func (r *ClosingReservation) matchClosePlan() error {
+	if r == nil || r.Channel == nil || r.CloseTx == nil {
+		return fmt.Errorf("missing cooperative close transaction")
+	}
+	c := r.Channel
+	if c.closePlan == nil {
+		if len(c.ClosingAssetProofs) != 0 || c.IsPrivateChannel() && (channelRequiresPrivateMaterial(c, c.LocalCommitment) || channelRequiresPrivateMaterial(c, c.RemoteCommitment)) {
+			return fmt.Errorf("missing cooperative close asset plan")
+		}
+		return nil
+	}
+	if c.closePlan.tx != r.CloseTx.TxHash() || len(c.closePlan.proofs) != len(c.ClosingAssetProofs) {
+		return fmt.Errorf("cooperative close transaction or proofs changed")
+	}
+	for protocol, digest := range c.closePlan.proofs {
+		if raw := c.ClosingAssetProofs[protocol]; len(raw) == 0 || sha256.Sum256(raw) != digest {
+			return fmt.Errorf("cooperative close proof changed")
+		}
+	}
+	return nil
+}
+
 func (p *Manager) FunderProcessClosingSigned(resv *ClosingReservation) (*wwire.ClosingSigned, error) {
 	remoteSig := resv.RemoteSigned
 
-	closingTx, inscribes, err := p.CreateCoopCloseTx(resv.Channel, p.GetDAOPkScript(resv.Channel), resv.RevealPrivKey, resv.Req.FeeRate, resv.CloseEvidence)
+	closingTx, inscribes, err := p.CreateCoopCloseTx(resv.Channel, p.GetDAOPkScript(resv.Channel), resv.RevealPrivKey, resv.Req.FeeRate)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +210,7 @@ func (p *Manager) FunderProcessClosingSigned(resv *ClosingReservation) (*wwire.C
 		return nil, err
 	}
 
-	if err := p.CheckRGBCoopClose(resv.CloseEvidence); err != nil {
+	if err := resv.CheckCoopClose(); err != nil {
 		return nil, err
 	}
 	resv.LocalSigned = &wwire.ClosingSigned{
@@ -182,15 +230,8 @@ func (p *Manager) CloserInitCoopCloseProcess(channelID string, feeRate int64) (s
 	if !p.IsPeerOnline(channel.PeerNodeId) {
 		return "", "", fmt.Errorf("peer is offline")
 	}
-	evidence, err := p.PrepareRGBCoopClose(channel)
-	if err != nil {
-		return "", "", err
-	}
 	channel.Mutex.Lock()
 	defer channel.Mutex.Unlock()
-	if err := evidence.ValidateForChannel(channel, nil); err != nil {
-		return "", "", err
-	}
 
 	if feeRate == 0 {
 		feeRate = p.GetFeeRate()
@@ -216,7 +257,7 @@ func (p *Manager) CloserInitCoopCloseProcess(channelID string, feeRate int64) (s
 		return "", "", err
 	}
 
-	resv := ClosingReservation{Channel: channel, CloseEvidence: evidence}
+	resv := ClosingReservation{Channel: channel}
 	resv.ChannelId = channel.ChannelId
 	resv.InitRuntime()
 	resv.Status = RS_INIT
@@ -285,18 +326,8 @@ func (p *Manager) CloserInitCoopCloseProcess(channelID string, feeRate int64) (s
 		resv.Channel.UpdateTime = resv.Id
 		resv.Channel.DeAnchorTx = resv.DeAnchorTx
 		resv.Channel.ClosingTx = resv.CloseTx
-		var owned bool
-		owned, err = p.SaveRGBCoopClose(&resv)
-		if err != nil {
+		if err = p.SaveCoopCloseSnapshot(&resv); err != nil {
 			break
-		}
-		if !owned {
-			if err = SaveReservation(p.db, &resv.ClosingDataInDB); err != nil {
-				break
-			}
-			if err = p.saveChannelToDB(resv.Channel); err != nil {
-				break
-			}
 		}
 
 		p.addResv(&resv)

@@ -184,7 +184,7 @@ func (p *rgb11Manager) rgb11PlanSendReservations(pendings []*rgb11wallet.Pending
 			carrier := false
 			for _, point := range bound.State.InputOutPoints {
 				row := locked[point]
-				spent, _ := p.utxoLockerL1.l1InputState(point)
+				spent, _ := p.Manager.utxoLockerL1.l1InputState(point)
 				if !spent && (row == nil || row.ReservationID != owner) {
 					return nil, fmt.Errorf("%w: contradictory reservation cannot protect signed input %s", ErrUtxoReservationOwner, point)
 				}
@@ -277,7 +277,7 @@ func (p *rgb11Manager) checkRGB11Dispatch(pending *rgb11wallet.PendingTransfer, 
 		}
 		identity := "send:" + id
 		keyID := rgb11TransferResvID(scope, identity)
-		raw, err := p.db.Read([]byte(GetResvKey(RESV_TYPE_RGB11, keyID)))
+		raw, err := p.Manager.db.Read([]byte(GetResvKey(RESV_TYPE_RGB11, keyID)))
 		if err != nil {
 			return fmt.Errorf("%w: common RGB witness: %w", ErrRGB11ConflictNeedsReview, err)
 		}

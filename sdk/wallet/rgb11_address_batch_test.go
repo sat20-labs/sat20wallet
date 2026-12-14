@@ -1044,6 +1044,16 @@ func testDirectBroadcastFork(t *testing.T, lostReply bool) {
 	require.Equal(t, "settled", settled.State.Status)
 	require.Equal(t, "mailbox-committed", settled.State.AckStatus)
 	require.Equal(t, 2, probe.pairs[txid], "reuse one paired observation per fork attempt")
+	scope := m.rgb11ScopeKey()
+	m.scopeStates.mu.RLock()
+	var height int64
+	var spender string
+	if ledger := m.scopeStates.ledgers[scope]; ledger != nil {
+		height, spender = ledger.locations[txid], ledger.spentBy[carrier]
+	}
+	m.scopeStates.mu.RUnlock()
+	require.Equal(t, newTip.Height, height, "the replacement block must remain indexed after commit")
+	require.Equal(t, txid, spender, "the verified witness must own the spend edge")
 	proof, err := m.projectionStore.LoadProof(carrier, imported.AssetName)
 	require.NoError(t, err)
 	require.Equal(t, "spending", proof.Status)
@@ -1134,7 +1144,7 @@ func TestRGB11DirectPreparedMailboxPolicyMatchesDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pending, err := root.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	pending, err := root.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		t.Fatal(err)
 	}

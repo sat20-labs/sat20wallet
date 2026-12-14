@@ -32,6 +32,18 @@ func rgb11AllocationID(operation string, assignmentType, index uint32) string {
 	return fmt.Sprintf("%s/%d/%d", operation, assignmentType, index)
 }
 
+// Only the unspent change of an already verified withdrawal gets this scope.
+// It identifies the exact output, never a proof or authority to spend it.
+type rgb11WithdrawChangeKey struct{}
+
+func isRGB11WithdrawChange(ctx context.Context, source *RGB11ChannelSource) bool {
+	if ctx == nil || source == nil || source.Output == nil || !poolHasReceipt(source) {
+		return false
+	}
+	point, _ := ctx.Value(rgb11WithdrawChangeKey{}).(string)
+	return point != "" && point == source.Output.OutPointStr
+}
+
 func (p *Manager) LoadConfirmedRGB11Withdrawal(ctx context.Context, owner common.Wallet, txid string) (*ConfirmedRGB11ContractWithdrawal, error) {
 	raw, err := p.GetDB().Read(rgb11ContractWithdrawKey("signed", txid))
 	if err != nil {
@@ -41,7 +53,7 @@ func (p *Manager) LoadConfirmedRGB11Withdrawal(ctx context.Context, owner common
 	if json.Unmarshal(raw, &pair) != nil || pair.Version != 1 || pair.Proof == nil || len(pair.Proof.Consignment) == 0 {
 		return nil, fmt.Errorf("invalid durable RGB11 withdrawal pair")
 	}
-	channel, assetText, _, err := ParseContractURL(pair.ContractURL)
+	channel, assetText, template, err := ParseContractURL(pair.ContractURL)
 	if err != nil {
 		return nil, err
 	}
@@ -296,7 +308,11 @@ func (p *Manager) LoadConfirmedRGB11Withdrawal(ctx context.Context, owner common
 			}
 			continue
 		}
-		if err := p.RegisterRGB11SettlementSource(ctx, owner, channel, source); err != nil {
+		changeCtx := ctx
+		if template == TEMPLATE_CONTRACT_TRANSCEND {
+			changeCtx = context.WithValue(ctx, rgb11WithdrawChangeKey{}, point)
+		}
+		if err := p.RegisterRGB11SettlementSource(changeCtx, owner, channel, source); err != nil {
 			return nil, err
 		}
 	}

@@ -11,10 +11,11 @@ import (
 type rgb11SpendHistory struct {
 	base       *coreconsignment.Container
 	parentHash string
+	payout     *rgb11PayoutCheck
 }
 
-// rgb11PrepareReads lives only while one RGB transaction is prepared. Broadcast and
-// retry never use the cached preparation facts.
+// rgb11PrepareReads lives only while one RGB transaction is prepared. Only
+// the winning payout's proof facts can reach signing in that same invocation.
 type rgb11PrepareReads struct {
 	*rgb11CandidateEvidence
 	genesis          *string
@@ -65,7 +66,7 @@ func (p *rgb11Manager) prepareBitcoinEvidence(reads *rgb11PrepareReads) rgb11wal
 	if reads != nil && reads.inflation {
 		return reads
 	}
-	return p.rgbManager.evidence
+	return p.evidence
 }
 
 func (p *rgb11Manager) prepareTxOutput(point string, reads *rgb11PrepareReads) (*TxOutput, error) {
@@ -88,7 +89,7 @@ func (p *rgb11Manager) prepareTxOutput(point string, reads *rgb11PrepareReads) (
 // status read rather than incorrectly treating a stale height as current.
 func (p *rgb11Manager) prepareInputUTXO(point string, reads *rgb11PrepareReads) (*rgb11wallet.BitcoinUTXO, error) {
 	if reads == nil {
-		return p.rgbManager.evidence.GetUTXO(point)
+		return p.evidence.GetUTXO(point)
 	}
 	if !reads.inflation {
 		return reads.GetUTXO(point)

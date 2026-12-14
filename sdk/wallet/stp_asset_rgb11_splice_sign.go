@@ -7,7 +7,6 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
-	indexer "github.com/sat20-labs/indexer/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
@@ -114,40 +113,34 @@ func (rgb11STPProtocol) signSpliceInputs(p *Manager, resv *SplicingReservation, 
 	}
 	release := scoped.beginRGB11ReservationRead()
 	defer release()
-	proofs, blocked, err := scoped.localRGB11ProofView()
+	view, err := scoped.publishedView()
 	if err != nil {
 		return err
 	}
-	byPoint := make(map[string]*rgb11wallet.AllocationProof, len(vins))
-	for _, proof := range proofs {
-		if proof != nil {
-			byPoint[rgb11SpliceProofKey(proof.OutPoint, proof.AssetName)] = proof
-		}
-	}
 	keys := make(map[int]RGB11InputSigningKey, len(vins))
-	locks, err := scoped.utxoLockerL1.lockedUtxoSnapshot(true)
+	locks, err := scoped.Manager.utxoLockerL1.lockedUtxoSnapshot(true)
 	if err != nil {
 		return err
 	}
 	for index, source := range vins {
-		proof := byPoint[rgb11SpliceProofKey(source.OutPoint, source.AssetName)]
+		proof := view.index.Allocation(source.OutPoint, source.AssetName)
 		output, err := scoped.projectionStore.LoadOutput(source.OutPoint)
 		if err != nil {
 			return err
 		}
 		key, ok := scoped.rgb11StandardSpliceKey(proof, output)
-		if !ok || blocked[source.OutPoint] || !rgb11ProofIsAvailable(proof, nil) ||
+		if !ok || view.faults[source.OutPoint] != nil || view.index.IsMixed(source.OutPoint) || !rgb11ProofIsAvailable(proof, nil) ||
 			!rgb11CarrierLockAllowsSpend(locks[source.OutPoint]) ||
 			output.Value() != source.Value || !bytes.Equal(output.OutValue.PkScript, source.PkScript) {
 			return fmt.Errorf("local splice funding %s is no longer the verified RGB11 carrier", source.OutPoint)
 		}
 		keys[index] = key
 	}
-	pathWallet, ok := scoped.wallet.(rgb11PathWallet)
+	pathWallet, ok := scoped.scopeAccount().Wallet.(rgb11PathWallet)
 	if !ok {
 		// Primary-only wallets may use the existing primary signer.
 		for index, key := range keys {
-			if key.Change != 0 || key.Index != scoped.wallet.GetSubAccount() || len(sigs[index]) != schnorr.SignatureSize {
+			if key.Change != 0 || key.Index != scoped.scopeAccount().Wallet.GetSubAccount() || len(sigs[index]) != schnorr.SignatureSize {
 				return ErrRGB11AssetPreservation
 			}
 		}
@@ -169,10 +162,6 @@ func (rgb11STPProtocol) signSpliceInputs(p *Manager, resv *SplicingReservation, 
 		tx.TxIn[index].Witness = wire.TxWitness{sigs[index]}
 	}
 	return nil
-}
-
-func rgb11SpliceProofKey(point string, asset indexer.AssetName) string {
-	return point + "/" + asset.String()
 }
 
 func (rgb11STPProtocol) bindSplicePeerInputs(p *Manager, resv *SplicingReservation, peerSigs [][]byte) error {

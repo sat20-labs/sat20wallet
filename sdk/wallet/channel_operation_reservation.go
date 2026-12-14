@@ -31,7 +31,6 @@ func (p *FundingReservation) GenerateChannel() *Channel {
 
 type ClosingReservation struct {
 	ClosingDataInDB
-	CloseEvidence *ChannelReservationEvidence `json:"-"`
 
 	Req                *wwire.CloseChannelRequest
 	ReqSig             []byte
@@ -88,8 +87,6 @@ type CommitInfo struct {
 }
 
 type RevocationInfo struct {
-	// RGBRecoveryJournal enables the ordinary-payment RGB custody handoff.
-	RGBRecoveryJournal bool
 	// ChannelEvidence is the asset adapter's opaque phase-local runtime state.
 	// It is not part of reservation DataInDB or any wire message.
 	ChannelEvidence *ChannelReservationEvidence

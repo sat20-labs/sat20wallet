@@ -19,6 +19,7 @@ type Channel struct {
 	localWallet common.Wallet
 	Mutex       sync.RWMutex
 	rgbOwnerRef atomic.Pointer[rgbChanOwnerRef]
+	closePlan   *closingAssetPlan // local candidate protected by Mutex
 }
 
 func newPeerSnapshotChannel(c *ChannelInDB, mgr *Manager, localWallet common.Wallet) *Channel {

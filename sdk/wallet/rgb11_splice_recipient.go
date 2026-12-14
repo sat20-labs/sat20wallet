@@ -280,10 +280,17 @@ func (p *Manager) persistRGB11SpliceRecipient(r *rgb11SpliceRecipient, walletID 
 	if err := batch.Put(rgb11SpliceCatalogKey(r), raw); err != nil {
 		return err
 	}
-	return locker.persistProtectedInputsLocked(batch, protectedInputSources{string(key): {r.Point: {}}})
+	if err := locker.persistProtectedInputsLocked(batch, protectedInputSources{string(key): {r.Point: {}}}); err != nil {
+		return err
+	}
+	if locker.spliceRecipients == nil {
+		locker.spliceRecipients = make(map[string]spliceCarrier)
+	}
+	locker.spliceRecipients[r.Point] = spliceCarrier{script: bytes.Clone(r.Script), value: r.Value}
+	return nil
 }
 
-func (p *Manager) readRGB11SpliceRecipient(key, raw []byte) (*rgb11SpliceRecipient, error) {
+func readRGB11SpliceRecipient(key, raw []byte) (*rgb11SpliceRecipient, error) {
 	var value rgb11SpliceRecipient
 	if err := json.Unmarshal(raw, &value); err != nil || string(key) != string(rgb11SpliceRecipientKey(value.Point)) {
 		return nil, ErrRGB11Inconsistent
@@ -301,7 +308,7 @@ func (p *Manager) pendingRGB11SpliceReceipts() ([]rgb11SpliceRecvRow, error) {
 	})
 	if err == nil && !p.IsServerMode() {
 		rows = slices.DeleteFunc(rows, func(row rgb11SpliceRecvRow) bool {
-			record, err := p.readRGB11SpliceRecipient(row.key, row.raw)
+			record, err := readRGB11SpliceRecipient(row.key, row.raw)
 			return err == nil && p.hasActiveSpliceOrigin(record)
 		})
 	}
@@ -341,7 +348,7 @@ func (p *Manager) reconcileSpliceReceiptRows(ctx context.Context, tip *bitcoinMo
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		record, err := p.readRGB11SpliceRecipient(row.key, row.raw)
+		record, err := readRGB11SpliceRecipient(row.key, row.raw)
 		if err == nil && !p.IsServerMode() {
 			// A may have taken responsibility since reading the pending rows.
 			if p.hasActiveSpliceOrigin(record) {
@@ -429,7 +436,7 @@ func (p *Manager) refreshOneConsumedSplice(ctx context.Context, tip *bitcoinMoni
 	if signed.WitnessHash().String() != event.wtxid {
 		return true, nil // alternate mined witness; no RPC and no credit
 	}
-	record, err := p.readRGB11SpliceRecipient(rgb11SpliceRecipientKey(point), archive.Receipt)
+	record, err := readRGB11SpliceRecipient(rgb11SpliceRecipientKey(point), archive.Receipt)
 	if err != nil {
 		return true, err
 	}
@@ -455,6 +462,7 @@ func (p *Manager) refreshOneConsumedSplice(ctx context.Context, tip *bitcoinMoni
 		scope.evidence = &indexerBitcoinEvidenceProvider{client: tip.source, genesis: current.genesis}
 	}
 	ctx = context.WithValue(ctx, rgb11ChainObservationKey{}, true)
+	ctx = context.WithValue(ctx, rgb11SplicePointKey{}, point)
 	_, err = runRGB11ManagedOperationWithManager(p, ctx, rgb11ManagedOperationReconcile,
 		func() (*rgb11Manager, error) { return scope, nil }, func(manager *rgb11Manager) (struct{}, error) {
 			_, err := manager.RefreshRGB11State(ctx)
@@ -556,7 +564,7 @@ func (rgb11STPProtocol) settleSpliceRecipient(p *Manager, resv *SplicingReservat
 	if err != nil {
 		return err
 	}
-	record, err := p.readRGB11SpliceRecipient(rgb11SpliceRecipientKey(point), complete.Receipt)
+	record, err := readRGB11SpliceRecipient(rgb11SpliceRecipientKey(point), complete.Receipt)
 	if err != nil || record.Channel != resv.ChannelId ||
 		!bytes.Equal(record.Package, resv.AssetProofs[rgb11wallet.Protocol]) {
 		return ErrRGB11AssetPreservation
@@ -587,7 +595,7 @@ func (p *Manager) observeClientSpliceReceipt(point string, expected *wire.MsgTx)
 	if err != nil {
 		return nil, err
 	}
-	record, err := p.readRGB11SpliceRecipient(key, raw)
+	record, err := readRGB11SpliceRecipient(key, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -788,7 +796,7 @@ func (p *Manager) observeRGB11SpliceRecipient(ctx context.Context, tip *bitcoinM
 				if err != nil {
 					return false, err
 				}
-				before, err := manager.readRGB11Local(id)
+				before, err := manager.readRGBWindow(id, rgbSelection{points: []string{record.Point}})
 				if err != nil {
 					return false, err
 				}
@@ -863,7 +871,7 @@ func (p *rgb11Manager) matchArchivedSpliceWitness(proof *rgb11wallet.AllocationP
 	if !validRGB11ObservedTxStatus(status, proof.WitnessTxID) || (!status.Confirmed && !status.InMempool) {
 		return nil, nil
 	}
-	saved, err := p.db.Read(rgb11SpliceRecipientCompleteKey(proof.OutPoint))
+	saved, err := p.Manager.db.Read(rgb11SpliceRecipientCompleteKey(proof.OutPoint))
 	if errors.Is(err, indexer.ErrKeyNotFound) {
 		return nil, nil // ordinary wallet allocation, not this receipt path
 	}
@@ -874,11 +882,11 @@ func (p *rgb11Manager) matchArchivedSpliceWitness(proof *rgb11wallet.AllocationP
 	if err != nil {
 		return nil, err
 	}
-	record, err := p.accountManagementOwner().readRGB11SpliceRecipient(rgb11SpliceRecipientKey(proof.OutPoint), completion.Receipt)
+	record, err := readRGB11SpliceRecipient(rgb11SpliceRecipientKey(proof.OutPoint), completion.Receipt)
 	if err != nil {
 		return nil, err
 	}
-	if p.wallet == nil || p.localAccountScopeForWallet(p.wallet).ID() != record.Scope.ID() ||
+	if p.scopeAccount().Wallet == nil || p.Manager.localAccountScopeForWallet(p.scopeAccount().Wallet).ID() != record.Scope.ID() ||
 		proof.AssetName != record.Asset {
 		return nil, nil // never use another scope's historical confirmation
 	}
@@ -897,7 +905,7 @@ func (p *rgb11Manager) matchArchivedSpliceWitness(proof *rgb11wallet.AllocationP
 // the outpoint currently exists, is unspent, or belongs to the new branch.
 func (p *rgb11Manager) hasDisplacedSplice(proof *rgb11wallet.AllocationProof) (displaced, reappeared bool, err error) {
 	key := rgb11SpliceRecipientCompleteKey(proof.OutPoint)
-	raw, err := p.db.Read(key)
+	raw, err := p.Manager.db.Read(key)
 	if errors.Is(err, indexer.ErrKeyNotFound) {
 		return false, false, nil
 	}
@@ -908,11 +916,11 @@ func (p *rgb11Manager) hasDisplacedSplice(proof *rgb11wallet.AllocationProof) (d
 	if err != nil {
 		return false, false, err
 	}
-	record, err := p.accountManagementOwner().readRGB11SpliceRecipient(rgb11SpliceRecipientKey(proof.OutPoint), archive.Receipt)
+	record, err := readRGB11SpliceRecipient(rgb11SpliceRecipientKey(proof.OutPoint), archive.Receipt)
 	if err != nil {
 		return false, false, err
 	}
-	if p.wallet == nil || p.localAccountScopeForWallet(p.wallet).ID() != record.Scope.ID() || proof.AssetName != record.Asset {
+	if p.scopeAccount().Wallet == nil || p.Manager.localAccountScopeForWallet(p.scopeAccount().Wallet).ID() != record.Scope.ID() || proof.AssetName != record.Asset {
 		return false, false, nil
 	}
 	identity, err := rgb11SpliceRecvProofID(proof)
@@ -1047,7 +1055,7 @@ func (p *rgb11Manager) stageSpliceReanchors(batch indexer.WriteBatch, changes ma
 			return fmt.Errorf("%w: %v", errRGB11StaleLocal, err)
 		}
 		key := rgb11SpliceRecipientCompleteKey(point)
-		raw, err := p.db.Read(key)
+		raw, err := p.Manager.db.Read(key)
 		if err != nil {
 			return err
 		}
@@ -1096,7 +1104,7 @@ func (p *rgb11Manager) publishObservedSpliceReceipt(ctx context.Context, before 
 		proof.Status == "spending" {
 		return false, nil
 	}
-	saved, err := p.db.Read(rgb11SpliceRecipientCompleteKey(proof.OutPoint))
+	saved, err := p.Manager.db.Read(rgb11SpliceRecipientCompleteKey(proof.OutPoint))
 	if errors.Is(err, indexer.ErrKeyNotFound) {
 		return false, nil // initial unarchived observation keeps its old path
 	}
@@ -1111,8 +1119,8 @@ func (p *rgb11Manager) publishObservedSpliceReceipt(ctx context.Context, before 
 	if err != nil || !equalSTPBitcoinTx(original, mined) {
 		return false, ErrRGB11AssetPreservation
 	}
-	record, err := p.accountManagementOwner().readRGB11SpliceRecipient(rgb11SpliceRecipientKey(proof.OutPoint), archive.Receipt)
-	if err != nil || p.localAccountScopeForWallet(p.wallet).ID() != record.Scope.ID() || record.Asset != proof.AssetName {
+	record, err := readRGB11SpliceRecipient(rgb11SpliceRecipientKey(proof.OutPoint), archive.Receipt)
+	if err != nil || p.Manager.localAccountScopeForWallet(p.scopeAccount().Wallet).ID() != record.Scope.ID() || record.Asset != proof.AssetName {
 		return false, ErrRGB11AssetPreservation
 	}
 	if _, err := record.validate(mined); err != nil {
@@ -1226,7 +1234,7 @@ func recipientSpliceProofCurrent(scope *rgb11Manager, record *rgb11SpliceRecipie
 	if err != nil {
 		return [32]byte{}, err
 	}
-	if proof.Status == "spending" && scope.utxoLockerL1.confirmedL1InputSpent(record.Point) {
+	if proof.Status == "spending" && scope.Manager.utxoLockerL1.confirmedL1InputSpent(record.Point) {
 		return identity, nil
 	}
 	if proof.Status != "valid" && proof.Status != "settled" {
@@ -1265,7 +1273,7 @@ func (p *Manager) verifyRGB11SpliceCompletion(record *rgb11SpliceRecipient, comp
 				!bytes.Equal(current.Receipt, completion.Receipt) || !bytes.Equal(current.Witness, completion.Witness) {
 				return false, ErrRGB11AssetPreservation
 			}
-			locker := manager.utxoLockerL1
+			locker := manager.Manager.utxoLockerL1
 			locker.mutex.Lock()
 			defer locker.mutex.Unlock()
 			if err := locker.reload(); err != nil {
@@ -1444,7 +1452,7 @@ func (p *Manager) writeSpliceOriginEnd(id int64, flight rgbSpliceOriginFlight) e
 	} else if err != nil {
 		return err
 	}
-	record, err := p.readRGB11SpliceRecipient(key, raw)
+	record, err := readRGB11SpliceRecipient(key, raw)
 	if err != nil || record.OriginReservation != id || record.Channel != flight.channel {
 		return ErrRGB11AssetPreservation
 	}
@@ -1513,7 +1521,7 @@ func (p *Manager) loadSpliceEndJob(point string) (rgbSpliceEndWrite, error) {
 		return job, err
 	}
 	hash := sha256.Sum256(completion.Receipt)
-	record, err := p.readRGB11SpliceRecipient(rgb11SpliceRecipientKey(point), completion.Receipt)
+	record, err := readRGB11SpliceRecipient(rgb11SpliceRecipientKey(point), completion.Receipt)
 	if err != nil || record.OriginReservation <= 0 || !bytes.Equal(end, hash[:]) {
 		return job, ErrRGB11AssetPreservation
 	}
@@ -1725,29 +1733,25 @@ func (p *Manager) completeRGB11SpliceRecipient(scope *rgb11Manager, record *rgb1
 	if err := batch.Delete(key); err != nil {
 		return err
 	}
-	return locker.persistProtectedInputsLocked(batch, protectedInputSources{string(key): nil})
-}
-
-func (p *UtxoLocker) hasRGB11SpliceRecipientWork() bool {
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-	prefix := rgb11SpliceRecipientPrefix()
-	for source := range p.protectedSources {
-		if strings.HasPrefix(source, prefix) {
-			return true
-		}
+	if err := locker.persistProtectedInputsLocked(batch, protectedInputSources{string(key): nil}); err != nil {
+		return err
 	}
-	return false
+	delete(locker.spliceRecipients, record.Point)
+	return nil
 }
 
-// Called after the real Bitcoin block apply. This is already local Locker
-// custody; never synthesize a receipt from indexer metadata or a broad scan.
-func (p *UtxoLocker) rgb11SpliceRecipientPoints() map[string]struct{} {
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-	var claimed map[string]struct{}
+// Only the address and sat value are needed before an allocation is published.
+// The full receipt remains at its original key for the settlement verifier.
+type spliceCarrier struct {
+	script []byte
+	value  int64
+	err    error
+}
+
+func (p *UtxoLocker) loadSpliceCarriers(sources protectedInputSources) map[string]spliceCarrier {
+	var carriers map[string]spliceCarrier
 	prefix := rgb11SpliceRecipientPrefix()
-	for source, points := range p.protectedSources {
+	for source, points := range sources {
 		point, ok := strings.CutPrefix(source, prefix)
 		if !ok {
 			continue
@@ -1755,9 +1759,40 @@ func (p *UtxoLocker) rgb11SpliceRecipientPoints() map[string]struct{} {
 		if _, ok := points[point]; !ok {
 			continue
 		}
-		if claimed == nil {
-			claimed = make(map[string]struct{})
+		if carriers == nil {
+			carriers = make(map[string]spliceCarrier)
 		}
+		key := []byte(source)
+		raw, err := p.db.Read(key)
+		if err == nil {
+			var receipt *rgb11SpliceRecipient
+			receipt, err = readRGB11SpliceRecipient(key, raw)
+			if err == nil {
+				carriers[point] = spliceCarrier{script: receipt.Script, value: receipt.Value}
+				continue
+			}
+		}
+		// Keep the claimed point in the monitor even if its receipt is
+		// unreadable. Never classify it as plain sats on a read failure.
+		carriers[point] = spliceCarrier{err: err}
+	}
+	return carriers
+}
+
+func (p *UtxoLocker) hasRGB11SpliceRecipientWork() bool {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	return len(p.spliceRecipients) != 0
+}
+
+func (p *UtxoLocker) rgb11SpliceRecipientPoints() map[string]struct{} {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	if len(p.spliceRecipients) == 0 {
+		return nil
+	}
+	claimed := make(map[string]struct{}, len(p.spliceRecipients))
+	for point := range p.spliceRecipients {
 		claimed[point] = struct{}{}
 	}
 	return claimed

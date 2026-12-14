@@ -256,7 +256,9 @@ func newRGB11HistoryErrorFixture(t *testing.T) (*Manager, *RGB11ImportResult, *r
 				if err != nil {
 					t.Fatal(err)
 				}
-				controlResult, controlRefreshErr := sender.rgbManager.RefreshRGB11State(ctx)
+				// Establish the fully checked history before measuring whether
+				// later evidence errors alter the committed confirmations or locks.
+				controlResult, controlRefreshErr := sender.rgbManager.RefreshRGB11State(context.WithValue(ctx, rgb11ReplayKey{}, true))
 				controlAfter, controlAfterErr := rgb11HistReadSnapshot(sender.rgbManager)
 				if controlBeforeErr != nil || controlAfterErr != nil {
 					t.Logf("healthy refresh audit read error: before=%t after=%t", controlBeforeErr != nil, controlAfterErr != nil)
@@ -340,7 +342,7 @@ func rgb11HistAssertLocks(t *testing.T, runtime *rgb11Manager, before, after map
 		if after[point] != nil {
 			t.Fatalf("retired history recreated active marker for %s", point)
 		}
-		if spent, unavailable := runtime.utxoLockerL1.l1InputState(point); !spent || !unavailable {
+		if spent, unavailable := runtime.Manager.utxoLockerL1.l1InputState(point); !spent || !unavailable {
 			t.Fatalf("retired history no longer excludes stale white-coin input %s", point)
 		}
 	}
@@ -356,7 +358,7 @@ func rgb11HistAssertAmounts(t *testing.T, runtime *rgb11Manager, name indexer.As
 	if err != nil {
 		t.Fatal(err)
 	}
-	available, frozen := view.amount(&name, nil, nil)
+	available, frozen := view.forScript(nil).Balance(name, nil)
 	state, err := runtime.GetRGB11State()
 	if err != nil || state == nil {
 		t.Fatalf("detailed balance unavailable: %v", err)
@@ -381,7 +383,7 @@ func rgb11HistAssertAmounts(t *testing.T, runtime *rgb11Manager, name indexer.As
 			available, frozen, amount(state.AvailableAssets), amount(state.PendingAssets), amount(state.Assets))
 	}
 	for _, point := range historical {
-		if view.outputs[point] != nil {
+		if view.index.Output(point) != nil {
 			t.Fatalf("spent history advertised as a current carrier: %s", point)
 		}
 	}
@@ -421,6 +423,9 @@ func rgb11HistAssertData(t *testing.T, runtime *rgb11Manager,
 func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence rgb11wallet.BitcoinEvidenceProvider,
 	first, second *rgb11wallet.PendingTransfer, spentChange string) {
 	t.Helper()
+	// Only branch replay revalidates settled history. Use the same refresh
+	// context as handleL1Reorg for fault classification and its retry.
+	replay := context.WithValue(context.Background(), rgb11ReplayKey{}, true)
 	for _, kind := range []string{"settled_history_evidence_error", "unknown_spender", "invalid_binding", "inconsistent_parent_mempool_child_confirmed"} {
 		t.Run(kind, func(t *testing.T) {
 			manager, _, evidence, first, second, spentChange := newRGB11HistoryErrorFixture(t)
@@ -530,7 +535,11 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			})
 			refreshRuntime := manager.rgbManager
 			liveDB, liveRegistry := manager.db, refreshRuntime.scopeStates
-			result, refreshErr := refreshRuntime.RefreshRGB11State(context.Background())
+			if _, err := refreshRuntime.RefreshRGB11State(context.Background()); err != nil ||
+				fault.hits != 0 || fault.rawHits != 0 || fault.unconfirmedHits != 0 || (proofFault != nil && proofFault.hits != 0) {
+				t.Fatalf("idle refresh revisited settled history or failed: %v", err)
+			}
+			result, refreshErr := refreshRuntime.RefreshRGB11State(replay)
 			after, err := refreshRuntime.projectionStore.LoadPendingTransfer(first.State.TransferID)
 			if err != nil {
 				t.Fatal(err)
@@ -673,7 +682,7 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			if proofFault != nil {
 				proofFault.disabled = true
 			}
-			if _, err := refreshRuntime.RefreshRGB11State(context.Background()); err != nil {
+			if _, err := refreshRuntime.RefreshRGB11State(replay); err != nil {
 				t.Fatalf("recovered retry: %v", err)
 			}
 			if manager.rgbManager != refreshRuntime || manager.db != liveDB || refreshRuntime.scopeStates != liveRegistry || refreshRuntime.consistencyStatus != "ok" || len(refreshRuntime.rgb11ScopeState().ProofFaults) != 0 {
@@ -717,7 +726,7 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			failure: errors.New("one historical observation unavailable"), keepStatus: true}
 		runtime.evidence = fault
 		for attempt := 0; attempt < 2; attempt++ {
-			result, err := runtime.RefreshRGB11State(context.Background())
+			result, err := runtime.RefreshRGB11State(replay)
 			if err != nil || result == nil || result.Settled != 0 || result.Pending != 0 || result.Reorged != 0 || result.Conflicted != 0 || result.Unresolved != 0 || len(result.Inconsistent) != 0 || fault.hits != 1 || runtime.consistencyStatus != "ok" || len(runtime.rgb11ScopeState().ProofFaults) != 0 {
 				t.Fatalf("single observation did not recover safely: attempt=%d hits=%d err=%v", attempt, fault.hits, err)
 			}

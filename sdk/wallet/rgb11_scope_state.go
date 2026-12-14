@@ -43,20 +43,31 @@ type rgb11ScopeReconciliation struct {
 }
 
 type rgb11ScopeStateRegistry struct {
-	mu                      sync.RWMutex
-	sendFlights             singleflight.Group
-	assetViewFlights        singleflight.Group
-	assetViews              map[string]*l1AssetView
-	assetGenerations        map[string]uint64
-	assetPublisher          *Manager
-	assetPublishPending     map[string]struct{}
-	assetPublishRunning     bool
-	stpObservedTip          rgbSTPIndexTip
-	stpReconciledTip        rgbSTPIndexTip
-	stpIndexPending         rgbSTPIndexTip
-	stpIndexRunning         bool
-	stpIndexRoots           map[string]*rgbSTPIndexRoot
-	stpProjectionEpoch      uint64
+	mu                    sync.RWMutex
+	sendFlights           singleflight.Group
+	assetViewFlights      singleflight.Group
+	ledgers               map[string]*rgbLedger
+	revisions             map[string]uint64
+	patches               map[string]*rgbViewPatch
+	assetViews            map[string]*l1AssetView
+	byPoint, byScript     assetOwners
+	assetGenerations      map[string]uint64
+	assetPublisher        *Manager
+	assetPublishPending   map[string]struct{}
+	assetPublishRunning   bool
+	stpObservedTip        rgbSTPIndexTip
+	stpReconciledTip      rgbSTPIndexTip
+	stpIndexPending       rgbSTPIndexTip
+	stpIndexRunning       bool
+	stpWake               chan<- struct{}
+	stpIndexRoots         map[string]*rgbSTPIndexRoot
+	stpChannels, stpDirty map[string]*Channel
+	stpFunding            assetOwners
+	stpProjectionEpoch    uint64
+	poolSources           rgbPoolSources
+	// The reservation directory follows the manager maps under Manager.mutex.
+	closeWork               map[int64]*ClosingReservation
+	spliceWork              map[int64]*SplicingReservation
 	forceSettleReady        map[[32]byte]rgbForceCloseReady
 	spliceSettleReady       map[[32]byte]rgbSpliceReadyAt
 	states                  map[string]rgb11ScopeBackupState
@@ -71,7 +82,11 @@ type rgb11ScopeStateRegistry struct {
 
 func newRGB11ScopeStateRegistry() *rgb11ScopeStateRegistry {
 	return &rgb11ScopeStateRegistry{
-		assetViews:       make(map[string]*l1AssetView),
+		closeWork: make(map[int64]*ClosingReservation), spliceWork: make(map[int64]*SplicingReservation),
+		stpIndexRoots: make(map[string]*rgbSTPIndexRoot), stpFunding: make(assetOwners),
+		stpChannels: make(map[string]*Channel), stpDirty: make(map[string]*Channel),
+		ledgers: make(map[string]*rgbLedger), revisions: make(map[string]uint64), patches: make(map[string]*rgbViewPatch),
+		assetViews: make(map[string]*l1AssetView), byPoint: make(assetOwners), byScript: make(assetOwners),
 		assetGenerations: make(map[string]uint64),
 		states:           make(map[string]rgb11ScopeBackupState),
 		reconciliations:  make(map[string]*rgb11ScopeReconciliation),
@@ -113,16 +128,32 @@ func (r *rgb11ScopeStateRegistry) update(scope string, apply func(*rgb11ScopeBac
 	if !slices.EqualFunc(oldFaults, state.ProofFaults, func(a, b rgb11wallet.ProofFault) bool {
 		return a.OutPoint == b.OutPoint && a.AssetName == b.AssetName
 	}) || !maps.Equal(oldConflicts, state.ReservationConflicts) {
-		r.invalidateColdViewLocked(scope)
+		d := r.pendingRGBPatch(scope)
+		if d.base != nil && r.ledgers[scope] != nil {
+			for point := range oldConflicts {
+				d.points[point] = true
+			}
+			for point := range state.ReservationConflicts {
+				d.points[point] = true
+			}
+			r.queueRGBPatch(scope, d)
+			r.queueAssetPublishLocked(scope)
+		} else {
+			r.invalidateColdViewLocked(scope)
+		}
 	}
 	r.mu.Unlock()
 }
 
 func (p *rgb11Manager) rgb11ScopeKey() string {
-	if p == nil || p.status == nil {
+	if p == nil {
 		return ""
 	}
-	return rgb11StorageScope(p.status.CurrentWallet, p.status.CurrentAccount)
+	account := p.scopeAccount()
+	if account.WalletID == 0 {
+		return ""
+	}
+	return rgb11StorageScope(account.WalletID, account.AccountIndex)
 }
 
 func (p *rgb11Manager) rgb11ScopeState() rgb11ScopeBackupState {
@@ -171,10 +202,25 @@ func (r *rgb11ScopeStateRegistry) setColdCarrierCheckLocked(key, status string) 
 }
 
 func (r *rgb11ScopeStateRegistry) invalidateColdViewLocked(key string) {
+	r.retireAssetViewLocked(key)
+	r.queueAssetPublishLocked(key)
+	// A cold check can finish after channel installation and advance the
+	// projection epoch while the first local index is being prepared.
+	if state := r.states[key]; state.coldStartup == 0 && state.ColdCarrierCheck == "" {
+		r.wakeSTPIndexLocked()
+	}
+}
+
+func (r *rgb11ScopeStateRegistry) retireAssetViewLocked(key string) uint64 {
 	r.stpProjectionEpoch++
+	if d := r.patches[key]; d != nil {
+		r.linkView(key, d.base, false)
+		delete(r.patches, key)
+	}
+	r.linkView(key, r.assetViews[key], false)
 	delete(r.assetViews, key)
 	r.assetGenerations[key]++
-	r.queueAssetPublishLocked(key)
+	return r.assetGenerations[key]
 }
 
 func (r *rgb11ScopeStateRegistry) startColdStartup(key string) {

@@ -127,7 +127,7 @@ func (p *Manager) checkL1Block(ctx context.Context, transactions []*btcutil.Tx, 
 	if blockHeight <= 0 {
 		return fmt.Errorf("confirmed carrier inputs require the L1 block height")
 	}
-	return p.applyRGB11BlockCarriers(ctx, points, blockHeight)
+	return p.applyRGB11BlockCarriers(ctx, points, l1CarrierPoint{Height: blockHeight, Hash: checkpoint.Hash})
 }
 
 // Core stores this marker with its existing block checkpoint, not in a

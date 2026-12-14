@@ -12,29 +12,28 @@ import (
 // Watchtower decodes only this signed chain. Gob ignores old proof fields on
 // legacy rows; no asset adapter or RGB archive is consulted by broadcasting.
 type stpPunishChain struct {
-	Version           uint32
-	ChannelID         string
-	CommitTxID        string
-	Transactions      []*wire.MsgTx
-	NoticeOnBroadcast bool
+	Version      uint32
+	ChannelID    string
+	CommitTxID   string
+	Transactions []*wire.MsgTx
 }
 
 var errSTPPunishChainChanged = errors.New("signed punishment chain is immutable")
 
 func saveSTPPunishChain(kv db.KVDB, c *Channel, parent *wire.MsgTx, txs []*wire.MsgTx) error {
-	changed, raw, err := prepareSTPPunishChain(kv, c, parent, txs, true)
+	changed, raw, err := prepareSTPPunishChain(kv, c, parent, txs)
 	if err != nil || !changed {
 		return err
 	}
 	return kv.Write([]byte(GetPunishTxKey(c.ChannelId, parent.TxID())), raw)
 }
 
-func prepareSTPPunishChain(kv db.KVDB, c *Channel, parent *wire.MsgTx, txs []*wire.MsgTx, notice bool) (bool, []byte, error) {
+func prepareSTPPunishChain(kv db.KVDB, c *Channel, parent *wire.MsgTx, txs []*wire.MsgTx) (bool, []byte, error) {
 	if c == nil || parent == nil || len(txs) == 0 {
 		return false, nil, fmt.Errorf("missing punishment chain")
 	}
 	id := parent.TxID()
-	signed := &stpPunishChain{Version: 1, ChannelID: c.ChannelId, CommitTxID: id, Transactions: cloneSTPBitcoinChain(txs), NoticeOnBroadcast: notice}
+	signed := &stpPunishChain{Version: 1, ChannelID: c.ChannelId, CommitTxID: id, Transactions: cloneSTPBitcoinChain(txs)}
 	prior, err := loadSTPPunishChain(kv, c.ChannelId, id)
 	if err == nil {
 		if equalSTPBitcoinChain(prior.Transactions, signed.Transactions) {
@@ -72,7 +71,7 @@ func (p *Manager) recordSTPRevocation(c *Channel, parent *wire.MsgTx, signed []*
 	}
 	tower.mutex.Lock()
 	defer tower.mutex.Unlock()
-	changed, raw, err := prepareSTPPunishChain(p.db, c, parent, signed, len(proofs) == 0)
+	changed, raw, err := prepareSTPPunishChain(p.db, c, parent, signed)
 	if err != nil {
 		if !errors.Is(err, errSTPPunishChainChanged) {
 			return err
@@ -86,7 +85,7 @@ func (p *Manager) recordSTPRevocation(c *Channel, parent *wire.MsgTx, signed []*
 			return err
 		}
 		retry := &stpPunishChain{Version: 1, ChannelID: after.ChannelID, CommitTxID: after.CommitTxID,
-			Transactions: cloneSTPBitcoinChain(after.Transactions), NoticeOnBroadcast: true}
+			Transactions: cloneSTPBitcoinChain(after.Transactions)}
 		raw, err := EncodeToBytes(retry)
 		if err != nil {
 			return err
@@ -136,7 +135,7 @@ func loadSTPPunishChain(kv db.KVDB, channelID, commitID string) (*stpPunishChain
 	}
 	var record stpPunishChain
 	if err := DecodeFromBytes(raw, &record); err != nil {
-		record = stpPunishChain{Version: 1, ChannelID: channelID, CommitTxID: commitID, NoticeOnBroadcast: true}
+		record = stpPunishChain{Version: 1, ChannelID: channelID, CommitTxID: commitID}
 		for _, encoded := range strings.Split(string(raw), "-") {
 			tx, decodeErr := DecodeMsgTx(encoded)
 			if decodeErr != nil {

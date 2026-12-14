@@ -235,7 +235,7 @@ func coreForgeRGB11LocalAmountCache(t *testing.T, manager *Manager,
 	}
 	var proof *rgb11wallet.AllocationProof
 	for _, candidate := range proofs {
-		if candidate != nil && candidate.AssetName == assetName && rgb11ProofIsCurrent(candidate) {
+		if candidate != nil && candidate.AssetName == assetName && rgb11wallet.ProofCurrent(candidate) {
 			proof = candidate
 			break
 		}
@@ -364,6 +364,7 @@ func coreRGB11BatchColdRestoreE2E(t *testing.T, cfg coreE2EConfig,
 	coreRequire(t, "read current batch output identities", err)
 	current := make(map[string]*rgb11wallet.TransferState)
 	currentIDs := make(map[string]bool)
+	private := make(map[string]*rgb11wallet.PendingTransfer)
 	ids := make([]string, len(destinations))
 	vouts := make([]uint32, len(destinations))
 	var groupID, proofHash, receiptKey, receiptHash string
@@ -401,8 +402,10 @@ func coreRGB11BatchColdRestoreE2E(t *testing.T, cfg coreE2EConfig,
 			"one group must share the same committed Core message key and hash across both children")
 		ids[vout-1], vouts[vout-1] = transfer.TransferID, vout
 		current[transfer.TransferID], currentIDs[transfer.TransferID] = state, true
+		private[transfer.TransferID] = committed
 	}
 	coreAssert(t, len(current) == len(destinations), "batch omitted a durable sender output")
+	coreAssertRGBBatchSenderBackup(t, sender, ids, private)
 
 	messageIDs := map[string]bool{groupID: true}
 	for _, child := range ids {
@@ -511,6 +514,55 @@ func coreRGB11BatchColdRestoreE2E(t *testing.T, cfg coreE2EConfig,
 		"cold-restored batch allocations could not be spent through the real send path")
 	coreSuspendRGBDevice(t, coldReceiver)
 	coreSuspendRGBDevice(t, sender)
+}
+
+func coreAssertRGBBatchSenderBackup(t *testing.T, sender *Manager, ids []string,
+	private map[string]*rgb11wallet.PendingTransfer) {
+	t.Helper()
+	catalog, err := sender.accountManagedDataCatalog()
+	coreRequire(t, "read sender catalog for the batch recovery package", err)
+	scope := coreSelectedRGBScope(sender)
+	selected, err := accountScopeCatalog(catalog, scope)
+	coreRequire(t, "select sender batch recovery scope", err)
+	provider := &rgb11AccountManagedDataProvider{owner: sender}
+	payloads, err := provider.Export(selected)
+	coreRequire(t, "export sender batch recovery package", err)
+	coreAssert(t, len(payloads) == 1 && payloads[0].Scope == scope, "export omitted the sender batch scope")
+	payload := payloads[0].Payload
+	defer zeroBytes(payload)
+	pack, err := rgb11wallet.DecodeRecoveryPackage(payload)
+	coreRequire(t, "decode sender batch recovery package", err)
+	snapshot, err := pack.WalletSnapshot()
+	coreRequire(t, "restore the complete sender batch snapshot", err)
+	pendings, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(snapshot.ProjectionRecords)
+	coreRequire(t, "read the restored sender batch journals", err)
+	byID := make(map[string]*rgb11wallet.PendingTransfer, len(pendings))
+	for _, pending := range pendings {
+		byID[pending.State.TransferID] = pending
+	}
+	first := private[ids[0]]
+	coreAssert(t, first != nil && len(first.SignedTx) > 0 && len(first.SignedPSBT) > 0,
+		"batch sender has no original witness and PSBT")
+	body := coreRecoveryPackageRaw(t, payload)
+	defer zeroBytes(body)
+	coreAssert(t, bytes.Count(body, first.SignedPSBT) == 1, "batch PSBT was not stored once in the recovery package")
+	for _, id := range ids {
+		original, restored := private[id], byID[id]
+		coreAssert(t, original != nil && restored != nil && bytes.Equal(original.SignedTx, first.SignedTx) &&
+			bytes.Equal(original.SignedPSBT, first.SignedPSBT), "batch journals did not share the original signing material")
+		coreAssert(t, restored.State.TransferID == original.State.TransferID && restored.State.RecipientVout == original.State.RecipientVout &&
+			bytes.Equal(restored.SignedTx, original.SignedTx) && bytes.Equal(restored.SignedPSBT, original.SignedPSBT),
+			"sender recovery changed a batch child's identity or exact signing material")
+		coreAssert(t, restored.RecipientObjectHash == original.RecipientObjectHash && restored.LocalObjectHash == original.LocalObjectHash &&
+			restored.SamePreservedChanges(original) && len(original.RecipientConsignment) > 0 && len(original.LocalConsignment) > 0 &&
+			bytes.Equal(rgb11SnapshotObject(snapshot.ProjectionRecords, restored.RecipientObjectHash), original.RecipientConsignment) &&
+			bytes.Equal(rgb11SnapshotObject(snapshot.ProjectionRecords, restored.LocalObjectHash), original.LocalConsignment),
+			"sender recovery changed the recipient or local consignment object")
+		for _, change := range original.PreservedChanges {
+			coreAssert(t, len(change.Consignment) > 0 && bytes.Equal(rgb11SnapshotObject(snapshot.ProjectionRecords, change.ObjectHash), change.Consignment),
+				"sender recovery changed a preserved change consignment object")
+		}
+	}
 }
 
 func coreReadRGBBatchGroup(t *testing.T, receiver *Manager, from, to, groupID, txid string,
@@ -891,7 +943,7 @@ func coreAssertSelfSendRecoveryRolesAndLocks(t *testing.T, manager *Manager,
 	locks := manager.GetUtxoLocker().GetLockedUtxoList()
 	current := 0
 	for _, proof := range state.Proofs {
-		if proof == nil || proof.AssetName != assetName || !rgb11ProofIsCurrent(proof) {
+		if proof == nil || proof.AssetName != assetName || !rgb11wallet.ProofCurrent(proof) {
 			continue
 		}
 		current++

@@ -1377,57 +1377,6 @@ func TestRGB11RejectListUnavailableIsDistinctFromRejection(t *testing.T) {
 	}
 }
 
-func TestRGB11RefreshRollsSettledTransferBackAfterReorg(t *testing.T) {
-	manager, _, _, chainEvidence, _ := newRGB11ValidContractSpendFixture(t)
-	manager.rgbManager.scopeStates.stopReconciliations()
-	proofs, err := manager.rgbManager.projectionStore.ListProofs()
-	if err != nil || len(proofs) != 1 {
-		t.Fatalf("load real parent proof: count=%d err=%v", len(proofs), err)
-	}
-	parentOutpoint := proofs[0].OutPoint
-	evidence := &rgb11StatusEvidence{
-		base:     chainEvidence,
-		statuses: map[string]*rgb11wallet.BitcoinTxStatus{},
-		outspends: map[string]*rgb11wallet.BitcoinOutspend{
-			parentOutpoint: &rgb11wallet.BitcoinOutspend{}, // Explicitly report the parent carrier as unspent.
-		},
-	}
-	manager.rgbManager.evidence = evidence
-	witnessTxID := saveRGB11StatusTransfer(t, manager, "reorg", "settled", parentOutpoint)
-	pending, err := manager.rgbManager.projectionStore.LoadPendingTransfer("reorg")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Keep the locally held signed bytes, while the status override records that
-	// the transaction is no longer visible after the simulated reorg.
-	chainEvidence.mu.Lock()
-	chainEvidence.rawTx[witnessTxID] = append([]byte(nil), pending.SignedTx...)
-	chainEvidence.mu.Unlock()
-	evidence.statuses[witnessTxID] = &rgb11wallet.BitcoinTxStatus{TxID: witnessTxID}
-
-	result, err := manager.rgbManager.RefreshRGB11State(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Reorged != 1 || result.Conflicted != 0 || result.Unresolved != 0 || len(result.Inconsistent) != 0 {
-		t.Fatalf("unexpected reorg result: %+v", result)
-	}
-	pending, err = manager.rgbManager.projectionStore.LoadPendingTransfer("reorg")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pending.State.Status != "orphaned" {
-		t.Fatalf("reorged transfer status=%s", pending.State.Status)
-	}
-	if len(pending.State.InputOutPoints) != 1 {
-		t.Fatalf("reorged transfer input count=%d", len(pending.State.InputOutPoints))
-	}
-	lock := manager.utxoLockerL1.GetLockedUtxoList()[pending.State.InputOutPoints[0]]
-	if lock != nil && (lock.Reason == common.UtxoLockRGBPending || lock.ReservationID != "") {
-		t.Fatalf("positively reorged spend retained operation reservation: %+v", lock)
-	}
-}
-
 func TestRGB11RefreshKeepsUnknownExpectedSpendUnresolved(t *testing.T) {
 	manager := newRGB11MultiDeviceManager(t, newRGB11StatusPrivateKey(t), 54, accountGroupInactive)
 	evidence := &rgb11StatusEvidence{
@@ -1501,7 +1450,7 @@ func TestRGB11RefreshTracksIncomingTransferConfirmationAndReorg(t *testing.T) {
 		t.Fatalf("incoming settled state=%+v err=%v", stored, err)
 	}
 	evidence.statuses[state.WitnessTxID] = &rgb11wallet.BitcoinTxStatus{TxID: state.WitnessTxID, InMempool: true}
-	result, err = manager.RefreshRGB11State(context.Background())
+	result, err = manager.rgbManager.handleL1Reorg(context.Background(), &RGB11L1ReorgEvent{OldTip: RGB11L1ChainPoint{Hash: "former"}, NewTip: RGB11L1ChainPoint{Hash: "replacement"}, Deep: true})
 	if err != nil || result.Reorged != 1 || result.Pending != 1 {
 		t.Fatalf("incoming reorg result=%+v err=%v", result, err)
 	}

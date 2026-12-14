@@ -134,6 +134,23 @@ func rgbOwnPunishKey(channelID, commitID string) []byte {
 	return []byte(fmt.Sprintf("%srgb11-stp-punish-owner-%s-%s", GetDBKeyPrefix(), channelID, commitID))
 }
 
+// The coordinator checks ownership only after broadcast. An existing owner
+// must keep the journal even if its proof archive cannot be opened yet.
+func punishNeedsSettlement(kv db.KVDB, channelID, commitID string) (bool, error) {
+	record, _, err := readPunishJournal(kv, channelID, commitID)
+	if err != nil {
+		return false, err
+	}
+	if len(record.Proofs) != 0 || record.RGBProofHash != ([32]byte{}) {
+		return true, nil
+	}
+	_, err = kv.Read(rgbOwnPunishKey(channelID, commitID))
+	if errors.Is(err, db.ErrKeyNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func stageOwnRGBPunish(kv db.KVDB, batch db.WriteBatch, channelID, commitID string, proofs map[string]map[string][]byte) error {
 	if len(proofs) == 0 {
 		return nil

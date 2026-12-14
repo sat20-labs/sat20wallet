@@ -2554,6 +2554,9 @@ func (p *ContractRuntimeBase) refreshDealInfoMerkleRoot(dealInfo *DealInfo) {
 func (p *ContractRuntimeBase) HandleReorg_SatsNet(orgHeight, currHeight int) error {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	if proofBackedPublicSettlement(p.runtime) != nil {
+		p.stp.GetWalletMgr().invalidatePoolReceipts(p.ChannelAddr, p.runtime.GetAssetName())
+	}
 	url := p.URL()
 	history := loadContractInvokeHistoryFromHeight(p.stp.GetDB(), url, false, orgHeight, true)
 	for _, v := range history {
@@ -2823,6 +2826,9 @@ func (p *ContractRuntimeBase) resolveCanonicalInvokeUtxoID_SatsNet(item InvokeHi
 func (p *ContractRuntimeBase) HandleReorg(orgHeight, currHeight int) error {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	if proofBackedPublicSettlement(p.runtime) != nil {
+		p.stp.GetWalletMgr().invalidatePoolReceipts(p.ChannelAddr, p.runtime.GetAssetName())
+	}
 	return p.rewindL1(orgHeight)
 }
 

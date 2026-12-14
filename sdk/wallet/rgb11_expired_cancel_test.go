@@ -331,7 +331,7 @@ func TestRGB11SettledConsumesLock(t *testing.T) {
 	restartedLocker := NewUtxoLocker(fixture.manager.db, nil, L1_NETWORK_BITCOIN)
 	restartedLocker.Init()
 	fixture.manager.utxoLockerL1 = restartedLocker
-	fixture.manager.rgbManager.utxoLockerL1 = restartedLocker
+	fixture.manager.rgbManager.Manager.utxoLockerL1 = restartedLocker
 	if err := fixture.manager.rgbManager.rebuildRGB11Locks(); err != nil {
 		t.Fatal(err)
 	}

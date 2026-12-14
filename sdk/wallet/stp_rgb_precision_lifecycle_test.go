@@ -128,7 +128,7 @@ func newRGB11PrecisionFixture(t *testing.T, precision int) *precisionSeparationR
 	manager := &Manager{db: newMemoryKVDB(), http: registry, cfg: &common.Config{
 		IndexerL2: &common.Indexer{Scheme: "http", Host: "dkvs.test", Proxy: "testnet"},
 	}}
-	manager.rgbManager = &rgb11Manager{Manager: manager, accountOwner: manager, evidence: evidence}
+	manager.rgbManager = &rgb11Manager{Manager: manager, evidence: evidence}
 	return &precisionSeparationRGB11Fixture{channel: channel, source: source, output: output,
 		registeredName: registered, channelOutput: channelOutput, wallet: local, remote: remote, manager: manager}
 }

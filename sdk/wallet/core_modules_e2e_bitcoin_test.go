@@ -32,6 +32,9 @@ type coreE2EChain struct {
 	tipError    error // Controlled indexer outage for the existing lifecycle E2E.
 	// Optional test observation only; the real backend validation is unchanged.
 	observeBroadcast func([]byte)
+	tipHash          string
+	probePoint       string
+	pointReads       int
 }
 
 func newCoreE2EChain() *coreE2EChain {
@@ -65,6 +68,9 @@ func (c *coreE2EChain) fund(t *testing.T, address string, count int) {
 func (c *coreE2EChain) GetUTXO(point string) (*rgb11wallet.BitcoinUTXO, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if point == c.probePoint {
+		c.pointReads++
+	}
 	id := strings.Split(point, ":")[0]
 	output := c.outputs[point]
 	if output == nil {
@@ -80,6 +86,9 @@ func (c *coreE2EChain) GetUTXO(point string) (*rgb11wallet.BitcoinUTXO, error) {
 func (c *coreE2EChain) GetRawTx(id string) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if strings.HasPrefix(c.probePoint, id+":") {
+		c.pointReads++
+	}
 	value := c.raw[id]
 	if len(value) == 0 {
 		return nil, fmt.Errorf("controlled transaction not found")
@@ -89,6 +98,9 @@ func (c *coreE2EChain) GetRawTx(id string) ([]byte, error) {
 func (c *coreE2EChain) GetTxStatus(id string) (*rgb11wallet.BitcoinTxStatus, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if strings.HasPrefix(c.probePoint, id+":") {
+		c.pointReads++
+	}
 	value, ok := c.status[id]
 	if !ok {
 		value = rgb11wallet.BitcoinTxStatus{TxID: id}
@@ -98,6 +110,9 @@ func (c *coreE2EChain) GetTxStatus(id string) (*rgb11wallet.BitcoinTxStatus, err
 func (c *coreE2EChain) GetOutspend(point string) (*rgb11wallet.BitcoinOutspend, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if point == c.probePoint {
+		c.pointReads++
+	}
 	spender := c.spent[point]
 	outspend := &rgb11wallet.BitcoinOutspend{Spent: spender != ""}
 	// The real indexer exposes spender identity only while it is in mempool.
@@ -113,7 +128,11 @@ func (c *coreE2EChain) GetTip() (*rgb11wallet.BitcoinTip, error) {
 	if c.tipError != nil {
 		return nil, c.tipError
 	}
-	return &rgb11wallet.BitcoinTip{Height: 100, BlockHash: strings.Repeat("1", 64)}, nil
+	hash := c.tipHash
+	if hash == "" {
+		hash = strings.Repeat("1", 64)
+	}
+	return &rgb11wallet.BitcoinTip{Height: 100, BlockHash: hash}, nil
 }
 func (c *coreE2EChain) Broadcast(raw []byte) (string, error) {
 	tx := wire.NewMsgTx(2)

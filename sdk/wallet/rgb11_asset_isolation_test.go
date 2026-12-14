@@ -166,7 +166,7 @@ func TestRGBFaultIndependentSend(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if amount, _ := localAssets.locked.Find(&f.b.AssetName); amount != nil {
+			if _, amount := localAssets.forScript(nil).Balance(f.b.AssetName, nil); amount != nil {
 				t.Fatal("generic asset view published an unverified amount for damaged B")
 			}
 			rows, err := f.sender.indexedTickerOutputs(f.sender.GetWallet().GetAddress(), &f.a.AssetName)

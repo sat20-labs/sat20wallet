@@ -113,7 +113,7 @@ func coreRGBRecoveryCapacityBoundaryE2E(t *testing.T, cfg coreE2EConfig,
 		coreRequire(t, "read settled receive proof", err)
 		foundLocalProof, foundReceipt := false, false
 		for _, proof := range lateState.Proofs {
-			if proof != nil && proof.ConsignmentHash == receiveHash && rgb11ProofIsCurrent(proof) {
+			if proof != nil && proof.ConsignmentHash == receiveHash && rgb11wallet.ProofCurrent(proof) {
 				foundLocalProof = true
 			}
 		}

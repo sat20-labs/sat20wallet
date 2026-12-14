@@ -8,7 +8,6 @@ import (
 
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
-	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	swire "github.com/sat20-labs/satoshinet/wire"
 )
 
@@ -39,7 +38,7 @@ func usesRecoveryClose(resv *ClosingReservation) bool {
 	if resv == nil || resv.Channel == nil {
 		return false
 	}
-	if resv.RGBProofRef != ([32]byte{}) || len(resv.AssetProofs) != 0 || len(resv.Channel.AssetFunding) != 0 || hasRGBOwnerMaterial(resv.Channel) {
+	if hasCloseProof(&resv.ClosingDataInDB) || len(resv.AssetProofs) != 0 || len(resv.Channel.AssetFunding) != 0 || channelHasOwnedAssetMaterial(resv.Channel) {
 		return true
 	}
 	channel := resv.Channel
@@ -121,17 +120,9 @@ func (p *Manager) persistForceCloseLocked(resv *ClosingReservation, next Closing
 			return fmt.Errorf("channel force-close reservation identity changed")
 		}
 		if previous.Status == next.Status {
-			proofsMatch := previous.RGBProofRef == next.RGBProofRef && equalSTPAssetProofs(previous.AssetProofs, next.AssetProofs)
-			if previous.RGBProofRef != next.RGBProofRef && (previous.RGBProofRef == ([32]byte{}) || next.RGBProofRef == ([32]byte{})) {
-				previousProof, err := p.forceCloseProofMap(&resv.Channel.ChannelInDB, &previous)
-				if err != nil {
-					return err
-				}
-				nextProof, err := p.forceCloseProofMap(&resv.Channel.ChannelInDB, &next)
-				if err != nil {
-					return err
-				}
-				proofsMatch = equalSTPAssetProofs(previousProof, nextProof)
+			proofsMatch, err := p.sameStoredCloseProofs(&resv.Channel.ChannelInDB, &previous, &next)
+			if err != nil {
+				return err
 			}
 			if !equalSTPBitcoinChain(previous.PreTxs, next.PreTxs) ||
 				!equalSTPBitcoinChain([]*wire.MsgTx{previous.CloseTx}, []*wire.MsgTx{next.CloseTx}) || !proofsMatch {
@@ -142,28 +133,9 @@ func (p *Manager) persistForceCloseLocked(resv *ClosingReservation, next Closing
 		return err
 	}
 	channel := resv.Channel
-	owner := channel.rgbOwnerRef.Load()
-	reuseOwner := owner != nil && missingLiveRGBBranch(channel, owner)
-	frame := &channel.ChannelInDB
-	candidate := *frame
-	var err error
-	if reuseOwner {
-		if _, err := p.checkRGBSignedPhase(channel, owner); err != nil {
-			return err
-		}
-	} else {
-		frame, err = p.rgbFundingFrame(channel, nil)
-		if err != nil {
-			return err
-		}
-		raw, err := EncodeToBytes(frame)
-		if err != nil {
-			return err
-		}
-		candidate = ChannelInDB{} // Preserve the legacy detached decode.
-		if err := DecodeFromBytes(raw, &candidate); err != nil {
-			return err
-		}
+	candidate, stage, err := p.prepareCloseSnapshot(channel)
+	if err != nil {
+		return err
 	}
 	candidate.Status, candidate.UpdateTime = status, next.Id
 	candidate.ClosingTx = next.CloseTx.Copy()
@@ -176,22 +148,9 @@ func (p *Manager) persistForceCloseLocked(resv *ClosingReservation, next Closing
 	}
 	defer batch.Close()
 	var channelRaw []byte
-	var ref [32]byte
-	if reuseOwner {
-		ref = owner.proof
-		channelRaw, err = rgbSignedPhaseBytes(&candidate, ref)
-		if err == nil {
-			err = p.stageRGBCloseProof(batch, &candidate, &next)
-		}
-	} else if canStoreRGBChan(&candidate) {
-		var stage func(indexer.WriteBatch) error
-		channelRaw, stage, err = stageRGBChanDisk(p.db, &candidate, &ref)
-		if err == nil {
-			err = stage(batch)
-		}
-		if err == nil {
-			err = p.stageRGBCloseProof(batch, &candidate, &next)
-		}
+	var installSnapshot func()
+	if stage != nil {
+		channelRaw, installSnapshot, err = stage(batch, &candidate, &next)
 	} else {
 		channelRaw, err = EncodeToBytes(&candidate)
 	}
@@ -224,14 +183,9 @@ func (p *Manager) persistForceCloseLocked(resv *ClosingReservation, next Closing
 		return err
 	}
 	// In-memory state is published only after both durable values committed.
-	resv.Channel.ChannelInDB = candidate
-	if frame != &resv.Channel.ChannelInDB {
-		resv.Channel.AssetFunding = hideRGBProof(candidate.AssetFunding)
-	}
-	if reuseOwner {
-		channel.advanceRGBPhaseRef(owner, ref)
-	} else {
-		channel.setRGBOwnerRef(ref, &candidate)
+	channel.ChannelInDB = candidate
+	if installSnapshot != nil {
+		installSnapshot()
 	}
 	resv.Channel.ResvId = next.Id
 	if status == CS_CLOSED_FORCELY {
@@ -328,14 +282,14 @@ func (p *Manager) forceCloseConfirmedLocked(resv *ClosingReservation, height int
 		return fmt.Errorf("channel force-close confirmation height is unavailable")
 	}
 	tx := resv.CloseTx
-	if resv.RGBProofRef == ([32]byte{}) {
+	if !hasCloseProof(&resv.ClosingDataInDB) {
 		canonical, err := p.loadCanonicalCloseTx(resv.CloseTx)
 		if err != nil {
 			return err
 		}
 		tx = canonical
-	} else if ready, ok := p.forceCloseReady(resv.RGBProofRef); !ok || ready.Mined.Height != int64(height) {
-		return errRGB11SpliceInPending
+	} else if mined, ok := p.confirmedCloseHeight(&resv.ClosingDataInDB); !ok || mined != int64(height) {
+		return errCloseSettlementPending
 	}
 	if err := p.ImportSTPChannelSettlement(tx, resv.AssetProofs); err != nil {
 		return err
@@ -353,18 +307,9 @@ func (p *Manager) forceCloseConfirmedLocked(resv *ClosingReservation, height int
 	return nil
 }
 
-func (p *Manager) importOtherCloseFunding(channel *Channel) error {
-	for name, raw := range channel.AssetFunding {
-		if name != rgb11wallet.Protocol && len(raw) != 0 {
-			return p.importPreparedFundingBy(channel, rgb11wallet.Protocol, true)
-		}
-	}
-	return nil
-}
-
 func (p *Manager) forceCloseCompletedLocked(resv *ClosingReservation) error {
 	tx := resv.CloseTx
-	if resv.RGBProofRef == ([32]byte{}) {
+	if !hasCloseProof(&resv.ClosingDataInDB) {
 		if err := p.importSTPPreparedFunding(resv.Channel); err != nil {
 			return err
 		}
@@ -374,8 +319,8 @@ func (p *Manager) forceCloseCompletedLocked(resv *ClosingReservation) error {
 		}
 		tx = canonical
 	} else {
-		if _, ok := p.forceCloseReady(resv.RGBProofRef); !ok {
-			return errRGB11SpliceInPending
+		if _, ok := p.confirmedCloseHeight(&resv.ClosingDataInDB); !ok {
+			return errCloseSettlementPending
 		}
 		if err := p.importOtherCloseFunding(resv.Channel); err != nil {
 			return err
@@ -420,10 +365,7 @@ func (p *Manager) importPeerForceCloseLocked(resv *ClosingReservation, actual *w
 		if other == nil || other.CommitTx == nil || len(other.AssetProofs) == 0 {
 			continue
 		}
-		proofs := other.AssetProofs
-		if resv.RGBProofRef != ([32]byte{}) {
-			proofs = hideRGBProof(proofs) // RGB owner already checked these exact Others
-		}
+		proofs := remainingCloseProofs(&resv.ClosingDataInDB, other.AssetProofs)
 		if len(proofs) == 0 {
 			continue
 		}
@@ -463,10 +405,7 @@ func (p *Manager) importPeerCloseMainLocked(resv *ClosingReservation, actual *wi
 			return err
 		}
 	}
-	proofs := remote.AssetProofs
-	if resv.RGBProofRef != ([32]byte{}) {
-		proofs = hideRGBProof(proofs)
-	}
+	proofs := remainingCloseProofs(&resv.ClosingDataInDB, remote.AssetProofs)
 	return p.ImportSTPChannelSettlement(actual, proofs)
 }
 
@@ -499,8 +438,8 @@ func peerObservationPackageLocked(resv *ClosingReservation, owner ...map[string]
 	var remoteProofs map[string][]byte
 	if remote != nil {
 		remoteProofs = remote.AssetProofs
-		if resv.RGBProofRef != ([32]byte{}) && len(owner) == 0 {
-			remoteProofs = hideRGBProof(remoteProofs)
+		if len(owner) == 0 {
+			remoteProofs = remainingCloseProofs(&resv.ClosingDataInDB, remoteProofs)
 		}
 	}
 	if resv.Id == 0 || resv.ChannelId != channel.ChannelId || channel.UpdateTime != resv.Id ||
@@ -602,9 +541,9 @@ func (p *Manager) retryPeerObservationLocked(resv *ClosingReservation) error {
 			return fmt.Errorf("peer channel observation canonical dependency changed")
 		}
 	}
-	if resv.RGBProofRef != ([32]byte{}) {
-		if _, ok := p.forceCloseReady(resv.RGBProofRef); !ok {
-			return errRGB11SpliceInPending
+	if hasCloseProof(&resv.ClosingDataInDB) {
+		if _, ok := p.confirmedCloseHeight(&resv.ClosingDataInDB); !ok {
+			return errCloseSettlementPending
 		}
 		if err := p.importOtherCloseFunding(resv.Channel); err != nil {
 			return err
@@ -660,11 +599,12 @@ func (p *Manager) RetryForceClose(resv *ClosingReservation) (bool, error) {
 		resv.Channel.Status >= CS_CLOSE_FORCELY_BROADCASTED && resv.Channel.Status <= CS_CLOSE_FORCELY_SWEEP_CONFIRMED {
 		return true, p.retryPeerObservationLocked(resv)
 	}
+	owned := hasCloseProof(&resv.ClosingDataInDB)
 	switch resv.Channel.Status {
 	case CS_CLOSE_FORCELY_BROADCASTED:
-		if resv.RGBProofRef != ([32]byte{}) {
-			if ready, ok := p.forceCloseReady(resv.RGBProofRef); ok {
-				return true, p.forceCloseConfirmedLocked(resv, int(ready.Mined.Height))
+		if owned {
+			if height, ok := p.confirmedCloseHeight(&resv.ClosingDataInDB); ok {
+				return true, p.forceCloseConfirmedLocked(resv, int(height))
 			}
 			return true, p.broadcastForceCloseLocked(resv)
 		}
@@ -691,8 +631,8 @@ func (p *Manager) RetryForceClose(resv *ClosingReservation) (bool, error) {
 		// The local builder verified this exact transaction under the same lock.
 		return true, p.handleForceCloseSweepLocked(resv, pkg, false)
 	case CS_CLOSE_FORCELY_SWEEP_BROADCASTED, CS_CLOSE_FORCELY_SWEEP_CONFIRMED:
-		if resv.RGBProofRef != ([32]byte{}) {
-			if _, ok := p.forceCloseReady(resv.RGBProofRef); ok {
+		if owned {
+			if _, ok := p.confirmedCloseHeight(&resv.ClosingDataInDB); ok {
 				return true, p.forceCloseCompletedLocked(resv)
 			}
 			return true, p.broadcastForceCloseLocked(resv)
@@ -753,7 +693,8 @@ func (p *Manager) handleForceCloseSweepLocked(resv *ClosingReservation, pkg *Sig
 	next := resv.ClosingDataInDB
 	next.CloseTx, next.PreTxs = pkg.SweepTx, pkg.Txs
 	next.AssetProofs = pkg.AssetProofs
-	next.RGBProofRef = [32]byte{} // a newly signed sweep has its own exact owner record
+	// A newly signed sweep has its own exact owner record.
+	clearCloseProof(&next)
 	if err := p.persistForceCloseLocked(resv, next, CS_CLOSE_FORCELY_SWEEP_BROADCASTED); err != nil {
 		return err
 	}

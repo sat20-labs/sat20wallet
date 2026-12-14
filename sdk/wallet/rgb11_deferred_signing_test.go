@@ -42,7 +42,7 @@ func TestRGB11UnsignedExpiredCancelCannotResumeAndReleasesInputs(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatalf("preparation signed %d times", calls.Load())
 	}
-	sender.rgbManager.wallet = sender.rgbManager.wallet.(*rgb11CountingSigner).InternalWallet
+	sender.rgbManager.account.Wallet = sender.rgbManager.account.Wallet.(*rgb11CountingSigner).InternalWallet
 	if err := sender.SyncAccountManagementState(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func countRGB11Signatures(t *testing.T, manager *Manager) *atomic.Int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scoped.wallet = &rgb11CountingSigner{InternalWallet: scoped.wallet.(*InternalWallet), calls: counter}
+	scoped.account.Wallet = &rgb11CountingSigner{InternalWallet: scoped.account.Wallet.(*InternalWallet), calls: counter}
 	manager.rgbManager = scoped
 	return counter
 }
@@ -269,7 +269,7 @@ func TestRGB11OrdinaryBatchSignsOnlyAfterEveryACK(t *testing.T) {
 	// Direct-message encryption intentionally requires the RGB11 wallet type.
 	// Remove only the counter after proving zero prepare signatures; retain
 	// real transport/ACK processing and inspect actual witness bytes below.
-	sender.rgbManager.wallet = sender.rgbManager.wallet.(*rgb11CountingSigner).InternalWallet
+	sender.rgbManager.account.Wallet = sender.rgbManager.account.Wallet.(*rgb11CountingSigner).InternalWallet
 	original := assertRGB11UnsignedPending(t, sender.rgbManager, prepared.States[0].TransferID)
 	for i, state := range prepared.States {
 		if _, err := sender.rgbManager.deliverRGBAddress(state.TransferID); err != nil {
@@ -378,7 +378,7 @@ func TestRGB11OrdinaryRecoversObservedWitnessWithoutSigningOrBroadcast(t *testin
 			}
 			prepared := assertRGB11UnsignedPending(t, runtime, pending.State.TransferID)
 			calls := &atomic.Int64{}
-			runtime.wallet = &rgb11CountingSigner{InternalWallet: runtime.wallet.(*InternalWallet), calls: calls}
+			runtime.Manager.wallet = &rgb11CountingSigner{InternalWallet: runtime.Manager.wallet.(*InternalWallet), calls: calls}
 			frontier := fixture.manager.newL1CarrierMonitor()
 			ancestor := l1CarrierPoint{Height: 100, Hash: strings.Repeat("1", 64)}
 			oldTip := l1CarrierPoint{Height: 101, Hash: strings.Repeat("2", 64)}

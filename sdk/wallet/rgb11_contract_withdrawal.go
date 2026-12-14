@@ -93,11 +93,11 @@ func (p *Manager) resumeRGB11ContractWithdrawal(ctx context.Context, more []byte
 	if err != nil {
 		return "", 0, false, err
 	}
-	states, err := rgb.projectionStore.ListTransfers()
+	wanted, err := rgb11WithdrawalRequestIdentity(more)
 	if err != nil {
 		return "", 0, false, err
 	}
-	wanted, err := rgb11WithdrawalRequestIdentity(more)
+	states, err := rgb.rgbIndexedTransfers("withdrawal", wanted)
 	if err != nil {
 		return "", 0, false, err
 	}
@@ -180,7 +180,7 @@ func (p *rgb11Manager) rgb11ContractDescendPlan(first *rgb11wallet.PendingTransf
 			}
 			plan.RecipientMail = append(plan.RecipientMail, mail)
 		}
-		plan.RecipientMailSignature, err = signRGB11WithdrawalMail(p.wallet, plan.ContractURL, plan.BitcoinTxID, plan.RecipientMail)
+		plan.RecipientMailSignature, err = signRGB11WithdrawalMail(p.scopeAccount().Wallet, plan.ContractURL, plan.BitcoinTxID, plan.RecipientMail)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -208,7 +208,7 @@ func (p *rgb11Manager) rgb11ContractDescendPlan(first *rgb11wallet.PendingTransf
 		if rgb11ObjectHash(plan.RecipientMail[i]) != item.State.DeliveryRecordHash {
 			return nil, nil, fmt.Errorf("RGB withdrawal plan differs from committed receipt")
 		}
-		if err := owner.forgetAccountMessage(p.wallet, item.State.AddressMessageID); err != nil {
+		if err := owner.forgetAccountMessage(p.scopeAccount().Wallet, item.State.AddressMessageID); err != nil {
 			Log.Warnf("delete archived RGB withdrawal outbox: %v", err)
 		}
 	}
@@ -289,7 +289,15 @@ func (p *Manager) RecordRGB11ContractBroadcast(contractURL string, bitcoin []*wi
 	if err := batch.Put(key, raw); err != nil {
 		return err
 	}
-	return batch.Flush()
+	if flushErr := batch.Flush(); flushErr != nil {
+		return flushErr
+	}
+	if errors.Is(err, indexer.ErrKeyNotFound) {
+		for _, input := range bitcoin[0].TxIn {
+			p.invalidatePoolPoint(input.PreviousOutPoint.String())
+		}
+	}
+	return nil
 }
 
 func (p *Manager) SendRGB11ContractWithdrawal(local common.Wallet, dest []*SendAssetInfo, asset string,
@@ -362,7 +370,7 @@ func (p *rgb11Manager) broadcastRGB11ContractDescend(first *rgb11wallet.PendingT
 	if btc.TxID() != first.State.WitnessTxID {
 		return fmt.Errorf("RGB11 broadcast pair changed Bitcoin identity")
 	}
-	if _, err := checkRGB11WithdrawalMail(more.ContractURL, btc, pair.Proof, p.wallet.GetPaymentPubKey()); err != nil {
+	if _, err := checkRGB11WithdrawalMail(more.ContractURL, btc, pair.Proof, p.scopeAccount().Wallet.GetPaymentPubKey()); err != nil {
 		return err
 	}
 	manager := p.accountManagementOwner()
@@ -458,7 +466,7 @@ func (p *rgb11Manager) recoverRGB11ContractBroadcast(first *rgb11wallet.PendingT
 	}
 	proof := &RGB11SigningProof{Consignment: append([]byte(nil), first.LocalConsignment...),
 		RecipientMail: plan.RecipientMail, RecipientMailSignature: plan.RecipientMailSignature}
-	if _, err := checkRGB11WithdrawalMail(more.ContractURL, bitcoin, proof, p.wallet.GetPaymentPubKey()); err != nil {
+	if _, err := checkRGB11WithdrawalMail(more.ContractURL, bitcoin, proof, p.scopeAccount().Wallet.GetPaymentPubKey()); err != nil {
 		return err
 	}
 	for _, seal := range first.ChangeSeals {
@@ -468,5 +476,5 @@ func (p *rgb11Manager) recoverRGB11ContractBroadcast(first *rgb11wallet.PendingT
 		}
 		proof.ChangeSeals = append(proof.ChangeSeals, raw)
 	}
-	return owner.RecordRGB11ContractBroadcast(more.ContractURL, []*wire.MsgTx{bitcoin}, []*swire.MsgTx{observed}, proof, p.wallet.GetPaymentPubKey())
+	return owner.RecordRGB11ContractBroadcast(more.ContractURL, []*wire.MsgTx{bitcoin}, []*swire.MsgTx{observed}, proof, p.scopeAccount().Wallet.GetPaymentPubKey())
 }

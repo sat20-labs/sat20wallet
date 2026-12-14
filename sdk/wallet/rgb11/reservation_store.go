@@ -50,12 +50,20 @@ type ReservationCommitMetadata interface {
 
 var ErrAtomicPersistenceUnavailable = errors.New("RGB11 database does not support atomic write transactions")
 
+// Share one post-commit publication for local writes and snapshot imports.
+// Relative keys identify just the changed projection rows. A nil value
+// denotes a deletion. Engine-only writes also advance the read generation.
+type recordPublisher interface {
+	RecordsCommitted(scope string, rows map[string][]byte)
+}
+
 type reservationBatch struct {
 	indexer.WriteBatch
 	scope       string
 	persistence ReservationPersistence
 	committed   []func()
 	changed     bool
+	rows        map[string][]byte
 }
 
 func NewReservationWriteBatch(db indexer.KVDB, scope string, persistence ReservationPersistence) (indexer.WriteBatch, error) {
@@ -80,7 +88,7 @@ func (b *reservationBatch) Put(key, value []byte) error {
 	if err := b.WriteBatch.Put(key, value); err != nil {
 		return err
 	}
-	b.changed = true
+	b.markChanged(key, value)
 	return nil
 }
 
@@ -88,8 +96,20 @@ func (b *reservationBatch) Delete(key []byte) error {
 	if err := b.WriteBatch.Delete(key); err != nil {
 		return err
 	}
-	b.changed = true
+	b.markChanged(key, nil)
 	return nil
+}
+
+// Engine-only operations still publish reservations and account metadata.
+// They have no carrier projection to rebuild.
+func (b *reservationBatch) markChanged(key, value []byte) {
+	b.changed = true
+	if k, ok := strings.CutPrefix(string(key), "rgb11-"+b.scope+"-"); ok {
+		if b.rows == nil {
+			b.rows = make(map[string][]byte)
+		}
+		b.rows[k] = value
+	}
 }
 
 // Unchanged snapshot records still rebuild reservation rows and RAM callbacks
@@ -200,6 +220,9 @@ func (b *reservationBatch) flushWith(prepare func() error, stage ReservationComm
 		done()
 	}
 	b.committed = nil
+	if owner, ok := b.persistence.(recordPublisher); ok && (b.changed || stage != nil) {
+		owner.RecordsCommitted(b.scope, b.rows)
+	}
 	return nil
 }
 

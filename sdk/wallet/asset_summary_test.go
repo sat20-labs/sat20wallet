@@ -578,7 +578,7 @@ func TestLocalRGBHoldingSurvivesUnavailablePublicSummary(t *testing.T) {
 		registry.mu.RLock()
 		published := registry.assetViews[key]
 		registry.mu.RUnlock()
-		if published != nil && published.outputs[f.outpoint] != nil {
+		if published != nil && published.index.Output(f.outpoint) != nil {
 			break
 		}
 		select {
@@ -936,7 +936,7 @@ func TestPSBTSiblingRGBApproval(t *testing.T) {
 	for {
 		registry.mu.RLock()
 		view := registry.assetViews[oldScope]
-		ready := view != nil && view.outputs[f.outpoint] != nil
+		ready := view != nil && view.index.Output(f.outpoint) != nil
 		registry.mu.RUnlock()
 		if ready {
 			break

@@ -83,7 +83,7 @@ func (p *rgb11Manager) readSettledDirectMailboxReplay(item *accountMessage,
 	// The projection shadow locates the request. LoadTransferState is not used
 	// here because it resolves authority by scanning all common reservations.
 	key := "transfer-" + transferID
-	raw, err := p.db.Read([]byte("rgb11-" + scope + "-" + key))
+	raw, err := p.Manager.db.Read([]byte("rgb11-" + scope + "-" + key))
 	if errors.Is(err, indexer.ErrKeyNotFound) {
 		return directReplayNew, nil
 	}
@@ -104,7 +104,7 @@ func (p *rgb11Manager) readSettledDirectMailboxReplay(item *accountMessage,
 
 	identity := "receive:" + shadow.ReceiveRequestID
 	id := rgb11TransferResvID(scope, identity)
-	loaded, err := LoadReservation(p.db, nil, RESV_TYPE_RGB11, id)
+	loaded, err := LoadReservation(p.Manager.db, nil, RESV_TYPE_RGB11, id)
 	if errors.Is(err, indexer.ErrKeyNotFound) {
 		return directReplayWaiting, nil
 	}
@@ -136,7 +136,7 @@ func (p *rgb11Manager) readSettledDirectMailboxReplay(item *accountMessage,
 	default:
 		return directReplayKnownPending, nil
 	}
-	receiverID, err := accountWalletID(p.wallet)
+	receiverID, err := accountWalletID(p.scopeAccount().Wallet)
 	if err != nil || item.Recipient != receiverID || state.RecipientID != receiverID || len(state.OutputOutPoints) != 1 {
 		return directReplayWaiting, ErrRGB11Inconsistent
 	}
@@ -157,7 +157,7 @@ func (p *rgb11Manager) readSettledDirectMailboxReplay(item *accountMessage,
 	if err != nil || request == nil {
 		return directReplayWaiting, nil
 	}
-	script, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	script, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	// Witness-mode requests store only the recipient script in the pinned
 	// engine (the default zero seal is not an output index). When explicit
 	// seal coordinates do exist, they must agree with the bound output.
@@ -180,7 +180,7 @@ func (p *rgb11Manager) readSettledDirectMailboxReplay(item *accountMessage,
 	for i := range receipt.Allocations {
 		a := &receipt.Allocations[i]
 		if a.OutPoint == point && a.WitnessTxPtr && a.AssignmentType == 4000 &&
-			rgb11AllocationControlledByWallet(p.wallet, a, witness.TxOut[vout].PkScript) {
+			rgb11AllocationControlledByWallet(p.scopeAccount().Wallet, a, witness.TxOut[vout].PkScript) {
 			if matched {
 				return directReplayWaiting, ErrRGB11Inconsistent
 			}

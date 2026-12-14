@@ -195,13 +195,13 @@ func (p *rgb11Manager) rgb11AlignedColdCandidate(allowMissing bool) (view *l1Ass
 	if err != nil || view == nil || len(view.faults) != 0 || view.pendingSend {
 		return nil, false
 	}
-	if view.pendingChain && (!allowMissing || len(view.carriers) == 0 || p.utxoLockerL1 == nil) {
+	if view.pendingChain && (!allowMissing || len(view.carriers) == 0 || p.Manager.utxoLockerL1 == nil) {
 		return view, false
 	}
 	if len(view.carriers) == 0 {
 		return view, false
 	}
-	if p.utxoLockerL1 == nil {
+	if p.Manager.utxoLockerL1 == nil {
 		return nil, false
 	}
 	if _, err := p.loadRGB11L1MonitorCheckpoint(); err != nil {
@@ -216,7 +216,7 @@ func (p *rgb11Manager) rgb11AlignedColdCandidate(allowMissing bool) (view *l1Ass
 	if view.pendingChain {
 		return view, false
 	}
-	locks, err := p.utxoLockerL1.lockedUtxoSnapshot(true)
+	locks, err := p.Manager.utxoLockerL1.lockedUtxoSnapshot(true)
 	if err != nil {
 		return nil, false
 	}

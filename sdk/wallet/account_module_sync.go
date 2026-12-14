@@ -411,10 +411,6 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 			return err
 		}
 	}
-	samePayload := bytes.Equal
-	if entry.Provider == rgb11AccountManagedProviderID {
-		samePayload = sameRGB11RecoveryPayload
-	}
 	// A clean local module needs no Export. Only that changed remote module is
 	// imported; other scopes are not included in its provider catalog.
 	if !manualReview && !fresh && value.Generation == value.Confirmed && len(value.Value) != 0 {
@@ -433,7 +429,7 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 			}
 			return p.publishAccountValue(store, value, snapshot.root, snapshot.profile)
 		}
-		if samePayload(localPayload, remotePayload) {
+		if bytes.Equal(localPayload, remotePayload) {
 			value, err = p.captureAccountValue(value.AccountID, entry.Provider, entry.Scope, entry.Key, entry.Codec, remote.Value, value.Generation)
 			if err != nil {
 				return err
@@ -459,7 +455,7 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		}
 		defer zeroBytes(basePayload)
 	}
-	if remote != nil && samePayload(localPayload, remotePayload) {
+	if remote != nil && bytes.Equal(localPayload, remotePayload) {
 		if manualReview {
 			// DKVS equivalence by itself is not a wallet settlement receipt.
 			return p.accountModuleFailure(entry, rgb11ManualConflict("", "", ""), nil)
@@ -474,7 +470,7 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		}
 		return err
 	}
-	remoteMatchesBase := samePayload(remotePayload, basePayload)
+	remoteMatchesBase := bytes.Equal(remotePayload, basePayload)
 	if manualReview && remoteMatchesBase {
 		return p.accountModuleFailure(entry, rgb11ManualConflict("", "", ""), nil)
 	}
@@ -487,7 +483,7 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		}
 	}
 	if !fresh && remote != nil && !remoteMatchesBase {
-		if !manualReview && len(newWallets) == 0 && samePayload(localPayload, basePayload) {
+		if !manualReview && len(newWallets) == 0 && bytes.Equal(localPayload, basePayload) {
 			return importRemote(value)
 		}
 		var merged []byte

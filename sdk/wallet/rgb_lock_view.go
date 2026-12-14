@@ -52,7 +52,7 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 	if err != nil {
 		return nil, scope, nil, err
 	}
-	if runtime.projectionStore == nil || runtime.utxoLockerL1 == nil {
+	if runtime.projectionStore == nil || runtime.Manager.utxoLockerL1 == nil {
 		return nil, scope, nil, ErrRGB11Inconsistent
 	}
 	releaseReservations := runtime.beginRGB11ReservationRead()
@@ -61,7 +61,7 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 	if err != nil {
 		return nil, scope, nil, err
 	}
-	carrierLocks := runtime.utxoLockerL1.GetLockedUtxoList()
+	carrierLocks := runtime.Manager.utxoLockerL1.GetLockedUtxoList()
 	state, err := runtime.rgb11StateSnapshot(reservations, carrierLocks)
 	if err != nil {
 		return nil, scope, nil, err
@@ -170,13 +170,13 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 			rows = append(rows, row)
 		}
 	}
-	visible, err := runtime.utxoLockerL1.lockedUtxoView(true, true)
+	visible, err := runtime.Manager.utxoLockerL1.lockedUtxoView(true, true)
 	if err != nil {
 		return nil, scope, nil, err
 	}
 	appendLocks("btc", visible)
-	if runtime.utxoLockerL2 != nil {
-		visible, err := runtime.utxoLockerL2.lockedUtxoView(true, true)
+	if runtime.Manager.utxoLockerL2 != nil {
+		visible, err := runtime.Manager.utxoLockerL2.lockedUtxoView(true, true)
 		if err != nil {
 			return nil, scope, nil, err
 		}

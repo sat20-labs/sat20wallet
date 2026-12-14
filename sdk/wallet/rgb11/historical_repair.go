@@ -1,6 +1,7 @@
 package rgb11wallet
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -79,19 +80,17 @@ func PlanHistoricalRepair(snapshot *RGB11WalletSnapshot, target HistoricalRepair
 		pending.State.Direction != "send" || pending.State.Status != "pending" {
 		return nil, nil, fmt.Errorf("historical repair expected exact pending sender")
 	}
-	// Snapshot pending payloads are externalized. Rehydrate a separate copy for
-	// verification; preserve the original encoding/layout in the output candidate.
-	hydrated, err := rehydratePendingSnapshotRecords(candidate.ProjectionRecords)
-	if err != nil {
+	// Verify a separate object-backed view. The candidate remains a journal
+	// of references to the same immutable objects.
+	records := snapshotRecordMap(candidate.ProjectionRecords)
+	var verificationPending PendingTransfer
+	if err := decode(candidate.ProjectionRecords[pendingIndex].Value, &verificationPending); err != nil {
 		return nil, nil, err
 	}
-	var verificationPending PendingTransfer
-	for _, record := range hydrated {
-		if record.Key == "pending-"+target.TransferID {
-			if err := decode(record.Value, &verificationPending); err != nil {
-				return nil, nil, err
-			}
-		}
+	if err := verificationPending.LoadConsignments(func(hash string) ([]byte, error) {
+		return bytes.Clone(records["object-"+hash].Value), nil
+	}); err != nil {
+		return nil, nil, err
 	}
 	if err := verify(&verificationPending); err != nil {
 		return nil, nil, err

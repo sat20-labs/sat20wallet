@@ -42,10 +42,7 @@ func (p *Manager) settingsRGBProjection(intent *settingsUTXOReleaseIntent) (*set
 		!txscript.IsPayToTaproot(output.OutValue.PkScript) {
 		return nil, ErrUtxoLockOwner
 	}
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(local.Records)
-	if err != nil {
-		return nil, err
-	}
+	proofs := local.Proofs
 	matched := 0
 	required := make(map[string]*rgb11wallet.AllocationProof)
 	for _, proof := range proofs {

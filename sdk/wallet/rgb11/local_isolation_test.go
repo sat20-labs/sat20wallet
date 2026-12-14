@@ -19,9 +19,9 @@ import (
 	corewallet "github.com/sat20-labs/rgb11/wallet"
 )
 
-// Exercise both compressors across token and stored block boundaries.
+// Exercise the recovery compressor across block boundaries.
 // Random inputs are deterministic codec fixtures.
-func TestLocalDeflateBound(t *testing.T) {
+func TestLocalBrotliBound(t *testing.T) {
 	for _, n := range []int{0, 1, 16383, 16384, 16385, 65534, 65535, 65536, 1 << 20} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			raw := make([]byte, n)
@@ -29,21 +29,19 @@ func TestLocalDeflateBound(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, data := range [][]byte{raw, bytes.Repeat([]byte{0x81}, n)} {
-				for _, encoding := range []byte{rgb11RecoveryDeflate, rgb11RecoveryBrotli} {
-					encoded, err := compressRecovery(data, encoding)
-					if err != nil || len(encoded) > 2*n+64 {
-						t.Fatalf("encoding=%d size=%d exceeds bound=%d err=%v", encoding, len(encoded), 2*n+64, err)
+				encoded, err := compressRecovery(data)
+				if err != nil || len(encoded) > 2*n+64 {
+					t.Fatalf("size=%d exceeds bound=%d err=%v", len(encoded), 2*n+64, err)
+				}
+				decoded, err := decompressRecovery(encoded)
+				if n == 0 {
+					if err == nil {
+						t.Fatal("empty recovery unexpectedly accepted")
 					}
-					decoded, err := decompressRecovery(encoded)
-					if n == 0 {
-						if err == nil {
-							t.Fatal("empty recovery unexpectedly accepted")
-						}
-						continue
-					}
-					if err != nil || !bytes.Equal(decoded, data) {
-						t.Fatalf("encoding=%d compressor round trip failed: %v", encoding, err)
-					}
+					continue
+				}
+				if err != nil || !bytes.Equal(decoded, data) {
+					t.Fatalf("compressor round trip failed: %v", err)
 				}
 			}
 		})
@@ -114,14 +112,12 @@ func TestLocalBoundRejectsCodecLimits(t *testing.T) {
 					full.ProjectionRecords = append(full.ProjectionRecords, SnapshotRecord{Key: fmt.Sprint(i), Value: make([]byte, rgb11RecoveryMaxFieldSize)})
 				}
 				oversized := make([]byte, rgb11RecoveryMaxRawSize+1)
-				for _, encoding := range []byte{rgb11RecoveryDeflate, rgb11RecoveryBrotli} {
-					encoded, err := compressRecovery(oversized, encoding)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if _, err := decompressRecovery(encoded); err == nil {
-						t.Fatalf("encoding=%d decompressed past the raw limit", encoding)
-					}
+				encoded, err := compressRecovery(oversized)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := decompressRecovery(encoded); err == nil {
+					t.Fatalf("decompressed past the raw limit")
 				}
 			}
 			if _, _, err := LocalRecoveryBound(&full, &base); err == nil {

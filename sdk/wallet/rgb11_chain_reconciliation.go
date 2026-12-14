@@ -154,22 +154,22 @@ func (p *rgb11Manager) hasPendingRGB11ChainReconciliation() (bool, error) {
 }
 
 func (p *rgb11Manager) fixedRGB11ScopeAccount() (localRGB11Account, error) {
-	if p == nil || p.wallet == nil || p.status == nil {
+	if p == nil || p.scopeAccount().Wallet == nil || p.scopeAccount().WalletID == 0 {
 		return localRGB11Account{}, ErrRGB11WalletLocked
 	}
-	fixedWallet := p.wallet.Clone()
+	fixedWallet := p.scopeAccount().Wallet.Clone()
 	if fixedWallet != nil {
-		fixedWallet.SetSubAccount(p.status.CurrentAccount)
+		fixedWallet.SetSubAccount(p.scopeAccount().AccountIndex)
 	}
 	if fixedWallet == nil || fixedWallet.GetPubKey() == nil || fixedWallet.GetAddress() == "" {
-		if p.wallet.GetSubAccount() != p.status.CurrentAccount ||
-			p.wallet.GetPubKey() == nil || p.wallet.GetAddress() == "" {
+		if p.scopeAccount().Wallet.GetSubAccount() != p.scopeAccount().AccountIndex ||
+			p.scopeAccount().Wallet.GetPubKey() == nil || p.scopeAccount().Wallet.GetAddress() == "" {
 			return localRGB11Account{}, ErrRGB11WalletLocked
 		}
-		fixedWallet = p.wallet
+		fixedWallet = p.scopeAccount().Wallet
 	}
 	return localRGB11Account{
-		WalletID: p.status.CurrentWallet, AccountIndex: p.status.CurrentAccount,
+		WalletID: p.scopeAccount().WalletID, AccountIndex: p.scopeAccount().AccountIndex,
 		Address: fixedWallet.GetAddress(), Wallet: fixedWallet,
 	}, nil
 }
@@ -238,7 +238,7 @@ func (p *rgb11Manager) runRGB11ChainReconciliation(scope string, worker *rgb11Sc
 		if refreshErr != nil {
 			p.setRGB11ReconciliationState("error")
 			Log.Warningf("RGB11 chain reconciliation wallet=%d account=%d failed: %v",
-				p.status.CurrentWallet, p.status.CurrentAccount, refreshErr)
+				p.scopeAccount().WalletID, p.scopeAccount().AccountIndex, refreshErr)
 		} else if !pending {
 			p.setRGB11ReconciliationState("idle")
 			p.notifyRGB11ChainUpdate()

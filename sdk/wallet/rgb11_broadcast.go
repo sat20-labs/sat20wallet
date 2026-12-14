@@ -28,22 +28,22 @@ func (p *rgb11Manager) checkRGB11WitnessQuarantine(tx *wire.MsgTx, locked bool) 
 	if p.coldCarrierCheckPending() {
 		return fmt.Errorf("RGB carriers have not passed startup verification")
 	}
-	proofView := p.readRGB11ProofView
-	if locked {
-		proofView = p.localRGB11ProofView
+	if !locked {
+		release := p.beginRGB11ReservationRead()
+		defer release()
 	}
-	_, blocked, err := proofView()
+	view, err := p.localL1AssetView()
 	if err != nil {
 		return err
 	}
 	for _, input := range tx.TxIn {
-		if point := input.PreviousOutPoint.String(); blocked[point] {
+		if point := input.PreviousOutPoint.String(); view.faults[point] != nil {
 			return fmt.Errorf("%w: quarantined RGB carrier %s", ErrRGB11Inconsistent, point)
 		}
 	}
 	txid := tx.TxHash()
 	for index := range tx.TxOut {
-		if point := (&wire.OutPoint{Hash: txid, Index: uint32(index)}).String(); blocked[point] {
+		if point := (&wire.OutPoint{Hash: txid, Index: uint32(index)}).String(); view.faults[point] != nil {
 			return fmt.Errorf("%w: quarantined RGB carrier %s", ErrRGB11Inconsistent, point)
 		}
 	}
@@ -53,7 +53,7 @@ func (p *rgb11Manager) checkRGB11WitnessQuarantine(tx *wire.MsgTx, locked bool) 
 // This trace only reads RAM qualification and emits fixed categories.
 // Raw transactions, signatures, consignments and account identities stay private.
 func (p *rgb11Manager) traceRGB11Broadcast(phase, txID string, err error) {
-	if p == nil || p.wallet == nil || p.rgb11ReservationOwner() == nil {
+	if p == nil || p.scopeAccount().Wallet == nil || p.accountManagementOwner() == nil {
 		return
 	}
 	txHash := sha256.Sum256([]byte(txID))
@@ -73,7 +73,7 @@ func (p *rgb11Manager) traceRGB11Broadcast(phase, txID string, err error) {
 		errorKind = "other"
 	}
 	Log.Debugf("RGB broadcast diagnostic: manager=%d scope=%x tx=%x phase=%s faults=%d error=%s",
-		p.rgb11ReservationOwner().debugID, scopeHash[:8], txHash[:8], phase,
+		p.accountManagementOwner().debugID, scopeHash[:8], txHash[:8], phase,
 		len(state.ProofFaults), errorKind)
 }
 
@@ -81,13 +81,13 @@ func (p *rgb11Manager) traceRGB11Broadcast(phase, txID string, err error) {
 // material is logged, and validation does not sign, persist or contact a peer.
 func (p *rgb11Manager) logRGB11PendingCompare(branch string,
 	before, after *rgb11wallet.PendingTransfer, allowSigning bool) {
-	if p == nil || before == nil || after == nil || p.rgb11ReservationOwner() == nil {
+	if p == nil || before == nil || after == nil || p.accountManagementOwner() == nil {
 		return
 	}
 	oldTx := sha256.Sum256(before.SignedTx)
 	newTx := sha256.Sum256(after.SignedTx)
 	Log.Warnf("RGB pending comparison rejected: branch=%s manager=%d scope_tag=%s before_transfer_tag=%s after_transfer_tag=%s before_status=%q after_status=%q before_ack=%q after_ack=%q before_address=%t after_address=%t batch_equal=%t txid_equal=%t tx_equal=%t before_tx_tag=%x after_tx_tag=%x psbt_equal=%t owner_equal=%t channel_equal=%t operation_equal=%t before_witness=%t after_witness=%t allow_signing=%t valid_signing_transition=%t",
-		branch, p.rgb11ReservationOwner().debugID, accountTraceScope(p.rgb11ScopeKey()),
+		branch, p.accountManagementOwner().debugID, accountTraceScope(p.rgb11ScopeKey()),
 		accountTraceScope(before.State.TransferID), accountTraceScope(after.State.TransferID),
 		rgb11DiffEnum(before.State.Status), rgb11DiffEnum(after.State.Status),
 		rgb11DiffEnum(before.State.AckStatus), rgb11DiffEnum(after.State.AckStatus),
@@ -111,7 +111,7 @@ func (p *rgb11Manager) logRGB11PendingCompare(branch string,
 		}
 	}
 	Log.Warnf("RGB pending comparison fields: branch=%s manager=%d scope_tag=%s transfer_tag=%s changed_fields=%s",
-		branch, p.rgb11ReservationOwner().debugID, accountTraceScope(p.rgb11ScopeKey()),
+		branch, p.accountManagementOwner().debugID, accountTraceScope(p.rgb11ScopeKey()),
 		accountTraceScope(before.State.TransferID), strings.Join(fields, ","))
 }
 
@@ -682,33 +682,17 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 			// Observe the same raw row representation used by completion CAS,
 			// without reservation-state overlays.
 			release := p.beginRGB11ReservationRead()
-			records, readErr := p.projectionStore.ReadLocalRecords()
-			release()
-			var currentRows []*rgb11wallet.PendingTransfer
-			if readErr == nil {
-				currentRows, readErr = rgb11wallet.PendingTransfersFromProjectionSnapshot(records)
-			}
 			for _, previous := range completionBaseline {
+				current, readErr := p.projectionStore.ReadPendingTransferRecord(previous.State.TransferID)
 				if readErr != nil {
 					Log.Warnf("RGB completion comparison unreadable: manager=%d scope_tag=%s transfer_tag=%s read_error=%T",
-						p.rgb11ReservationOwner().debugID, accountTraceScope(p.rgb11ScopeKey()),
+						p.accountManagementOwner().debugID, accountTraceScope(p.rgb11ScopeKey()),
 						accountTraceScope(previous.State.TransferID), readErr)
 					continue
 				}
-				found := false
-				for _, current := range currentRows {
-					if current.State.TransferID == previous.State.TransferID {
-						p.logRGB11PendingCompare("broadcast-completion", previous, current, false)
-						found = true
-						break
-					}
-				}
-				if !found {
-					Log.Warnf("RGB completion comparison missing: manager=%d scope_tag=%s transfer_tag=%s",
-						p.rgb11ReservationOwner().debugID, accountTraceScope(p.rgb11ScopeKey()),
-						accountTraceScope(previous.State.TransferID))
-				}
+				p.logRGB11PendingCompare("broadcast-completion", previous, current, false)
 			}
+			release()
 		}
 		p.accountManagementOwner().NotifyAccountChanged()
 		p.scheduleRGB11ChainReconciliation()
@@ -723,7 +707,7 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 // Signing keys are rederived from the existing ownership proofs, including
 // Tapret/internal receive carriers, so cold recovery needs no extra metadata.
 func (p *rgb11Manager) signRGB11OrdinaryBatch(batch []*rgb11wallet.PendingTransfer) error {
-	if len(batch) == 0 || p.wallet == nil {
+	if len(batch) == 0 || p.scopeAccount().Wallet == nil {
 		return ErrRGB11Inconsistent
 	}
 	first := batch[0]
@@ -758,11 +742,11 @@ func (p *rgb11Manager) signRGB11OrdinaryBatch(batch []*rgb11wallet.PendingTransf
 		p.traceRGB11Broadcast("sign-unsigned-shape", first.State.WitnessTxID, ErrRGB11Inconsistent)
 		return ErrRGB11Inconsistent
 	}
-	proofs, blocked, err := p.readRGB11ProofView()
+	view, err := p.localL1AssetView()
 	if err != nil {
 		return err
 	}
-	walletScript, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	walletScript, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		return err
 	}
@@ -770,7 +754,7 @@ func (p *rgb11Manager) signRGB11OrdinaryBatch(batch []*rgb11wallet.PendingTransf
 	prev := txscript.NewMultiPrevOutFetcher(nil)
 	for i, input := range unsigned.TxIn {
 		point := input.PreviousOutPoint.String()
-		if blocked[point] {
+		if view.faults[point] != nil {
 			p.traceRGB11Broadcast("sign-blocked-carrier", first.State.WitnessTxID, ErrRGB11Inconsistent)
 			return ErrRGB11Inconsistent
 		}
@@ -779,11 +763,11 @@ func (p *rgb11Manager) signRGB11OrdinaryBatch(batch []*rgb11wallet.PendingTransf
 			p.traceRGB11Broadcast("sign-input-shape", first.State.WitnessTxID, ErrRGB11Inconsistent)
 			return ErrRGB11Inconsistent
 		}
-		key := RGB11InputSigningKey{Index: p.wallet.GetSubAccount()}
+		key := RGB11InputSigningKey{Index: p.scopeAccount().Wallet.GetSubAccount()}
 		if !bytes.Equal(utxo.PkScript, walletScript) {
 			found := false
-			for _, proof := range proofs {
-				if proof == nil || proof.OutPoint != input.PreviousOutPoint.String() || proof.CarrierBinding == nil {
+			for _, proof := range view.index.Allocations(point) {
+				if proof.CarrierBinding == nil {
 					continue
 				}
 				binding := proof.CarrierBinding
@@ -810,7 +794,7 @@ func (p *rgb11Manager) signRGB11OrdinaryBatch(batch []*rgb11wallet.PendingTransf
 		keys[i] = key
 		prev.AddPrevOut(input.PreviousOutPoint, utxo)
 	}
-	signer, ok := p.wallet.(interface {
+	signer, ok := p.scopeAccount().Wallet.(interface {
 		SignRGB11Psbt(*psbt.Packet, map[int]RGB11InputSigningKey) error
 	})
 	if !ok {

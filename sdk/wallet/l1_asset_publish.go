@@ -39,7 +39,7 @@ func (p *Manager) queueNewAccountAssetViews(walletID int64, first, count int) {
 
 func (p *rgb11Manager) publishSelectedAssetScope(key string) {
 	// A scoped manager created by the publisher must not queue itself.
-	if p.scopeStates == nil || p.accountManagementOwner() != p.Manager {
+	if p.scopeStates == nil || p.account != nil {
 		return
 	}
 	r := p.scopeStates
@@ -92,20 +92,16 @@ func (p *Manager) publishRGBAssets(r *rgb11ScopeStateRegistry, stop <-chan struc
 
 		// Resolve the exact scope against the current catalog, not the
 		// account currently selected in the UI.
-	scopes:
-		for _, address := range p.localL1AssetAddresses() {
+		catalog := p.assetScopes()
+	publish:
+		for key := range keys {
 			select {
 			case <-stop:
-				break scopes
+				break publish
 			default:
-			}
-			scope, ok := p.localRGB11ScopeForAddress(address)
-			if !ok {
-				continue
-			}
-			key := rgb11StorageScope(scope.walletID, scope.accountIndex)
-			if _, pending := keys[key]; pending {
-				p.publishRGBAssetScope(scope)
+				if scope, ok := catalog[key]; ok {
+					p.publishRGBAssetScope(scope)
+				}
 			}
 		}
 	}
@@ -134,7 +130,7 @@ func (p *Manager) publishRGBAssetScope(scope localRGB11AddressScope) {
 	}
 	// Commits racing the build enqueue a new generation. Leave it to
 	// the worker loop so shutdown and scope changes are not starved.
-	view, err := manager.loadL1AssetViewOnce()
+	view, err := manager.loadL1AssetViewOnce(nil)
 	if err == nil && view != nil {
 		p.queueLocalL1AssetUpdate()
 	}

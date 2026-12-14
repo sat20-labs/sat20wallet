@@ -24,9 +24,13 @@ func (p *Manager) ExportRGB11SettlementReceipt(ctx context.Context, local common
 	if err := p.ValidateRGB11ChannelReceipt(ctx, local, channelID, source); err != nil {
 		return nil, err
 	}
+	return rgb11SettlementReceipt(source), nil
+}
+
+func rgb11SettlementReceipt(source *RGB11ChannelSource) *RGB11ChannelSettlementReceipt {
 	return &RGB11ChannelSettlementReceipt{Version: 1,
 		PrivateWitness: append([]byte(nil), source.PrivateWitness...), SourceOutpoint: source.Output.OutPointStr,
-		PublicProof: append([]byte(nil), source.PublicProof...), DescendTxIDs: append([]string(nil), source.DescendTxIDs...)}, nil
+		PublicProof: append([]byte(nil), source.PublicProof...), DescendTxIDs: append([]string(nil), source.DescendTxIDs...)}
 }
 
 // RegisterRGB11SettlementReceipt independently reconstructs the exact

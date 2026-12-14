@@ -139,8 +139,8 @@ func TransfersFromProjectionSnapshot(records []SnapshotRecord) ([]*TransferState
 }
 
 // PendingTransfersFromProjectionSnapshot returns the private operation records
-// from one recovery candidate. It is used only to derive their existing
-// reservation locks before the candidate is published.
+// from one candidate without loading object bodies. Use LoadConsignments
+// with the same snapshot when the operation needs the actual proof.
 func PendingTransfersFromProjectionSnapshot(records []SnapshotRecord) ([]*PendingTransfer, error) {
 	result := make([]*PendingTransfer, 0)
 	seen := make(map[string]bool)
@@ -154,8 +154,7 @@ func PendingTransfersFromProjectionSnapshot(records []SnapshotRecord) ([]*Pendin
 			return nil, ErrRGB11Inconsistent
 		}
 		seen[pending.State.TransferID] = true
-		copy := *pending
-		result = append(result, &copy)
+		result = append(result, pending)
 	}
 	sort.Slice(result, func(i, j int) bool {
 		return result[i].State.TransferID < result[j].State.TransferID
@@ -259,10 +258,6 @@ func (s *ProjectionStore) ExportSnapshot() ([]SnapshotRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	records, err = normalizeSnapshotRows(records)
-	if err != nil {
-		return nil, err
-	}
 	if err := s.ValidateSnapshot(records); err != nil {
 		return nil, err
 	}
@@ -313,60 +308,7 @@ func (s *ProjectionStore) ReadLocalPendingRecords() ([]SnapshotRecord, error) {
 	return records, err
 }
 
-func normalizeSnapshotRows(records []SnapshotRecord) ([]SnapshotRecord, error) {
-	records = cloneRecoveryRecords(records)
-
-	// Consignments are represented once by immutable object-<hash> records in
-	// snapshots. Runtime pending records are rehydrated on import. Keep the
-	// recipient object even after delivery: it may be the only exact copy of the
-	// consumer history or the body needed to retry after an uncertain ACK.
-	for index := range records {
-		if !strings.HasPrefix(records[index].Key, "pending-") {
-			continue
-		}
-		var pending PendingTransfer
-		if decode(records[index].Value, &pending) != nil {
-			continue
-		}
-		if len(pending.RecipientConsignment) > 0 {
-			hash := sha256.Sum256(pending.RecipientConsignment)
-			pending.RecipientObjectHash = hex.EncodeToString(hash[:])
-		}
-		if len(pending.LocalConsignment) > 0 {
-			hash := sha256.Sum256(pending.LocalConsignment)
-			pending.LocalObjectHash = hex.EncodeToString(hash[:])
-		}
-		pending.RecipientConsignment = nil
-		pending.LocalConsignment = nil
-		encoded, encodeErr := encode(&pending)
-		if encodeErr != nil {
-			return nil, encodeErr
-		}
-		records[index].Value = encoded
-	}
-	sort.Slice(records, func(i, j int) bool { return records[i].Key < records[j].Key })
-	return records, nil
-}
-
-// SamePendingSnapshotRecord ignores only the snapshot's redundant inline
-// consignment copies, which rehydration restores from content-addressed data.
-func SamePendingSnapshotRecord(left, right SnapshotRecord) (bool, error) {
-	if left.Key != right.Key || !strings.HasPrefix(left.Key, "pending-") || len(right.Value) == 0 {
-		return false, nil
-	}
-	a, err := normalizeSnapshotRows([]SnapshotRecord{left})
-	if err != nil {
-		return false, err
-	}
-	b, err := normalizeSnapshotRows([]SnapshotRecord{right})
-	if err != nil {
-		return false, err
-	}
-	return bytes.Equal(a[0].Value, b[0].Value), nil
-}
-
-func (s *ProjectionStore) ImportSnapshot(records []SnapshotRecord) (errRet error) {
-	defer s.notifyAssetChange(&errRet)
+func (s *ProjectionStore) ImportSnapshot(records []SnapshotRecord) error {
 	if s == nil || s.reservations != nil {
 		return ErrRGB11Inconsistent
 	}
@@ -387,10 +329,6 @@ func (s *ProjectionStore) StageSnapshotImport(batch indexer.WriteBatch, records 
 	if err := s.ValidateSnapshot(records); err != nil {
 		return err
 	}
-	records, err := rehydratePendingSnapshotRecords(records)
-	if err != nil {
-		return err
-	}
 	prefix, err := s.snapshotPrefix()
 	if err != nil {
 		return err
@@ -403,10 +341,11 @@ func (s *ProjectionStore) ValidateSnapshot(records []SnapshotRecord) error {
 }
 
 func validateProjectionSnapshot(records []SnapshotRecord) error {
-	return validateProjectionRecords(records, false)
+	return validateProjectionRecords(records, nil)
 }
 
-func validateProjectionRecords(records []SnapshotRecord, local bool) error {
+func validateProjectionRecords(records []SnapshotRecord, view *LocalProjection) error {
+	local := view != nil
 	objects := make(map[string][]byte)
 	receipts := make(map[string]*ValidationReceipt)
 	outputs := make(map[string]*indexer.TxOutput)
@@ -640,6 +579,16 @@ func validateProjectionRecords(records []SnapshotRecord, local bool) error {
 			}
 		}
 	}
+	if view != nil {
+		if len(view.Points) == 0 {
+			view.Outputs = outputs
+		}
+		view.Proofs = proofs
+		view.contracts = make(map[string]string, len(receipts))
+		for hash, receipt := range receipts {
+			view.contracts[hash] = receipt.ContractID
+		}
+	}
 	return nil
 }
 
@@ -649,38 +598,6 @@ func validSnapshotObjectHash(value string) bool {
 	}
 	decoded, err := hex.DecodeString(value)
 	return err == nil && len(decoded) == sha256.Size
-}
-
-func rehydratePendingSnapshotRecords(records []SnapshotRecord) ([]SnapshotRecord, error) {
-	objects := make(map[string][]byte)
-	for _, record := range records {
-		if strings.HasPrefix(record.Key, "object-") {
-			objects[strings.TrimPrefix(record.Key, "object-")] = record.Value
-		}
-	}
-	result := make([]SnapshotRecord, len(records))
-	for index, record := range records {
-		result[index] = SnapshotRecord{Key: record.Key, Value: append([]byte(nil), record.Value...)}
-		if !strings.HasPrefix(record.Key, "pending-") {
-			continue
-		}
-		var pending PendingTransfer
-		if decode(record.Value, &pending) != nil {
-			return nil, ErrValidationReceipt
-		}
-		if pending.RecipientObjectHash != "" {
-			pending.RecipientConsignment = append([]byte(nil), objects[pending.RecipientObjectHash]...)
-		}
-		if pending.LocalObjectHash != "" {
-			pending.LocalConsignment = append([]byte(nil), objects[pending.LocalObjectHash]...)
-		}
-		encoded, err := encode(&pending)
-		if err != nil {
-			return nil, err
-		}
-		result[index].Value = encoded
-	}
-	return result, nil
 }
 
 type SnapshotTickerRef struct {
@@ -832,6 +749,10 @@ func stageSnapshotRecords(database indexer.KVDB, batch indexer.WriteBatch, prefi
 	}); err != nil {
 		return err
 	}
+	return stageRecordDiff(batch, prefix, records, preserved, existing)
+}
+
+func stageRecordDiff(batch indexer.WriteBatch, prefix []byte, records []SnapshotRecord, preserved, existing map[string][]byte) error {
 	for _, record := range records {
 		key := append(append([]byte(nil), prefix...), []byte(record.Key)...)
 		previous, found := existing[string(key)]
@@ -946,8 +867,12 @@ func (f ProofFault) Error() string {
 func (f ProofFault) Unwrap() error { return f.Cause }
 
 type LocalProjection struct {
-	Records []SnapshotRecord
-	Frozen  []SnapshotRecord
+	// The validated allocation and receipt binding are reused by the index.
+	// Frozen entries remain separate and cannot authorize a spend.
+	Proofs    []*AllocationProof
+	contracts map[string]string
+	Records   []SnapshotRecord
+	Frozen    []SnapshotRecord
 	// Decoded outputs come from the same classified snapshot, never a second
 	// strict read over bad rows. A damaged body supplies no amount or script.
 	Outputs         map[string]*indexer.TxOutput
@@ -1063,12 +988,10 @@ func SplitLocalProjection(records []SnapshotRecord, extra ...ProofFault) (*Local
 		Outputs: make(map[string]*indexer.TxOutput), DamagedOutputs: make(map[string]bool),
 		DamagedCarriers: make(map[string]*CarrierBinding),
 	}
-	strictErr := validateProjectionRecords(records, true)
+	strictErr := validateProjectionRecords(records, v)
 	if strictErr == nil && len(extra) == 0 {
-		var err error
-		v.Outputs, err = OutputsFromProjectionSnapshot(records)
 		v.Records = cloneRecoveryRecords(records)
-		return v, err
+		return v, nil
 	}
 	receipts := make(map[string]*ValidationReceipt)
 	objects := make(map[string][]byte)
@@ -1397,7 +1320,7 @@ func SplitLocalProjection(records []SnapshotRecord, extra ...ProofFault) (*Local
 			v.Records = append(v.Records, record)
 		}
 	}
-	if err := validateProjectionRecords(v.Records, true); err != nil {
+	if err := validateProjectionRecords(v.Records, v); err != nil {
 		return nil, err
 	}
 	sort.Slice(v.Faults, func(i, j int) bool { return v.Faults[i].OutPoint < v.Faults[j].OutPoint })
@@ -1432,8 +1355,8 @@ func (s *ProjectionStore) StageLocalProjection(batch indexer.WriteBatch, records
 	return stageSnapshotRecords(s.db, batch, prefix, records, retained...)
 }
 
-// Compare frozen rows at the persisted layer, after runtime rehydration. The
-// baseline is the complete raw DB read, not the normalized backup snapshot.
+// HydrateLocalProjection verifies that a local candidate preserves the exact
+// frozen rows from its raw DB baseline.
 func HydrateLocalProjection(records, expected []SnapshotRecord, faults []ProofFault) ([]SnapshotRecord, error) {
 	old, err := SplitLocalProjection(expected, faults...)
 	if err != nil {
@@ -1446,20 +1369,7 @@ func HydrateLocalProjection(records, expected []SnapshotRecord, faults []ProofFa
 	if !sameLocalRecords(old.Frozen, next.Frozen) {
 		return nil, ErrInvalidProof
 	}
-	hydrated, err := rehydratePendingSnapshotRecords(records)
-	if err != nil {
-		return nil, err
-	}
-	byKey := snapshotRecordMap(hydrated)
-	for _, r := range old.Frozen {
-		byKey[r.Key] = r
-	}
-	hydrated = snapshotRecordValues(byKey)
-	final, err := SplitLocalProjection(hydrated, faults...)
-	if err != nil || !sameLocalRecords(old.Frozen, final.Frozen) {
-		return nil, ErrInvalidProof
-	}
-	return hydrated, nil
+	return records, nil
 }
 
 func sameLocalRecords(a, b []SnapshotRecord) bool {

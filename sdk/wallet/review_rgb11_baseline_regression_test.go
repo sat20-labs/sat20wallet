@@ -56,7 +56,7 @@ func TestReviewRGB11ExplicitSyncControlsRemoteRecoveryApplication(t *testing.T) 
 		_, err = runRGB11ManagedOperation(local, context.Background(), rgb11ManagedOperationNew,
 			func(manager *rgb11Manager) (struct{}, error) {
 				called = true
-				executedFingerprint = walletFingerprint(manager.wallet)
+				executedFingerprint = walletFingerprint(manager.scopeAccount().Wallet)
 				return struct{}{}, nil
 			})
 		if !called || err != nil || executedFingerprint != fingerprint {

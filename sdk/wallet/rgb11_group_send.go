@@ -120,7 +120,7 @@ func (p *rgb11Manager) deliverRGBGroupReceipt(probe *rgb11wallet.PendingTransfer
 		return nil, ErrRGB11Inconsistent
 	}
 	state := &selected.State
-	sender, err := accountWalletID(p.wallet)
+	sender, err := accountWalletID(p.scopeAccount().Wallet)
 	if err != nil || sender != state.SenderAccountID {
 		return nil, ErrRGB11AddressMailbox
 	}
@@ -171,7 +171,7 @@ func (p *rgb11Manager) deliverRGBGroupReceipt(probe *rgb11wallet.PendingTransfer
 		return nil, err
 	}
 	owner := p.accountManagementOwner()
-	committed, err := owner.sendAccountMessage(p.wallet, id, rgbGroupKind, state.ReceiverAccountID, body, true)
+	committed, err := owner.sendAccountMessage(p.scopeAccount().Wallet, id, rgbGroupKind, state.ReceiverAccountID, body, true)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +185,7 @@ func (p *rgb11Manager) deliverRGBGroupReceipt(probe *rgb11wallet.PendingTransfer
 	if err := p.projectionStore.CompareAndSavePendingTransferStates(baseline, items); err != nil {
 		return nil, err
 	}
-	if err := owner.forgetAccountMessage(p.wallet, id); err != nil {
+	if err := owner.forgetAccountMessage(p.scopeAccount().Wallet, id); err != nil {
 		Log.Warnf("delete committed grouped RGB Direct outbox: %v", err)
 	}
 	owner.NotifyAccountChanged()

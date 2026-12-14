@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
-	"maps"
 
 	"github.com/btcsuite/btcd/wire"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
@@ -86,10 +85,10 @@ func (p *Manager) acceptSTPPriorFacts(snapshot *Channel, view *stpRGBEvidenceVie
 	return result, err
 }
 
-// A successful ordinary commit can advance the prior-branch view with its
-// exact locally generated facts. This is publication, not a validator.
-func (p *Manager) publishAcceptedRGBPay(resv *PaymentReservation) {
-	if resv == nil || !resv.RGBRecoveryJournal || p.rgbManager == nil || resv.ChannelEvidence == nil {
+// Payments and BTC exits can advance the prior-branch view after the
+// signed frame commits, provided the RGB funding is unchanged.
+func (p *Manager) publishRGBCommit(resv *RevocationInfo) {
+	if p.rgbManager == nil {
 		return
 	}
 	facts, err := stpRGBPriorReservationEvidence(resv.ChannelEvidence)
@@ -98,6 +97,13 @@ func (p *Manager) publishAcceptedRGBPay(resv *PaymentReservation) {
 	}
 	base := facts.payIndex
 	c := resv.Channel
+	if facts.pinL1Branch {
+		scope, _ := rgbSTPIndexScope(c)
+		if facts.manager != p || facts.channel != c || scope != base.scope ||
+			facts.height != uint64(c.CommitHeight) || facts.useView().complete() != nil {
+			return
+		}
+	}
 	if rgbLiveInventoryDigest(c) != base.inventory {
 		return
 	}
@@ -109,8 +115,9 @@ func (p *Manager) publishAcceptedRGBPay(resv *PaymentReservation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	current := r.stpIndexRoots[c.ChannelId]
-	if current == nil || current.scope != base.scope || current.inventory != base.inventory ||
-		current.tip.epoch != base.tip.epoch || current.tip.projection != base.tip.projection || r.stopping {
+	if r.stpChannels[c.ChannelId] != c || current == nil || current.scope != base.scope || current.inventory != base.inventory ||
+		current.tip.epoch != base.tip.epoch || current.tip.epoch != p.l1CarrierReorgEpoch.Load() ||
+		current.tip.projection != base.tip.projection || r.stopping {
 		return
 	}
 	ready := make(map[[32]byte]rgbSTPBuiltMain)
@@ -135,9 +142,13 @@ func (p *Manager) publishAcceptedRGBPay(resv *PaymentReservation) {
 	next := *current
 	next.commitHeight = c.CommitHeight
 	next.prior = ready
-	roots := maps.Clone(r.stpIndexRoots)
-	roots[c.ChannelId] = &next
-	r.stpIndexRoots = roots
+	next.exitProof = [32]byte{}
+	if facts.pinL1Branch {
+		if ref := c.rgbOwnerRef.Load(); ref.matches(&c.ChannelInDB) && ref.scope == next.scope && ref.digests[0] == next.inventory {
+			next.exitProof = ref.proof
+		}
+	}
+	r.putSTPRoot(c.ChannelId, &next)
 }
 
 // localCommitOutputs is called with the channel read lock already held.
@@ -160,7 +171,7 @@ func (rgb11STPProtocol) localCommitOutputs(p *Manager, c *Channel, tx *wire.MsgT
 
 // Reuse the owner-published proof only for the exact durable local parent.
 // An absent fact (including cold or reorg state) never bars emergency close.
-func (p *Manager) rgbForceProofView(c *Channel, tx *wire.MsgTx, proofs map[string][]byte) stpAssetEvidenceView {
+func (p *Manager) forceCloseProofView(c *Channel, tx *wire.MsgTx, proofs map[string][]byte) stpAssetEvidenceView {
 	raw := proofs[rgb11wallet.Protocol]
 	if len(raw) == 0 || tx == nil {
 		return nil

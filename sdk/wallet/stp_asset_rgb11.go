@@ -3,8 +3,9 @@ package wallet
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -140,9 +141,10 @@ func (p *Manager) stpRGB11Scope(owner common.Wallet) (*rgb11Manager, error) {
 	if owner == nil {
 		return p.captureRGB11NetworkScope(false)
 	}
-	for _, account := range p.localRGB11Accounts() {
-		if account.WalletID == owner.GetId() && account.AccountIndex == owner.GetSubAccount() &&
-			account.Wallet.GetPaymentPubKey().IsEqual(owner.GetPaymentPubKey()) {
+	scope, known := p.localRGB11ScopeForAddress(owner.GetAddress())
+	if known && scope.walletID == owner.GetId() && scope.accountIndex == owner.GetSubAccount() {
+		account, ok := p.materializeLocalRGB11Scope(scope)
+		if ok && account.Wallet.GetPaymentPubKey().IsEqual(owner.GetPaymentPubKey()) {
 			return p.newScopedRGB11Manager(account)
 		}
 	}
@@ -259,50 +261,19 @@ func (protocol rgb11STPProtocol) PrepareInputs(p *Manager, req STPAssetInputRequ
 	if manager == nil {
 		return nil, fmt.Errorf("RGB11 private funding must use its captured wallet")
 	}
-	proofs, blocked, err := manager.readRGB11ProofView()
+	inputs, err := manager.spliceInputs(local, nil, req.Amount, req.ExcludedUtxos)
 	if err != nil {
 		return nil, err
 	}
-	locks, err := manager.utxoLockerL1.lockedUtxoSnapshot(true)
-	if err != nil {
-		return nil, err
-	}
-	if selectionOnly {
-		if err := manager.requireRGB11CurrentL1Branch(); err != nil {
-			return nil, err
+	if !selectionOnly {
+		evidence := manager.evidence
+		if protocol.view != nil {
+			evidence = protocol.view
 		}
-	}
-	sort.Slice(proofs, func(i, j int) bool { return proofs[i].OutPoint < proofs[j].OutPoint })
-	seen := make(map[string]bool)
-	total := indexer.NewDecimal(0, req.Amount.Precision)
-	var inputs []*TxOutput
-	for _, proof := range proofs {
-		if proof == nil || proof.AssetName != *local || seen[proof.OutPoint] || req.ExcludedUtxos[proof.OutPoint] ||
-			(proof.Status != "valid" && proof.Status != "settled") {
-			continue
-		}
-		seen[proof.OutPoint] = true
-		lock := locks[proof.OutPoint]
-		if blocked[proof.OutPoint] || !rgb11CarrierLockAllowsSpend(lock) ||
-			(selectionOnly && (!isRGB11ExactCarrierMarker(lock) || !rgb11ProofIsAvailable(proof, nil))) {
-			continue
-		}
-		output, err := manager.projectionStore.LoadOutput(proof.OutPoint)
-		if err != nil {
-			return nil, err
-		}
-		if _, standard := manager.rgb11StandardSpliceKey(proof, output); !standard {
-			continue
-		}
-		source, err := manager.stpRGB11Funding(output, local)
-		if err != nil {
-			return nil, err
-		}
-		carrierAsset := indexer.AssetInfo{Name: source.AssetName, Amount: source.Amount}
-		if !selectionOnly {
-			evidence := manager.evidence
-			if protocol.view != nil {
-				evidence = protocol.view
+		for _, input := range inputs {
+			source, err := manager.stpRGB11Funding(input, local)
+			if err != nil {
+				return nil, err
 			}
 			validated, err := rgb11wallet.ValidateChannelFunding(context.Background(), source, evidence, nativeproof.Current, GetChainParam().Name)
 			if err != nil {
@@ -311,34 +282,25 @@ func (protocol rgb11STPProtocol) PrepareInputs(p *Manager, req STPAssetInputRequ
 			if err := completeSTPAssetView(protocol.view); err != nil {
 				return nil, err
 			}
-			if validated.Value != source.Value {
+			amount := input.GetAsset(local)
+			if validated.Value != source.Value || validated.Asset.Name != *local || validated.Asset.Amount.Precision != amount.Precision || validated.Asset.Amount.Cmp(amount) != 0 {
 				return nil, fmt.Errorf("RGB11 funding carrier changed")
 			}
-			carrierAsset = validated.Asset
+			input.Assets = indexer.TxAssets{validated.Asset}
 		}
-		if carrierAsset.Amount.Precision != req.Amount.Precision {
-			return nil, fmt.Errorf("RGB11 funding precision changed")
-		}
-		input := output.Clone()
-		input.Assets = indexer.TxAssets{carrierAsset}
-		input.SatBindingMap = nil
-		inputs = append(inputs, input)
-		total = total.Add(&carrierAsset.Amount)
-		if total.Cmp(req.Amount) >= 0 {
-			break
-		}
-	}
-	if total.Cmp(req.Amount) < 0 {
-		return nil, ErrRGB11InsufficientBalance
 	}
 	return &STPAssetInputs{Inputs: inputs}, nil
 }
 
-// Capture exact, currently usable owned carriers from the account projection.
-// This is not an assertion about external co-assets or proof on a peer-owned
-// outpoint. The receiving Core still performs its normal independent admission.
 func (p *rgb11Manager) ownedSpliceOutputs(asset *indexer.AssetName, points []string) ([]*TxOutput, error) {
-	if asset == nil || p.utxoLockerL1 == nil || p.coldCarrierCheckPending() {
+	return p.spliceInputs(asset, points, nil, nil)
+}
+
+// Automatic and explicit funding share one projection and one lock observation.
+// Only the selected inputs reach receipt validation and proof export.
+func (p *rgb11Manager) spliceInputs(asset *indexer.AssetName, points []string, amount *Decimal, excluded map[string]bool) ([]*TxOutput, error) {
+	locker := p.Manager.utxoLockerL1
+	if asset == nil || locker == nil || p.coldCarrierCheckPending() {
 		return nil, fmt.Errorf("%w: local RGB carrier check is incomplete", errSTPRGBEvidenceMissing)
 	}
 	if err := p.requireRGB11CurrentL1Branch(); err != nil {
@@ -346,58 +308,68 @@ func (p *rgb11Manager) ownedSpliceOutputs(asset *indexer.AssetName, points []str
 	}
 	release := p.beginRGB11ReservationRead()
 	defer release()
-	proofs, blocked, err := p.localRGB11ProofView()
+	view, err := p.publishedView()
 	if err != nil {
 		return nil, err
 	}
-	locker := p.utxoLockerL1
-	locks := make(map[string]*LockedUtxo, len(points))
-	if err := func() error {
-		locker.mutex.Lock()
-		defer locker.mutex.Unlock()
-		if err := locker.reload(); err != nil {
-			return err
-		}
-		for _, point := range points {
-			if locker.confirmedL1InputSpent(point) || locker.protectedInputActive(point) {
-				return fmt.Errorf("%w: local splice input %s is consumed or reserved", ErrUtxoReserved, point)
-			}
-			locks[point] = cloneLockedUtxo(locker.lockmap[point])
-		}
-		return nil
-	}(); err != nil {
-		return nil, err
+	locker.mutex.RLock()
+	defer locker.mutex.RUnlock()
+	if locker.loadErr != nil {
+		return nil, locker.loadErr
 	}
-	byPoint := make(map[string]*rgb11wallet.AllocationProof)
-	coasset := make(map[string]bool)
-	for _, proof := range proofs {
-		if proof != nil {
-			if proof.AssetName == *asset {
-				byPoint[proof.OutPoint] = proof
-			} else {
-				coasset[proof.OutPoint] = true
-			}
+	take := func(point string) (*TxOutput, error) {
+		if locker.confirmedL1InputSpent(point) || locker.protectedInputActive(point) {
+			return nil, fmt.Errorf("%w: local splice input %s is consumed or reserved", ErrUtxoReserved, point)
 		}
-	}
-	outputs := make([]*TxOutput, 0, len(points))
-	for _, point := range points {
-		proof, lock := byPoint[point], locks[point]
-		if proof == nil || (proof.Status != "valid" && proof.Status != "settled") ||
-			blocked[point] || coasset[point] || !rgb11ProofIsAvailable(proof, nil) ||
-			!isRGB11ExactCarrierMarker(lock) || !rgb11CarrierLockAllowsSpend(lock) {
+		lock := locker.lockmap[point]
+		if !isRGB11ExactCarrierMarker(lock) || !rgb11CarrierLockAllowsSpend(lock) || !view.index.IsAvailable(point) {
 			return nil, fmt.Errorf("%w: local allocation or carrier protection is unavailable at %s", errSTPRGBEvidenceMissing, point)
 		}
-		output, err := p.projectionStore.LoadOutput(point)
-		if err != nil {
-			return nil, err
-		}
-		if _, standard := p.rgb11StandardSpliceKey(proof, output); !standard || HasMultiAsset(output, asset) {
+		out := view.index.Output(point)
+		if out == nil || !view.splice[point] || view.index.IsMixed(point) || out.GetAsset(asset) == nil || HasMultiAsset(out, asset) {
 			return nil, fmt.Errorf("%w: local RGB splice carrier %s", ErrRGB11AssetPreservation, point)
 		}
-		outputs = append(outputs, output.Clone())
-		delete(byPoint, point) // a duplicate explicit outpoint cannot be admitted
+		result := rgb11wallet.CloneOutput(out)
+		result.SatBindingMap = nil
+		return result, nil
 	}
-	return outputs, nil
+	outputs := make([]*TxOutput, 0, len(points))
+	if amount == nil {
+		seen := make(map[string]bool, len(points))
+		for _, point := range points {
+			if seen[point] {
+				return nil, errSTPRGBEvidenceMissing
+			}
+			seen[point] = true
+			output, err := take(point)
+			if err != nil {
+				return nil, err
+			}
+			outputs = append(outputs, output)
+		}
+		return outputs, nil
+	}
+	total := indexer.NewDecimal(0, amount.Precision)
+	for _, candidate := range view.forScript(nil).Candidates(*asset) {
+		point := candidate.OutPointStr
+		if excluded[point] {
+			continue
+		}
+		output, err := take(point)
+		if err != nil {
+			continue
+		}
+		value := output.GetAsset(asset)
+		if value.Precision != amount.Precision {
+			return nil, fmt.Errorf("RGB11 funding precision changed")
+		}
+		outputs = append(outputs, output)
+		total = total.Add(value)
+		if total.Cmp(amount) >= 0 {
+			return outputs, nil
+		}
+	}
+	return nil, ErrRGB11InsufficientBalance
 }
 
 // Export only actual validated projection objects. The peer independently
@@ -406,27 +378,22 @@ func (p *rgb11Manager) stpRGB11Funding(output *TxOutput, asset *indexer.AssetNam
 	if output == nil || asset == nil || HasMultiAsset(output, asset) {
 		return rgb11wallet.ChannelFunding{}, ErrRGB11AssetPreservation
 	}
-	if err := p.projectionStore.AssertConsistent(output.OutPointStr, *asset); err != nil {
-		p.traceRGB11Broadcast("stp-funding-consistency", "", err)
-		return rgb11wallet.ChannelFunding{}, err
-	}
-	proofs, blocked, err := p.readRGB11ProofView()
+	release := p.beginRGB11ReservationRead()
+	defer release()
+	view, err := p.publishedView()
 	if err != nil {
-		p.traceRGB11Broadcast("stp-funding-proof-view", "", err)
 		return rgb11wallet.ChannelFunding{}, err
 	}
-	if blocked[output.OutPointStr] {
-		p.traceRGB11Broadcast("stp-funding-readiness", "", ErrRGB11Inconsistent)
+	point := output.OutPointStr
+	current, err := view.verifiedOutput(point)
+	if err != nil || current == nil || view.index.IsMixed(point) || current.Value() != output.Value() || !bytes.Equal(current.OutValue.PkScript, output.OutValue.PkScript) {
+		return rgb11wallet.ChannelFunding{}, ErrRGB11AssetPreservation
+	}
+	proof := view.index.Allocation(point, *asset)
+	value := current.GetAsset(asset)
+	requested := output.GetAsset(asset)
+	if proof == nil || value == nil || requested == nil || requested.Precision != value.Precision || requested.Cmp(value) != 0 {
 		return rgb11wallet.ChannelFunding{}, ErrRGB11Inconsistent
-	}
-	for _, proof := range proofs {
-		if proof.OutPoint == output.OutPointStr && proof.AssetName != *asset {
-			return rgb11wallet.ChannelFunding{}, ErrRGB11AssetPreservation
-		}
-	}
-	proof, err := p.projectionStore.LoadProof(output.OutPointStr, *asset)
-	if err != nil || proof == nil {
-		return rgb11wallet.ChannelFunding{}, fmt.Errorf("RGB11 funding proof is unavailable: %w", errRGB11ProjectionEvidence(err))
 	}
 	raw, err := p.projectionStore.LoadObject(proof.ConsignmentHash)
 	if err != nil {
@@ -435,6 +402,10 @@ func (p *rgb11Manager) stpRGB11Funding(output *TxOutput, asset *indexer.AssetNam
 	receipt, err := p.projectionStore.LoadValidationReceipt(proof.ConsignmentHash)
 	if err != nil {
 		return rgb11wallet.ChannelFunding{}, err
+	}
+	digest, err := receipt.Hash()
+	if err != nil || digest != proof.ValidationHash || receipt.ConsignmentHash != proof.ConsignmentHash {
+		return rgb11wallet.ChannelFunding{}, ErrRGB11Inconsistent
 	}
 	var reveals [][]byte
 	for _, allocation := range receipt.Allocations {
@@ -654,40 +625,50 @@ func verifySTPRGB11KnownCoassets(p *Manager, sources map[string]indexer.AssetNam
 }
 
 func checkRGB11Coassets(p *Manager, sources, observed map[string]indexer.AssetName) error {
-	accounts := p.localRGB11Accounts()
-	managers := make([]*rgb11Manager, 0, len(accounts))
-	for _, account := range accounts {
-		manager, err := p.newScopedRGB11Manager(account)
-		if err != nil {
-			return err
-		}
-		managers = append(managers, manager)
+	if len(sources) == 0 {
+		return nil
 	}
-	// Scope construction may read other local state. Only the coherent proof
-	// read itself belongs under this short real-owner reservation gate.
-	owner := p
-	if p.rgbManager != nil {
-		owner = p.rgbManager.rgb11ReservationOwner()
+	p.rgbReservationMu.RLock()
+	defer p.rgbReservationMu.RUnlock()
+	scopes := p.assetScopes()
+	if len(scopes) == 0 {
+		return nil
 	}
+	if p.rgbManager == nil || p.rgbManager.scopeStates == nil {
+		return errL1ViewUnpublished
+	}
+	r := p.rgbManager.scopeStates
+	// A partially built catalog cannot prove the absence of co-assets.
+	var retry map[string]localRGB11AddressScope
 	err := func() error {
-		owner.rgbReservationMu.RLock()
-		defer owner.rgbReservationMu.RUnlock()
-		for _, manager := range managers {
-			proofs, blocked, err := manager.fundingRGB11ProofView(observed)
-			if err != nil {
-				return err
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		for key := range scopes {
+			if r.assetViews[key] == nil {
+				return errL1ViewUnpublished
 			}
-			for point := range sources {
-				if blocked[point] {
-					return ErrRGB11AssetPreservation
-				}
-			}
-			for _, proof := range proofs {
-				if proof == nil {
+		}
+		for point, name := range sources {
+			for key := range r.byPoint[point] {
+				scope, ok := scopes[key]
+				if !ok {
 					continue
 				}
-				if expected, exists := sources[proof.OutPoint]; exists && expected != proof.AssetName {
-					return ErrRGB11AssetPreservation
+				view := r.assetViews[key]
+				if view.faults[point] != nil {
+					if len(observed) == 0 {
+						return ErrRGB11AssetPreservation
+					}
+					if retry == nil {
+						retry = make(map[string]localRGB11AddressScope)
+					}
+					retry[key] = scope
+					continue
+				}
+				for _, proof := range view.index.Allocations(point) {
+					if proof.AssetName != name {
+						return ErrRGB11AssetPreservation
+					}
 				}
 			}
 		}
@@ -696,39 +677,67 @@ func checkRGB11Coassets(p *Manager, sources, observed map[string]indexer.AssetNa
 	if err != nil {
 		return err
 	}
-	if !sameSTPRGB11AccountKeys(accounts, p.localRGB11Accounts()) {
-		return fmt.Errorf("RGB11 local coasset account set changed during validation")
+	// Only authenticated observed spends may revisit an unknown spender.
+	// Keep all other quarantines, including their shared-witness siblings.
+	for _, scope := range retry {
+		account, ok := p.materializeLocalRGB11Scope(scope)
+		if !ok {
+			return ErrRGB11OperationScopeChanged
+		}
+		manager, err := p.newScopedRGB11Manager(account)
+		if err != nil {
+			return err
+		}
+		if err := manager.checkObservedCoassets(sources, observed); err != nil {
+			return err
+		}
+	}
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	for _, scope := range scopes {
+		if scope.generation != p.accountGeneration {
+			return ErrRGB11OperationScopeChanged
+		}
+		break
 	}
 	return nil
 }
 
-func sameSTPRGB11AccountKeys(left, right []localRGB11Account) bool {
-	if len(left) != len(right) {
-		return false
+func (p *rgb11Manager) checkObservedCoassets(sources, observed map[string]indexer.AssetName) error {
+	var seed rgbSelection
+	for point := range sources {
+		seed.points = append(seed.points, point)
 	}
-	keys := make(map[string]bool, len(left))
-	key := func(account localRGB11Account) string {
-		if account.Wallet == nil || account.Wallet.GetPubKey() == nil || account.Wallet.GetPaymentPubKey() == nil {
-			return ""
+	id, err := p.RGB11WalletID()
+	if err != nil {
+		return err
+	}
+	local, err := p.readRGBWindow(id, seed)
+	if err != nil {
+		return err
+	}
+	faults := slices.DeleteFunc(slices.Clone(p.rgb11ScopeState().ProofFaults), func(f rgb11wallet.ProofFault) bool {
+		name, ok := observed[f.OutPoint]
+		return ok && name == f.AssetName && errors.Is(f.Cause, errRGB11SpenderUnknown)
+	})
+	view, err := rgb11wallet.SplitLocalProjection(local.ProjectionRecords, faults...)
+	if err != nil {
+		return err
+	}
+	if _, err := p.protectedRGB11DamagedOutputs(view); err != nil {
+		return err
+	}
+	for point := range sources {
+		if view.Points[point] {
+			return ErrRGB11AssetPreservation
 		}
-		return fmt.Sprintf("%d/%d/%s/%x/%x", account.WalletID, account.AccountIndex, account.Address,
-			account.Wallet.GetPubKey().SerializeCompressed(), account.Wallet.GetPaymentPubKey().SerializeCompressed())
 	}
-	for _, account := range left {
-		identity := key(account)
-		if identity == "" || keys[identity] {
-			return false
+	for _, proof := range view.Proofs {
+		if expected, ok := sources[proof.OutPoint]; ok && expected != proof.AssetName {
+			return ErrRGB11AssetPreservation
 		}
-		keys[identity] = true
 	}
-	for _, account := range right {
-		identity := key(account)
-		if !keys[identity] {
-			return false
-		}
-		delete(keys, identity)
-	}
-	return len(keys) == 0
+	return nil
 }
 
 func (protocol rgb11STPProtocol) TickerFromFunding(p *Manager, name *indexer.AssetName, raw []byte) (*indexer.TickerInfo, error) {
@@ -889,20 +898,17 @@ func (rgb11STPProtocol) walletL1AssetAmounts(p *Manager, address string, name *i
 	if view == nil {
 		return nil, nil, fmt.Errorf("no wallet-local asset projection for the requested address")
 	}
-	view, err = view.forScript(script)
-	if err != nil {
-		return nil, nil, err
+	holdings := view.forScript(script)
+	var available, locked *Decimal
+	read := func(locks map[string]*LockedUtxo) {
+		available, locked = holdings.Balance(*name, assetLockFilter(excluded, locks))
 	}
-	var locks map[string]*LockedUtxo
-	if withLocks && len(view.outputsByAsset[*name]) != 0 {
-		if p.utxoLockerL1 == nil {
-			return nil, nil, ErrL1AssetBalanceUnavailable
-		}
-		locks, err = p.utxoLockerL1.lockedUtxoSnapshot(true)
-		if err != nil {
+	if withLocks && len(holdings.Candidates(*name)) > 0 {
+		if err := p.utxoLockerL1.readAssetLocks(read); err != nil {
 			return nil, nil, err
 		}
+	} else {
+		read(nil)
 	}
-	available, locked := view.amount(name, excluded, locks)
 	return available, locked, nil
 }

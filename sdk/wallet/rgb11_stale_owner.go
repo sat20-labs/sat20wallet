@@ -136,11 +136,11 @@ func (p *Manager) clearRGB11StaleOwner(transferID, ownerHash string) error {
 }
 
 func (p *rgb11Manager) clearRGB11StaleOwner(transferID, ownerHash string) error {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil ||
+	if p == nil || p.projectionStore == nil ||
 		strings.TrimSpace(transferID) == "" || !validDiscardHex(ownerHash, 32) {
 		return ErrRGB11Inconsistent
 	}
-	pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	pending, err := p.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return err
 	}
@@ -153,11 +153,11 @@ func (p *rgb11Manager) clearRGB11StaleOwner(transferID, ownerHash string) error 
 	}
 	baseline := cloneRGB11BroadcastIntent(pending)
 	pending.ReservationID = ""
-	if err := p.rgbManager.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
+	if err := p.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
 		return err
 	}
 	p.NotifyAccountChanged()
-	readback, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	readback, err := p.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return err
 	}
@@ -180,15 +180,15 @@ func (p *rgb11Manager) rgb11OwnerSource(target RGB11StaleLockTarget) (rgb11Owner
 	if target != rgb11StaleLockOnlyTarget {
 		return source, errors.New("maintenance target is not the approved C/4Dmrd owner")
 	}
-	if p == nil || p.status == nil || p.wallet == nil || p.rgbManager == nil ||
-		p.rgbManager.evidence == nil || p.rgbManager.projectionStore == nil || p.db == nil {
+	if p == nil || p.scopeAccount().WalletID == 0 || p.scopeAccount().Wallet == nil ||
+		p.evidence == nil || p.projectionStore == nil || p.Manager.db == nil {
 		return source, ErrRGB11Inconsistent
 	}
-	accountID, err := dkvsAccountID(p.wallet)
+	accountID, err := dkvsAccountID(p.scopeAccount().Wallet)
 	if err != nil || accountID != target.ReceiverAccountID {
 		return source, errors.New("active wallet is not the target receiver scope")
 	}
-	store := p.rgbManager.projectionStore
+	store := p.projectionStore
 	pending, err := store.LoadPendingTransfer(target.TransferID)
 	if err != nil {
 		return source, err
@@ -214,12 +214,12 @@ func (p *rgb11Manager) rgb11OwnerSource(target RGB11StaleLockTarget) (rgb11Owner
 	if err != nil {
 		return source, err
 	}
-	protectedLock, err := loadRGB11RawLock(p.db, rgb11OwnerKeepPoint)
+	protectedLock, err := loadRGB11RawLock(p.Manager.db, rgb11OwnerKeepPoint)
 	if err != nil {
 		return source, err
 	}
 	var targetLock *LockedUtxo
-	targetLock, err = loadRGB11RawLock(p.db, target.OutPoint)
+	targetLock, err = loadRGB11RawLock(p.Manager.db, target.OutPoint)
 	if err != nil && !errors.Is(err, errRGB11LockGone) {
 		return source, err
 	}
@@ -244,13 +244,13 @@ func (p *rgb11Manager) rgb11OwnerSource(target RGB11StaleLockTarget) (rgb11Owner
 		reservationJSON = append(reservationJSON, string(raw))
 	}
 	return rgb11OwnerSource{
-		accountID: accountID, wallet: p.wallet, walletID: p.status.CurrentWallet,
-		subAccount: p.wallet.GetSubAccount(), pending: pending, targetProof: targetProof,
+		accountID: accountID, wallet: p.scopeAccount().Wallet, walletID: p.scopeAccount().WalletID,
+		subAccount: p.scopeAccount().Wallet.GetSubAccount(), pending: pending, targetProof: targetProof,
 		targetLock: targetLock, protectedProof: protectedProof, protectedOutput: protectedOutput,
 		protectedLock: protectedLock, protectedAmount: protectedAmount, transfers: transfers,
 		receiveResv: receiveResv, reservationJSON: reservationJSON,
-		getOutspend: p.rgbManager.evidence.GetOutspend,
-		getRawTx:    p.rgbManager.evidence.GetRawTx, getTxStatus: p.rgbManager.evidence.GetTxStatus,
+		getOutspend: p.evidence.GetOutspend,
+		getRawTx:    p.evidence.GetRawTx, getTxStatus: p.evidence.GetTxStatus,
 	}, nil
 }
 

@@ -292,7 +292,7 @@ func (p *rgb11Manager) currentRGB11SpendOpouts(input rgb11BoundSpendInput) ([]rg
 // reservation's own pending reason is not evidence of a carrier. Its original
 // reason, a new overlay from another scope, or a live proof is such evidence.
 func (p *rgb11Manager) checkRGB11SpendInputsLocked(bindings []rgb11BoundSpendInput, owner string, mustOwn bool) error {
-	locker := p.utxoLockerL1
+	locker := p.Manager.utxoLockerL1
 	for _, input := range bindings {
 		lock := locker.lockmap[input.point]
 		if locker.confirmedL1InputSpent(input.point) {
@@ -330,7 +330,7 @@ func (p *rgb11Manager) checkRGB11SpendInputsLocked(bindings []rgb11BoundSpendInp
 }
 
 func (p *rgb11Manager) reserveRGB11SpendInputs(packet *psbt.Packet, owner string) error {
-	if p.utxoLockerL1 == nil || p.projectionStore == nil {
+	if p.Manager.utxoLockerL1 == nil || p.projectionStore == nil {
 		return ErrRGB11Inconsistent
 	}
 	bindings, err := readRGB11SpendBindings(packet)
@@ -346,7 +346,7 @@ func (p *rgb11Manager) reserveRGB11SpendInputs(packet *psbt.Packet, owner string
 	}
 	release := p.beginRGB11ReservationRead()
 	defer release()
-	return p.utxoLockerL1.tryReserveChecked(points, sdkcommon.UtxoLockRGBPending, owner, claims,
+	return p.Manager.utxoLockerL1.tryReserveChecked(points, sdkcommon.UtxoLockRGBPending, owner, claims,
 		func() error { return p.checkRGB11SpendInputsLocked(bindings, owner, false) }, sdkcommon.UtxoLockRGB)
 }
 
@@ -387,7 +387,7 @@ func rgb11PendingSpendBindings(pending *rgb11wallet.PendingTransfer) (*wire.MsgT
 // of a permit. Do not hold either lock across an irreversible backend request.
 func (p *rgb11Manager) withRGB11SpendInputGate(pending *rgb11wallet.PendingTransfer,
 	durable bool, direct *rgb11DirectDispatch, accept func([]rgb11BoundSpendInput) error) error {
-	if pending == nil || pending.ReservationID == "" || p.utxoLockerL1 == nil || p.projectionStore == nil {
+	if pending == nil || pending.ReservationID == "" || p.Manager.utxoLockerL1 == nil || p.projectionStore == nil {
 		return ErrRGB11AssetPreservation
 	}
 	tx, bindings, err := rgb11PendingSpendBindings(pending)
@@ -409,13 +409,13 @@ func (p *rgb11Manager) withRGB11SpendInputGate(pending *rgb11wallet.PendingTrans
 			}
 		}
 	}
-	locker := p.utxoLockerL1
+	locker := p.Manager.utxoLockerL1
 	locker.mutex.Lock()
 	defer locker.mutex.Unlock()
 	if err := locker.reload(); err != nil {
 		return err
 	}
-	frontier := &p.rgb11ReservationOwner().l1CarrierFrontierMu
+	frontier := &p.accountManagementOwner().l1CarrierFrontierMu
 	frontier.Lock()
 	defer frontier.Unlock()
 	if err := p.requireRGB11CurrentL1Branch(); err != nil {
@@ -439,7 +439,7 @@ func (p *rgb11Manager) pinDurableRGB11Spend(pending *rgb11wallet.PendingTransfer
 }
 
 func (p *rgb11Manager) pinRGB11Spend(pending *rgb11wallet.PendingTransfer, durable bool, direct *rgb11DirectDispatch) (func(), error) {
-	locker := p.utxoLockerL1
+	locker := p.Manager.utxoLockerL1
 	var pinned []rgb11BoundSpendInput
 	err := p.withRGB11SpendInputGate(pending, durable, direct, func(bindings []rgb11BoundSpendInput) error {
 		for _, input := range bindings {

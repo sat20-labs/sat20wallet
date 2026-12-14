@@ -73,6 +73,7 @@ type rgb11ForkCommit struct {
 	ancestor      int64
 	sendOwners    map[string]string
 	sendChanges   map[string]string
+	spends        map[string]*rgb11wallet.BitcoinTxStatus
 }
 
 func validateRGB11L1MonitorCheckpoint(checkpoint *rgb11L1MonitorCheckpoint) error {
@@ -205,8 +206,8 @@ func detectRGB11L1Reorg(previous *rgb11L1MonitorCheckpoint, current RGB11L1Chain
 // prefix for the checkpoint name. Never read the old, unscoped checkpoint:
 // it has no chain identity and cannot establish a reorg on the current chain.
 func (p *rgb11Manager) l1MonitorMetadataKey() string {
-	if p.Manager != nil && p.cfg != nil && p.cfg.Chain != "" {
-		return dbNetworkKeyPrefix(p.cfg.Env, p.cfg.Chain) + rgb11L1MonitorMetadataKey
+	if p.Manager != nil && p.Manager.cfg != nil && p.Manager.cfg.Chain != "" {
+		return dbNetworkKeyPrefix(p.Manager.cfg.Env, p.Manager.cfg.Chain) + rgb11L1MonitorMetadataKey
 	}
 	return dbNetworkKeyPrefix(_env, _chain) + rgb11L1MonitorMetadataKey
 }
@@ -243,6 +244,7 @@ func (p *rgb11Manager) handleL1Reorg(ctx context.Context,
 		return nil, ErrRGB11Inconsistent
 	}
 	p.setRGB11ReconciliationState("reorging")
+	ctx = context.WithValue(ctx, rgb11ReplayKey{}, event)
 	result, err := p.RefreshRGB11State(ctx)
 	var isolated *rgb11IsolatedProofDamage
 	if err != nil && !errors.As(err, &isolated) {
@@ -797,7 +799,6 @@ func (p *rgb11Manager) stageRGB11ForkCommit(batch indexer.WriteBatch, fork *rgb1
 	}
 	return func(committed bool) {
 		if committed {
-			p.invalidateL1AssetView()
 			p.updateRGB11ScopeState(func(state *rgb11ScopeBackupState) { state.ReconciliationState = "idle" })
 		}
 		release()
@@ -824,7 +825,7 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 	if err != nil {
 		return err
 	}
-	current, err := p.readRGB11Local(id)
+	current, err := p.readRGBWindow(id, rgbSelection{fork: event, refresh: true})
 	if err != nil {
 		return err
 	}
@@ -833,10 +834,7 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 		return err
 	}
 	historyOnly := p.rgb11HistoryOnlyReceives(current, view)
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
-	if err != nil {
-		return err
-	}
+	proofs := view.Proofs
 	transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(view.Records)
 	if err != nil {
 		return err
@@ -898,7 +896,8 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 	work := view.Records
 	sendOwners := make(map[string]string)
 	sendChanges := make(map[string]string)
-	sendSpends := make(map[string]int64)
+	sendSpends := make(map[string]*rgb11wallet.BitcoinTxStatus)
+	verifiedSpends := make(map[string]*rgb11wallet.BitcoinTxStatus)
 	confirmedSends := make(map[string]*rgb11wallet.PendingTransfer)
 	seenSends := make(map[string]bool)
 	for _, journal := range journals {
@@ -935,7 +934,7 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 				return errL1BranchRecoveryInProgress
 			}
 			sendOwners[point] = journal.ReservationID
-			sendSpends[point] = status.BlockHeight
+			sendSpends[point] = status
 		}
 		for _, point := range rgb11PendingChangeOutpoints(journal) {
 			sendChanges[point] = journal.ReservationID
@@ -969,8 +968,8 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 		ref := rgb11ProofRecvRef(proof)
 		assignment, linked := receives[ref]
 		stableSpend := proof.Status == "spending" && stableSpends[proof.OutPoint]
-		spentAt := sendSpends[proof.OutPoint]
-		if inputs := spliceInputs[proof.OutPoint]; spentAt == 0 && len(inputs) != 0 && !stableSpend &&
+		consumer := sendSpends[proof.OutPoint]
+		if inputs := spliceInputs[proof.OutPoint]; consumer == nil && len(inputs) != 0 && !stableSpend &&
 			knownSends[proof.OutPoint] == "" {
 			var mined *rgb11wallet.BitcoinTxStatus
 			for _, input := range inputs {
@@ -995,9 +994,9 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 				unknown = true
 				continue
 			}
-			spentAt = mined.BlockHeight
+			consumer = mined
 		}
-		if spentAt > 0 {
+		if consumer != nil {
 			if proof.Status != "spending" {
 				updates = append(updates, rgb11wallet.SnapshotProofUpdate{OutPoint: proof.OutPoint,
 					AssetName: proof.AssetName, Status: "spending", Confirmations: proof.Confirmations})
@@ -1005,11 +1004,12 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 				spent.Status = "spending"
 				proof = &spent
 			}
-			forkSpends[proof.OutPoint] = spentAt
+			forkSpends[proof.OutPoint] = consumer.BlockHeight
+			verifiedSpends[proof.OutPoint] = consumer
 			stableSpend = true
 		}
 		var archive *rgb11SpliceRecipientCompletion
-		if raw, err := p.db.Read(rgb11SpliceRecipientCompleteKey(proof.OutPoint)); err == nil {
+		if raw, err := p.Manager.db.Read(rgb11SpliceRecipientCompleteKey(proof.OutPoint)); err == nil {
 			archive, err = readRGB11SpliceCompletion(raw)
 			if err != nil {
 				unknown = true
@@ -1227,7 +1227,7 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 			return err
 		}
 		forkCommit = &rgb11ForkCommit{before: previous, after: checkpoint, ancestor: ancestor,
-			sendOwners: sendOwners, sendChanges: sendChanges}
+			sendOwners: sendOwners, sendChanges: sendChanges, spends: verifiedSpends}
 	}
 	if len(updates) != 0 || transferChanged || len(forkSpends) != 0 {
 		next := *current
@@ -1279,8 +1279,11 @@ func (p *rgb11Manager) saveRGB11ColdFork(ctx context.Context, auth *rgb11ColdAut
 		!slices.Equal(checkpoint.Blocks, before.Blocks) {
 		return errRGB11StaleLocal
 	}
-	actual, err := p.readRGB11LocalLocked(snapshot.WalletID)
-	if err != nil || rgb11SnapshotChanged(snapshot, actual) {
+	r, key := p.scopeStates, p.rgb11ScopeKey()
+	r.mu.RLock()
+	rev := r.revisions[key]
+	r.mu.RUnlock()
+	if err := snapshot.CheckWindow(p.Manager.db, key, rev, snapshot); err != nil {
 		return errRGB11StaleLocal
 	}
 	return p.scopeStates.finishColdFork(p.rgb11ScopeKey(), auth, func() error {
@@ -1350,7 +1353,6 @@ func (p *rgb11Manager) buildRGB11ForkSend(ctx context.Context, records []rgb11wa
 		}
 		objects[pending.RecipientObjectHash] = rgb11SnapshotObject(records, pending.RecipientObjectHash)
 	}
-	first.LocalConsignment = rgb11SnapshotObject(records, first.LocalObjectHash)
 	for _, change := range first.LocalChanges() {
 		if change.ObjectHash != "" || len(change.Seals) != 0 {
 			objects[change.ObjectHash] = rgb11SnapshotObject(records, change.ObjectHash)
@@ -1430,12 +1432,12 @@ func (p *rgb11Manager) loadRGB11ForkSplices(outputs map[string]*indexer.TxOutput
 	map[string][]rgb11ForkSpliceInput, map[string][]byte, error) {
 	inputs := make(map[string][]rgb11ForkSpliceInput)
 	witnesses := make(map[string][]byte)
-	if len(outputs) == 0 || p.wallet == nil {
+	if len(outputs) == 0 || p.scopeAccount().Wallet == nil {
 		return inputs, witnesses, nil
 	}
-	walletID := p.wallet.GetWalletId()
+	walletID := p.scopeAccount().Wallet.GetWalletId()
 	prefix := []byte(GetDBKeyPrefix() + DB_KEY_RESV + RESV_TYPE_SPLICING + "-")
-	err := p.db.BatchRead(prefix, false, func(key, raw []byte) error {
+	err := p.Manager.db.BatchRead(prefix, false, func(key, raw []byte) error {
 		var saved SplicingDataInDB
 		if DecodeFromBytes(raw, &saved) != nil || string(key) != GetResvKey(RESV_TYPE_SPLICING, saved.Id) ||
 			!saved.IsInitiator || !saved.NeedSendSplicingTx || saved.WalletId != walletID ||
@@ -1496,7 +1498,7 @@ func (p *rgb11Manager) rgb11ForkLocker(faults []rgb11wallet.ProofFault, proofs [
 	}) {
 		return nil, nil
 	}
-	locker := p.utxoLockerL1
+	locker := p.Manager.utxoLockerL1
 	if locker == nil {
 		return nil, ErrRGB11Inconsistent
 	}
@@ -1597,8 +1599,8 @@ func (p *rgb11Manager) refreshClientSpliceAnchor(ctx context.Context, point RGB1
 		return false, errSpliceRemineUnverified
 	}
 	owner := p.accountManagementOwner()
-	record, err := owner.readRGB11SpliceRecipient(rgb11SpliceRecipientKey(proof.OutPoint), archive.Receipt)
-	if err != nil || record.Scope.ID() != p.localAccountScopeForWallet(p.wallet).ID() || record.Asset != proof.AssetName {
+	record, err := readRGB11SpliceRecipient(rgb11SpliceRecipientKey(proof.OutPoint), archive.Receipt)
+	if err != nil || record.Scope.ID() != p.Manager.localAccountScopeForWallet(p.scopeAccount().Wallet).ID() || record.Asset != proof.AssetName {
 		return false, ErrRGB11AssetPreservation
 	}
 	witness, err := decodeRGB11BroadcastTx(archive.Witness)

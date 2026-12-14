@@ -247,6 +247,17 @@ func (p *Manager) actionMonitorThread(ctx context.Context, stop <-chan struct{},
 	if sendTxInL1 {
 		localCtx, cancelLocal := context.WithCancel(ctx)
 		wake := make(chan struct{}, 1)
+		if !p.IsServerMode() && p.rgbManager != nil && p.rgbManager.scopeStates != nil {
+			r := p.rgbManager.scopeStates
+			r.mu.Lock()
+			r.stpWake = wake
+			r.mu.Unlock()
+			defer func() {
+				r.mu.Lock()
+				r.stpWake = nil
+				r.mu.Unlock()
+			}()
+		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)

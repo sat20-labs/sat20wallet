@@ -136,7 +136,7 @@ func TestRGB11ManagedOperationKeepsCapturedScope(t *testing.T) {
 		_, err := runRGB11ManagedOperation(manager, context.Background(), rgb11ManagedOperationRefresh, func(current *rgb11Manager) (struct{}, error) {
 			close(started)
 			<-release
-			if current.status.CurrentAccount != 0 || current.wallet.GetAddress() != originalAddress {
+			if current.scopeAccount().AccountIndex != 0 || current.scopeAccount().Wallet.GetAddress() != originalAddress {
 				return struct{}{}, fmt.Errorf("captured RGB scope followed UI selection")
 			}
 			return struct{}{}, nil

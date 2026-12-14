@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	indexer "github.com/sat20-labs/indexer/common"
@@ -117,7 +118,7 @@ func (p *rgb11Manager) buildRGB11AcceptedConsignmentCandidateWithID(ctx context.
 	snapshot *RGB11WalletSnapshot, requestID string, raw []byte, expectedTxID string,
 	expectedVout *uint32, localTransferID string, direct *rgb11DirectReceipt) (*RGB11WalletSnapshot, *rgb11wallet.ValidationReceipt,
 	*rgb11wallet.TransferState, error) {
-	if p == nil || snapshot == nil || p.rgbManager == nil || p.rgbManager.evidence == nil || len(raw) == 0 {
+	if p == nil || snapshot == nil || p.evidence == nil || len(raw) == 0 {
 		return nil, nil, nil, ErrRGB11Inconsistent
 	}
 	request, err := rgb11ReceiveRequestFromSnapshot(snapshot.EngineRecords, requestID)
@@ -405,7 +406,7 @@ func (p *rgb11Manager) buildRGB11PreparedReceiveCandidate(ctx context.Context,
 	snapshot *RGB11WalletSnapshot, requestID string, raw []byte, expectedTxID string,
 	expectedVout *uint32, localTransferID string, groupProof ...*rgb11wallet.PreparedValidation) (*RGB11WalletSnapshot,
 	*rgb11wallet.ValidationReceipt, error) {
-	if p == nil || snapshot == nil || p.rgbManager == nil || p.rgbManager.evidence == nil || len(raw) == 0 {
+	if p == nil || snapshot == nil || p.evidence == nil || len(raw) == 0 {
 		return nil, nil, ErrRGB11Inconsistent
 	}
 	request, err := rgb11ReceiveRequestFromSnapshot(snapshot.EngineRecords, requestID)
@@ -622,7 +623,7 @@ func (p *rgb11Manager) addRGB11LocalChangeCandidate(ctx context.Context,
 	if pending == nil {
 		return projectionRecords, nil
 	}
-	err := pending.LoadPreservedChanges(func(hash string) ([]byte, error) {
+	err := pending.LoadConsignments(func(hash string) ([]byte, error) {
 		return rgb11SnapshotObject(projectionRecords, hash), nil
 	})
 	if err != nil {
@@ -813,7 +814,7 @@ func (p *rgb11Manager) rgb11ReceiveWitnessStatus(ctx context.Context, state *rgb
 
 func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 	current *RGB11WalletSnapshot, now int64, history ...map[string]bool) (*RGB11WalletSnapshot, *RGB11RefreshResult, error) {
-	if p == nil || current == nil || p.rgbManager == nil || p.rgbManager.evidence == nil {
+	if p == nil || current == nil || p.evidence == nil {
 		return nil, nil, ErrRGB11Inconsistent
 	}
 	candidate := *current
@@ -826,12 +827,18 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
+	// Keep the completeness check for every journal without copying every
+	// historical object. Resolve only the operation being reconciled.
+	objects := make(map[string]bool)
+	for _, record := range candidate.ProjectionRecords {
+		if hash, ok := strings.CutPrefix(record.Key, "object-"); ok && len(record.Value) != 0 {
+			objects[hash] = true
+		}
+	}
 	pendingByID := make(map[string]*rgb11wallet.PendingTransfer, len(pendings))
 	for _, pending := range pendings {
-		pending.RecipientConsignment = rgb11SnapshotObject(candidate.ProjectionRecords, pending.RecipientObjectHash)
-		pending.LocalConsignment = rgb11SnapshotObject(candidate.ProjectionRecords, pending.LocalObjectHash)
-		if pending.RecipientObjectHash != "" && len(pending.RecipientConsignment) == 0 ||
-			pending.LocalObjectHash != "" && len(pending.LocalConsignment) == 0 {
+		if pending.RecipientObjectHash != "" && !objects[pending.RecipientObjectHash] ||
+			pending.LocalObjectHash != "" && !objects[pending.LocalObjectHash] {
 			return nil, nil, fmt.Errorf("%w: pending RGB11 consignment object is missing", ErrRGB11Inconsistent)
 		}
 		pendingByID[pending.State.TransferID] = pending
@@ -883,9 +890,13 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 		}
 	}
 
+	refresh, _ := ctx.(rgb11RefreshContext)
 	for _, state := range transfers {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
+		}
+		if refresh.work != nil && !refresh.work.transfers[state.TransferID] {
+			continue
 		}
 		if state.Direction == "receive" {
 			if len(history) != 0 && history[0][state.TransferID] {

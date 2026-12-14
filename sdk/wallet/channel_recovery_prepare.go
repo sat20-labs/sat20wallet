@@ -7,7 +7,6 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	indexer "github.com/sat20-labs/indexer/common"
-	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 )
 
@@ -68,7 +67,7 @@ func cloneSTPRecoveryChannel(channel *Channel, views ...stpAssetEvidenceView) (*
 	if len(views) != 0 {
 		view = views[0]
 	}
-	frame, err := channel.manager.rgbFundingFrame(channel, view)
+	frame, err := channel.manager.channelFundingFrame(channel, view)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +99,7 @@ func (p *Manager) PrepareCoreRecovery(info *RevocationInfo) (*wwire.CommitSigInf
 }
 
 func (p *Manager) prepareRecoveryReply(info *RevocationInfo, request *wwire.CommitSigInfo) (*wwire.CommitSigInfo, error) {
-	if err := p.checkRGBPayNewState(info); err != nil {
+	if err := p.checkPaymentNewState(info); err != nil {
 		return nil, err
 	}
 	view, err := reservationAssetEvidenceView(info)
@@ -210,8 +209,9 @@ func (p *Manager) AcceptCommitRecovery(info *RevocationInfo, response *wwire.Com
 	if err != nil {
 		return err
 	}
-	if info.RGBRecoveryJournal && info.OldChannel != nil {
-		frame, err := rgbBorrowOldBranch(&candidate.ChannelInDB, &info.OldChannel.ChannelInDB, "remote")
+	payment := info.hasPaymentMaterial()
+	if payment {
+		frame, err := paymentJournalFrame(&candidate.ChannelInDB, &info.OldChannel.ChannelInDB, "remote")
 		if err != nil {
 			return err
 		}
@@ -224,7 +224,7 @@ func (p *Manager) AcceptCommitRecovery(info *RevocationInfo, response *wwire.Com
 	if err := acceptSTPSweepSigs(candidate, response); err != nil {
 		return err
 	}
-	var rgbStage func(indexer.WriteBatch) error
+	var stageProofs func(indexer.WriteBatch) error
 	if err := p.publishSTPSweeps(candidate, remote.Others, func(candidate *Channel) ([]byte, []byte, error) {
 		key := stpPreparedRecoveryKey(candidate)
 		record := stpPreparedRecoveryRecord{Version: 1, ChannelID: candidate.ChannelId,
@@ -246,18 +246,18 @@ func (p *Manager) AcceptCommitRecovery(info *RevocationInfo, response *wwire.Com
 		} else if !errors.Is(err, indexer.ErrKeyNotFound) {
 			return nil, nil, err
 		}
-		if info.RGBRecoveryJournal && candidate.IsPrivateChannel() && len(candidate.AssetFunding[rgb11wallet.Protocol]) != 0 {
+		if payment {
 			var raw []byte
-			raw, rgbStage, err = writeRGBSTPPrepared(p.db, &record)
+			raw, stageProofs, err = p.encodePreparedPayment(&record)
 			return key, raw, err
 		}
 		raw, err := EncodeToBytes(&record)
 		return key, raw, err
 	}, view, func(batch indexer.WriteBatch) error {
-		if rgbStage == nil {
+		if stageProofs == nil {
 			return nil
 		}
-		return rgbStage(batch)
+		return stageProofs(batch)
 	}); err != nil {
 		return err
 	}

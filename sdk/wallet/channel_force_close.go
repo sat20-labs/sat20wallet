@@ -35,30 +35,26 @@ func (p *Manager) ForcelyCloseChannel(channel *Channel, feeRate int64) (string, 
 	proofSource := stored
 	if recovered != nil {
 		proofSource = recovered
-		previous, previousRef := channel.ChannelInDB, channel.rgbOwnerRef.Load()
+		previous := channel.ChannelInDB
 		channel.ChannelInDB = *recovered
-		channel.setRGBOwnerRef([32]byte{})
+		restoreOwners := detachChannelAssetOwners(channel)
 		defer func() {
 			if channel.Status == CS_COMMIT_RECOVERY {
 				channel.ChannelInDB = previous
-				channel.rgbOwnerRef.Store(previousRef)
+				restoreOwners()
 			}
 		}()
 	}
 	// This local backup follows the exact candidate selected above. The
 	// external peer/DKVS encoding is unchanged by the owner-local codec.
-	if err := savePayChannelBackup(p.db, proofSource, canStoreRGBChan(proofSource)); err != nil {
+	if err := p.saveCloseBackup(proofSource); err != nil {
 		return "", "", err
 	}
 	commitTx := channel.LocalCommitment.CommitTx
 	if commitTx == nil {
 		return "", "", fmt.Errorf("can't find lastest commitment TX")
 	}
-	if ref := channel.rgbOwnerRef.Load(); ref != nil && missingLiveRGBBranch(channel, ref) {
-		// VerifyTxWithChannel installs the peer witness. The force-close
-		// package owns that witness; leave the committed owner graph intact.
-		commitTx = commitTx.Copy()
-	}
+	commitTx = protectCloseWitness(channel, commitTx)
 	if proofSource.LocalCommitment == nil || proofSource.LocalCommitment.CommitTx == nil ||
 		proofSource.LocalCommitment.CommitTx.TxID() != commitTx.TxID() {
 		return "", "", fmt.Errorf("local exit proof differs from exact durable commitment")
@@ -67,12 +63,12 @@ func (p *Manager) ForcelyCloseChannel(channel *Channel, feeRate int64) (string, 
 	closeProofs := proofSource.LocalCommitment.AssetProofs
 	var ownerView stpAssetEvidenceView
 	if recovered == nil {
-		ownerView = p.rgbForceProofView(channel, commitTx, closeProofs)
+		ownerView = p.forceCloseProofView(channel, commitTx, closeProofs)
 	}
 	err = p.verifySTPChannelProofsWithView(proofChannel, commitTx, closeProofs, STPOpForceClose, ownerView)
 	if err != nil && ownerView != nil && ownerView.complete() != nil {
-		// A concurrent RGB rewind must not add a readiness prerequisite to
-		// emergency exit. Let the owner use its existing validation instead.
+		// An invalidated cached view must not add a readiness prerequisite to
+		// emergency exit. Use the existing proof validation instead.
 		err = p.verifySTPChannelProofs(proofChannel, commitTx, closeProofs, STPOpForceClose)
 	}
 	if err != nil {

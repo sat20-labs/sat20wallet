@@ -203,7 +203,7 @@ func (p *Manager) RetryPreparedRecovery(channel *Channel) (bool, error) {
 		return false, nil
 	}
 	channel.ChannelInDB = candidate.ChannelInDB
-	channel.setRGBOwnerRef([32]byte{})
+	detachChannelAssetOwners(channel)
 	channel.Mutex.Unlock()
 	generation, err := captureChannelSafetyGeneration(channel)
 	if err != nil {
@@ -225,8 +225,7 @@ func (p *Manager) importPreparedFundingBy(channel *Channel, name string, exclude
 		if name != "" && (protocol.Protocol() == name) == exclude {
 			continue
 		}
-		if len(channel.AssetFunding[protocol.Protocol()]) == 0 &&
-			(protocol.Protocol() != "rgb11" || !hasRGBOwnerMaterial(channel)) {
+		if len(channel.AssetFunding[protocol.Protocol()]) == 0 && !ownsChannelMaterial(channel, protocol.Protocol()) {
 			continue
 		}
 		if settlement, ok := protocol.(STPAssetPreparedFundingSettlement); ok {

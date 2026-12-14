@@ -39,7 +39,21 @@ func (p *Manager) ValidateRGB11ChannelReceipt(ctx context.Context, local common.
 	if err != nil {
 		return err
 	}
-	poolWitness, _, err := p.channelOwnerWitness(local, channelID)
+	if err := p.checkRGB11ReceiptGraph(local, source, validated, chains); err != nil {
+		return err
+	}
+	return chains.stable()
+}
+
+// The caller owns the chain observation and must check its stability after
+// walking the graph. Only the Current result for this exact source can seed it.
+func (p *Manager) checkRGB11ReceiptGraph(local common.Wallet, source *RGB11ChannelSource,
+	validated *nativeproof.Result, chains *settlementChains) error {
+	if validated == nil || validated.Mode != nativeproof.Current || validated.Outpoint != source.Output.OutPointStr ||
+		chains == nil || chains.manager != p {
+		return ErrRGB11Inconsistent
+	}
+	poolWitness, _, err := p.channelOwnerWitness(local, source.ChannelID)
 	if err != nil {
 		return err
 	}
@@ -87,7 +101,7 @@ func (p *Manager) ValidateRGB11ChannelReceipt(ctx context.Context, local common.
 			return fmt.Errorf("RGB11 receipt contains an unrelated descending locator %s", id)
 		}
 	}
-	return chains.stable()
+	return nil
 }
 
 type rgb11ReceiptAllocation struct {

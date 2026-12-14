@@ -5390,7 +5390,7 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 		if !ok {
 			return nil, fmt.Errorf("not RemoteSignMoreData_Contract")
 		}
-		settlement := proofBackedPublicSettlement(p.runtime)
+		settlement := signingSettlement(p.runtime)
 		proofAnchor := settlement != nil && settlement.hasContractDepositAnchor(req)
 		if proofAnchor {
 			if req.Action != INVOKE_API_DEPOSIT {

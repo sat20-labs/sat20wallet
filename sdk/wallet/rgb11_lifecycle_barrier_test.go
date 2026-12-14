@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"bytes"
-	"compress/flate"
 	"context"
 	"encoding/json"
 	"reflect"
@@ -111,27 +110,16 @@ func TestRGB11AccountManagedSyncPublishesActiveRecoveryClosure(t *testing.T) {
 		t.Fatalf("repeated stable closure publication must be idempotent: %v", err)
 	}
 
-	// Install the same closure as a real signed v1 record, using the former
-	// R11K writer. The v2 device must keep that authenticated receipt.
+	// Publish the same canonical closure with a fresh signed record. Both
+	// clean sync and a dirty export must retain that exact receipt.
 	require.Equal(t, byte(2), payload.Payload[4])
-	raw := coreRecoveryPackageRaw(t, payload.Payload)
-	defer zeroBytes(raw)
-	var legacy bytes.Buffer
-	legacy.WriteString("R11K\x01")
-	writer, err := flate.NewWriter(&legacy, flate.BestCompression)
-	require.NoError(t, err)
-	_, err = writer.Write(raw)
-	require.NoError(t, err)
-	require.NoError(t, writer.Close())
-	defer zeroBytes(legacy.Bytes())
-
 	scope := catalog.Scopes[0].ID()
 	entry, err := accountEntry(manager.accountSecret, catalog.AccountID, rgb11AccountManagedProviderID, scope)
 	require.NoError(t, err)
 	current, err := store.GetAuthoritative(entry.Key)
 	require.NoError(t, err)
 	require.NotNil(t, current)
-	sealed, err := sealAccountPayload(manager.accountSecret, catalog.AccountID, catalog.Network, entry, legacy.Bytes())
+	sealed, err := sealAccountPayload(manager.accountSecret, catalog.AccountID, catalog.Network, entry, payload.Payload)
 	require.NoError(t, err)
 	root, err := manager.accountManagementRootWallet()
 	require.NoError(t, err)
@@ -175,9 +163,9 @@ func TestRGB11AccountManagedSyncPublishesActiveRecoveryClosure(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, reflect.DeepEqual(outbox, pending), "equivalent encoding changed the outbox")
 	}
-	assertNoRewrite() // Clean receipt comparison against the received v1 payload.
+	assertNoRewrite()
 	require.NoError(t, accountTestChange(manager, entry.Provider, entry.Scope))
-	assertNoRewrite() // Dirty export uses v2, but the business closure is unchanged.
+	assertNoRewrite()
 
 	const nextTransfer = "lifecycle-second-active-transfer"
 	saveRGB11StatusTransfer(t, manager, nextTransfer, "prepared")

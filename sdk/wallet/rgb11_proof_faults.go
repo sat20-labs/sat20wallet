@@ -63,8 +63,8 @@ func (s *rgb11ImportState) matches(faults []rgb11wallet.ProofFault) bool {
 }
 
 func (p *rgb11Manager) readRGB11SelectedBase(walletID string) (*rgb11ImportState, error) {
-	if p == nil || p.rgbManager == nil || p.engineStore == nil || p.projectionStore == nil ||
-		p.wallet == nil || walletID == "" {
+	if p == nil || p.engineStore == nil || p.projectionStore == nil ||
+		p.scopeAccount().Wallet == nil || walletID == "" {
 		return nil, ErrRGB11Inconsistent
 	}
 	release := p.beginRGB11ReservationRead()
@@ -90,7 +90,7 @@ func (p *rgb11Manager) readRGB11SelectedBase(walletID string) (*rgb11ImportState
 		}
 		state.locks[f.OutPoint] = nil
 	}
-	if err := p.utxoLockerL1.readRGB11FaultLocks(state.locks); err != nil {
+	if err := p.Manager.utxoLockerL1.readRGB11FaultLocks(state.locks); err != nil {
 		return nil, err
 	}
 	return state, nil
@@ -104,23 +104,32 @@ func (p *rgb11Manager) noteRGB11ProofFaults(view *rgb11wallet.LocalProjection) {
 	}
 	changed := false
 	p.updateRGB11ScopeState(func(state *rgb11ScopeBackupState) {
-		faults := append([]rgb11wallet.ProofFault(nil), state.ProofFaults...)
-		seen := make(map[string]bool, len(faults))
-		for _, fault := range faults {
-			seen[fault.OutPoint] = true
-		}
-		for _, fault := range view.Faults {
-			if !seen[fault.OutPoint] {
-				faults = append(faults, fault)
-				seen[fault.OutPoint] = true
-				changed = true
-			}
-		}
-		state.ProofFaults = faults
+		changed = state.addProofFaults(view.Faults)
 	})
 	if changed {
 		p.accountManagementOwner().queueLocalL1AssetUpdate()
 	}
+}
+
+// Published scope state is immutable. Copy only when a new fault is found.
+func (state *rgb11ScopeBackupState) addProofFaults(extra []rgb11wallet.ProofFault) bool {
+	if len(extra) == 0 {
+		return false
+	}
+	known := make(map[string]bool, len(state.ProofFaults))
+	for _, fault := range state.ProofFaults {
+		known[fault.OutPoint] = true
+	}
+	faults := state.ProofFaults[:len(state.ProofFaults):len(state.ProofFaults)]
+	for _, fault := range extra {
+		if !known[fault.OutPoint] {
+			faults = append(faults, fault)
+			known[fault.OutPoint] = true
+		}
+	}
+	changed := len(faults) != len(state.ProofFaults)
+	state.ProofFaults = faults
+	return changed
 }
 
 // Historical projection rows are still needed to validate recovery, but not
@@ -135,7 +144,7 @@ func (p *rgb11Manager) retiredRGB11ProjectionPoints(view *rgb11wallet.LocalProje
 			retired[point] = true
 		}
 	}
-	locker := p.utxoLockerL1
+	locker := p.Manager.utxoLockerL1
 	if locker != nil {
 		locker.mutex.RLock()
 		for point := range view.Outputs {
@@ -153,10 +162,6 @@ func (p *rgb11Manager) retiredRGB11ProjectionPoints(view *rgb11wallet.LocalProje
 	return retired
 }
 
-func (p *rgb11Manager) knownFrozenRGB11Amount(view *rgb11wallet.LocalProjection, point string, name indexer.AssetName) bool {
-	return p.ownsRGB11DamagedCarrier(view.FrozenAmounts[point][name])
-}
-
 // No amount or script is recoverable from a malformed output body. The
 // same-scope proof may quarantine it only with locally authenticated custody
 // and a durable physical carrier/spend record, not an ordinary fee lease.
@@ -164,7 +169,7 @@ func (p *rgb11Manager) protectedRGB11DamagedOutputs(view *rgb11wallet.LocalProje
 	if view == nil || len(view.DamagedCarriers) == 0 {
 		return nil, nil
 	}
-	if p.utxoLockerL1 == nil || p.wallet == nil {
+	if p.Manager.utxoLockerL1 == nil || p.scopeAccount().Wallet == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	for point, binding := range view.DamagedCarriers {
@@ -172,7 +177,7 @@ func (p *rgb11Manager) protectedRGB11DamagedOutputs(view *rgb11wallet.LocalProje
 			return nil, fmt.Errorf("%w: damaged RGB11 output %s is not bound to this account", ErrRGB11Inconsistent, point)
 		}
 	}
-	locker := p.utxoLockerL1
+	locker := p.Manager.utxoLockerL1
 	locker.mutex.RLock()
 	defer locker.mutex.RUnlock()
 	rows := make(map[string]*LockedUtxo, len(view.DamagedCarriers))
@@ -193,7 +198,7 @@ func (p *rgb11Manager) protectedRGB11DamagedOutputs(view *rgb11wallet.LocalProje
 }
 
 func (p *rgb11Manager) ownsRGB11DamagedCarrier(binding *rgb11wallet.CarrierBinding) bool {
-	if binding == nil || binding.LogicalAddress != p.wallet.GetAddress() {
+	if binding == nil || binding.LogicalAddress != p.scopeAccount().Wallet.GetAddress() {
 		return false
 	}
 	if !txscript.IsPayToWitnessScriptHash(binding.ActualPkScript) {
@@ -201,7 +206,7 @@ func (p *rgb11Manager) ownsRGB11DamagedCarrier(binding *rgb11wallet.CarrierBindi
 		// registries or reenter the Manager catalog lock used by Unlock.
 		return p.ownsRGB11Carrier(binding, nil)
 	}
-	if binding.DerivationIndex != p.wallet.GetSubAccount() || binding.CommitmentMethod == "tapret1st" {
+	if binding.DerivationIndex != p.scopeAccount().Wallet.GetSubAccount() || binding.CommitmentMethod == "tapret1st" {
 		return false
 	}
 	channel, err := AddrFromPkScript(binding.ActualPkScript)
@@ -211,7 +216,7 @@ func (p *rgb11Manager) ownsRGB11DamagedCarrier(binding *rgb11wallet.CarrierBindi
 	// Validate against configured signer/public owner registration without
 	// taking GetAllChannels' Manager lock during cold unlock.
 	owner := p.accountManagementOwner()
-	if _, _, err = owner.channelOwnerWitness(p.wallet, channel); err == nil {
+	if _, _, err = owner.channelOwnerWitness(p.scopeAccount().Wallet, channel); err == nil {
 		return true
 	}
 	// A persisted private channel can use a non-current peer after local
@@ -219,10 +224,10 @@ func (p *rgb11Manager) ownsRGB11DamagedCarrier(binding *rgb11wallet.CarrierBindi
 	// locks underneath startup. The account must still be one of the actual
 	// keys in the saved address and redeem script.
 	stored, err := LoadChannelInDB(owner.db, channel)
-	if err != nil || stored.LocalWalletId != p.wallet.GetId() ||
-		stored.LocalChanCfg.WalletId != p.wallet.GetSubAccount() ||
+	if err != nil || stored.LocalWalletId != p.scopeAccount().Wallet.GetId() ||
+		stored.LocalChanCfg.WalletId != p.scopeAccount().Wallet.GetSubAccount() ||
 		stored.LocalChanCfg.PaymentKey == nil || stored.RemoteChanCfg.PaymentKey == nil ||
-		!stored.LocalChanCfg.PaymentKey.IsEqual(p.wallet.GetPaymentPubKey()) {
+		!stored.LocalChanCfg.PaymentKey.IsEqual(p.scopeAccount().Wallet.GetPaymentPubKey()) {
 		return false
 	}
 	redeem, script, err := GetP2WSHscript(stored.LocalChanCfg.PaymentKey.SerializeCompressed(),

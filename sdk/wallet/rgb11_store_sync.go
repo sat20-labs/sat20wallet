@@ -7,6 +7,7 @@ import (
 	"fmt"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	"maps"
+	"slices"
 
 	indexer "github.com/sat20-labs/indexer/common"
 	coreconsignment "github.com/sat20-labs/rgb11/consignment"
@@ -19,8 +20,8 @@ func rgb11SnapshotHasState(snapshot *RGB11WalletSnapshot) bool {
 }
 
 func (p *rgb11Manager) rgb11AccountManagedScopeID() (string, error) {
-	if p == nil || p.status == nil || p.wallet == nil || p.status.CurrentWallet == 0 ||
-		p.wallet.GetSubAccount() != p.status.CurrentAccount {
+	if p == nil || p.scopeAccount().WalletID == 0 || p.scopeAccount().Wallet == nil ||
+		p.scopeAccount().Wallet.GetSubAccount() != p.scopeAccount().AccountIndex {
 		return "", ErrRGB11Inconsistent
 	}
 	owner := p.accountManagementOwner()
@@ -31,9 +32,9 @@ func (p *rgb11Manager) rgb11AccountManagedScopeID() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	fingerprint := walletFingerprint(p.wallet)
+	fingerprint := walletFingerprint(p.scopeAccount().Wallet)
 	for _, scope := range catalog.Scopes {
-		if scope.WalletID == p.status.CurrentWallet && scope.AccountIndex == p.status.CurrentAccount &&
+		if scope.WalletID == p.scopeAccount().WalletID && scope.AccountIndex == p.scopeAccount().AccountIndex &&
 			scope.WalletFingerprint == fingerprint {
 			return scope.ID(), nil
 		}
@@ -58,8 +59,8 @@ func (p *rgb11Manager) importRGB11WalletSnapshot(snapshot *RGB11WalletSnapshot) 
 // importRGB11WalletSnapshotLocal validates the local material before restore.
 // Optional naming evidence during restore is fetched without a shared lock.
 func (p *rgb11Manager) importRGB11WalletSnapshotLocal(snapshot *RGB11WalletSnapshot) error {
-	if p == nil || snapshot == nil || p.rgbManager == nil ||
-		p.rgbManager.engineStore == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || snapshot == nil ||
+		p.engineStore == nil || p.projectionStore == nil {
 		return ErrRGB11Inconsistent
 	}
 	if len(snapshot.ProjectionRecords) != 0 || len(snapshot.EngineRecords) != 0 {
@@ -97,8 +98,8 @@ func (p *rgb11Manager) restoreRGB11AccountSnapshotIfCurrent(snapshot, expected *
 
 func (p *rgb11Manager) restoreRGB11AccountSnapshotIfCurrentMode(snapshot, expected *RGB11WalletSnapshot,
 	localMutation bool, swap *rgb11ImportSwap) error {
-	if p == nil || snapshot == nil || p.rgbManager == nil ||
-		p.rgbManager.engineStore == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || snapshot == nil ||
+		p.engineStore == nil || p.projectionStore == nil {
 		return ErrRGB11Inconsistent
 	}
 	if len(snapshot.ProjectionRecords) != 0 || len(snapshot.EngineRecords) != 0 {
@@ -158,7 +159,7 @@ func (p *rgb11Manager) restoreRGB11AccountSnapshotIfCurrentMode(snapshot, expect
 	if err := p.importRGB11ReservationSnapshotWithMutation(context.Background(), snapshot, tickerInfos, nil, &lockPlan, nil, current, localMutation, nil, swap); err != nil {
 		return err
 	}
-	p.rgbManager.consistencyStatus = status
+	p.consistencyStatus = status
 	if swap != nil {
 		p.publishRGB11ConsistencyStatus()
 	}
@@ -277,9 +278,9 @@ func (p *rgb11Manager) applyRGB11Recovery(current, snapshot *RGB11WalletSnapshot
 		resolved.tickerInfos, resolved.lockReasons, &lockPlan, resolved.checkEvidence, current, localMutation, nil, swap); err != nil {
 		return nil, err
 	}
-	p.rgbManager.consistencyStatus = "ok"
+	p.consistencyStatus = "ok"
 	if len(inconsistent) != 0 {
-		p.rgbManager.consistencyStatus = "broken"
+		p.consistencyStatus = "broken"
 	}
 	if swap != nil {
 		p.publishRGB11ConsistencyStatus()
@@ -295,14 +296,25 @@ func (p *rgb11Manager) applyRGB11Recovery(current, snapshot *RGB11WalletSnapshot
 // inside the existing reservation commit gate before replacing any records.
 func (p *rgb11Manager) applyRGB11CandidateSnapshot(ctx context.Context,
 	current, candidate *RGB11WalletSnapshot) (*RGB11WalletSnapshot, error) {
-	if p == nil || current == nil || candidate == nil || p.rgbManager == nil {
+	if p == nil || current == nil || candidate == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	if current.WalletID != candidate.WalletID || current.AccountIndex != candidate.AccountIndex ||
 		current.EngineBuildID != candidate.EngineBuildID {
 		return nil, ErrRGB11Inconsistent
 	}
-	resolved, err := p.resolveRGB11Local(ctx, candidate)
+	var work *rgb11LocalWork
+	if refresh, ok := ctx.(rgb11RefreshContext); ok {
+		work = refresh.work
+	} else {
+		work = newRGB11LocalWork(ctx)
+	}
+	if work != nil {
+		if err := work.changes(current.ProjectionRecords, candidate.ProjectionRecords); err != nil {
+			return nil, err
+		}
+	}
+	resolved, err := p.resolveRGB11Local(ctx, candidate, work, false)
 	if errors.Is(err, errRGB11TipAdvanced) {
 		return nil, err
 	}
@@ -317,14 +329,21 @@ func (p *rgb11Manager) applyRGB11CandidateSnapshot(ctx context.Context,
 func (p *rgb11Manager) publishRGB11CandidateSnapshot(ctx context.Context,
 	current *RGB11WalletSnapshot, resolved *rgb11ResolvedRecoveryProjection) (*RGB11WalletSnapshot, error) {
 	var err error
-	resolved.snapshot.ProjectionRecords, err = rgb11wallet.HydrateLocalProjection(resolved.snapshot.ProjectionRecords, current.ProjectionRecords, resolved.faults)
+	if err = resolved.checkLocalViews(current); err != nil {
+		return nil, err
+	}
+	// The lock plan and the staged reservation delta must use one preimage.
+	// The independent check under the commit gate still detects later writes.
+	resolved.reservationGuard, err = p.readRGB11SnapshotGuard(current, resolved.snapshot, true)
 	if err != nil {
 		return nil, err
 	}
-	lockPlan, err := p.rgb11SnapshotLockPlan(current, resolved.snapshot, resolved.lockReasons, resolved.faults...)
+	lockPlan, err := rgbLocksFromViews(current, resolved.snapshot, resolved.lockReasons,
+		resolved.reservationGuard.previous, resolved.beforeView, resolved.afterView)
 	if err != nil {
 		return nil, fmt.Errorf("plan RGB11 candidate locks: %w", err)
 	}
+	resolved.work.limitLocks(&lockPlan)
 	lockPlan.carrierValues = resolved.carrierValues
 	lockPlan.ConfirmedMarkers = maps.Clone(resolved.confirmedSpends)
 	lockPlan.LocalObservation = resolved.localObservation
@@ -359,9 +378,9 @@ func (p *rgb11Manager) publishRGB11CandidateSnapshot(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	p.rgbManager.consistencyStatus = "ok"
+	p.consistencyStatus = "ok"
 	if len(inconsistent) != 0 || len(resolved.faults) != 0 {
-		p.rgbManager.consistencyStatus = "broken"
+		p.consistencyStatus = "broken"
 	}
 
 	return resolved.snapshot, nil
@@ -447,7 +466,7 @@ func rgb11SnapshotCarrierLockReasons(records []rgb11wallet.SnapshotRecord) (map[
 }
 
 func (p *rgb11Manager) tickerInfosFromRGB11Snapshot(snapshot *RGB11WalletSnapshot) ([]*indexer.TickerInfo, error) {
-	if p == nil || snapshot == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || snapshot == nil || p.projectionStore == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	return p.tickerInfosFromRGB11Records(snapshot.ProjectionRecords)
@@ -464,7 +483,7 @@ func (p *rgb11Manager) tickerInfosFromRGB11Records(records []rgb11wallet.Snapsho
 		if name.Protocol != rgb11wallet.Protocol || name.String() != ref.AssetName {
 			return nil, ErrRGB11Inconsistent
 		}
-		if info := p.getTickerInfo(name); info != nil {
+		if info := p.Manager.getTickerInfo(name); info != nil {
 			var ext rgb11wallet.TickerExt
 			if json.Unmarshal(info.Content, &ext) != nil || ext.ContractID != ref.ContractID {
 				return nil, ErrRGB11Inconsistent
@@ -490,8 +509,22 @@ func (p *rgb11Manager) tickerInfosFromRGB11Records(records []rgb11wallet.Snapsho
 
 // resolveRGB11Local validates current ownership independently of frozen local
 // faults. The complete candidate and every damaged byte survive the work view.
-func (p *rgb11Manager) resolveRGB11Local(ctx context.Context, full *RGB11WalletSnapshot) (*rgb11ResolvedRecoveryProjection, error) {
+func (p *rgb11Manager) resolveRGB11Local(ctx context.Context, full *RGB11WalletSnapshot, selection *rgb11LocalWork, refresh bool) (*rgb11ResolvedRecoveryProjection, error) {
 	var faults []rgb11wallet.ProofFault
+	if ctx.Value(rgb11SplicePointKey{}) != nil {
+		refresh = false // only the recipient of this exact archived witness
+	}
+	if selection != nil {
+		// Do not clear an unrelated quarantine just because the partial
+		// validation did not encounter it. Refresh retries the exact fault.
+		for _, fault := range p.rgb11ScopeState().ProofFaults {
+			if refresh {
+				selection.points[fault.OutPoint] = true
+			} else if !selection.points[fault.OutPoint] {
+				faults = append(faults, fault)
+			}
+		}
+	}
 	for {
 		view, err := rgb11wallet.SplitLocalProjection(full.ProjectionRecords, faults...)
 		if err != nil {
@@ -499,20 +532,22 @@ func (p *rgb11Manager) resolveRGB11Local(ctx context.Context, full *RGB11WalletS
 		}
 		work := *full
 		work.ProjectionRecords = view.Records
-		var historyOnly map[string]bool
-		// Both passes of an ordinary local refresh start from their own full
-		// view. Recovery, fork replay and internal chain observations keep
-		// the original eager checks, as do scopes with unresolved faults.
-		if _, refresh := ctx.(rgb11RefreshContext); refresh && !p.accountManagementOwner().IsServerMode() &&
-			ctx.Value(rgb11RecoveryAnchorKey{}) == nil && ctx.Value(rgb11ChainObservationKey{}) == nil &&
-			rgb11TrackedCandidateFacts(ctx) == nil && len(view.Outputs) == 0 && len(view.Faults) == 0 && len(view.Frozen) == 0 {
-			state := p.rgb11ScopeState()
-			if state.ReconciliationState == "idle" && state.ColdCarrierCheck == "" &&
-				len(state.ProofFaults) == 0 && len(state.ReservationConflicts) == 0 {
-				historyOnly = p.rgb11HistoryOnlyReceives(full, view)
+		if selection != nil {
+			if rgb11FirstAnchorFrom(ctx) != nil {
+				// The first branch checkpoint must bind all current holdings.
+				// Historical spent outputs are not cold-start candidates.
+				retired := p.retiredRGB11ProjectionPoints(view, nil)
+				for _, proof := range view.Proofs {
+					if !retired[proof.OutPoint] && rgb11wallet.ProofCurrent(proof) {
+						selection.points[proof.OutPoint] = true
+					}
+				}
+			}
+			if err := selection.include(ctx, view, refresh); err != nil {
+				return nil, err
 			}
 		}
-		resolved, err := p.resolveRGB11Recovery(ctx, &work, nil, nil, historyOnly)
+		resolved, err := p.resolveRGB11Recovery(ctx, &work, nil, nil, selection)
 		if err != nil {
 			var fault *rgb11CarrierFault
 			if !errors.As(err, &fault) || view.Points[fault.fault.OutPoint] || ctx.Err() != nil {
@@ -527,8 +562,16 @@ func (p *rgb11Manager) resolveRGB11Local(ctx context.Context, full *RGB11WalletS
 		if err != nil {
 			return nil, err
 		}
+		resolved.work = selection
+		resolved.faults = view.Faults
+		if len(view.Points) == 0 {
+			return resolved, nil
+		}
 		owned := view.Outputs
-		locks := p.utxoLockerL1.GetLockedUtxoList()
+		locks, err := p.Manager.utxoLockerL1.rgbLockRows(slices.Collect(maps.Keys(view.Points)), "")
+		if err != nil {
+			return nil, err
+		}
 		transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(full.ProjectionRecords)
 		if err != nil {
 			return nil, err
@@ -541,7 +584,31 @@ func (p *rgb11Manager) resolveRGB11Local(ctx context.Context, full *RGB11WalletS
 				resolved.lockReasons[point] = sdkcommon.UtxoLockRGBPending
 			}
 		}
-		resolved.faults = view.Faults
 		return resolved, nil
 	}
+}
+
+// Resolve, plan locks and stage exactly the same pair of validated views.
+// Every private commit entry (including splice and issue) comes through here.
+func (r *rgb11ResolvedRecoveryProjection) checkLocalViews(before *RGB11WalletSnapshot) error {
+	if before == nil || r.snapshot == nil {
+		return ErrRGB11Inconsistent
+	}
+	var err error
+	if r.beforeView == nil {
+		r.beforeView, err = rgb11wallet.SplitLocalProjection(before.ProjectionRecords, r.faults...)
+		if err != nil {
+			return err
+		}
+	}
+	if r.afterView == nil {
+		r.afterView, err = rgb11wallet.SplitLocalProjection(r.snapshot.ProjectionRecords, r.faults...)
+		if err != nil {
+			return err
+		}
+	}
+	if !rgb11wallet.SameFrozen(r.beforeView, r.afterView) {
+		return rgb11wallet.ErrInvalidProof
+	}
+	return nil
 }

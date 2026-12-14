@@ -134,10 +134,12 @@ func (p *Manager) buildPunishAssetProofsWithView(channel *Channel, commit *wire.
 	return proofs, nil
 }
 
-func loadSTPPunishRecord(database indexer.KVDB, channelID, commitID string) (*stpPunishRecord, error) {
+// Read the exact signed journal and its transaction IDs without following
+// proof references. Only settlement and authorization need the proof bodies.
+func readPunishJournal(database indexer.KVDB, channelID, commitID string) (*stpPunishRecord, map[string]bool, error) {
 	raw, err := database.Read([]byte(GetPunishTxKey(channelID, commitID)))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var record stpPunishRecord
 	if err := DecodeFromBytes(raw, &record); err != nil {
@@ -147,27 +149,35 @@ func loadSTPPunishRecord(database indexer.KVDB, channelID, commitID string) (*st
 		for _, encoded := range strings.Split(string(raw), "-") {
 			tx, decodeErr := DecodeMsgTx(encoded)
 			if decodeErr != nil {
-				return nil, fmt.Errorf("invalid punishment recovery record: %w", err)
+				return nil, nil, fmt.Errorf("invalid punishment recovery record: %w", err)
 			}
 			canonical, encodeErr := EncodeMsgTx(tx)
 			if encodeErr != nil || canonical != encoded {
-				return nil, fmt.Errorf("invalid plain punishment transaction encoding")
+				return nil, nil, fmt.Errorf("invalid plain punishment transaction encoding")
 			}
 			record.Transactions = append(record.Transactions, tx)
 		}
 	}
 	if record.Version != 1 || record.ChannelID != channelID || record.CommitTxID != commitID || len(record.Transactions) == 0 {
-		return nil, fmt.Errorf("invalid punishment recovery record")
+		return nil, nil, fmt.Errorf("invalid punishment recovery record")
 	}
 	allowed := map[string]bool{commitID: true}
 	for _, tx := range record.Transactions {
 		id, err := rgbSTPTxID(tx)
 		if err != nil || id == "" {
-			return nil, fmt.Errorf("invalid asset punishment transaction")
+			return nil, nil, fmt.Errorf("invalid asset punishment transaction")
 		}
 		allowed[id] = true
 	}
-	if err := readOwnRGBPunish(database, &record, allowed); err != nil {
+	return &record, allowed, nil
+}
+
+func loadSTPPunishRecord(database indexer.KVDB, channelID, commitID string) (*stpPunishRecord, error) {
+	record, allowed, err := readPunishJournal(database, channelID, commitID)
+	if err != nil {
+		return nil, err
+	}
+	if err := readOwnRGBPunish(database, record, allowed); err != nil {
 		return nil, err
 	}
 	for id, proofs := range record.Proofs {
@@ -180,7 +190,7 @@ func loadSTPPunishRecord(database indexer.KVDB, channelID, commitID string) (*st
 			}
 		}
 	}
-	return &record, nil
+	return record, nil
 }
 
 // A mempool acknowledgement is not an asset settlement receipt. On failure the

@@ -9,6 +9,8 @@ import (
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
+var errRGB11CoreBehind = fmt.Errorf("%w: Core has not applied this carrier evidence height", errRGB11StaleLocal)
+
 type rgb11PublicationFrontierKey struct{}
 
 type rgb11RecoveryFrontierKey struct{}
@@ -236,7 +238,7 @@ func (p *rgb11Manager) stageRGB11CommitFrontier(batch indexer.WriteBatch, public
 		}
 		if now.point.Height != point.Height {
 			release()
-			return nil, fmt.Errorf("%w: Core has not applied this carrier evidence height", errRGB11StaleLocal)
+			return nil, errRGB11CoreBehind
 		}
 		if !now.point.valid() {
 			// The existing Core idle consumer can save H without a hash.

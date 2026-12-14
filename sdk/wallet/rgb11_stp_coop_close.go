@@ -8,38 +8,32 @@ import (
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
-// PrepareRGBCoopClose pins owner-published exact funding before the STP
-// channel lock. The close constructs a new candidate, not a new L1 input.
-func (p *Manager) PrepareRGBCoopClose(channel *Channel) (*ChannelReservationEvidence, error) {
-	if channel == nil || !channel.IsPrivateChannel() {
+// Both callers already hold the channel lock. Read the published assets
+// locally without acquiring that lock again or querying Bitcoin.
+func (p *Manager) closingAssetView(c *Channel) (stpAssetEvidenceView, error) {
+	if !c.IsPrivateChannel() || !channelRequiresPrivateMaterial(c, c.LocalCommitment) && !channelRequiresPrivateMaterial(c, c.RemoteCommitment) {
 		return nil, nil
 	}
-	root, err := p.needRGBSTPPayIndex(channel, rgb11wallet.Protocol, true)
-	if err != nil || root == nil {
+	root, err := p.publishedRootLocked(c)
+	if err != nil {
 		return nil, err
 	}
-	facts, err := p.prepPublishedRGBPay(channel, nil, nil, root)
+	if root == nil {
+		return nil, errSTPRGBEvidenceMissing
+	}
+	facts, err := p.publishedFactsLocked(c, nil, nil, root)
 	if err != nil {
 		return nil, err
 	}
 	facts.coopClose = true
-	return wrapChannelReservationEvidence(rgb11wallet.Protocol, facts, facts.useView().complete())
+	if err := facts.ValidateForChannel(c, nil); err != nil {
+		return nil, err
+	}
+	view := facts.useView()
+	return view, view.complete()
 }
 
-func (p *Manager) CheckRGBCoopClose(e *ChannelReservationEvidence) error {
-	if e == nil {
-		return nil
-	}
-	return completeSTPAssetView(e.useView())
-}
-
-// SaveRGBCoopClose commits the already signed local private close and its
-// owner reference before either chain can observe the transaction. It does
-// not change the cooperative protocol, external backup or ordinary fallback.
-func (p *Manager) SaveRGBCoopClose(resv *ClosingReservation) (bool, error) {
-	if resv == nil || resv.Channel == nil {
-		return false, nil
-	}
+func (p *Manager) storeCloseProofs(resv *ClosingReservation) (bool, error) {
 	c := resv.Channel
 	if len(c.ClosingAssetProofs[rgb11wallet.Protocol]) == 0 {
 		return false, nil
@@ -49,12 +43,12 @@ func (p *Manager) SaveRGBCoopClose(resv *ClosingReservation) (bool, error) {
 	frame := &c.ChannelInDB
 	if !reuseOwner {
 		var err error
-		frame, err = p.rgbFundingFrame(c, resv.CloseEvidence.useView())
+		frame, err = p.channelFundingFrame(c, c.closePlan.view)
 		if err != nil {
 			return true, err
 		}
 		if !canStoreRGBChan(frame) {
-			return false, nil
+			return true, errSTPRGBEvidenceMissing
 		}
 	}
 	if resv.CloseTx == nil || !resv.CloseTx.HasWitness() || resv.DeAnchorTx == nil ||

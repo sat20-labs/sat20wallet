@@ -108,6 +108,106 @@ func (p *Manager) clientRGB11SpliceIn(own *SplicingReservation) bool {
 		len(own.AssetProofs[rgb11wallet.Protocol]) != 0
 }
 
+// The host already owns these two indexes. A manual refresh must include
+// an in-flight splice even though it has no ordinary RGB send journal.
+// These inputs select work only. The resolver still needs independent
+// Bitcoin evidence and the exact RGB consumer before retiring a proof.
+func (p *rgb11Manager) rgbSpliceInputs() ([]string, error) {
+	owner := p.accountManagementOwner()
+	if owner.IsServerMode() {
+		return nil, nil
+	}
+	scope := p.rgb11ScopeKey()
+	var points []string
+	add := func(tx *wire.MsgTx) {
+		if tx == nil {
+			return
+		}
+		for _, input := range tx.TxIn {
+			if input != nil {
+				points = append(points, input.PreviousOutPoint.String())
+			}
+		}
+	}
+	// The monitor advances reservation status independently. Inspect the
+	// same detached row as processRGBSplices, never its mutable fields.
+	for id, resv := range owner.assetSpliceWork() {
+		if resv == nil || !resv.IsInitiator || resv.AssetName == nil || resv.AssetName.Protocol != rgb11wallet.Protocol ||
+			rgb11StorageScope(resv.WalletId.Id, resv.WalletId.SubAccountId) != scope {
+			continue
+		}
+		raw, err := owner.db.Read([]byte(GetResvKey(RESV_TYPE_SPLICING, id)))
+		if errors.Is(err, indexer.ErrKeyNotFound) {
+			continue // already closed or negotiation not yet persisted
+		}
+		if err != nil {
+			return nil, err
+		}
+		var data SplicingReservation
+		if err := DecodeFromBytes(raw, &data.SplicingDataInDB); err != nil {
+			return nil, err
+		}
+		if data.Id != id || data.WalletId != resv.WalletId {
+			return nil, ErrRGB11Inconsistent
+		}
+		if (data.Status == RS_SPLICINGIN_STARTED || data.Status == RS_SPLICINGIN_BROADCASTED) &&
+			owner.clientRGB11SpliceIn(&data) {
+			add(data.SplicingTx)
+		}
+	}
+	parents, err := p.rgbPreparedParents(scope)
+	if err != nil {
+		return nil, err
+	}
+	for _, tx := range parents {
+		add(tx)
+	}
+	if len(points) == 0 {
+		return nil, nil
+	}
+	view, err := p.localL1AssetView()
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(points, func(point string) bool {
+		_, owned := view.carriers[point]
+		return !owned
+	}), nil
+}
+
+// After a lost peer response the durable recovery candidate may be
+// the only remaining reference to the parent's inputs. Resolve the
+// channel of the captured account even if the user has since switched.
+func (p *rgb11Manager) rgbPreparedParents(scope string) ([]*wire.MsgTx, error) {
+	owner := p.accountManagementOwner()
+	owner.mutex.RLock()
+	if len(owner.channelMap) == 0 || owner.serverNode == nil || owner.serverNode.Pubkey == nil {
+		owner.mutex.RUnlock()
+		return nil, nil
+	}
+	peer := owner.serverNode.Pubkey.SerializeCompressed()
+	owner.mutex.RUnlock()
+	id, err := GetP2WSHaddress(peer, p.scopeAccount().Wallet.GetPaymentPubKey().SerializeCompressed())
+	if err != nil {
+		return nil, err
+	}
+	channel := owner.GetChannel(id)
+	if channel == nil {
+		return nil, nil
+	}
+	channel.Mutex.RLock()
+	snapshot := &Channel{ChannelInDB: channel.ChannelInDB}
+	channel.Mutex.RUnlock()
+	if snapshot.Status != CS_COMMIT_RECOVERY || rgb11StorageScope(snapshot.LocalWalletId, snapshot.LocalChanCfg.WalletId) != scope {
+		return nil, nil
+	}
+	record, err := owner.readSTPPreparedRecovery(snapshot)
+	if err != nil || record == nil || len(record.Candidate.AssetFunding[rgb11wallet.Protocol]) == 0 {
+		return nil, err
+	}
+	return record.Candidate.FundingParents, nil
+}
+
 var errRGB11SpliceInPending = errors.New("RGB11 splice-in confirmation unavailable")
 
 func (p *Manager) confirmedSpliceInFacts(tx *wire.MsgTx, pkg *rgb11wallet.ChannelPackage, observed ...*bitcoinMonitorTip) (*rgb11CandidateEvidence, error) {
@@ -390,7 +490,7 @@ func (p *rgb11Manager) importObservedRGB11ChannelTransfer(ctx context.Context, t
 
 func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Context, tx *wire.MsgTx,
 	pkg *rgb11wallet.ChannelPackage, onlyRecipient string) (*RGB11ImportResult, error) {
-	if p == nil || p.projectionStore == nil || p.evidence == nil || p.wallet == nil || tx == nil || pkg == nil || len(pkg.Steps) == 0 {
+	if p == nil || p.projectionStore == nil || p.evidence == nil || p.scopeAccount().Wallet == nil || tx == nil || pkg == nil || len(pkg.Steps) == 0 {
 		return nil, ErrRGB11Inconsistent
 	}
 	last := pkg.Steps[len(pkg.Steps)-1]
@@ -415,7 +515,7 @@ func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Con
 	if err != nil {
 		return nil, err
 	}
-	walletScript, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	walletScript, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		return nil, err
 	}
@@ -423,9 +523,12 @@ func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Con
 	if err != nil {
 		return nil, err
 	}
-	// Revalidate the complete local material with this observed consumer. An
-	// old proof fault must not prevent its actual settlement from reconciling.
-	current, err := p.readRGB11Local(walletID)
+	seed := rgbSelection{txs: []string{tx.TxID()}}
+	for _, input := range tx.TxIn {
+		seed.points = append(seed.points, input.PreviousOutPoint.String())
+	}
+	seed.addReceipt(history.MaterialReceipt)
+	current, err := p.readRGBWindow(walletID, seed)
 	if err != nil {
 		return nil, err
 	}
@@ -444,10 +547,7 @@ func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Con
 	if err != nil {
 		return nil, err
 	}
-	previousProofs, err := rgb11wallet.ProofsFromProjectionSnapshot(local.Records)
-	if err != nil {
-		return nil, err
-	}
+	previousProofs := local.Proofs
 	previousOutputs := local.Outputs
 	for _, input := range tx.TxIn {
 		if local.Points[input.PreviousOutPoint.String()] {
@@ -512,7 +612,7 @@ func (p *rgb11Manager) importObservedRGB11ChannelTransferAttempt(ctx context.Con
 			if spend.SpendingTx == "" {
 				// A later splice may consume this old wallet change. Use only this
 				// channel's retained transaction as a candidate for a confirmed spend.
-				observed, err = p.confirmedRGB11ParentSpend(p.evidence, last.Context.ChannelID, *point)
+				observed, err = p.Manager.confirmedRGB11ParentSpend(p.evidence, last.Context.ChannelID, *point)
 				if err != nil {
 					return nil, err
 				}

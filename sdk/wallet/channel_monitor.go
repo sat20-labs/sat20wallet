@@ -332,7 +332,7 @@ func (p *Manager) HandleChannelReservationStatus(sendTxInL1 bool) {
 			case CS_CLOSING_STARTED:
 				_ = p.HandleClosingStarted(resv)
 			case CS_CLOSING_BROADCASTED, CS_CLOSING_CONFIRMED:
-				if resv.RGBProofRef != ([32]byte{}) {
+				if hasCloseProof(&resv.ClosingDataInDB) {
 					_ = p.HandleChannelClosed(resv)
 					continue
 				}
@@ -718,9 +718,7 @@ func ownedSpliceInReady(resv *SplicingReservation) bool {
 }
 
 func (p *Manager) HandleSplicingInChannelReady(resv *SplicingReservation) error {
-	if p.needsRGBExpandIndex(resv) {
-		p.publishRGBExpand(resv)
-	}
+	p.publishExpansion(resv)
 	Log.Infof("handleSplicingInChannelReady channel ready: %s", resv.ChannelId)
 	detachOwner := ownedSpliceInReady(resv)
 	resv.Status = RS_CLOSED
@@ -728,7 +726,7 @@ func (p *Manager) HandleSplicingInChannelReady(resv *SplicingReservation) error 
 		return err
 	}
 	if detachOwner {
-		p.stripSettledRGBSplice(resv)
+		p.stripSettledSpliceSnapshot(resv)
 	}
 	if resv.NeedSendSplicingTx {
 		p.SendMessageToUpper(MSG_SPLICING_IN, resv.ChannelId)
@@ -746,21 +744,6 @@ func (p *Manager) HandleSplicingInChannelReady(resv *SplicingReservation) error 
 		Status:   resv.Status,
 	})
 	return nil
-}
-
-// The terminal owner snapshot is durable by this stage. A newer operation
-// or a detached old reservation must not mutate the current shared Channel.
-func (p *Manager) stripSettledRGBSplice(resv *SplicingReservation) {
-	c := resv.Channel
-	if c == nil || c.rgbOwnerRef.Load() == nil {
-		return
-	}
-	c.Mutex.Lock()
-	defer c.Mutex.Unlock()
-	if c.Status != CS_READY || p.GetChannel(c.ChannelId) != c || c.ResvId != 0 && c.ResvId != resv.Id {
-		return
-	}
-	c.stripOwnedRGBLive()
 }
 
 func (p *Manager) HandleSplicingOutStarted(resv *SplicingReservation) error {
@@ -837,7 +820,7 @@ func (p *Manager) HandleSplicingOutChannelReady(resv *SplicingReservation) error
 		}
 	}
 	if ordinaryPrivateSpliceOut(resv) {
-		p.stripSettledRGBSplice(resv)
+		p.stripSettledSpliceSnapshot(resv)
 	}
 	p.SendMessageToUpper(MSG_SPLICING_OUT, resv.ChannelId)
 	if resv.IsInitiator && resv.Channel != nil && resv.Channel.PeerRPC != nil {
@@ -885,11 +868,11 @@ func (p *Manager) HandleChannelClosed(resv *ClosingReservation) error {
 		return fmt.Errorf("invalid closing reservation")
 	}
 	proofs := resv.Channel.ClosingAssetProofs
-	if resv.RGBProofRef != ([32]byte{}) {
-		if _, ok := p.forceCloseReady(resv.RGBProofRef); !ok {
-			return errRGB11SpliceInPending
+	if hasCloseProof(&resv.ClosingDataInDB) {
+		if _, ok := p.confirmedCloseHeight(&resv.ClosingDataInDB); !ok {
+			return errCloseSettlementPending
 		}
-		proofs = hideRGBProof(proofs)
+		proofs = remainingCloseProofs(&resv.ClosingDataInDB, proofs)
 	}
 	if err := p.ImportSTPChannelSettlement(resv.Channel.ClosingTx, proofs); err != nil {
 		return err

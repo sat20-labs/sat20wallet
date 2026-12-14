@@ -47,7 +47,7 @@ type IndexerRPCClientMgr struct {
 	active      IndexerRPCClient
 	ticker      *time.Ticker
 	stop        chan struct{}
-	localAssets *Manager // Bitcoin wallet-local asset index; nil for SatoshiNet
+	localAssets localL1Index // Bitcoin wallet-local asset index; nil for SatoshiNet
 
 	mutex sync.RWMutex
 }
@@ -431,7 +431,7 @@ func (p *IndexerRPCClientMgr) GetAssetSummaryWithAddress(address string) *indexe
 }
 func (p *IndexerRPCClientMgr) getAssetSummary(address string) (*indexerwire.AssetSummary, error) {
 	if p.localAssets != nil {
-		summary, _, err := p.localAssets.readOnlineL1AssetSummary(address, true)
+		summary, err := p.localAssets.indexedSummary(address)
 		return summary, err
 	}
 	return p.getActiveIndexer().GetAssetSummaryWithAddress(address), nil
@@ -457,12 +457,7 @@ func (p *IndexerRPCClientMgr) GetUtxoListWithTicker(address string, ticker *swir
 	}
 	rows := p.getActiveIndexer().GetUtxoListWithTicker(address, ticker)
 	if p.localAssets != nil && ticker != nil && indexer.IsPlainAsset(ticker) {
-		view, _, err := p.localAssets.l1AddressQuery(address)
-		if err != nil {
-			Log.Warnf("plain Bitcoin outputs for %s: %v", address, err)
-			return nil
-		}
-		plain, err := p.localAssets.classifyL1PlainRows(rows, view)
+		plain, err := p.localAssets.plainOutputs(address, rows)
 		if err != nil {
 			Log.Warnf("plain Bitcoin outputs for %s: %v", address, err)
 			return nil
@@ -538,7 +533,7 @@ func (p *IndexerRPCClientMgr) GetUnusableUtxosWithAddress(address string) ([]*Tx
 		if row == nil {
 			return nil, fmt.Errorf("missing unusable output for %s", address)
 		}
-		held, err := p.localAssets.utxoLockerL1.mayHaveRGB11Carrier(row.OutPointStr)
+		held, err := p.localAssets.isLocalCarrier(row.OutPointStr)
 		if err != nil {
 			return nil, err
 		}
@@ -627,11 +622,7 @@ func (p *IndexerRPCClientMgr) BroadCastTxs_SatsNet(tx []*swire.MsgTx) error {
 }
 func (p *IndexerRPCClientMgr) GetTickInfo(assetName *swire.AssetName) *indexer.TickerInfo {
 	if p.localAssets != nil && walletL1AssetProtocol(assetName) != nil {
-		info, err := p.localAssets.localRGB11TickerInfo(assetName)
-		if err != nil {
-			return nil
-		}
-		return info
+		return p.localAssets.indexedTicker(assetName)
 	}
 	return p.getActiveIndexer().GetTickInfo(assetName)
 }

@@ -24,7 +24,7 @@ func (p *Manager) needsRGBExpandIndex(resv *SplicingReservation) bool {
 	return ordinaryRGBExpand(resv) && p.rgbManager != nil && resv.Channel.rgbOwnerRef.Load() != nil
 }
 
-func (p *Manager) captureRGBExpand(resv *SplicingReservation) {
+func (p *Manager) captureExpansion(resv *SplicingReservation) {
 	if !ordinaryRGBExpand(resv) || p.rgbManager == nil {
 		return
 	}
@@ -107,7 +107,7 @@ func (p *Manager) publishRGBExpand(resv *SplicingReservation) bool {
 	base, tip := r.stpIndexRoots[c.ChannelId], r.stpReconciledTip
 	r.mu.RUnlock()
 	if base == nil || scope != base.scope || !sameRGBPaySources(base.sources, inventory.Sources) ||
-		base.tip.epoch != tip.epoch || base.tip.projection != tip.projection || tip.point.Hash == "" {
+		base.tip.epoch != tip.epoch || tip.point.Hash == "" {
 		return false
 	}
 	facts := make(map[[32]byte]rgbSTPBuiltMain)
@@ -132,28 +132,24 @@ func (p *Manager) publishRGBExpand(resv *SplicingReservation) bool {
 		return false
 	}
 	next := *base
-	next.expansionCommitHeight = c.CommitHeight
 	next.tip, next.commitHeight = tip, c.CommitHeight
 	next.prior, next.inventory = facts, inventoryHash
 	next.inventoryRaw = bytes.Clone(raw)
 	next.lastPackage = inventory.LastPackage
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.stopping || r.stpReconciledTip != tip ||
+	if r.stopping || r.stpChannels[c.ChannelId] != c || r.stpIndexRoots[c.ChannelId] != base || r.stpReconciledTip != tip ||
 		tip.epoch != p.l1CarrierReorgEpoch.Load() || tip.projection != r.stpProjectionEpoch {
 		return false
 	}
-	roots := maps.Clone(r.stpIndexRoots)
-	roots[c.ChannelId] = &next
-	r.stpIndexRoots = roots
+	r.putSTPRoot(c.ChannelId, &next)
 	return true
 }
 
-// Bind exact already accepted RGB roots to this non-RGB expansion. Holding
-// the channel lock fixes both old signed roles and all RGB funding inputs;
-// only the new non-RGB carrier can change. Continuations keep that exact root
-// on a same-branch tip advance, like ordinary payment continuations.
-func (p *Manager) bindRGBExpandRoot(c *Channel, f, prior *stpRGBReservationEvidence) bool {
+// A non-RGB expansion or plain BTC exit can change the channel point
+// while retaining the exact same RGB funding. The channel lock fixes
+// both old signed roles. A same-branch extension preserves that evidence.
+func (p *Manager) bindUnchangedRGBRoot(c *Channel, f, prior *stpRGBReservationEvidence) bool {
 	if c == nil || f == nil || !c.IsPrivateChannel() || f.channel != c || p.rgbManager == nil ||
 		c.LocalCommitment == nil || c.RemoteCommitment == nil || c.LocalCommitment.CommitTx == nil ||
 		c.RemoteCommitment.CommitTx == nil || len(f.capturedInventory) == 0 {
@@ -211,4 +207,58 @@ func (p *Manager) bindRGBExpandRoot(c *Channel, f, prior *stpRGBReservationEvide
 		f.builtRGBMain = maps.Clone(prior.builtRGBMain)
 	}
 	return true
+}
+
+func (p *Manager) publishExpansion(resv *SplicingReservation) {
+	if p.needsRGBExpandIndex(resv) {
+		p.publishRGBExpand(resv)
+	}
+}
+
+func admittedSpliceInputs(view stpAssetEvidenceView, points []string) ([]*TxOutput, bool, error) {
+	v, ok := view.(*stpRGBEvidenceView)
+	if !ok || v.facts.spliceAdmission == nil {
+		return nil, false, nil
+	}
+	inputs, err := v.facts.spliceAdmission.readInputs(points)
+	return inputs, true, err
+}
+
+// The terminal owner snapshot is durable by this stage. A newer operation
+// or a detached old reservation must not mutate the current shared Channel.
+func (p *Manager) stripSettledSpliceSnapshot(resv *SplicingReservation) {
+	c := resv.Channel
+	if c == nil || c.rgbOwnerRef.Load() == nil {
+		return
+	}
+	c.Mutex.Lock()
+	defer c.Mutex.Unlock()
+	if c.Status != CS_READY || p.GetChannel(c.ChannelId) != c || c.ResvId != 0 && c.ResvId != resv.Id {
+		return
+	}
+	c.stripOwnedRGBLive()
+}
+
+func (p *Manager) saveSpliceInSnapshot(resv *SplicingReservation) error {
+	c := resv.Channel
+	// An indexed asset can still advance a commitment with RGB funding.
+	compact := canStoreRGBChan(&c.ChannelInDB) || hasRGBOwnerMaterial(c)
+	if resv.NeedSendSplicingTx {
+		compact = useRGBSpliceSnapshot(c, resv.AssetName) || c.rgbOwnerRef.Load() != nil
+	}
+	if !compact {
+		return p.saveRuntimeChannel(c, false)
+	}
+	if err := p.saveRuntimeChannel(c, true, resv.ChannelEvidence.useView()); err != nil {
+		return err
+	}
+	// A first splice into a plain channel updates its existing instance.
+	// There is no EnableChannel event for that transition. Never enqueue
+	// an old negotiation or a detached recovery candidate.
+	p.mutex.RLock()
+	if p.channelMap[c.ChannelId] == c {
+		p.trackChannelAssets(c, true)
+	}
+	p.mutex.RUnlock()
+	return nil
 }

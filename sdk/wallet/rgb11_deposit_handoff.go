@@ -351,11 +351,11 @@ func (h *rgb11DepositHandoff) stageMappedEffect(ctx context.Context, p *rgb11Man
 	if err := h.checkEvidence(ctx); err != nil {
 		return err
 	}
-	locker := p.utxoLockerL1
+	locker := p.Manager.utxoLockerL1
 	if locker == nil {
 		return ErrRGB11Inconsistent
 	}
-	batch, err := NewAtomicWriteBatch(p.db)
+	batch, err := NewAtomicWriteBatch(p.Manager.db)
 	if err != nil {
 		return err
 	}

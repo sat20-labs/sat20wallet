@@ -45,7 +45,7 @@ func (p *rgb11Manager) checkRGB11Account(mode rgb11ManagedOperationMode) error {
 // selected-account change does not retarget the captured wallet; deleting or
 // replacing that wallet must prevent a new external action with its old keys.
 func (p *rgb11Manager) checkRGB11OperationSource() error {
-	if p == nil || p.wallet == nil || p.status == nil {
+	if p == nil || p.scopeAccount().Wallet == nil || p.scopeAccount().WalletID == 0 {
 		return ErrRGB11OperationScopeChanged
 	}
 	owner := p.accountManagementOwner()
@@ -58,7 +58,7 @@ func (p *rgb11Manager) checkRGB11OperationSource() error {
 }
 
 func (p *rgb11Manager) checkRGB11LocalCatalogIdentity() error {
-	if p == nil || p.wallet == nil || p.status == nil {
+	if p == nil || p.scopeAccount().Wallet == nil || p.scopeAccount().WalletID == 0 {
 		return ErrRGB11OperationScopeChanged
 	}
 	owner := p.accountManagementOwner()
@@ -68,9 +68,9 @@ func (p *rgb11Manager) checkRGB11LocalCatalogIdentity() error {
 }
 
 func (p *rgb11Manager) checkRGB11CatalogIDLocked(owner *Manager) error {
-	info := owner.walletInfoMap[p.status.CurrentWallet]
-	if info == nil || info.Wallet == nil || max(info.Accounts, 1) <= int(p.status.CurrentAccount) ||
-		walletFingerprint(info.Wallet) != walletFingerprint(p.wallet) {
+	info := owner.walletInfoMap[p.scopeAccount().WalletID]
+	if info == nil || info.Wallet == nil || max(info.Accounts, 1) <= int(p.scopeAccount().AccountIndex) ||
+		walletFingerprint(info.Wallet) != walletFingerprint(p.scopeAccount().Wallet) {
 		return ErrRGB11OperationScopeChanged
 	}
 	return nil
@@ -129,5 +129,14 @@ func runRGB11ManagedOperationWithManager[T any](p *Manager, ctx context.Context,
 		return zero, err
 	}
 	defer manager.publishRGB11ConsistencyStatus()
-	return operation(manager)
+	result, err := operation(manager)
+	// A successful mutation should be visible to an immediate local query.
+	// Reuse the same generation and flight as the background publisher. A
+	// projection failure cannot turn a committed broadcast into a retry.
+	if err == nil && manager.scopeStates != nil {
+		if _, publishErr := manager.localL1AssetView(); publishErr != nil {
+			Log.Warnf("RGB asset publication failed: %v", publishErr)
+		}
+	}
+	return result, err
 }

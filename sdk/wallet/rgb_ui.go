@@ -197,7 +197,7 @@ func (p *Manager) rgbTransferMembersView(members []*rgb.TransferState) (*RGBTran
 	if err != nil {
 		return nil, err
 	}
-	pending, err := scoped.rgbManager.projectionStore.LoadPendingTransfer(first.TransferID)
+	pending, err := scoped.projectionStore.LoadPendingTransfer(first.TransferID)
 	if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 		return nil, err
 	}
@@ -524,7 +524,7 @@ func (p *Manager) AcceptRGBConsignment(ctx context.Context, id string) (opValue0
 	if err != nil {
 		return nil, err
 	}
-	raw, err := scoped.rgbManager.projectionStore.LoadObject(request.ObjectHash)
+	raw, err := scoped.projectionStore.LoadObject(request.ObjectHash)
 	if err != nil {
 		return nil, err
 	}
@@ -653,7 +653,7 @@ func (p *Manager) checkRGBReceipts(state *RGB11State, members []*rgb.TransferSta
 		if err := json.Unmarshal(info.Content, &ext); err != nil {
 			return err
 		}
-		raw, err := scoped.rgbManager.projectionStore.LoadObject(t.ConsignmentHash)
+		raw, err := scoped.projectionStore.LoadObject(t.ConsignmentHash)
 		if err != nil {
 			return err
 		}
@@ -780,7 +780,7 @@ func (p *Manager) rgbReceiveRecordsView(state *RGB11State, id string, resv *rgb.
 			// Prepared receive material is already validated and persisted, but
 			// has no settled receipt before broadcast. Read its canonical ID
 			// from that same stored proof; do not create another state record.
-			raw, err := scoped.rgbManager.projectionStore.LoadObject(t.ConsignmentHash)
+			raw, err := scoped.projectionStore.LoadObject(t.ConsignmentHash)
 			if err != nil {
 				return nil, err
 			}

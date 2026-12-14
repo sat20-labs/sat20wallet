@@ -11,7 +11,7 @@ import (
 )
 
 func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
-	if err := p.checkRGBPayNewState(info); err != nil {
+	if err := p.checkPaymentNewState(info); err != nil {
 		return err
 	}
 	view, err := reservationAssetEvidenceView(info)
@@ -54,7 +54,7 @@ func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
 	if err := completeSTPAssetView(view); err != nil {
 		return err
 	}
-	if err := p.checkRGBPayNewState(info); err != nil {
+	if err := p.checkPaymentNewState(info); err != nil {
 		return err
 	}
 	sigs, preTxSigs, nextTxSigs, otherPrevTxSigs, otherTxSigs, err := PartialSignCommitTxWithOthers(channel, commitTx, inscribes, next, others)
@@ -121,7 +121,7 @@ func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
 	if err := p.persistCommitmentWithView(channel, channel.RemoteCommitment, "remote", view, info); err != nil {
 		return err
 	}
-	return p.checkRGBPayNewState(info)
+	return p.checkPaymentNewState(info)
 }
 
 func (p *Manager) ReceiveNewCommitment(info *RevocationInfo, commitSig *wwire.CommitSigInfo, prevSignedTx []*wire.MsgTx) error {
@@ -135,7 +135,7 @@ func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig 
 	if commitSig == nil || commitSig.RecoveryOnly {
 		return fmt.Errorf("unexpected auxiliary recovery reply in commitment authorization")
 	}
-	if err := p.checkRGBPayNewState(info); err != nil {
+	if err := p.checkPaymentNewState(info); err != nil {
 		return err
 	}
 	view, err := reservationAssetEvidenceView(info)
@@ -199,7 +199,7 @@ func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig 
 	if err := checkSTPSweepGroups(channel, commitTx, others, commitSig); err != nil {
 		return err
 	}
-	if err := p.checkRGBPayNewState(info); err != nil {
+	if err := p.checkPaymentNewState(info); err != nil {
 		return err
 	}
 	err = p.SignAndVerifyCommitTxWithOthers(info.Channel, prevSignedTx, commitTx, commitSig.CommitSig,
@@ -269,7 +269,7 @@ func (p *Manager) RevokeCurrentCommitment(info *RevocationInfo) (*wwire.RevokeAn
 }
 
 func (p *Manager) revokeCurrentCommitmentForWallet(info *RevocationInfo, captured common.Wallet) (*wwire.RevokeAndAck, error) {
-	if err := p.checkRGBPayNewState(info); err != nil {
+	if err := p.checkPaymentNewState(info); err != nil {
 		return nil, err
 	}
 	view, err := reservationAssetEvidenceView(info)
@@ -303,7 +303,7 @@ func (p *Manager) revokeCurrentCommitmentForWallet(info *RevocationInfo, capture
 
 	// 只有在对端的新 commitment 已经验证通过后，才释放当前 commitment secret。
 	// 这个 secret 会让对端具备惩罚本方旧 commitment tx 的能力。
-	if err := p.checkRGBPayNewState(info); err != nil {
+	if err := p.checkPaymentNewState(info); err != nil {
 		return nil, err
 	}
 	revocationMsg := &wwire.RevokeAndAck{}

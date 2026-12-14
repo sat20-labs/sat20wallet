@@ -283,6 +283,14 @@ func assertRGB11StartupReservationIsolation(t *testing.T, sender *Manager, rpc *
 // evidence fixture. Confirm each transaction individually before exercising the
 // whole-history refresh, so the regression cannot corrupt the setup itself.
 func TestRGB11RefreshSpentChangeHistory(t *testing.T) {
+	// This fixture writes journals and opens stores directly, without
+	// starting the wallet's background asset publisher.
+	publishView := func(t *testing.T, manager *Manager) {
+		t.Helper()
+		if _, err := manager.rgbManager.localL1AssetView(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, originalStatus := range []string{"settled", "pending"} {
 		t.Run(originalStatus, func(t *testing.T) {
 			// Use a real seeded carrier with matching raw transaction and confirmed
@@ -351,6 +359,7 @@ func TestRGB11RefreshSpentChangeHistory(t *testing.T) {
 				if err := sender.rgbManager.finalizeRGB11PendingChangeReservation(pending); err != nil {
 					t.Fatal(err)
 				}
+				publishView(t, sender)
 				return pending
 			}
 			first := makeConfirmed("20000", 2, "")
@@ -427,6 +436,7 @@ func TestRGB11RefreshSpentChangeHistory(t *testing.T) {
 			if err := sender.rgbManager.projectionStore.SavePendingTransferState(first); err != nil {
 				t.Fatal(err)
 			}
+			publishView(t, sender)
 			spentLock := sender.utxoLockerL1.GetLockedUtxoList()[spentChange]
 			if originalStatus == "settled" {
 				t.Run("restart_before_successor_block", func(t *testing.T) {
@@ -525,6 +535,15 @@ func TestRGB11RefreshSpentChangeHistory(t *testing.T) {
 				locker := sender.utxoLockerL1
 				preBlockLease := locker.GetLockedUtxoList()[spentChange]
 				applyObservedRGB11HistoryBlock(t, sender, second, 2)
+				// Block consumption clears the depth of the retired carrier.
+				// Check that exact transition before testing refresh idempotence.
+				consumed := *originalSpentProof
+				consumed.Confirmations = 0
+				observed, err := sender.rgbManager.projectionStore.LoadProof(spentChange, imported.AssetName)
+				if err != nil || originalSpentProof.Confirmations != 6 || !reflect.DeepEqual(observed, &consumed) {
+					t.Fatalf("block must clear only the consumed carrier's depth: %v", err)
+				}
+				originalSpentProof = &consumed
 				t.Run("stale_lifecycle_commit_after_actual_block_consumption", func(t *testing.T) {
 					if preBlockLease == nil || preBlockLease.ReservationID != second.ReservationID {
 						t.Fatal("stale plan must observe the exact live pre-block reservation")
@@ -617,6 +636,7 @@ func TestRGB11RefreshSpentChangeHistory(t *testing.T) {
 						if err := manager.rgbManager.rebuildRGB11Locks(); err != nil {
 							t.Fatalf("rebuild attempt=%d failed error_type=%T reservation_owner_mismatch=%t consistency=%s", attempt, err, strings.Contains(err.Error(), "UTXO reservation owner mismatch"), manager.rgbManager.consistencyStatus)
 						}
+						publishView(t, manager)
 						for _, id := range []string{first.State.TransferID, second.State.TransferID} {
 							stored, err := manager.rgbManager.projectionStore.LoadPendingTransfer(id)
 							if err != nil || stored.State.Status != "settled" {
@@ -686,6 +706,7 @@ func TestRGB11RefreshSpentChangeHistory(t *testing.T) {
 								}
 								writeLocks(oldLocks, spentChange)
 								sender.rgbManager.consistencyStatus = oldConsistency
+								publishView(t, sender)
 							})
 							bad, err := sender.rgbManager.projectionStore.LoadPendingTransfer(second.State.TransferID)
 							if err != nil {
@@ -795,7 +816,8 @@ func TestRGB11RefreshSpentChangeHistory(t *testing.T) {
 						if proof.OutPoint == spentChange {
 							found = true
 							if !reflect.DeepEqual(originalSpentProof, proof) {
-								t.Error("refresh changed the original consumed proof")
+								t.Errorf("refresh changed the original consumed proof: status %s -> %s, confirmations %d -> %d",
+									originalSpentProof.Status, proof.Status, originalSpentProof.Confirmations, proof.Confirmations)
 							}
 							if proof.Status != "spending" {
 								t.Errorf("spent carrier revived: %s", proof.Status)

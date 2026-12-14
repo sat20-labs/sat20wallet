@@ -197,7 +197,7 @@ func TestPlainChannelExpansionDoesNotCreateEvidenceRuntime(t *testing.T) {
 	reads := new(expandReads)
 	manager := &Manager{}
 	evidence, err := manager.prepareExpandEvidence(channel, &ASSET_PLAIN_SAT, "plain", []byte("expand"), reads)
-	if err != nil || evidence != nil || reads.evidence != nil || manager.stpArchive.runtime.Load() != nil {
+	if err != nil || evidence != nil || reads.provider != nil || manager.stpArchive.runtime.Load() != nil {
 		t.Fatalf("ordinary expansion initialized a private proof lifecycle: %v", err)
 	}
 }

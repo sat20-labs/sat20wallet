@@ -151,7 +151,7 @@ func (p *rgb11Manager) fixedRGB11NetworkScope() (*rgb11Manager, error) {
 	if p == nil || p.Manager == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	if p.accountOwner != nil && p.accountOwner != p.Manager {
+	if p.account != nil {
 		return p, nil
 	}
 	return p.Manager.captureRGB11NetworkScope(false)
@@ -160,16 +160,16 @@ func (p *rgb11Manager) fixedRGB11NetworkScope() (*rgb11Manager, error) {
 // Publish only the derived status for this captured scope. A UI selection
 // made during remote work must never inherit another account's status.
 func (p *rgb11Manager) publishRGB11ConsistencyStatus() {
-	if p == nil || p.consistencyStatus == "" || p.accountOwner == nil || p.accountOwner == p.Manager {
+	if p == nil || p.consistencyStatus == "" || p.account == nil || p.Manager == nil {
 		return
 	}
-	owner := p.accountOwner
+	owner := p.Manager
 	owner.rgbOperationMu.Lock()
 	defer owner.rgbOperationMu.Unlock()
 	owner.mutex.RLock()
 	defer owner.mutex.RUnlock()
 	if owner.rgbManager != nil && owner.status != nil &&
-		owner.status.CurrentWallet == p.status.CurrentWallet && owner.status.CurrentAccount == p.status.CurrentAccount {
+		owner.status.CurrentWallet == p.scopeAccount().WalletID && owner.status.CurrentAccount == p.scopeAccount().AccountIndex {
 		owner.rgbManager.consistencyStatus = p.consistencyStatus
 	}
 }
@@ -429,17 +429,17 @@ func (p *Manager) ExportRGB11SettledConsignment(transferID string) (*RGB11Prepar
 // The scoped manager's stores are fixed; recheck the live identity before
 // exposing its recipient package if a lifecycle change raced the local read.
 func (p *Manager) requireRGB11ExportScope(scoped *rgb11Manager) error {
-	if p == nil || scoped == nil || scoped.status == nil || scoped.wallet == nil {
+	if p == nil || scoped == nil || scoped.account == nil || scoped.scopeAccount().Wallet == nil {
 		return rgb11wallet.ErrWalletScope
 	}
 	p.channelIdentityMu.RLock()
 	defer p.channelIdentityMu.RUnlock()
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
-	if p.status == nil || p.wallet == nil || p.status.CurrentWallet != scoped.status.CurrentWallet ||
-		p.status.CurrentAccount != scoped.status.CurrentAccount ||
-		p.wallet.GetSubAccount() != scoped.status.CurrentAccount ||
-		walletFingerprint(p.wallet) != walletFingerprint(scoped.wallet) {
+	if p.status == nil || p.wallet == nil || p.status.CurrentWallet != scoped.scopeAccount().WalletID ||
+		p.status.CurrentAccount != scoped.scopeAccount().AccountIndex ||
+		p.wallet.GetSubAccount() != scoped.scopeAccount().AccountIndex ||
+		walletFingerprint(p.wallet) != walletFingerprint(scoped.scopeAccount().Wallet) {
 		return rgb11wallet.ErrWalletScope
 	}
 	info := p.walletInfoMap[p.status.CurrentWallet]
@@ -476,7 +476,11 @@ func (p *Manager) RefreshRGB11State(ctx context.Context) (*RGB11RefreshResult, e
 	p.retryRGB11ColdCheck()
 	return runRGB11ManagedOperation(p, ctx, rgb11ManagedOperationRefresh,
 		func(manager *rgb11Manager) (*RGB11RefreshResult, error) {
-			result, err := manager.refreshRGB11State(ctx)
+			points, err := manager.rgbSpliceInputs()
+			if err != nil {
+				return nil, err
+			}
+			result, err := manager.refreshRGB11State(ctx, points...)
 			manager.wakeRGB11ChainReconciliation()
 			return result, err
 		})

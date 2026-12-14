@@ -25,27 +25,31 @@ import (
 )
 
 type rgb11ResolvedRecoveryProjection struct {
-	issueBaseTicker   string // optional final check under the ticker-write lock
-	pinSpliceBranch   bool   // forced Core receipt disposition must stay on the consumed branch
-	preserveFaults    bool   // additive publication does not reclassify existing proofs
-	snapshot          *RGB11WalletSnapshot
-	lockReasons       map[string]string
-	carrierValues     map[string]int64 // verified current BTC output values, not recovery data
-	confirmedSpends   map[string]int64
-	forkCommit        *rgb11ForkCommit          // commit the scoped checkpoint with exact client spends
-	spendBlocks       map[string]l1CarrierPoint // only network-derived retirements
-	clientSpends      map[string]l1CarrierPoint // locally signed, observed consumers
-	ownSpendCarriers  map[string]bool           // raw vout, receipt, and local script jointly checked
-	spendObservation  l1CarrierPoint
-	recoveryEpoch     uint64
-	localObservation  bool
-	publication       *rgb11CarrierPublication
-	spliceReanchors   map[string]rgbSpliceReanchor
-	directAllocations map[string][32]byte // authenticated Direct receipt, indexed by exact outpoint
-	directValues      map[string]int64    // verified BTC outputs for the first confirmed Direct locks
-	tickerInfos       []*indexer.TickerInfo
-	checkEvidence     func() error
-	faults            []rgb11wallet.ProofFault
+	observedTx            map[string]*rgb11wallet.BitcoinTxStatus
+	beforeView, afterView *rgb11wallet.LocalProjection
+	reservationGuard      *rgb11SnapshotReservationGuard // local publication only
+	work                  *rgb11LocalWork
+	issueBaseTicker       string // optional final check under the ticker-write lock
+	pinSpliceBranch       bool   // forced Core receipt disposition must stay on the consumed branch
+	preserveFaults        bool   // additive publication does not reclassify existing proofs
+	snapshot              *RGB11WalletSnapshot
+	lockReasons           map[string]string
+	carrierValues         map[string]int64 // verified current BTC output values, not recovery data
+	confirmedSpends       map[string]int64
+	forkCommit            *rgb11ForkCommit          // commit the scoped checkpoint with exact client spends
+	spendBlocks           map[string]l1CarrierPoint // only network-derived retirements
+	clientSpends          map[string]l1CarrierPoint // locally signed, observed consumers
+	ownSpendCarriers      map[string]bool           // raw vout, receipt, and local script jointly checked
+	spendObservation      l1CarrierPoint
+	recoveryEpoch         uint64
+	localObservation      bool
+	publication           *rgb11CarrierPublication
+	spliceReanchors       map[string]rgbSpliceReanchor
+	directAllocations     map[string][32]byte // authenticated Direct receipt, indexed by exact outpoint
+	directValues          map[string]int64    // verified BTC outputs for the first confirmed Direct locks
+	tickerInfos           []*indexer.TickerInfo
+	checkEvidence         func() error
+	faults                []rgb11wallet.ProofFault
 }
 
 var errRGB11SpenderUnknown = errors.New("unidentified spender")
@@ -59,6 +63,7 @@ func (e *rgb11CarrierFault) Unwrap() error { return e.fault.Cause }
 type rgb11RecoveryProofCandidate struct {
 	proof           *rgb11wallet.AllocationProof
 	producerTxID    string
+	assignmentTxID  string
 	producerStatus  *rgb11wallet.BitcoinTxStatus
 	currentStatus   string
 	confirmations   int64
@@ -409,6 +414,30 @@ func cloneRGB11UTXO(value *rgb11wallet.BitcoinUTXO) *rgb11wallet.BitcoinUTXO {
 
 func (p *rgb11Manager) rgb11SnapshotLockPlan(current, candidate *RGB11WalletSnapshot,
 	reasons map[string]string, faults ...rgb11wallet.ProofFault) (rgb11LockPlan, error) {
+	previous, err := p.loadRGB11Reservations()
+	if err != nil {
+		return rgb11LockPlan{}, err
+	}
+	return rgb11LocksFromReservations(current, candidate, reasons, previous, faults...)
+}
+
+func rgb11LocksFromReservations(current, candidate *RGB11WalletSnapshot, reasons map[string]string,
+	oldReservations []*RGB11TransferReservation, faults ...rgb11wallet.ProofFault) (rgb11LockPlan, error) {
+	if current == nil || candidate == nil {
+		return rgb11LockPlan{}, ErrRGB11Inconsistent
+	}
+	oldView, err := rgb11wallet.SplitLocalProjection(current.ProjectionRecords, faults...)
+	if err != nil {
+		return rgb11LockPlan{}, err
+	}
+	nextView, err := rgb11wallet.SplitLocalProjection(candidate.ProjectionRecords, faults...)
+	if err != nil {
+		return rgb11LockPlan{}, err
+	}
+	return rgbLocksFromViews(current, candidate, reasons, oldReservations, oldView, nextView)
+}
+
+func rgbLocksFromViews(current, candidate *RGB11WalletSnapshot, reasons map[string]string, oldReservations []*RGB11TransferReservation, oldView, nextView *rgb11wallet.LocalProjection) (rgb11LockPlan, error) {
 	plan := rgb11LockPlan{
 		ReplacedOwners: make(map[string]struct{}),
 		DesiredOwners:  make(map[string]rgb11ReservationLockTarget),
@@ -417,17 +446,6 @@ func (p *rgb11Manager) rgb11SnapshotLockPlan(current, candidate *RGB11WalletSnap
 	}
 	for outpoint, reason := range reasons {
 		plan.Reasons[outpoint] = reason
-	}
-	if current == nil || candidate == nil {
-		return plan, ErrRGB11Inconsistent
-	}
-	oldView, err := rgb11wallet.SplitLocalProjection(current.ProjectionRecords, faults...)
-	if err != nil {
-		return plan, err
-	}
-	nextView, err := rgb11wallet.SplitLocalProjection(candidate.ProjectionRecords, faults...)
-	if err != nil {
-		return plan, err
 	}
 	if len(nextView.DamagedCarriers) != 0 {
 		plan.DamagedCarriers = make(map[string]bool, len(nextView.DamagedCarriers))
@@ -463,14 +481,7 @@ func (p *rgb11Manager) rgb11SnapshotLockPlan(current, candidate *RGB11WalletSnap
 	oldWork.ProjectionRecords = oldView.Records
 	nextWork.ProjectionRecords = nextView.Records
 	current, candidate = &oldWork, &nextWork
-	before, err := rgb11wallet.ProofsFromProjectionSnapshot(current.ProjectionRecords)
-	if err != nil {
-		return plan, err
-	}
-	after, err := rgb11wallet.ProofsFromProjectionSnapshot(candidate.ProjectionRecords)
-	if err != nil {
-		return plan, err
-	}
+	before, after := oldView.Proofs, nextView.Proofs
 	// Journal an actual newly verified assignment, not a change of proof
 	// phase or receipt bookkeeping. A prior Settings release cannot follow
 	// the old physical point into a genuinely new protection.
@@ -508,10 +519,6 @@ func (p *rgb11Manager) rgb11SnapshotLockPlan(current, candidate *RGB11WalletSnap
 	// The existing common RGB11 reservation keeps the owner needed to retire a
 	// stale lock even if a compacted projection no longer has its private pending
 	// row. It is already part of this wallet's pre-import lifecycle state.
-	oldReservations, err := p.loadRGB11Reservations()
-	if err != nil {
-		return plan, err
-	}
 	for _, reservation := range oldReservations {
 		if reservation != nil && reservation.LockOwner != "" {
 			frozen := nextView.Requests[reservation.RequestID] || nextView.Points[reservation.LockOutpoint]
@@ -662,6 +669,17 @@ func (p *rgb11Manager) rgb11SnapshotLockPlan(current, candidate *RGB11WalletSnap
 		}
 	}
 
+	// Bind only an already authenticated owner to each actual consumed input.
+	// Selecting a parent must not take over the successor's other leases.
+	if current.IsWindow() {
+		for point, owner := range inputOwners {
+			_, consumed := plan.Consumed[point]
+			if _, known := plan.ReplacedOwners[owner]; !consumed || !known {
+				delete(inputOwners, point)
+			}
+		}
+		plan.consumedBy = inputOwners
+	}
 	receiveReservations, err := rgb11wallet.ReceiveReservationsFromProjectionSnapshot(candidate.ProjectionRecords)
 	if err != nil {
 		return plan, err
@@ -915,9 +933,9 @@ func (p *rgb11Manager) resolveRGB11RecoveryProjection(ctx context.Context,
 
 func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11WalletSnapshot,
 	expandedReceipts []string, faults []rgb11wallet.ProofFault,
-	historyOnly map[string]bool) (_ *rgb11ResolvedRecoveryProjection, retErr error) {
-	if p == nil || p.rgbManager == nil ||
-		p.rgbManager.projectionStore == nil || snapshot == nil {
+	work *rgb11LocalWork) (_ *rgb11ResolvedRecoveryProjection, retErr error) {
+	if p == nil ||
+		p.projectionStore == nil || snapshot == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	if err := rgb11wallet.ValidateWalletSnapshot(snapshot); err != nil {
@@ -933,7 +951,7 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 	// A genuinely empty RGB scope has no Bitcoin facts to resolve. Check the
 	// live scope too: an empty candidate must not bypass validation of local
 	// obligations that a replacing snapshot import could otherwise remove.
-	if !rgb11SnapshotHasState(snapshot) {
+	if !snapshot.IsWindow() && !rgb11SnapshotHasState(snapshot) {
 		walletID, err := p.RGB11WalletID()
 		if err != nil {
 			return nil, err
@@ -954,13 +972,17 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 				lockReasons: make(map[string]string), checkEvidence: ctx.Err}, nil
 		}
 	}
-	if p.rgbManager.evidence == nil {
+	if work.idle() {
+		result := *snapshot
+		return &rgb11ResolvedRecoveryProjection{snapshot: &result, lockReasons: make(map[string]string), checkEvidence: ctx.Err}, nil
+	}
+	if p.evidence == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	projectionRecords := snapshot.ProjectionRecords
 	evidence := rgb11TrackedCandidateFacts(ctx)
 	if evidence == nil {
-		evidence = newRGB11CandidateEvidence(p.rgbManager.evidence)
+		evidence = newRGB11CandidateEvidence(p.evidence)
 	}
 	evidence.skipSpliceAbsence, _ = ctx.Value(deferSpliceAbsenceKey{}).(bool)
 	settlement, _ := ctx.Value(rgb11AccountSettlementKey{}).(*rgb11AccountSettlement)
@@ -997,6 +1019,9 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		return nil, err
 	}
 	for _, pending := range journals {
+		if work != nil && !work.transfers[pending.State.TransferID] {
+			continue
+		}
 		wasConflicted := pending.State.Status == "conflicted"
 		if pending.State.Direction != "send" || (!wasConflicted && !rgb11TransferHasExpectedSpend(&pending.State)) {
 			continue
@@ -1025,8 +1050,6 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 			if err != nil || witness.Deserialize(reader) != nil || reader.Len() != 0 || witness.TxHash().String() != pending.State.WitnessTxID {
 				return nil, fmt.Errorf("conflicted RGB11 witness raw identity is invalid")
 			}
-			pending.RecipientConsignment = rgb11SnapshotObject(projectionRecords, pending.RecipientObjectHash)
-			pending.LocalConsignment = rgb11SnapshotObject(projectionRecords, pending.LocalObjectHash)
 			projectionRecords, err = p.addRGB11LocalChangeCandidate(ctx, projectionRecords, pending)
 			if err != nil {
 				return nil, err
@@ -1093,8 +1116,8 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 	}
 	objects := make(map[string][]byte)
 	for _, record := range snapshot.ProjectionRecords {
-		if strings.HasPrefix(record.Key, "object-") {
-			objects[strings.TrimPrefix(record.Key, "object-")] = append([]byte(nil), record.Value...)
+		if hash, ok := strings.CutPrefix(record.Key, "object-"); ok {
+			objects[hash] = record.Value
 		}
 	}
 	transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(snapshot.ProjectionRecords)
@@ -1136,11 +1159,24 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		reveals = append(reveals, seal)
 	}
 	validator := rgb11wallet.NewRGB11ValidatorWithReveals(reveals...)
-	var skipHistory map[string]bool
-	if len(proofs) == 0 && len(outputs) == 0 && len(journals) == 0 && len(expandedReceipts) == 0 && len(faults) == 0 {
-		skipHistory = p.rgb11PureHistoryObjects(snapshot, historyOnly, transfers, receipts, objects)
+	histories := objects
+	if work != nil {
+		histories = make(map[string][]byte, len(work.objects))
+		for hash := range work.objects {
+			if raw, ok := objects[hash]; ok {
+				histories[hash] = raw
+			}
+		}
+		selected := proofs[:0]
+		for _, proof := range proofs {
+			if work.points[proof.OutPoint] {
+				selected = append(selected, proof)
+				histories[proof.ConsignmentHash] = objects[proof.ConsignmentHash]
+			}
+		}
+		proofs = selected
 	}
-	consumers, validatedHistories, err := rgb11SnapshotConsumersExcept(ctx, validator, evidence, objects, skipHistory)
+	consumers, validatedHistories, err := rgb11SnapshotConsignmentConsumers(ctx, validator, evidence, histories)
 	if err != nil {
 		return nil, err
 	}
@@ -1650,6 +1686,7 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 				if assignmentTxID == "" {
 					assignmentTxID = producerTxID
 				}
+				state.assignmentTxID = assignmentTxID
 				if assignmentTxID != producerTxID {
 					assignmentStatus, statusErr = evidence.GetTxStatus(assignmentTxID)
 					if statusErr != nil || !validRGB11ObservedTxStatus(assignmentStatus, assignmentTxID) ||
@@ -1823,6 +1860,9 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		return nil, err
 	}
 	for _, pending := range pendings {
+		if work != nil && !work.transfers[pending.State.TransferID] {
+			continue
+		}
 		if pending.State.Direction != "send" ||
 			(pending.State.Status != "settled" && pending.State.Status != "orphaned") {
 			continue
@@ -1938,11 +1978,36 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		lockReasons[proof.OutPoint] = reason
 	}
 	for outpoint := range activeInputs {
+		if work != nil && !work.points[outpoint] {
+			continue
+		}
 		lockReasons[outpoint] = sdkcommon.UtxoLockRGBPending
 	}
 	updatedRecords, err := rgb11wallet.UpdateProjectionSnapshotProofs(projectionRecords, updates)
 	if err != nil {
 		return nil, err
+	}
+	// A witness receive can already be confirmed on acceptance. Publish
+	// its lifecycle with the verified assignment, before this output can
+	// become an input of a separate transaction (including a splice).
+	if work != nil {
+		for _, transfer := range transfers {
+			if transfer.Direction != "receive" || transfer.Status != "pending" ||
+				!work.transfers[transfer.TransferID] || len(transfer.OutputOutPoints) != 1 {
+				continue
+			}
+			key := transfer.OutputOutPoints[0] + "|" + transfer.Asset.Name.String()
+			state := proofStates[key]
+			if state == nil || state.currentStatus != "settled" || state.proof.ConsignmentHash != transfer.ConsignmentHash ||
+				state.assignmentTxID != transfer.WitnessTxID || state.confirmations < max(1, int64(transfer.MinConfirmations)) {
+				continue
+			}
+			transfer.Status = "settled"
+			updatedRecords, err = rgb11wallet.UpsertLocalTransfer(updatedRecords, transfer)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	resolved := *snapshot
 	resolved.ProjectionRecords = updatedRecords
@@ -2011,7 +2076,7 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 	}
 
 	return &rgb11ResolvedRecoveryProjection{
-		snapshot: &resolved, lockReasons: lockReasons, carrierValues: carrierValues,
+		observedTx: evidence.statuses, snapshot: &resolved, lockReasons: lockReasons, carrierValues: carrierValues,
 		confirmedSpends: confirmedSpends, tickerInfos: tickerInfos, publication: publication,
 		spendBlocks: spendBlocks, clientSpends: clientSpends, spendObservation: l1CarrierPoint{Height: expectedTip.Height, Hash: expectedTip.BlockHash}, recoveryEpoch: epoch,
 		ownSpendCarriers: ownSpendCarriers, spliceReanchors: spliceReanchors, pinSpliceBranch: pinSpliceBranch,
@@ -2020,6 +2085,9 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 			// this journal's fee inputs spent. Retire its owner only while its own
 			// signed witness still meets the settlement confirmation requirement.
 			for _, state := range transfers {
+				if work != nil && !work.transfers[state.TransferID] {
+					continue
+				}
 				if !rgb11TransferHasExpectedSpend(state) || state.Status != "settled" {
 					continue
 				}
@@ -2102,10 +2170,7 @@ func rgb11SnapshotInconsistentOutpoints(snapshot *RGB11WalletSnapshot) ([]string
 	if err != nil {
 		return nil, err
 	}
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
-	if err != nil {
-		return nil, err
-	}
+	proofs := view.Proofs
 	points := make(map[string]bool)
 	for point := range view.Points {
 		points[point] = true

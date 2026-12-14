@@ -196,28 +196,6 @@ func (p *Manager) createVerifiedPunishTxWithView(channel *Channel, rev []byte, f
 
 // Resolve archived inputs only inside the wallet's recovery builder. The
 // shared Channel keeps its original signed graph throughout CSV and retry.
-func (p *Manager) sweepCommitmentFrame(channel *Channel) (*ChannelCommitment, error) {
-	if channel == nil || channel.LocalCommitment == nil {
-		return nil, fmt.Errorf("missing sweep commitment")
-	}
-	ref := channel.rgbOwnerRef.Load()
-	if ref == nil || !missingLiveRGBBranch(channel, ref) {
-		return channel.LocalCommitment, nil
-	}
-	if !ref.matches(&channel.ChannelInDB) {
-		return nil, errSTPRGBEvidenceMissing
-	}
-	frame, err := p.detachedRGBChannel(ref)
-	if err != nil {
-		return nil, err
-	}
-	commitment := frame.LocalCommitment
-	if !equalRGBSignedBranch(channel.LocalCommitment, commitment) {
-		return nil, errSTPRGBEvidenceMissing
-	}
-	return commitment, nil
-}
-
 // PrepareServerSweep builds the candidate consumed by the existing Core
 // co-signer. Historical proof material never leaves the owner builder.
 func (p *Manager) PrepareServerSweep(channel *Channel, outputs []int, bootstrap *secp256k1.PublicKey,
