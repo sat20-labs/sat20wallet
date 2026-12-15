@@ -29,6 +29,10 @@ func TestSDKPWARealRegtestRGBOfficialRoundTrip(t *testing.T) {
 	runOfficialOutInvoiceTest(t, rgbOfficialReturnFeature)
 }
 
+func TestSDKPWARealRegtestRGBOfficialBlindPrepare(t *testing.T) {
+	runOfficialOutInvoiceTest(t, rgbOfficialBlindFeature)
+}
+
 func runOfficialOutInvoiceTest(t *testing.T, feature string) {
 	t.Helper()
 	require.Equal(t, "1", os.Getenv("SAT20_E2E_LOCAL_REAL"), "requires workspace-owned Regtest")
@@ -40,8 +44,9 @@ func runOfficialOutInvoiceTest(t *testing.T, feature string) {
 	require.True(t, info.Mode().IsRegular() && info.Mode().Perm() == 0o600)
 
 	roundTrip := feature == rgbOfficialReturnFeature
+	blind := feature == rgbOfficialBlindFeature
 	var script []byte
-	if !roundTrip {
+	if !roundTrip && !blind {
 		var descriptor string
 		descriptor, script = newOfficialOutReceiver(t)
 		writeSDKPWARegtestPrivateJSON(t, runtime, "official-invoice-out-wallet.json", map[string]string{"descriptor": descriptor})
@@ -72,9 +77,15 @@ func runOfficialOutInvoiceTest(t *testing.T, feature string) {
 	require.Equal(t, invoicing.StateAmount, invoice.Assignment.Kind)
 	require.Equal(t, uint64(300), uint64(invoice.Assignment.Amount))
 	require.Equal(t, invoicing.BitcoinRegtest, invoice.Beneficiary.Network)
-	require.Equal(t, invoicing.BeneficiaryWitnessVout, invoice.Beneficiary.Kind)
 	require.Empty(t, invoice.Transports)
 	require.Empty(t, invoice.UnknownQuery)
+	if blind {
+		require.Equal(t, invoicing.BeneficiaryBlindedSeal, invoice.Beneficiary.Kind)
+		assertOfficialOutUnsigned(t, runtime, evidence.ProofPath, evidence.ProofHash, true)
+		t.Log("the clean official CLI emitted a Blind invoice with no expiry; PWA saved and reopened the same unsigned transfer without broadcast")
+		return
+	}
+	require.Equal(t, invoicing.BeneficiaryWitnessVout, invoice.Beneficiary.Kind)
 	actualScript, err := invoice.Beneficiary.WitnessScript()
 	require.NoError(t, err)
 	require.True(t, string(script) == string(actualScript), "invoice must pay the newly derived CLI receiver")
@@ -83,14 +94,14 @@ func runOfficialOutInvoiceTest(t *testing.T, feature string) {
 
 // The public consignment contains the original terminal Bitcoin transaction.
 // Observe its signature fields rather than inferring signing from a view fee.
-func assertOfficialOutUnsigned(t *testing.T, runtime, path, hash string, roundTrip bool) {
+func assertOfficialOutUnsigned(t *testing.T, runtime, path, hash string, ownedSigner bool) {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(runtime)
 	require.NoError(t, err)
 	relative, err := filepath.Rel(root, path)
 	require.NoError(t, err)
 	parts := strings.Split(relative, string(os.PathSeparator))
-	if roundTrip {
+	if ownedSigner {
 		require.Len(t, parts, 3)
 		require.True(t, strings.HasPrefix(parts[0], "official-invoice-") && parts[1] == "cli" && parts[2] == "recipient-transfer.rgb")
 	} else {

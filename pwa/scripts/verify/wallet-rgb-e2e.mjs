@@ -15,6 +15,7 @@ const offlineBalanceCase = 'RGB PWA: local NIA balance survives an unavailable p
 export const rgbOfficialOutCase = 'RGB PWA: original CLI no-expiry invoice is rejected before a transfer is saved'
 export const rgbOfficialAcceptCase = 'RGB PWA: official CLI accepts the confirmed no-expiry invoice transfer'
 export const rgbOfficialReturnCase = 'RGB PWA: official CLI returns the NIA it received from the issuing wallet'
+export const rgbOfficialBlindCase = 'RGB PWA: clean official CLI no-expiry Blind transfer survives a cold reopen'
 import { rgbChildInvoiceCase, runRgbChildInvoice } from './rgb-child-invoice-e2e.mjs'
 export const rgbColdCheckpointCase = 'RGB PWA: first Witness receive settles after a same-backup cold reopen with a canonical local checkpoint'
 export const rgbColdProbeCases = Object.freeze([
@@ -1027,13 +1028,14 @@ export async function runPwaRgbCases(t, fixture) {
       return
     }
     if (fixture.officialInvoiceOutPath) {
-      assert.ok(selected.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase, rgbOfficialReturnCase].includes(selected[0]))
-      const accept = selected[0] !== rgbOfficialOutCase
+      assert.ok(selected.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase, rgbOfficialReturnCase, rgbOfficialBlindCase].includes(selected[0]))
+      const blind = selected[0] === rgbOfficialBlindCase
+      const accept = selected[0] === rgbOfficialAcceptCase || selected[0] === rgbOfficialReturnCase
       const roundTrip = selected[0] === rgbOfficialReturnCase
-      if (accept) assert.ok(!process.env.DEBUG && !process.env.PWDEBUG && !process.env.SAT20_PWA_DIAGNOSTIC,
+      if (accept || blind) assert.ok(!process.env.DEBUG && !process.env.PWDEBUG && !process.env.SAT20_PWA_DIAGNOSTIC,
         'official invoice-out requires browser debugging and diagnostics to be disabled')
       await t.check(selected[0], async () => {
-        const { runOfficialOut } = await import('./rgb-official-invoice-out-e2e.mjs')
+        const { runOfficialOut, runOfficialBlindPrepare } = await import('./rgb-official-invoice-out-e2e.mjs')
         sender = await fresh(actors.sender)
         const issued = await issue(sender, 'NIA', 'PWACLOUT')
         const coldReopen = async page => {
@@ -1075,6 +1077,8 @@ export async function runPwaRgbCases(t, fixture) {
           await button(page, 'RGB').click()
           await expect(card(page, issued.asset)).toBeVisible()
         }
+        if (blind) return runOfficialBlindPrepare(fixture, sender, issued, { button, card, close, coldReopen,
+          dialog, labels: tr, observe, view, invoiceLabels: inv })
         return runOfficialOut(fixture, sender, issued, { button, card, close, coldReopen, dialog, labels: tr, observe, view,
           receive, receiveFile, invoiceLabels: inv, refresh: messages.common.refresh,
           completedLabel: messages.walletComponents.states_completed }, accept, roundTrip)

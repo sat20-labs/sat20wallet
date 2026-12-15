@@ -60,6 +60,7 @@ func TestSDKPWARealRegtestRGBAddressTransferBrowser(t *testing.T) {
 
 const rgbOfficialReturnFeature = "rgb-official-invoice-return"
 const rgbOfficialReturnFixture = "rgb-official-invoice-return.json"
+const rgbOfficialBlindFeature = "rgb-official-blind-prepare"
 
 func TestPWARegtestRGBChildBrowser(t *testing.T) {
 	require.Equal(t, "1", os.Getenv("SAT20_E2E_LOCAL_REAL"), "child Invoice uses the runner-owned Regtest")
@@ -786,11 +787,12 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 	confirmationAddress := ordinary1.GetWallet().GetAddressByIndex(1)
 	var officialInvoicePath string
 	rgbOfficialReturn := feature == rgbOfficialReturnFeature
-	if feature == "official-invoice-in" || rgbOfficialReturn {
+	rgbOfficialBlind := feature == rgbOfficialBlindFeature
+	if feature == "official-invoice-in" || rgbOfficialReturn || rgbOfficialBlind {
 		runtime := os.Getenv("SAT20_REAL_REGTEST_RUNTIME")
 		signerPath := filepath.Join(runtime, "rgb-official-invoice.json")
 		count := 2
-		if rgbOfficialReturn {
+		if rgbOfficialReturn || rgbOfficialBlind {
 			signerPath = filepath.Join(runtime, rgbOfficialReturnFixture)
 			count = 1
 		} else {
@@ -826,7 +828,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 	var directSender, directReceiver map[string]string
 	var invoiceSender, invoiceReceiver map[string]string
 	rgbOfficialAccept := feature == "rgb-official-invoice-out-accept"
-	rgbOfficialOut := feature == "rgb-official-invoice-out" || rgbOfficialAccept || rgbOfficialReturn
+	rgbOfficialOut := feature == "rgb-official-invoice-out" || rgbOfficialAccept || rgbOfficialReturn || rgbOfficialBlind
 	rgbOffline := feature == "rgb-offline-balance" || rgbOfficialOut
 	rgbManual := feature == "rgb" || feature == "rgb-ifa-inflation"
 	rgbDirect := feature == "rgb" || feature == "rgb-address"
@@ -1878,7 +1880,9 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		if feature == "rgb-ifa-inflation" {
 			cases = []string{ifa}
 		}
-		if rgbOfficialReturn {
+		if rgbOfficialBlind {
+			cases = []string{"RGB PWA: clean official CLI no-expiry Blind transfer survives a cold reopen"}
+		} else if rgbOfficialReturn {
 			cases = []string{"RGB PWA: official CLI returns the NIA it received from the issuing wallet"}
 		} else if rgbOfficialAccept {
 			cases = []string{"RGB PWA: official CLI accepts the confirmed no-expiry invoice transfer"}

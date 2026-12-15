@@ -732,6 +732,7 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	rpc := &coreE2EL1Indexer{chain: chain}
 	wallet := NewInternalWalletWithMnemonic(coreE2ESenderMnemonic, "", &chaincfg.TestNet4Params)
 	recipient := NewInternalWalletWithMnemonic(coreE2EReceiverMnemonic, "", &chaincfg.TestNet4Params)
+	recipient.id = 947
 	chain.fund(t, wallet.GetAddress(), 6)
 	chain.fund(t, recipient.GetAddress(), 6)
 	evidence := &rgb11ArchivedSpliceFixtureEvidence{
@@ -757,7 +758,7 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	senderDB := t.TempDir()
 	sender := newRGB11FlowManagerAt(t, wallet, rpc, evidence, 946, senderDB)
 	receiverDB := t.TempDir()
-	receiver := newRGB11FlowManagerAt(t, recipient, rpc, evidence, 947, receiverDB)
+	receiver := newRGB11FlowManagerAt(t, recipient, rpc, evidence, recipient.id, receiverDB)
 	issued, err := sender.rgbManager.IssueRGB11Asset(ctx, RGB11IssueRequest{
 		Schema: "NIA", Ticker: "SPMEM", Name: "Splice receipt mempool recovery", Amounts: []uint64{40},
 	})
@@ -1470,7 +1471,10 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	chain.mu.Lock()
 	chain.status[txid] = rgb11wallet.BitcoinTxStatus{TxID: txid, InMempool: true}
 	chain.mu.Unlock()
-	if _, err := receiver.rgbManager.RefreshRGB11State(ctx); err != nil {
+	// Changing the fixture status emits no chain event. Supply the archived
+	// outpoint that the splice observer would select for this refresh.
+	observed := context.WithValue(ctx, rgb11SplicePointKey{}, point)
+	if _, err := receiver.rgbManager.RefreshRGB11State(observed); err != nil {
 		t.Fatalf("same actual signed witness must remain recognized: %v", err)
 	}
 	pending, err := receiver.rgbManager.projectionStore.LoadProof(point, issued.AssetName)

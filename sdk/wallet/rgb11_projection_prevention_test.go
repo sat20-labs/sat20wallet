@@ -841,7 +841,9 @@ func runRGB11RecoveryProjectionPeerSpend(t *testing.T, scenario rgb11ProjectionS
 			return
 		}
 		setRGB11ProjectionTestSpend(t, evidence, rpc, pOutpoint, secondPending, secondTxID)
-		if _, refreshErr := owner.RefreshRGB11State(ctx); refreshErr != nil {
+		// The fixture keeps a fixed tip, so replay the peer's reconfirmation
+		// explicitly instead of waiting for a block notification.
+		if _, refreshErr := owner.RefreshRGB11State(context.WithValue(ctx, rgb11ReplayKey{}, true)); refreshErr != nil {
 			t.Fatalf("refresh after peer spender reconfirmation: %v", refreshErr)
 		}
 		assertRGB11ProjectionBalance(t, owner, issued.AssetName, 35)

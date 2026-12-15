@@ -3331,8 +3331,8 @@ func (p *rgb11Manager) prepareRGB11TransferMode(ctx context.Context, request RGB
 		}
 		fallbackAmount = &amount
 	}
-	// Only the ordinary manual send entry can accept a missing expiry.
-	allowNoExpiry = allowNoExpiry && len(invoiceTexts) == 1 && p.channelSend == nil &&
+	// Ordinary manual sends have no separate relay or session deadline.
+	allowNoExpiry = allowNoExpiry && p.channelSend == nil &&
 		p.preview == nil && p.launchInputClaim == nil && len(p.rgb11DepositMemo) == 0
 	recipients := make([]rgb11SendRecipient, 0, len(invoiceTexts))
 	seenRecipient := make(map[string]struct{}, len(invoiceTexts))
@@ -3768,8 +3768,7 @@ func validateRGB11SendInvoice(invoice *invoicing.Invoice, fallbackContract *cons
 func validateRGB11InvoiceMode(invoice *invoicing.Invoice, fallbackContract *consensus.ContractID,
 	fallbackAmount *uint64, allowNoExpiry bool) (consensus.ContractID, uint64, string, string, string, string, error) {
 	if invoice == nil ||
-		(invoice.Expiry == nil && (!allowNoExpiry || invoice.Beneficiary.Kind != invoicing.BeneficiaryWitnessVout ||
-			len(invoice.Transports) != 0)) ||
+		(invoice.Expiry == nil && (!allowNoExpiry || len(invoice.Transports) != 0)) ||
 		(invoice.Beneficiary.Kind != invoicing.BeneficiaryBlindedSeal && invoice.Beneficiary.Kind != invoicing.BeneficiaryWitnessVout) ||
 		(invoice.Assignment != nil && invoice.Assignment.Kind != invoicing.StateAmount) {
 		return consensus.ContractID{}, 0, "", "", "", "", invoicing.ErrInvalidInvoice

@@ -297,15 +297,8 @@ func TestRGB11ConflictCandidateMempool(t *testing.T) {
 	f.assertImmutable(t)
 }
 func TestRGB11ConflictCandidateRecoveryAndReorg(t *testing.T) {
-	var cold *Manager
-	f := newRGB11ConflictFixture(t, false, func(source *Manager, remote *rgb11MemoryDKVSHTTP,
-		evidence *rgb11AddressEvidence, rpc *rgb11FlowIndexer) {
-		cold = newRGBColdDevice(t, source, remote, evidence, rpc, coreE2ESenderMnemonic, "password")
-	})
-	f.publish(t, true)
-	if _, err := f.sender.RefreshRGB11State(context.Background()); !errors.Is(err, ErrRGB11Inconsistent) {
-		t.Fatal("confirmed conflict setup not classified")
-	}
+	f := newRGB11ChainConflict(t, true)
+	cold := f.cold
 	encoded := exportRGB11RecoveryForTest(t, f.sender)
 	pkg, err := rgb11wallet.DecodeRecoveryPackage(encoded)
 	if err != nil {
@@ -333,12 +326,11 @@ func TestRGB11ConflictCandidateRecoveryAndReorg(t *testing.T) {
 	if err != nil || proof.Status != "inconsistent" || cold.GetRGB11ConsistencyStatus() != "broken" {
 		t.Fatal("cold import did not rederive quarantine")
 	}
-	f.restoreInputs(t)
-	_, err = f.sender.RefreshRGB11State(context.Background())
+	_, err = f.reorg()
 	if err != nil {
 		t.Fatalf("positive reorg recovery: %v", err)
 	}
-	if p := f.journal(t); p.State.Status == "conflicted" || p.State.AckStatus == "accepted" {
+	if p := f.journal(t); p.State.Status != "pending" || p.State.AckStatus != "invalidated" {
 		t.Fatal("journal not reevaluated or ACK fabricated")
 	}
 	f.assertProtected(t)

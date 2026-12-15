@@ -1739,15 +1739,37 @@ func rgb11SettledRecipientMatches(pending *rgb11wallet.PendingTransfer,
 	return rgb11OOBRecipientMatches(pending, decoded, false)
 }
 
-// A zero deadline is only meaningful for a single ordinary witness invoice;
-// the original invoice and recipient proof still need to be checked.
-func rgb11SavedNoExpiry(pending *rgb11wallet.PendingTransfer) bool {
+// Bind a zero-deadline manual send to the original consignment, including the
+// recipient's canonical position when the consignment is shared by a batch.
+func rgb11NoExpiryProofID(pending *rgb11wallet.PendingTransfer) string {
 	s := &pending.State
-	return s.Expiry == 0 && s.RelayExpiry == 0 && s.Direction == "send" &&
-		s.TransportMode == "out-of-band" && !s.AddressMode && pending.ChannelSend == nil &&
-		!s.SyntheticInvoiceRemoved && s.RecipientVout != 0 && s.TransferID != "" &&
-		s.BatchID == "" && s.BatchSize == 1 && len(s.BatchTransferIDs) == 1 &&
-		s.BatchTransferIDs[0] == s.TransferID
+	if s.Expiry != 0 || s.RelayExpiry != 0 || s.Direction != "send" ||
+		s.TransportMode != "out-of-band" || s.AddressMode || pending.ChannelSend != nil ||
+		s.SyntheticInvoiceRemoved || s.TransferID == "" {
+		return ""
+	}
+	ids := s.BatchTransferIDs
+	if s.BatchSize != len(ids) || len(ids) == 0 || len(ids) > 32 {
+		return ""
+	}
+	if len(ids) == 1 {
+		if s.BatchID == "" && ids[0] == s.TransferID {
+			return s.TransferID
+		}
+		return ""
+	}
+	// Only witness recipients can be batched. The builder numbers their
+	// outputs from one in the same order as the batch member IDs.
+	if s.BatchID == "" || s.RecipientVout == 0 || uint64(s.RecipientVout) > uint64(len(ids)) ||
+		ids[s.RecipientVout-1] != s.TransferID {
+		return ""
+	}
+	for index, id := range ids {
+		if id != rgb11BatchRecipientID(s.BatchID, uint32(index)) {
+			return ""
+		}
+	}
+	return s.BatchID
 }
 
 // Check the original invoice and recipient object using only local material.
@@ -1761,9 +1783,12 @@ func rgb11OOBRecipientMatches(pending *rgb11wallet.PendingTransfer,
 	if err != nil || (requireNoExpiry && invoice.Expiry != nil) {
 		return ErrRGB11InvoiceMismatch
 	}
-	allowNoExpiry := invoice.Expiry == nil && rgb11SavedNoExpiry(pending)
-	if allowNoExpiry && decoded.Armor.ID != pending.State.TransferID {
-		return ErrRGB11InvoiceMismatch
+	allowNoExpiry := invoice.Expiry == nil
+	if allowNoExpiry {
+		proofID := rgb11NoExpiryProofID(pending)
+		if proofID == "" || decoded.Armor.ID != proofID {
+			return ErrRGB11InvoiceMismatch
+		}
 	}
 	storedAmount, err := decimalUint64(&pending.State.Asset.Amount)
 	if err != nil || storedAmount == 0 {
@@ -1964,6 +1989,11 @@ func rgb11RecipientTransferPackage(pending *rgb11wallet.PendingTransfer, recipie
 	if decoded.Armor == nil || decoded.Armor.Type != "transfer" {
 		return nil, ErrRGB11Inconsistent
 	}
+	if pending.State.TransportMode == "out-of-band" && pending.State.Expiry == 0 && pending.State.Status != "settled" {
+		if err := rgb11CheckNoExpiryOOB(pending, decoded); err != nil {
+			return nil, err
+		}
+	}
 	transferFile, err := coreconsignment.EncodeFile(decoded)
 	if err != nil {
 		return nil, err
@@ -2030,8 +2060,11 @@ func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rg
 			return "", ErrRGB11BatchAckRequired
 		}
 		if pending.State.Expiry == 0 {
-			if len(pendingList) != 1 || validate != nil || !rgb11SavedNoExpiry(pending) ||
-				rgb11CheckNoExpiryOOB(pending) != nil {
+			if validate != nil || !slices.Equal(expectedIDs, pending.State.BatchTransferIDs) {
+				return "", ErrRGB11BatchAckRequired
+			}
+			decoded, err := coreconsignment.DecodeArmor(string(pending.RecipientConsignment))
+			if err != nil || rgb11CheckNoExpiryOOB(pending, decoded) != nil {
 				return "", ErrRGB11BatchAckRequired
 			}
 		} else if pending.State.Expiry <= time.Now().Unix() {
@@ -2055,15 +2088,14 @@ func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rg
 
 // Recheck the saved invoice and its bindings before accepting a zero deadline.
 // Reuse the pending record's proof; no lookup or chain work is required.
-func rgb11CheckNoExpiryOOB(pending *rgb11wallet.PendingTransfer) error {
+func rgb11CheckNoExpiryOOB(pending *rgb11wallet.PendingTransfer, decoded *coreconsignment.Container) error {
 	raw := pending.RecipientConsignment
 	hash := sha256.Sum256(raw)
 	if len(raw) == 0 || pending.RecipientObjectHash != pending.State.ConsignmentHash ||
 		hex.EncodeToString(hash[:]) != pending.RecipientObjectHash {
 		return ErrRGB11Inconsistent
 	}
-	decoded, err := coreconsignment.DecodeArmor(string(raw))
-	if err != nil || decoded == nil || decoded.Armor == nil || decoded.Armor.Type != "transfer" {
+	if decoded == nil || decoded.Armor == nil || decoded.Armor.Type != "transfer" {
 		return ErrRGB11Inconsistent
 	}
 	return rgb11OOBRecipientMatches(pending, decoded, true)

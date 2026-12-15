@@ -33,7 +33,7 @@ func assertRGBColdEmpty(t *testing.T, manager *Manager) {
 // Import and root-wrapper recovery, not copied Manager/profile fields, establish
 // the target account on the source's actual Active endpoint.
 func newRGBColdDevice(t *testing.T, source *Manager, remote *rgb11MemoryDKVSHTTP,
-	evidence rgb11wallet.BitcoinEvidenceProvider, rpc *rgb11FlowIndexer, mnemonic, password string) *Manager {
+	evidence rgb11wallet.BitcoinEvidenceProvider, rpc IndexerRPCClient, mnemonic, password string) *Manager {
 	t.Helper()
 	if source == nil || remote == nil || evidence == nil || rpc == nil {
 		t.Fatal("cold group needs its real source, endpoint and Bitcoin transports")
@@ -54,12 +54,16 @@ func newRGBColdDevice(t *testing.T, source *Manager, remote *rgb11MemoryDKVSHTTP
 	}
 	oldEnv, oldChain, oldMode, oldIndexerChain := _env, _chain, _mode, indexer.CHAIN
 	t.Cleanup(func() { _env, _chain, _mode, indexer.CHAIN = oldEnv, oldChain, oldMode, oldIndexerChain })
-	_chain, indexer.CHAIN = "testnet", "testnet"
-	cfg := &common.Config{Env: "test", Chain: "testnet", Mode: CLIENT_NODE,
+	chain := "testnet"
+	if source.cfg.Chain == "regtest" {
+		chain = source.cfg.Chain
+	}
+	_chain, indexer.CHAIN = chain, chain
+	cfg := &common.Config{Env: "test", Chain: chain, Mode: CLIENT_NODE,
 		IndexerL1: &common.Indexer{Scheme: location.Scheme, Host: location.Host, Proxy: location.Proxy},
 		IndexerL2: &common.Indexer{Scheme: location.Scheme, Host: location.Host, Proxy: location.Proxy},
 		Peers: []string{
-			"b@" + indexer.GetBootstrapPubKey() + "@http://127.0.0.1:1/stp/testnet",
+			"b@" + indexer.GetBootstrapPubKey() + "@http://127.0.0.1:1/stp/" + chain,
 			"s@" + hex.EncodeToString(node.Pubkey.SerializeCompressed()) + "@" + node.Host,
 		}}
 	database := NewKVDB(t.TempDir())

@@ -425,6 +425,97 @@ func TestRGB11StandardBlindOutOfBandPrepareWithoutBroadcast(t *testing.T) {
 	assertRGB11FrameworkRecovery(t, sender, recipient)
 }
 
+func TestRGB11ManualInvoiceWithoutExpiry(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		mode  string
+		batch bool
+	}{
+		{name: "witness", mode: "witness"},
+		{name: "blind", mode: "blind"},
+		{name: "mixed-expiry-witness-batch", mode: "witness", batch: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sender, recipient, asset, evidence, rpc := newRGB11GenericSendFixture(t)
+			if test.mode == "blind" {
+				script, err := AddrToPkScript(recipient.wallet.GetAddress(), GetChainParam())
+				if err != nil {
+					t.Fatal(err)
+				}
+				const value = 100_000
+				point := seedRGB11FlowEvidenceUTXO(t, evidence.rgb11FlowEvidence, script, value, 93)
+				coin := indexer.NewTxOutput(value)
+				coin.OutPointStr, coin.OutValue.PkScript = point, script
+				rpc.outputs[point] = coin
+				rpc.plain = append(rpc.plain, &indexerwire.TxOutputInfo{OutPoint: point, Value: value, PkScript: script})
+			}
+			newInvoice := func() string {
+				request, err := recipient.CreateRGB11Invoice(RGB11InvoiceRequest{
+					Mode: test.mode, TransportMode: "out-of-band", ContractID: asset.ContractID,
+					AmountRaw: "1000", WitnessVout: 1, Expiry: time.Now().Add(time.Hour).Unix(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return request.Invoice
+			}
+			invoice, err := invoicing.Parse(newInvoice())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			expired := int64(1)
+			invoice.Expiry = &expired
+			_, err = sender.PrepareRGBTransfer(ctx, RGBSendRequest{Invoices: []string{invoice.String()}, FeeRate: 2})
+			if err == nil || err.Error() != "RGB11 invoice expired" {
+				t.Fatalf("explicit expired timestamp must be rejected, got %v", err)
+			}
+			invoice.Expiry = nil
+			invoices := []string{invoice.String()}
+			if test.batch {
+				invoices = append([]string{newInvoice()}, invoices...)
+			} else if test.mode == "blind" {
+				_, err := sender.PrepareRGBTransfer(ctx, RGBSendRequest{Invoices: []string{invoices[0], invoices[0]}, FeeRate: 2})
+				if err == nil || err.Error() != "RGB11 batch send requires witness invoices" {
+					t.Fatalf("Blind batches must remain unsupported, got %v", err)
+				}
+			}
+			prepared, err := sender.PrepareRGBTransfer(ctx, RGBSendRequest{Invoices: invoices, FeeRate: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if prepared.Status != "awaiting_receipts" || !prepared.NeedsReceipts || prepared.TxID == "" ||
+				len(prepared.Recipients) != len(invoices) {
+				t.Fatalf("unexpected prepared transfer status: %s", prepared.Status)
+			}
+			for i, text := range invoices {
+				if prepared.Recipients[i].Destination != text {
+					t.Fatal("prepared transfer changed the original invoice")
+				}
+			}
+			pending := assertRGB11UnsignedPending(t, sender.rgbManager, prepared.ID)
+			for _, id := range pending.State.BatchTransferIDs[1:] {
+				assertRGB11UnsignedPending(t, sender.rgbManager, id)
+			}
+			files, err := sender.ExportRGBTransfer(prepared.ID)
+			if err != nil || len(files) != 2*len(invoices) {
+				t.Fatalf("export exact original recipient proofs: count=%d err=%v", len(files), err)
+			}
+			assertRGB11FrameworkRecovery(t, sender)
+			resumed, err := sender.ExportRGBTransfer(prepared.ID)
+			if err != nil || !reflect.DeepEqual(files, resumed) {
+				t.Fatalf("reopened transfer changed the recipient proofs: %v", err)
+			}
+			if _, err := sender.ConfirmRGBTransfer(ctx, prepared.ID, nil); err == nil || err.Error() != "all recipient receipts are required" {
+				t.Fatalf("independent recipient receipts are still required, got %v", err)
+			}
+			if len(evidence.broadcasted) != 0 {
+				t.Fatal("prepare, resume or receipt refusal unexpectedly broadcast the transfer")
+			}
+		})
+	}
+}
+
 func TestRGB11SelfOutOfBandListsSenderAndReceiverStates(t *testing.T) {
 	manager, _, imported, _, _ := newRGB11GenericSendFixture(t)
 	const amount = uint64(20_000)

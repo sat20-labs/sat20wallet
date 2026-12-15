@@ -21,7 +21,12 @@
           <p class="text-sm text-muted-foreground">{{ t('tools.txConfirm.network') }} <span class="ml-1 text-foreground">Bitcoin / {{ wallet.network }}</span></p>
           <div class="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900 p-3">
             <p role="status" class="min-w-0 flex-1 basis-48 text-sm font-medium">
-              {{ uncertain ? t('rgb11Transfer.confirmUnverified') : displayStatus(transfer.status) }}
+              {{ uncertain
+                ? t('rgb11Transfer.confirmUnverified')
+                : props.resumeTransferId && transfer.id === props.resumeTransferId &&
+                    transfer.status === 'awaiting_receipts' && transfer.needs_receipts === false
+                  ? t('rgb11Transfer.broadcastUnknown')
+                  : displayStatus(transfer.status) }}
             </p>
             <p class="shrink-0 text-sm text-muted-foreground">
               {{ t('common.fee') }} <span class="ml-1 font-medium tabular-nums text-foreground">{{ transfer.fee_sats }} sats</span>

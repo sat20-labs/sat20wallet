@@ -162,18 +162,18 @@ func TestRGB11SnapshotFailureRevokesLiveReadiness(t *testing.T) {
 					manager.rgbManager.scopeStates.stopReconciliations()
 					recipient.rgbManager.scopeStates.stopReconciliations()
 					ctx := context.Background()
-					var targetPoint string
-					var targetDepth int64
-					if kind == "invalid_proof" {
-						targetPoint = rgb11GenericFixtureSource(t, manager, imported)
-						targetDepth = alignSnapshotCarrierDepth(t, manager.rgbManager.projectionStore, evidence,
-							targetPoint, imported.AssetName)
-					}
+					targetPoint := rgb11GenericFixtureSource(t, manager, imported)
+					targetDepth := alignSnapshotCarrierDepth(t, manager.rgbManager.projectionStore, evidence,
+						targetPoint, imported.AssetName)
 					if !manager.accountManagedRecoveryConfigured() {
 						t.Fatal("public fixture is not recovery-configured")
 					}
 					if err := manager.SyncAccountManagementState(ctx); err != nil {
 						t.Fatalf("complete healthy RGB module backup before the fault: %v", err)
+					}
+					if kind == "read_unavailable" {
+						// Exercise the full snapshot prefix read even when the wallet is idle.
+						ctx = context.WithValue(ctx, rgb11ReplayKey{}, true)
 					}
 					healthyResult, err := manager.RefreshRGB11State(ctx)
 					if err != nil {

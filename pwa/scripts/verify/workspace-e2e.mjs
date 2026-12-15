@@ -44,10 +44,13 @@ const officialOutAcceptStage = 'pwa-rgb-official-invoice-out-accept'
 const officialOutAcceptTest = 'TestSDKPWARealRegtestRGBOfficialInvoiceOutAccept'
 const officialRoundTripStage = 'pwa-rgb-official-round-trip'
 const officialRoundTripTest = 'TestSDKPWARealRegtestRGBOfficialRoundTrip'
+const officialBlindStage = 'pwa-rgb-official-blind-prepare'
+const officialBlindTest = 'TestSDKPWARealRegtestRGBOfficialBlindPrepare'
 const officialOutStages = new Map([
   [officialOutStage, officialOutTest],
   [officialOutAcceptStage, officialOutAcceptTest],
   [officialRoundTripStage, officialRoundTripTest],
+  [officialBlindStage, officialBlindTest],
 ])
 const officialOutTests = [...officialOutStages.values()]
 const officialInvoiceStage = 'pwa-rgb-official-invoice-in'
@@ -470,7 +473,7 @@ export function buildGroups(stages, { reuseCore = true, coldMode } = {}) {
         ...goStage(test, 'sat20wallet/sdk', './e2e', [test], '60m'),
         purpose: test === invoiceTest ? 'case' : 'prerequisite',
       })),
-      isolation: id === officialRoundTripStage ? 'fresh local Regtest, one dedicated CLI signer, and fresh PWA browser storage' :
+      isolation: id === officialRoundTripStage || id === officialBlindStage ? 'fresh local Regtest, one dedicated CLI signer, and fresh PWA browser storage' :
         'fresh local Regtest, private official CLI receiver, and fresh PWA browser storage',
     }]
   }
@@ -1592,6 +1595,7 @@ function helpText() {
     `Opt-in: --only ${officialOutStage} --rgb-interop-config PRIVATE_JSON (historical no-expiry rejection)`,
     `Opt-in: --only ${officialOutAcceptStage} --rgb-interop-config PRIVATE_JSON (cli, schema, receiptTool paths)`,
     `Opt-in: --only ${officialRoundTripStage} --rgb-interop-config PRIVATE_JSON (NIA round trip)`,
+    `Opt-in: --only ${officialBlindStage} --rgb-interop-config PRIVATE_JSON (clean CLI Blind invoice, prepare only)`,
     `Opt-in: --only ${officialInvoiceStage} --rgb-interop-config PRIVATE_JSON (absolute cli and schema paths)`,
     'Opt-in: --pwa-shared-smoke [--plan|--check] (103, account and ordinary BTC, one owned Regtest; no legacy fallback)',
     'Add --include-runes to the shared smoke for its one exact Runes etch-and-mint leaf in that same round.',
@@ -2283,7 +2287,7 @@ async function main(argv, ownedRunDir, runNonce, expectedPairRecheck, expectedRu
       const { readOfficialOutConfig, writeOfficialOutFixture } = await import('./rgb-official-invoice-out-e2e.mjs')
       officialOutConfig = readOfficialOutConfig(options.rgbInteropConfig, groups[0].id)
       writeOfficialOut = writeOfficialOutFixture
-      if (groups[0].id === officialRoundTripStage) {
+      if (groups[0].id === officialRoundTripStage || groups[0].id === officialBlindStage) {
         const { startOfficialReturnSigner } = await import('./rgb-official-invoice-e2e.mjs')
         startReturnSigner = startOfficialReturnSigner
       }
@@ -2405,7 +2409,7 @@ async function main(argv, ownedRunDir, runNonce, expectedPairRecheck, expectedRu
             try { writeOfficialOut(environment.manifest, officialOutConfig, group.id) }
             catch { throw new Error('private-official-out-fixture-unavailable') }
           }
-          if (step.id === officialInvoiceTest || step.id === officialRoundTripTest) {
+          if (step.id === officialInvoiceTest || step.id === officialRoundTripTest || step.id === officialBlindTest) {
             try {
               const startSigner = step.id === officialInvoiceTest ? startOfficialSigner : startReturnSigner
               const config = step.id === officialInvoiceTest ? officialConfig : officialOutConfig

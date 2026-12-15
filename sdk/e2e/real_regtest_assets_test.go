@@ -28,6 +28,7 @@ import (
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
 	contractcommon "github.com/sat20-labs/satoshinet/contract"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -718,13 +719,21 @@ func fundRegtestPlainCoins(t *testing.T, owner, a, b *wallet.Manager, targetA, t
 		require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
 		require.Contains(t, mempool, txid, "the owned Bitcoin Core must have the unconfirmed transaction")
 		if !miningFixture {
-			require.Eventually(t, func() bool {
+			// Core accepts the transaction before the indexer receives its P2P announcement.
+			start := time.Now()
+			reported := false
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				existing, err := owner.GetIndexerClient().GetExistingUtxos([]string{input.OutPointStr})
-				return err == nil && len(existing) == 0
-			}, 30*time.Second, 200*time.Millisecond, "indexer must observe the spend before mining")
+				if elapsed := time.Since(start); !reported && elapsed >= 30*time.Second {
+					reported = true
+					t.Logf("L1 spend observation after 30s: elapsed=%s remaining=%d err=%v", elapsed, len(existing), err)
+				}
+				assert.True(c, err == nil && len(existing) == 0, "input=%s remaining=%d err=%v", input.OutPointStr, len(existing), err)
+			}, rpcReadyTimeout, 200*time.Millisecond, "indexer must observe the spend before mining")
+			elapsed := time.Since(start)
 			require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
 			require.Contains(t, mempool, txid)
-			t.Logf("L1 indexer observed the unconfirmed spend: txid=%s input=%s", txid, input.OutPointStr)
+			t.Logf("L1 indexer observed the unconfirmed spend: txid=%s input=%s elapsed=%s", txid, input.OutPointStr, elapsed)
 		}
 	}
 	var prevHash string

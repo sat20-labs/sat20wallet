@@ -195,15 +195,21 @@ function writeManifest(path, manifest) {
   chmodSync(path, 0o600)
 }
 
-async function unusedLoopbackPort() {
-  const server = createServer()
-  await new Promise((resolvePromise, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', resolvePromise)
-  })
-  const port = server.address().port
-  await new Promise((resolvePromise, reject) => server.close(error => error ? reject(error) : resolvePromise()))
-  return port
+async function unusedLoopbackPort(assigned) {
+  // A closed probe's port may be returned again before the services start.
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const server = createServer()
+    await new Promise((resolvePromise, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolvePromise)
+    })
+    const port = server.address().port
+    await new Promise((resolvePromise, reject) => server.close(error => error ? reject(error) : resolvePromise()))
+    if (assigned.has(port)) continue
+    assigned.add(port)
+    return port
+  }
+  throw new Error('could not allocate a distinct Regtest loopback port after 16 attempts')
 }
 
 async function requirePortFree(port, label, host = '127.0.0.1') {
@@ -679,11 +685,12 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
   const useIPv6 = env.SAT20_REGTEST_P2P_IPV6 === '1'
   const bitcoinHost = useIPv6 ? '[::1]' : '127.0.0.1'
   await requirePortFree(CORE_P2P_PORT, 'Bitcoin Core regtest P2P', useIPv6 ? '::1' : bitcoinHost)
-  const rpcPort = await unusedLoopbackPort()
-  const apiPort = await unusedLoopbackPort()
-  const electrsHTTPPort = await unusedLoopbackPort()
-  const electrsElectrumPort = await unusedLoopbackPort()
-  const electrsMonitoringPort = await unusedLoopbackPort()
+  const assignedPorts = new Set([CORE_P2P_PORT])
+  const rpcPort = await unusedLoopbackPort(assignedPorts)
+  const apiPort = await unusedLoopbackPort(assignedPorts)
+  const electrsHTTPPort = await unusedLoopbackPort(assignedPorts)
+  const electrsElectrumPort = await unusedLoopbackPort(assignedPorts)
+  const electrsMonitoringPort = await unusedLoopbackPort(assignedPorts)
   const coreCookiePath = join(coreDir, 'regtest', '.cookie')
   const coreConfigPath = join(coreDir, 'bitcoin.conf')
   const indexerConfigPath = join(indexerDataDir, 'indexer.yaml')

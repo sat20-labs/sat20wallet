@@ -180,7 +180,9 @@ func TestRGBRecoveredConfirmations(t *testing.T) {
 	evidenceBase.mu.Lock()
 	broadcasts := evidenceBase.broadcastCount
 	evidenceBase.mu.Unlock()
-	result, refreshErr := owner.RefreshRGB11State(ctx)
+	// The unsynced owner has no pending send. Replay the simulated mempool
+	// spend explicitly because an idle refresh does not poll Bitcoin.
+	result, refreshErr := owner.RefreshRGB11State(context.WithValue(ctx, rgb11ReplayKey{}, true))
 	var fault rgb11wallet.ProofFault
 	wantCause := fmt.Sprintf("RGB11 allocation %s has an unvalidated mempool spender", ownerCarrier)
 	if !errors.Is(refreshErr, ErrRGB11Inconsistent) || !errors.As(refreshErr, &fault) ||

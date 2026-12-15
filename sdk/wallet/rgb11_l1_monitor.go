@@ -838,10 +838,6 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 	}
 	historyOnly := p.rgb11HistoryOnlyReceives(current, view)
 	proofs := view.Proofs
-	transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(view.Records)
-	if err != nil {
-		return err
-	}
 	// Healthy scopes may have tracker entries from separate status/raw
 	// requests. A fork uses only pairs from its own fixed-source pass.
 	facts := newRGB11CandidateEvidence(p.evidence)
@@ -854,7 +850,6 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 		return err
 	}
 	forkSpends := make(map[string]int64)
-	activeInputs := rgb11ReservedInputOutpoints(transfers)
 	unknown := false
 	observe := func(id string) *rgb11wallet.BitcoinTxStatus {
 		if status, seen := statuses[id]; seen {
@@ -873,6 +868,30 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 		statuses[id] = status
 		return status
 	}
+	journals, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(view.Records)
+	if err != nil {
+		return err
+	}
+	work := view.Records
+	recovered, err := p.resolveForkConflicts(ctx, event, current, view, journals, observe)
+	if err != nil {
+		return err
+	}
+	if recovered != nil {
+		if cold != nil {
+			return errL1BranchRecoveryInProgress
+		}
+		work = recovered.snapshot.ProjectionRecords
+		journals, err = rgb11wallet.PendingTransfersFromProjectionSnapshot(work)
+		if err != nil {
+			return err
+		}
+	}
+	transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(work)
+	if err != nil {
+		return err
+	}
+	activeInputs := rgb11ReservedInputOutpoints(transfers)
 	knownSends := make(map[string]string)
 	for _, state := range transfers {
 		if state.Direction == "send" && state.Status == "settled" {
@@ -882,17 +901,12 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 		}
 	}
 	receives := rgb11ReceiveWitnesses(transfers)
-	journals, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(view.Records)
-	if err != nil {
-		return err
-	}
 	signed := make(map[string]*rgb11wallet.PendingTransfer, len(journals))
 	for _, journal := range journals {
 		if journal.State.Direction == "send" && len(journal.SignedTx) != 0 {
 			signed[journal.State.WitnessTxID] = journal
 		}
 	}
-	work := view.Records
 	sendOwners := make(map[string]string)
 	sendChanges := make(map[string]string)
 	sendSpends := make(map[string]*rgb11wallet.BitcoinTxStatus)
@@ -901,8 +915,19 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 	seenSends := make(map[string]bool)
 	for _, journal := range journals {
 		state := &journal.State
-		if !rgb11ForkSendPending(journal) || seenSends[state.WitnessTxID] {
+		restored := recovered != nil && recovered.work.transfers[state.TransferID]
+		if (!restored && !rgb11ForkSendPending(journal)) || seenSends[state.WitnessTxID] {
 			continue
+		}
+		if restored {
+			// The resolver has already authenticated the batch and its change.
+			// Only a mined original can retire the input leases below.
+			if state.Status == "pending" {
+				continue
+			}
+			if state.Status != "settled" {
+				return errL1BranchRecoveryInProgress
+			}
 		}
 		if err := checkRGB11PendingTxInputs(journal, true); err != nil {
 			unknown = true
@@ -923,10 +948,13 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 		if !status.Confirmed || status.Confirmations < max(1, int64(state.MinConfirmations)) {
 			continue
 		}
-		next, err := p.buildRGB11ForkSend(ctx, work, journal, proofs, status)
-		if err != nil {
-			unknown = true
-			continue
+		if !restored {
+			next, err := p.buildRGB11ForkSend(ctx, work, journal, proofs, status)
+			if err != nil {
+				unknown = true
+				continue
+			}
+			work = next
 		}
 		for _, point := range state.InputOutPoints {
 			if sendOwners[point] != "" || view.Points[point] {
@@ -938,11 +966,10 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 		for _, point := range rgb11PendingChangeOutpoints(journal) {
 			sendChanges[point] = journal.ReservationID
 		}
-		work = next
 		confirmedSends[status.TxID] = journal
 	}
 	var workReceipts map[string]*rgb11wallet.ValidationReceipt
-	if len(confirmedSends) != 0 {
+	if len(confirmedSends) != 0 || recovered != nil {
 		proofs, err = rgb11wallet.ProofsFromProjectionSnapshot(work)
 		if err != nil {
 			return err
@@ -1143,7 +1170,7 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 			return err
 		}
 	}
-	transferChanged := false
+	transferChanged := recovered != nil
 	for _, state := range transfers {
 		if state.Direction != "receive" || state.Status != "settled" && state.Status != "pending" {
 			continue
@@ -1187,6 +1214,11 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 		}
 	}
 	checkTip := func() error {
+		if recovered != nil {
+			if err := recovered.checkEvidence(); err != nil {
+				return err
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1218,7 +1250,7 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 		return nil
 	}
 	var forkCommit *rgb11ForkCommit
-	if len(forkSpends) != 0 {
+	if len(forkSpends) != 0 || recovered != nil {
 		if unknown {
 			return errL1BranchRecoveryInProgress
 		}
@@ -1292,6 +1324,129 @@ func (p *rgb11Manager) saveRGB11ColdFork(ctx context.Context, auth *rgb11ColdAut
 		}
 		return p.saveRGB11L1MonitorCheckpoint(after)
 	})
+}
+
+// An external spend quarantines the carrier and invalidates the ACK. A fork
+// can displace that spend without leaving an active send for the normal
+// monitor. Recheck only signed consumers of quarantined inputs in this window.
+func (p *rgb11Manager) resolveForkConflicts(ctx context.Context, event *RGB11L1ReorgEvent,
+	current *RGB11WalletSnapshot, view *rgb11wallet.LocalProjection, journals []*rgb11wallet.PendingTransfer,
+	observe func(string) *rgb11wallet.BitcoinTxStatus) (*rgb11ResolvedRecoveryProjection, error) {
+	depth := event.OldTip.Height - event.CommonAncestor.Height
+	if event.Deep || depth < 1 || depth > rgb11L1VolatileBlockCount {
+		return nil, errL1BranchRecoveryInProgress
+	}
+	quarantined := make(map[string]bool)
+	for _, proof := range view.Proofs {
+		if proof.Status == "inconsistent" {
+			quarantined[proof.OutPoint] = true
+		}
+	}
+	if len(quarantined) == 0 {
+		return nil, nil
+	}
+	facts := rgb11TrackedCandidateFacts(ctx)
+	selection := newRGB11LocalWork(ctx)
+	byID := make(map[string]*rgb11wallet.PendingTransfer)
+	for _, row := range journals {
+		byID[row.State.TransferID] = row
+	}
+	for _, row := range journals {
+		state := &row.State
+		if row.ChannelSend != nil || state.Direction != "send" || state.Status != "conflicted" ||
+			!slices.ContainsFunc(state.InputOutPoints, func(pt string) bool { return quarantined[pt] }) {
+			continue
+		}
+		if selection == nil || facts == nil || row.ReservationID == "" || state.AckStatus != "invalidated" {
+			return nil, errL1BranchRecoveryInProgress
+		}
+		if selection.transfers[state.TransferID] {
+			continue
+		}
+		checked := *row
+		checked.State.Status = "pending"
+		carriers, err := rgb11SignedCarrierInputs(&checked)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.ContainsFunc(state.InputOutPoints, func(pt string) bool { return quarantined[pt] && carriers[pt] }) {
+			return nil, errL1BranchRecoveryInProgress
+		}
+		id := state.WitnessTxID
+		status := observe(id)
+		if status == nil {
+			// A failed paired lookup does not establish absence. Require
+			// explicit absence and recheck it when committing this branch.
+			if facts.statuses[id] != nil || !facts.spliceTxAbsent(id) {
+				return nil, errL1BranchRecoveryInProgress
+			}
+			facts.statuses[id] = &rgb11wallet.BitcoinTxStatus{TxID: id}
+		} else if !bytes.Equal(row.SignedTx, facts.rawTxs[id]) {
+			return nil, errL1BranchRecoveryInProgress
+		}
+		stillConflicted := false
+		for _, point := range state.InputOutPoints {
+			spend, err := facts.GetOutspend(point)
+			if err != nil || spend == nil || view.Points[point] {
+				return nil, errL1BranchRecoveryInProgress
+			}
+			if status != nil {
+				if !spend.Spent || spend.SpendingTx != id {
+					return nil, errL1BranchRecoveryInProgress
+				}
+			} else if spend.Spent {
+				if _, ok := verifyRGB11ExpectedSpend(facts, point, spend.SpendingTx); !ok || observe(spend.SpendingTx) == nil {
+					return nil, errL1BranchRecoveryInProgress
+				}
+				stillConflicted = true
+			}
+		}
+		if stillConflicted {
+			continue
+		}
+		ids := state.BatchTransferIDs
+		if len(ids) == 0 {
+			ids = []string{state.TransferID}
+		}
+		for _, key := range ids {
+			member := byID[key]
+			if selection.transfers[key] || member == nil || member.ChannelSend != nil || member.State.Direction != "send" ||
+				member.State.Status != "conflicted" || member.State.AckStatus != "invalidated" ||
+				member.RecipientObjectHash == "" || member.RecipientObjectHash != member.State.ConsignmentHash ||
+				member.State.WitnessTxID != id || member.ReservationID != row.ReservationID ||
+				member.State.BatchID != state.BatchID || !slices.Equal(member.State.BatchTransferIDs, state.BatchTransferIDs) ||
+				!equalRGB11StringSet(member.State.InputOutPoints, state.InputOutPoints) ||
+				!bytes.Equal(member.SignedTx, row.SignedTx) || !bytes.Equal(member.SignedPSBT, row.SignedPSBT) ||
+				!member.SamePreservedChanges(row) || member.LocalObjectHash != row.LocalObjectHash ||
+				!slices.Equal(rgb11PendingChangeOutpoints(member), rgb11PendingChangeOutpoints(row)) ||
+				(status != nil && (!status.Confirmed || status.Confirmations < max(1, int64(member.State.MinConfirmations)))) {
+				return nil, errL1BranchRecoveryInProgress
+			}
+			selection.transfers[key] = true
+		}
+		if !selection.transfers[state.TransferID] {
+			return nil, errL1BranchRecoveryInProgress
+		}
+	}
+	if selection == nil || len(selection.transfers) == 0 {
+		return nil, nil
+	}
+	count := len(selection.transfers)
+	if err := selection.include(ctx, view, false); err != nil {
+		return nil, err
+	}
+	if len(selection.transfers) != count {
+		return nil, errL1BranchRecoveryInProgress // undeclared member of the same witness
+	}
+	window := *current
+	window.ProjectionRecords = view.Records
+	ctx = context.WithValue(ctx, rgb11RecoveryAnchorKey{}, event.NewTip)
+	resolved, err := p.resolveRGB11Recovery(ctx, &window, nil, view.Faults, selection)
+	if err != nil {
+		return nil, err
+	}
+	resolved.work = selection
+	return resolved, nil
 }
 
 func rgb11ForkSendPending(pending *rgb11wallet.PendingTransfer) bool {

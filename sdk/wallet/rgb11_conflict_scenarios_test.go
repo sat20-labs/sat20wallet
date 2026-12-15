@@ -90,17 +90,11 @@ func TestRGB11ConflictCandidatePreparedChange(t *testing.T) {
 	f.assertImmutable(t)
 }
 func TestRGB11ConflictCandidateOriginalWitnessReturns(t *testing.T) {
-	f := newRGB11ConflictFixture(t, false)
-	f.publish(t, true)
-	if _, err := f.sender.RefreshRGB11State(context.Background()); !errors.Is(err, ErrRGB11Inconsistent) {
-		t.Fatal("conflict setup")
-	}
-	f.restoreInputs(t)
-	f.exposeSignedWitness(t, f.pending.SignedTx, 6)
-	if _, err := f.sender.RefreshRGB11State(context.Background()); err != nil {
+	f := newRGB11ChainConflict(t, false)
+	if _, err := f.reorg(); err != nil {
 		t.Fatalf("original witness after rival reorg: %v", err)
 	}
-	if p := f.journal(t); p.State.Status != "settled" || p.State.AckStatus == "accepted" {
+	if p := f.journal(t); p.State.Status != "settled" || p.State.AckStatus != "invalidated" {
 		t.Fatal("original witness not rederived or ACK fabricated")
 	}
 	if f.sender.GetRGB11ConsistencyStatus() != "ok" {
