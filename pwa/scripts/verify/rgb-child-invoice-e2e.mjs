@@ -47,16 +47,16 @@ export async function runRgbChildInvoice({ sender, receiver, fixture, actors, wa
   const catalog = page => walletCall(page, 'getWalletCatalog')
   const view = page => walletCall(page, 'getRGB11View')
   const accountButton = button(receiver, accounts.title)
-  const selected = async index => {
+  const selected = async (index, accountReader = accountCall) => {
     await expect(accountButton).toBeVisible(timeout)
     await expect.poll(async () => (await catalog(receiver)).current_account_index, poll).toBe(index)
-    await waitForAccountWrite(receiver, accountCall)
+    await waitForAccountWrite(receiver, accountReader)
   }
-  const switchAccount = async index => {
+  const switchAccount = async (index, accountReader) => {
     await accountButton.click()
     const row = receiver.locator('div.rounded-xl').filter({ has: receiver.getByText(new RegExp(`^#${index} · `)) })
     await button(row, accounts.switch).click()
-    await selected(index)
+    await selected(index, accountReader)
   }
   await receiver.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(receiver.url()).origin })
   const copyAddress = async expected => {
@@ -152,15 +152,53 @@ export async function runRgbChildInvoice({ sender, receiver, fixture, actors, wa
   await expect(receipt.locator('textarea[readonly]').first()).toHaveValue(request.invoice, timeout)
   const carrier = row => row.scope === 'current' && row.chain === 'btc' && row.outpoint.startsWith(`${txid}:`) &&
     !row.damaged && !row.verification_pending && row.assets?.some(item => item.asset === asset.asset && item.amount === amount)
+  // Remember the real carrier from the credited child view. After
+  // reload, inspect that same point even if it is unhealthy or unattributed.
+  const lockReasons = ['rgb', 'pending-rgb', 'manual', 'broadcasted', 'contract deposit',
+    'rgb11-contract-withdrawal', 'closed-channel-topup']
+  const safeCode = value => typeof value === 'string' && value.length <= 48 &&
+    /^[A-Z][A-Z0-9]{0,15}(?:_[A-Z0-9]{1,16}){1,4}$/.test(value) ? value : value ? 'other' : null
+  const safeLabel = (value, known) => known.includes(value) ? value : value ? 'other' : null
+  const safeBool = value => typeof value === 'boolean' ? value : null
+  const safeAmount = value => typeof value === 'string' && /^\d{1,40}(?:\.\d{1,40})?$/.test(value) ? value : null
+  let lastChildCredit, creditedCarrierPoint
+  let checkingAfterReload = false
   const checkChild = async () => {
     const child = await view(receiver)
     assert.equal(child.lock_scope.account_index, 1)
     const received = child.receives.find(row => row.id === request.id)
-    return { qty: qty(child), status: received?.status, invoice: received?.invoice, txid: received?.tx_id,
-      protected: child.locks.some(carrier) }
+    const balance = qty(child)
+    const protectedLocks = child.locks.filter(carrier)
+    if (!checkingAfterReload) creditedCarrierPoint = protectedLocks.length === 1 ? protectedLocks[0].outpoint : null
+    const vout = creditedCarrierPoint?.slice(txid.length + 1)
+    const lock = child.locks.find(row => row.chain === 'btc' && row.outpoint === creditedCarrierPoint)
+    const walletMatches = child.lock_scope.wallet_id === rootBefore.lock_scope.wallet_id
+    const networkMatches = child.lock_scope.network === rootBefore.lock_scope.network
+    lastChildCredit = {
+      account_index: child.lock_scope.account_index,
+      wallet_matches: walletMatches,
+      network_matches: networkMatches,
+      available: safeAmount(balance[0]), pending: safeAmount(balance[1]),
+      same_invoice: received?.invoice === request.invoice,
+      same_transaction: received?.tx_id === txid,
+      completed: received?.status === 'completed',
+      receive_error_code: safeCode(received?.error_code),
+      syncing: safeBool(child.syncing), can_write: safeBool(child.can_write),
+      view_error_code: safeCode(child.error_code),
+      carrier_vout: /^\d{1,10}$/.test(vout ?? '') ? Number(vout) : null,
+      carrier_lock: lock ? {
+        scope: safeLabel(lock.scope, ['current', 'unknown']),
+        reason: safeLabel(lock.reason, lockReasons),
+        damaged: lock.damaged === true, verification_pending: lock.verification_pending === true,
+        amount_matches: lock.assets?.some(row => row.asset === asset.asset && row.amount === amount) === true,
+      } : null,
+    }
+    return { qty: balance, status: received?.status, invoice: received?.invoice, txid: received?.tx_id,
+      sameScope: walletMatches && networkMatches, protected: Boolean(lock && carrier(lock)) }
   }
-  const credited = { qty: [amount, '0'], status: 'completed', invoice: request.invoice, txid, protected: true }
+  const credited = { qty: [amount, '0'], status: 'completed', invoice: request.invoice, txid, sameScope: true, protected: true }
   await expect.poll(checkChild, poll).toEqual(credited)
+  const lastCreditedBeforeReload = lastChildCredit
   await expect.poll(async () => qty(await view(sender)), poll).toEqual(['75', '0'])
   await button(receipt, 'Close').last().click()
   await expect(receipt).toBeHidden(timeout)
@@ -173,16 +211,47 @@ export async function runRgbChildInvoice({ sender, receiver, fixture, actors, wa
   assert.ok(!rootAfter.receives.some(row => row.id === request.id || row.tx_id === txid))
   assert.ok(!rootAfter.locks.some(carrier), 'the root must not claim the independent witness carrier')
 
-  await switchAccount(1)
+  // Sample readiness only on the existing gates; they do not sample the RGB balance.
+  const observeAccount = record => async (...args) => {
+    const account = await accountCall(...args)
+    const rgb = Array.isArray(account.modules) ? account.modules.find(row => row?.name === 'rgb11') : null
+    record({
+      state: safeLabel(account.state, ['local', 'activating', 'ready', 'syncing', 'error']),
+      backup_state: safeLabel(account.backup_state, ['none', 'backed_up', 'pending', 'uploading', 'cleanup', 'restoring', 'conflict', 'error']),
+      discovery_status: safeLabel(account.discovery_status, ['inactive', 'active', 'active-waiting-backup', 'unknown']),
+      error_code: safeCode(account.error_code),
+      rgb11: rgb ? { can_write: safeBool(rgb.can_write), error_code: safeCode(rgb.error_code) } : null,
+    })
+    return account
+  }
+  let accountAfterReselect = null
+  await switchAccount(1, observeAccount(value => { accountAfterReselect = value }))
   await receiver.reload()
   await ready(receiver)
   const password = receiver.locator('form input[type="password"]')
   await expect(password).toBeVisible(timeout)
   await password.fill(actors.recipient.password)
   await receiver.locator('form button[type="submit"]').click()
-  await selected(1)
+  let accountAfterUnlock = null
+  await selected(1, observeAccount(value => { accountAfterUnlock = value }))
   await copyAddress(childAddress)
-  await expect.poll(checkChild, poll).toEqual(credited)
+  checkingAfterReload = true
+  lastChildCredit = null
+  try {
+    await expect.poll(checkChild, poll).toEqual(credited)
+  } catch (error) {
+    if (error instanceof Error) {
+      // Reuse the terminal receipt and the existing read samples only.
+      error.metrics = { ...error.metrics, child_invoice_reload: {
+        last_credited_before_reload: lastCreditedBeforeReload,
+        account_readiness_after_reselect: accountAfterReselect,
+        rgb_balance_after_reselect: 'not_sampled',
+        account_readiness_after_unlock: accountAfterUnlock,
+        last_after_unlock: lastChildCredit,
+      } }
+    }
+    throw error
+  }
   return { metrics: { issued: '100', sender: '75', receiverChild: amount, receiverRoot: '0',
     sameInvoiceConfirmedAfterReload: true, submit_result_ms: submitResult, chain_controller_ms: confirmation } }
 }

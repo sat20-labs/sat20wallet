@@ -150,8 +150,49 @@ func seedRGB11StaleOwner(t *testing.T) *rgb11StaleOwnerFixture {
 }
 
 func TestRGB11StaleOwnerMismatch(t *testing.T) {
-	fixture := seedRGB11StaleOwner(t)
-	result, err := fixture.manager.RefreshRGB11State(context.Background())
+	f := newRGB11ExpectedRawSpendFallbackFixture(t)
+	ctx := context.Background()
+	before := captureExpectedRawState(t, f)
+	if before.pending.State.Status != "broadcast" || before.pending.State.AckStatus != "accepted" ||
+		before.pending.ReservationID == "" || before.broadcasts != 1 {
+		t.Fatal("public send did not establish the accepted transfer and its original reservation")
+	}
+	if err := checkRGB11PendingTxInputs(before.pending, true); err != nil {
+		t.Fatalf("broadcast witness does not match the reserved inputs: %v", err)
+	}
+	f.evidence.mu.Lock()
+	sameWitness := bytes.Equal(f.evidence.broadcasted, before.pending.SignedTx)
+	f.evidence.mu.Unlock()
+	if !sameWitness {
+		t.Fatal("published witness differs from the reserved transfer")
+	}
+
+	first, err := f.sender.RefreshRGB11State(ctx)
+	if err != nil || first == nil || first.Settled != 0 || first.Conflicted != 0 || len(first.Inconsistent) != 0 {
+		t.Fatalf("first incomplete confirmation changed the accepted transfer: result=%+v err=%v", first, err)
+	}
+	assertExpectedRawState(t, f, before, "broadcast")
+	settled, err := f.sender.RefreshRGB11State(ctx)
+	if err != nil || settled == nil || settled.Settled != 1 || settled.Conflicted != 0 ||
+		settled.Unresolved != 0 || len(settled.Inconsistent) != 0 {
+		t.Fatalf("normal refresh did not settle the prepared witness exactly once: result=%+v err=%v", settled, err)
+	}
+	assertExpectedRawState(t, f, before, "settled")
+
+	// The retained owner belongs to history. The same evidence provider still
+	// reports spent without naming the consumer before the public refresh.
+	outspend, err := f.sender.rgbManager.evidence.GetOutspend(f.source)
+	if err != nil || outspend == nil || !outspend.Spent || outspend.SpendingTx != "unknown" {
+		t.Fatalf("historical carrier did not retain the incomplete outspend observation: %v", err)
+	}
+	f.fault.mu.Lock()
+	readsBefore := f.fault.targetOutspendCalls
+	f.fault.mu.Unlock()
+	result, err := f.sender.RefreshRGB11State(ctx)
+	f.fault.mu.Lock()
+	outspendReads := f.fault.targetOutspendCalls - readsBefore
+	f.fault.mu.Unlock()
+	t.Logf("historical carrier outspend reads during refresh: %d", outspendReads)
 	if err != nil {
 		t.Fatalf("atomic cleanup of confirmed historical input: result=%+v err=%v", result, err)
 	}
@@ -159,25 +200,15 @@ func TestRGB11StaleOwnerMismatch(t *testing.T) {
 		result.Pending != 0 || result.Reorged != 0 || result.Conflicted != 0 {
 		t.Fatalf("unexpected refresh result: %+v", result)
 	}
-	stored, loadErr := fixture.manager.rgbManager.projectionStore.LoadPendingTransfer(
-		fixture.pending.State.TransferID,
-	)
-	if loadErr != nil || stored.State.Status != "settled" ||
-		stored.ReservationID != fixture.pending.ReservationID {
-		t.Fatalf("stale journal=%+v err=%v", stored, loadErr)
+	assertExpectedRawState(t, f, before, "settled")
+	restarted := NewUtxoLocker(f.sender.db, nil, L1_NETWORK_BITCOIN)
+	if err := restarted.Init(); err != nil {
+		t.Fatalf("reinitialize wallet input locks: %v", err)
 	}
-	lock := fixture.manager.utxoLockerL1.GetLockedUtxoList()[fixture.input]
-	if lock != nil {
-		t.Fatalf("consumed input was relocked: %+v", lock)
-	}
-	proof, err := fixture.manager.rgbManager.projectionStore.LoadProof(
-		fixture.input, fixture.pending.State.Asset.Name)
-	if err != nil || proof.Status != "spending" {
-		t.Fatalf("confirmed historical proof changed: %v", err)
-	}
-	restarted := NewUtxoLocker(fixture.manager.db, nil, L1_NETWORK_BITCOIN)
-	restarted.Init()
-	if restarted.GetLockedUtxoList()[fixture.input] != nil {
-		t.Fatal("consumed input lock persisted after atomic cleanup")
+	locks := restarted.GetLockedUtxoList()
+	for _, input := range before.pending.State.InputOutPoints {
+		if locks[input] != nil {
+			t.Fatal("consumed input lock persisted after atomic cleanup")
+		}
 	}
 }

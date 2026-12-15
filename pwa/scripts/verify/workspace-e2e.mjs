@@ -42,6 +42,14 @@ const officialOutStage = 'pwa-rgb-official-invoice-out'
 const officialOutTest = 'TestSDKPWARealRegtestRGBOfficialInvoiceOutNoExpiry'
 const officialOutAcceptStage = 'pwa-rgb-official-invoice-out-accept'
 const officialOutAcceptTest = 'TestSDKPWARealRegtestRGBOfficialInvoiceOutAccept'
+const officialRoundTripStage = 'pwa-rgb-official-round-trip'
+const officialRoundTripTest = 'TestSDKPWARealRegtestRGBOfficialRoundTrip'
+const officialOutStages = new Map([
+  [officialOutStage, officialOutTest],
+  [officialOutAcceptStage, officialOutAcceptTest],
+  [officialRoundTripStage, officialRoundTripTest],
+])
+const officialOutTests = [...officialOutStages.values()]
 const officialInvoiceStage = 'pwa-rgb-official-invoice-in'
 const officialInvoiceTest = 'TestSDKPWARealRegtestRGBOfficialInvoiceIn'
 const miningCase = 'TestSDKPWARealRegtestMiningBrowser'
@@ -249,7 +257,7 @@ function goStage(id, repo, packageName, tests, timeout) {
 export function buildCommand(stage, env = process.env) {
   const tags = []
   if (stage.sharedSmokeNative) tags.push('-tags=pwa')
-  else if (stage.tests.some(name => [officialInvoiceTest, officialOutTest, officialOutAcceptTest].includes(name))) tags.push('-tags=pwa,rgbinterop')
+  else if (stage.tests.some(name => name === officialInvoiceTest || officialOutTests.includes(name))) tags.push('-tags=pwa,rgbinterop')
   else if (stage.tests.some(name => name.endsWith('Browser') || name === rgbExpand || name === rgbColdProbeTest)) {
     const guardian = stage.tests.includes(guardianCase)
     tags.push(guardian ? '-tags=pwa,guardian' : '-tags=pwa')
@@ -454,15 +462,16 @@ export function buildGroups(stages, { reuseCore = true, coldMode } = {}) {
       isolation: 'one owned Regtest with separate account sync and Proxy Invoice wallets and funding',
     }]
   }
-  if (selected.length === 1 && [officialOutTest, officialOutAcceptTest].includes(selected[0])) {
+  if (selected.length === 1 && officialOutTests.includes(selected[0])) {
     const [invoiceTest] = selected
-    const id = invoiceTest === officialOutTest ? officialOutStage : officialOutAcceptStage
+    const [id] = [...officialOutStages].find(([, test]) => test === invoiceTest)
     return [{ id, selectedTests: selected, reuseCore,
       steps: [readiness, accountPreparation, assetPreparation, invoiceTest].map(test => ({
         ...goStage(test, 'sat20wallet/sdk', './e2e', [test], '60m'),
         purpose: test === invoiceTest ? 'case' : 'prerequisite',
       })),
-      isolation: 'fresh local Regtest, private official CLI receiver, and fresh PWA browser storage',
+      isolation: id === officialRoundTripStage ? 'fresh local Regtest, one dedicated CLI signer, and fresh PWA browser storage' :
+        'fresh local Regtest, private official CLI receiver, and fresh PWA browser storage',
     }]
   }
   if (selected.length === 1 && selected[0] === officialInvoiceTest) {
@@ -581,10 +590,10 @@ export function selectStages(ids, catalog = stageCatalog) {
     assert.deepEqual(ids, [rgbAccountProxyStage], 'the RGB account and Proxy stage must run on its own')
     return [goStage(rgbAccountProxyStage, 'sat20wallet/sdk', './e2e', [rgbAccountProxyTest], '60m')]
   }
-  if (catalog === stageCatalog && ids.some(id => [officialOutStage, officialOutAcceptStage].includes(id))) {
+  if (catalog === stageCatalog && ids.some(id => officialOutStages.has(id))) {
     assert.equal(ids.length, 1, 'the official RGB invoice-out stage must run on its own')
     const [id] = ids
-    const test = id === officialOutStage ? officialOutTest : officialOutAcceptTest
+    const test = officialOutStages.get(id)
     return [goStage(id, 'sat20wallet/sdk', './e2e', [test], '60m')]
   }
   if (catalog === stageCatalog && ids.includes(officialInvoiceStage)) {
@@ -871,7 +880,7 @@ export function parseArguments(argv) {
     options.coldProbe = true
   }
   options.stages = selectStages(options.only)
-  assert.ok(!options.rgbInteropConfig || [officialInvoiceStage, officialOutStage, officialOutAcceptStage].includes(options.stages[0]?.id) ||
+  assert.ok(!options.rgbInteropConfig || options.stages[0]?.id === officialInvoiceStage || officialOutStages.has(options.stages[0]?.id) ||
     options.only?.length === 1 && options.only[0] === rgbAccountProxyStage &&
     options.tests?.length === 1 && options.tests[0] === rgbAccountProxyTest,
   '--rgb-interop-config requires an exact official RGB invoice test')
@@ -1068,7 +1077,7 @@ function capturePwaBrowserLedger(execution, directory, exactProxy = false, manua
   const exact = exactProxy || manualCold
   // Capture the original private child output before a successful Regtest
   // group discards its runtime. Logs are evidence, never control instructions.
-  if (!execution.test.endsWith('Browser') && ![rgbColdProbeTest, officialInvoiceTest, officialOutTest, officialOutAcceptTest].includes(execution.test)) return
+  if (!execution.test.endsWith('Browser') && ![rgbColdProbeTest, officialInvoiceTest, ...officialOutTests].includes(execution.test)) return
   try {
     assert.equal(execution.log, resolve(directory, execution.test + '.jsonl'))
     const raw = readColdOwnedLog(execution.log, directory)
@@ -1582,6 +1591,7 @@ function helpText() {
     `Opt-in: --only ${rgbSharedSpliceStage} --tests ${rgbSharedSpliceTest}`,
     `Opt-in: --only ${officialOutStage} --rgb-interop-config PRIVATE_JSON (historical no-expiry rejection)`,
     `Opt-in: --only ${officialOutAcceptStage} --rgb-interop-config PRIVATE_JSON (cli, schema, receiptTool paths)`,
+    `Opt-in: --only ${officialRoundTripStage} --rgb-interop-config PRIVATE_JSON (NIA round trip)`,
     `Opt-in: --only ${officialInvoiceStage} --rgb-interop-config PRIVATE_JSON (absolute cli and schema paths)`,
     'Opt-in: --pwa-shared-smoke [--plan|--check] (103, account and ordinary BTC, one owned Regtest; no legacy fallback)',
     'Add --include-runes to the shared smoke for its one exact Runes etch-and-mint leaf in that same round.',
@@ -2267,12 +2277,16 @@ async function main(argv, ownedRunDir, runNonce, expectedPairRecheck, expectedRu
       startOfficialSigner = startOfficialInvoiceSigner
     } catch (error) { groups[0].blockedReason = error.message }
   }
-  let officialOutConfig, writeOfficialOut
-  if ([officialOutStage, officialOutAcceptStage, rgbManualOfficialStage].includes(groups[0]?.id) && options.mode !== 'plan') {
+  let officialOutConfig, writeOfficialOut, startReturnSigner
+  if ((officialOutStages.has(groups[0]?.id) || groups[0]?.id === rgbManualOfficialStage) && options.mode !== 'plan') {
     try {
       const { readOfficialOutConfig, writeOfficialOutFixture } = await import('./rgb-official-invoice-out-e2e.mjs')
-      officialOutConfig = readOfficialOutConfig(options.rgbInteropConfig, groups[0].id !== officialOutStage)
+      officialOutConfig = readOfficialOutConfig(options.rgbInteropConfig, groups[0].id)
       writeOfficialOut = writeOfficialOutFixture
+      if (groups[0].id === officialRoundTripStage) {
+        const { startOfficialReturnSigner } = await import('./rgb-official-invoice-e2e.mjs')
+        startReturnSigner = startOfficialReturnSigner
+      }
     } catch (error) {
       groups[0].blockedReason = groups[0].id === rgbManualOfficialStage
         ? 'private-official-out-config-unavailable' : error.message
@@ -2301,7 +2315,7 @@ async function main(argv, ownedRunDir, runNonce, expectedPairRecheck, expectedRu
       ...(options.coldMode ? { coldProbe: coldProbeScope(coldProbe) } : {}) }, null, 2)}\n`)
     return 0
   }
-  if (options.mode === 'check' && [officialInvoiceStage, officialOutStage, officialOutAcceptStage].includes(groups[0]?.id) && groups[0].blockedReason) {
+  if (options.mode === 'check' && (groups[0]?.id === officialInvoiceStage || officialOutStages.has(groups[0]?.id)) && groups[0].blockedReason) {
     process.stdout.write(`${JSON.stringify({ mode: 'check', status: 'blocked', reason: groups[0].blockedReason })}\n`)
     return 1
   }
@@ -2385,15 +2399,17 @@ async function main(argv, ownedRunDir, runNonce, expectedPairRecheck, expectedRu
             result.notRun.push(...group.steps.slice(index).map(s => s.id))
             break
           }
-          if ([officialOutTest, officialOutAcceptTest].includes(step.id))
-            writeOfficialOut(environment.manifest, officialOutConfig)
+          if (officialOutTests.includes(step.id))
+            writeOfficialOut(environment.manifest, officialOutConfig, group.id)
           if (pairRecheck === 5 && group.id === rgbManualOfficialStage && step.id === rgbAccountProxyTest) {
-            try { writeOfficialOut(environment.manifest, officialOutConfig) }
+            try { writeOfficialOut(environment.manifest, officialOutConfig, group.id) }
             catch { throw new Error('private-official-out-fixture-unavailable') }
           }
-          if (step.id === officialInvoiceTest) {
+          if (step.id === officialInvoiceTest || step.id === officialRoundTripTest) {
             try {
-              await startOfficialSigner(environment.manifest, officialConfig, cleanup => { closeOfficialSigner = cleanup })
+              const startSigner = step.id === officialInvoiceTest ? startOfficialSigner : startReturnSigner
+              const config = step.id === officialInvoiceTest ? officialConfig : officialOutConfig
+              await startSigner(environment.manifest, config, cleanup => { closeOfficialSigner = cleanup })
             }
             catch (error) {
               if (error.name !== 'OfficialSignerBlocked') throw error

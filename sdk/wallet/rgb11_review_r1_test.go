@@ -290,6 +290,11 @@ func TestRGB11R1WitnessBatchIndependentRequests(t *testing.T) {
 			if err = replacement.selectRGB11Scope(); err != nil {
 				t.Fatal(err)
 			}
+			// The replacement starts with a fresh publication registry. Warm
+			// this scope from its committed local records before the public reads.
+			if _, err = replacement.localL1AssetView(); err != nil {
+				t.Fatalf("publish reopened recipient scope: %v", err)
+			}
 			assert(recipient)
 			assert(peer)
 			cold := r1ManagedPeer(t, recipient, evidence, rpc)

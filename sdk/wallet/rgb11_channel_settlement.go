@@ -384,6 +384,9 @@ func (protocol rgb11STPProtocol) importChannelSettlement(p *Manager, tx *wire.Ms
 			if spliceIn != nil {
 				manager.evidence = spliceIn
 				ctx = context.WithValue(ctx, rgb11CandidateFactsKey{}, spliceIn)
+				if channel.IsPrivateChannel() {
+					ctx = context.WithValue(ctx, rgb11PrivateSpliceSpendKey{}, spliceIn.spliceIn)
+				}
 			} else if len(shared) == 1 && shared[0] != nil {
 				manager.evidence = shared[0]
 			}

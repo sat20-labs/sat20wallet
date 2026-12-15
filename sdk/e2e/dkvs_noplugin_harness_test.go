@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,32 +92,42 @@ func dkvsNoPluginBuildArtifacts(t *testing.T) satoshinetArtifacts {
 		t.Logf("artifact: variant=dkvs file=miner source=build elapsed_seconds=%.3f", time.Since(started).Seconds())
 	}
 
-	// Keep plugin builds reproducible without modifying a sibling repository's
-	// module files or relying on a modfile left by an earlier test run.
-	transcendDir := filepath.Dir(transcendPluginDir)
-	transcendMod := filepath.Join(outputDir, "transcend.mod")
-	for _, name := range []string{"go.mod", "go.sum"} {
-		data, readErr := os.ReadFile(filepath.Join(transcendDir, name))
-		require.NoError(t, readErr)
-		target := transcendMod
-		if name == "go.sum" {
-			target = filepath.Join(outputDir, "transcend.sum")
-		}
-		require.NoError(t, os.WriteFile(target, data, 0600))
-	}
-	editArgs := []string{"mod", "edit", "-modfile=" + transcendMod}
-	// Keep RGB11 on the same published module as the host binary. Replacing
-	// it with a local checkout changes Go plugin package fingerprints.
-	for _, module := range []string{"satoshinet", "indexer", "sat20wallet/sdk"} {
-		editArgs = append(editArgs, "-replace=github.com/sat20-labs/"+module+"="+filepath.Join(workspace, module))
-	}
-	cmd := exec.Command("go", editArgs...)
+	// Use the same workspace module graph as the Core executable.
+	cmd := exec.Command("go", "env", "GOWORK")
 	cmd.Dir = transcendPluginDir
-	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
+	output, err := cmd.Output()
+	require.NoError(t, err, "read the Go workspace in %s", transcendPluginDir)
+	work := strings.TrimSpace(string(output))
+	buildArgs := []string{"build", "-mod=readonly"}
+	if work == "" || work == "off" {
+		// Keep plugin builds reproducible without modifying a sibling repository's
+		// module files or relying on a modfile left by an earlier test run.
+		transcendDir := filepath.Dir(transcendPluginDir)
+		transcendMod := filepath.Join(outputDir, "transcend.mod")
+		for _, name := range []string{"go.mod", "go.sum"} {
+			data, readErr := os.ReadFile(filepath.Join(transcendDir, name))
+			require.NoError(t, readErr)
+			target := transcendMod
+			if name == "go.sum" {
+				target = filepath.Join(outputDir, "transcend.sum")
+			}
+			require.NoError(t, os.WriteFile(target, data, 0600))
+		}
+		editArgs := []string{"mod", "edit", "-modfile=" + transcendMod}
+		// Keep RGB11 on the same published module as the host binary. Replacing
+		// it with a local checkout changes Go plugin package fingerprints.
+		for _, module := range []string{"satoshinet", "indexer", "sat20wallet/sdk"} {
+			editArgs = append(editArgs, "-replace=github.com/sat20-labs/"+module+"="+filepath.Join(workspace, module))
+		}
+		cmd = exec.Command("go", editArgs...)
+		cmd.Dir = transcendPluginDir
+		output, err = cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+		buildArgs = []string{"build", "-mod=mod", "-modfile=" + transcendMod}
+	}
 
 	started = time.Now()
-	cmd = exec.Command("go", "build", "-mod=mod", "-modfile="+transcendMod, "-tags=rpctest", "-buildmode=plugin", "-o", artifacts.corePlugin, "main.go")
+	cmd = exec.Command("go", append(buildArgs, "-tags=rpctest", "-buildmode=plugin", "-o", artifacts.corePlugin, "main.go")...)
 	cmd.Dir = transcendPluginDir
 	output, err = cmd.CombinedOutput()
 	require.NoError(t, err, string(output))

@@ -58,6 +58,9 @@ func TestSDKPWARealRegtestRGBAddressTransferBrowser(t *testing.T) {
 	runSDKPWARealRegtestBrowser(t, "rgb-address")
 }
 
+const rgbOfficialReturnFeature = "rgb-official-invoice-return"
+const rgbOfficialReturnFixture = "rgb-official-invoice-return.json"
+
 func TestPWARegtestRGBChildBrowser(t *testing.T) {
 	require.Equal(t, "1", os.Getenv("SAT20_E2E_LOCAL_REAL"), "child Invoice uses the runner-owned Regtest")
 	require.Empty(t, os.Getenv("SAT20_REAL_SATOSHINET_ATTACH"))
@@ -782,20 +785,29 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 	}
 	confirmationAddress := ordinary1.GetWallet().GetAddressByIndex(1)
 	var officialInvoicePath string
-	if feature == "official-invoice-in" {
-		officialInvoicePath = filepath.Join(os.Getenv("SAT20_REAL_REGTEST_RUNTIME"), "rgb-official-invoice.json")
+	rgbOfficialReturn := feature == rgbOfficialReturnFeature
+	if feature == "official-invoice-in" || rgbOfficialReturn {
+		runtime := os.Getenv("SAT20_REAL_REGTEST_RUNTIME")
+		signerPath := filepath.Join(runtime, "rgb-official-invoice.json")
+		count := 2
+		if rgbOfficialReturn {
+			signerPath = filepath.Join(runtime, rgbOfficialReturnFixture)
+			count = 1
+		} else {
+			officialInvoicePath = signerPath
+		}
 		var signer struct {
 			FundAddress string `json:"fundAddress"`
 		}
-		info, err := os.Lstat(officialInvoicePath)
+		info, err := os.Lstat(signerPath)
 		require.NoError(t, err)
 		require.True(t, info.Mode().IsRegular() && info.Mode().Perm() == 0o600, "official RGB signer fixture must be private")
-		data, err := os.ReadFile(officialInvoicePath)
+		data, err := os.ReadFile(signerPath)
 		require.NoError(t, err)
 		require.NoError(t, json.Unmarshal(data, &signer))
 		require.True(t, strings.HasPrefix(signer.FundAddress, "bcrt1q"), "fund only the verified Regtest bech32 signer")
 		prepareRegtestPlainCoins(t, ordinary1, ordinary2, 1, 0, 300_000, mine)
-		txid, _, err := ordinary1.BatchSendPlainSats(signer.FundAddress, 100_000, 2, 2, nil)
+		txid, _, err := ordinary1.BatchSendPlainSats(signer.FundAddress, 100_000, count, 2, nil)
 		require.NoError(t, err, "fund the independent official CLI signer")
 		confirmSDKPWARegtestL1SDKTransaction(t, ordinary1, txid, mine)
 	}
@@ -814,7 +826,7 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 	var directSender, directReceiver map[string]string
 	var invoiceSender, invoiceReceiver map[string]string
 	rgbOfficialAccept := feature == "rgb-official-invoice-out-accept"
-	rgbOfficialOut := feature == "rgb-official-invoice-out" || rgbOfficialAccept
+	rgbOfficialOut := feature == "rgb-official-invoice-out" || rgbOfficialAccept || rgbOfficialReturn
 	rgbOffline := feature == "rgb-offline-balance" || rgbOfficialOut
 	rgbManual := feature == "rgb" || feature == "rgb-ifa-inflation"
 	rgbDirect := feature == "rgb" || feature == "rgb-address"
@@ -1866,7 +1878,9 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		if feature == "rgb-ifa-inflation" {
 			cases = []string{ifa}
 		}
-		if rgbOfficialAccept {
+		if rgbOfficialReturn {
+			cases = []string{"RGB PWA: official CLI returns the NIA it received from the issuing wallet"}
+		} else if rgbOfficialAccept {
 			cases = []string{"RGB PWA: official CLI accepts the confirmed no-expiry invoice transfer"}
 		} else if rgbOfficialOut {
 			cases = []string{"RGB PWA: original CLI no-expiry invoice is rejected before a transfer is saved"}

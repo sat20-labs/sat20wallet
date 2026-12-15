@@ -39,7 +39,7 @@ import { sdkUICases as sdkJourneys, sdkAccountCases as accountJourneys, sdkUIRol
 import { setupAccount, restoreAccount, waitAccountBackup } from './account-fixture-e2e.mjs'
 import { autopayPageCase, runAutopayPageCase } from './autopay-page-e2e.mjs'
 import { accountPageCases, runAccountPageCases } from './account-pages-e2e.mjs'
-import { rgbScopeCase, rgbPriBackupCase, rgbOfficialOutCase, rgbOfficialAcceptCase, rgbColdProbeCases, rgbColdCheckpointCase, runPwaRgbCases } from './wallet-rgb-e2e.mjs'
+import { rgbScopeCase, rgbPriBackupCase, rgbOfficialOutCase, rgbOfficialAcceptCase, rgbOfficialReturnCase, rgbColdProbeCases, rgbColdCheckpointCase, runPwaRgbCases } from './wallet-rgb-e2e.mjs'
 import { rgbChildInvoiceCase } from './rgb-child-invoice-e2e.mjs'
 const sdkUICases = [...sdkJourneys, ...accountPageCases]
 const sdkAccountCases = [...accountJourneys, ...accountPageCases]
@@ -475,8 +475,8 @@ for (const origin of nodeAPIOrigins) {
   assert.ok(['127.0.0.1', 'localhost'].includes(new URL(origin).hostname), 'fixture endpoints must be loopback')
 }
 const officialInvoiceOut = localRegtest && !sdkWASM && Boolean(regtestWalletFixture?.officialInvoiceOutPath) &&
-  focusedWalletCases?.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase].includes(focusedWalletCases[0])
-const officialOutPrivacy = officialInvoiceOut && focusedWalletCases[0] === rgbOfficialAcceptCase
+  focusedWalletCases?.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase, rgbOfficialReturnCase].includes(focusedWalletCases[0])
+const officialOutPrivacy = officialInvoiceOut && focusedWalletCases[0] !== rgbOfficialOutCase
 const officialInvoiceCase = 'RGB PWA: official CLI witness invoice validates before broadcast and completes on chain'
 const officialInvoice = localRegtest && !sdkWASM && Boolean(regtestWalletFixture?.officialInvoicePath) &&
   focusedWalletCases?.length === 1 && focusedWalletCases[0] === officialInvoiceCase

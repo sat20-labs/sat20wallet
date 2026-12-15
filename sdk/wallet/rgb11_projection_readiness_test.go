@@ -12,7 +12,9 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	"github.com/stretchr/testify/require"
 )
 
 type rgb11ProjectionReadinessFailureEvidence struct {
@@ -325,6 +327,157 @@ func TestRGBRecoveredConfirmations(t *testing.T) {
 	if !remoteJournalRestored {
 		t.Fatal("complete recovery dropped the peer send journal")
 	}
+}
+
+func TestRGBRecoveredAccountSync(t *testing.T) {
+	oldChain := _chain
+	_chain = "testnet"
+	t.Cleanup(func() { _chain = oldChain })
+	ctx := context.Background()
+	chain := newCoreE2EChain()
+	rpc := &coreE2EL1Indexer{chain: chain}
+	remote := newRGB11MemoryDKVSHTTP()
+	client := newRGB11MessageNodeClient(remote)
+	a := newRGB11ActivatedFlowAccount(t, coreE2ESenderMnemonic, remote, client, chain, rpc)
+	// Pair the devices before either has RGB holdings.
+	b := r1ManagedPeer(t, a, chain, rpc)
+	receiver := newRGB11ActivatedFlowAccount(t, coreE2EReceiverMnemonic, remote, client, chain, rpc)
+	for _, manager := range []*Manager{a, b, receiver} {
+		manager.rgbManager.scopeStates.stopReconciliations()
+	}
+	aID, err := a.RGB11WalletID()
+	require.NoError(t, err)
+	bID, err := b.RGB11WalletID()
+	require.NoError(t, err)
+	require.True(t, aID != "" && aID == bID && coreSelectedRGBScope(a) == coreSelectedRGBScope(b),
+		"devices must share the original RGB wallet and scope")
+	chain.fund(t, a.wallet.GetAddress(), 6)
+	issued, err := a.IssueRGB11Asset(ctx, RGB11IssueRequest{
+		Schema: "NIA", Ticker: "ACSYNC", Name: "Recovered account sync", Amounts: []uint64{100},
+	})
+	require.NoError(t, err)
+	installRGB11PublicContractFixture(t, a, remote, issued.ContractID)
+
+	send := func(sender *Manager, amount string) *rgb11wallet.PendingTransfer {
+		t.Helper()
+		invoice, err := receiver.CreateRGB11Invoice(RGB11InvoiceRequest{
+			Mode: "witness", TransportMode: "out-of-band", ContractID: issued.ContractID,
+			AmountRaw: amount, WitnessVout: 1, Expiry: time.Now().Add(time.Hour).Unix(),
+		})
+		require.NoError(t, err)
+		prepared, err := sender.PrepareRGB11Transfer(ctx, RGB11SendRequest{
+			Invoice: invoice.Invoice, FeeRate: 2, MinConfirmations: 1,
+		})
+		require.NoError(t, err)
+		id := prepared.State.TransferID
+		txid, err := sender.BroadcastRGB11OutOfBand([]string{id})
+		require.NoError(t, err)
+		chain.confirm(txid)
+		pending, err := sender.rgbManager.projectionStore.LoadPendingTransfer(id)
+		require.NoError(t, err)
+		_, err = receiver.AcceptRGB11Consignment(ctx, invoice.RequestID, pending.RecipientConsignment)
+		require.NoError(t, err)
+		require.NoError(t, sender.handleRGB11L1MonitorTick(ctx), "ordinary sender confirmation")
+		settled, err := sender.rgbManager.projectionStore.LoadPendingTransfer(id)
+		require.NoError(t, err)
+		require.Equal(t, "settled", settled.State.Status)
+		return settled
+	}
+	checkView := func(manager *Manager, point string, amount uint64, transferIDs ...string) *RGB11State {
+		t.Helper()
+		state, err := manager.GetRGB11State()
+		require.NoError(t, err)
+		require.Equal(t, "ok", state.ConsistencyStatus)
+		require.Equal(t, amount, rgb11AssetAmount(state.AvailableAssets, issued.AssetName))
+		require.Zero(t, rgb11AssetAmount(state.PendingAssets, issued.AssetName))
+		var points, history []string
+		for _, output := range state.Outputs {
+			if value := rgb11AssetAmount(output.Assets, issued.AssetName); value != 0 {
+				require.Equal(t, amount, value)
+				points = append(points, output.OutPointStr)
+			}
+		}
+		for _, transfer := range state.Transfers {
+			require.Equal(t, "settled", transfer.Status)
+			history = append(history, transfer.TransferID)
+		}
+		require.True(t, len(points) == 1 && points[0] == point, "expected one exact change carrier")
+		require.ElementsMatch(t, transferIDs, history)
+		return state
+	}
+
+	first := send(a, "40")
+	oldChanges := rgb11PendingChangeOutpoints(first)
+	require.Len(t, oldChanges, 1)
+	oldPoint, firstID := oldChanges[0], first.State.TransferID
+	require.NoError(t, a.SyncAccountManagementState(ctx), "publish the shared baseline")
+	require.NoError(t, b.SyncAccountManagementState(ctx), "apply the shared baseline on B")
+	old := rgb11LocalModuleForTest(t, a)
+	require.NotNil(t, old.Baseline)
+	base := rgb11LocalModuleForTest(t, b)
+	require.NotNil(t, base.Baseline)
+	require.True(t, old.Baseline.Seq == base.Baseline.Seq && bytes.Equal(old.Value, base.Value),
+		"devices must start with the same authenticated module version")
+	oldLock, err := a.utxoLockerL1.readRGB11LockRow(oldPoint)
+	require.NoError(t, err)
+	require.NotNil(t, oldLock)
+	require.Equal(t, sdkcommon.UtxoLockRGB, oldLock.Reason)
+
+	next := send(b, "25")
+	require.True(t, containsString(next.State.InputOutPoints, oldPoint), "B must consume the baseline change")
+	newChanges := rgb11PendingChangeOutpoints(next)
+	require.Len(t, newChanges, 1)
+	newPoint, nextID := newChanges[0], next.State.TransferID
+	require.NoError(t, b.SyncAccountManagementState(ctx), "publish B's new RGB module")
+	published := rgb11LocalModuleForTest(t, b)
+	require.NotNil(t, published.Baseline)
+	require.Greater(t, published.Baseline.Seq, old.Baseline.Seq)
+	require.Equal(t, published.Generation, published.Confirmed)
+	require.False(t, published.Restoring)
+	store, err := b.accountDKVSStore()
+	require.NoError(t, err)
+	version, err := store.GetAuthoritative(published.Key)
+	require.NoError(t, err)
+	require.NotNil(t, version)
+	require.NotNil(t, version.record)
+	require.True(t, version.record.Seq == published.Baseline.Seq &&
+		bytes.Equal(version.Value, published.Baseline.Value), "expected B's authenticated remote version")
+	t.Logf("account sync published: baseline_seq=%d remote_seq=%d", old.Baseline.Seq, version.record.Seq)
+
+	checkView(a, oldPoint, 60, firstID)
+	stale := rgb11LocalModuleForTest(t, a)
+	require.NotNil(t, stale.Baseline)
+	require.True(t, stale.Baseline.Seq == old.Baseline.Seq && bytes.Equal(stale.Value, old.Value),
+		"reading A must not apply B's publication")
+	staleLock, err := a.utxoLockerL1.readRGB11LockRow(oldPoint)
+	require.NoError(t, err)
+	require.True(t, reflect.DeepEqual(oldLock, staleLock), "the original local carrier lock changed before sync")
+	t.Log("account sync before apply: balance=60 history=1 original_lock=true")
+
+	broadcasts := chain.broadcastCount()
+	require.NoError(t, a.SyncAccountManagementState(ctx), "apply B's remote RGB module on A")
+	view := checkView(a, newPoint, 35, firstID, nextID)
+	applied := rgb11LocalModuleForTest(t, a)
+	require.NotNil(t, applied.Baseline)
+	require.True(t, applied.Baseline.Seq == version.record.Seq && applied.Key == version.record.Key &&
+		bytes.Equal(applied.Baseline.Value, version.Value) && bytes.Equal(applied.Value, version.Value),
+		"A must apply the same remote version published by B")
+	require.False(t, applied.Restoring)
+	require.Equal(t, applied.Generation, applied.Confirmed)
+	newLock, err := a.utxoLockerL1.readRGB11LockRow(newPoint)
+	require.NoError(t, err)
+	require.NotNil(t, newLock)
+	require.Equal(t, sdkcommon.UtxoLockRGB, newLock.Reason)
+	oldProofs := 0
+	for _, proof := range view.Proofs {
+		if proof.OutPoint == oldPoint && proof.AssetName == issued.AssetName {
+			require.Equal(t, "spending", proof.Status)
+			oldProofs++
+		}
+	}
+	require.Equal(t, 1, oldProofs, "the old carrier remains once as spent history")
+	require.Equal(t, broadcasts, chain.broadcastCount(), "sync must not broadcast either send again")
+	t.Logf("account sync first read: seq=%d balance=35 history=2 current_lock=true repeat_broadcasts=0", applied.Baseline.Seq)
 }
 
 func newRGB11ProjectionReadinessTestManager(t *testing.T) *Manager {

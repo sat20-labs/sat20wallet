@@ -816,6 +816,8 @@ export async function startLocalRealRegtest({ directory, workspaceRoot, env = pr
     if (!existsSync(indexerBinary)) {
       const partialBinary = `${indexerBinary}.building-${randomBytes(6).toString('hex')}`
       const buildEnv = { ...env }
+      // The independent L1 Indexer keeps its own module graph, not the Core/plugin workspace.
+      if (linuxOwner) buildEnv.GOWORK = 'off'
       if (!readinessSignal) delete buildEnv.GOFLAGS
       const command = {
         command: dependencies.go,

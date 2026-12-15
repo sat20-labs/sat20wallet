@@ -14,6 +14,7 @@ const pwaRoot = fileURLToPath(new URL('../../', import.meta.url))
 const offlineBalanceCase = 'RGB PWA: local NIA balance survives an unavailable public Bitcoin summary'
 export const rgbOfficialOutCase = 'RGB PWA: original CLI no-expiry invoice is rejected before a transfer is saved'
 export const rgbOfficialAcceptCase = 'RGB PWA: official CLI accepts the confirmed no-expiry invoice transfer'
+export const rgbOfficialReturnCase = 'RGB PWA: official CLI returns the NIA it received from the issuing wallet'
 import { rgbChildInvoiceCase, runRgbChildInvoice } from './rgb-child-invoice-e2e.mjs'
 export const rgbColdCheckpointCase = 'RGB PWA: first Witness receive settles after a same-backup cold reopen with a canonical local checkpoint'
 export const rgbColdProbeCases = Object.freeze([
@@ -350,13 +351,13 @@ export async function runPwaRgbCases(t, fixture) {
     await close(form)
     return result
   }
-  const receivePackage = async (page, asset, request, data, keepOpen = false) => {
+  const receiveFile = async (page, asset, request, file, keepOpen = false) => {
     await button(card(page, asset), messages.l1AssetsTabs.receive).click()
     const form = dialog(page, inv.title)
     await form.locator('select:has(option[value=' + JSON.stringify(request.id) + '])').selectOption(request.id)
     await expect(form.locator('textarea[readonly]').first()).toHaveValue(request.invoice)
     await expect(form.getByText(inv.validateFilesHelp, { exact: true })).toBeVisible()
-    await form.locator('input[type=file]').setInputFiles({ name: 'pwa-transfer.asc', mimeType: 'text/plain', buffer: Buffer.from(data, 'base64') })
+    await form.locator('input[type=file]').setInputFiles(file)
     const result = await observe(page, 'prepareRGB11Consignment', () => button(form, tr.prepareReceive).click())
     assert.equal(Boolean(result.receipt), true)
     await expect(form.locator('textarea[readonly]').last()).toHaveValue(result.receipt)
@@ -364,6 +365,9 @@ export async function runPwaRgbCases(t, fixture) {
     if (!keepOpen) await close(form)
     return result
   }
+  const receivePackage = (page, asset, request, data, keepOpen = false) => receiveFile(page, asset, request, {
+    name: 'pwa-transfer.asc', mimeType: 'text/plain', buffer: Buffer.from(data, 'base64'),
+  }, keepOpen)
   const checkRecipients = async (page, form, prepared, displayName) => {
     for (const [index, recipient] of prepared.recipients.entries()) {
       const row = form.getByRole('listitem').nth(index)
@@ -1023,8 +1027,9 @@ export async function runPwaRgbCases(t, fixture) {
       return
     }
     if (fixture.officialInvoiceOutPath) {
-      assert.ok(selected.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase].includes(selected[0]))
-      const accept = selected[0] === rgbOfficialAcceptCase
+      assert.ok(selected.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase, rgbOfficialReturnCase].includes(selected[0]))
+      const accept = selected[0] !== rgbOfficialOutCase
+      const roundTrip = selected[0] === rgbOfficialReturnCase
       if (accept) assert.ok(!process.env.DEBUG && !process.env.PWDEBUG && !process.env.SAT20_PWA_DIAGNOSTIC,
         'official invoice-out requires browser debugging and diagnostics to be disabled')
       await t.check(selected[0], async () => {
@@ -1071,7 +1076,8 @@ export async function runPwaRgbCases(t, fixture) {
           await expect(card(page, issued.asset)).toBeVisible()
         }
         return runOfficialOut(fixture, sender, issued, { button, card, close, coldReopen, dialog, labels: tr, observe, view,
-          invoiceLabels: inv, refresh: messages.common.refresh }, accept)
+          receive, receiveFile, invoiceLabels: inv, refresh: messages.common.refresh,
+          completedLabel: messages.walletComponents.states_completed }, accept, roundTrip)
       })
       return
     }

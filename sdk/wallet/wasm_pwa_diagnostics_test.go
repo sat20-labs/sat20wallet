@@ -1,6 +1,9 @@
 package wallet
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"strings"
 	"testing"
@@ -116,6 +119,64 @@ func TestAccountStorageAuthorizationIsSDKOwnedAndNonFunding(t *testing.T) {
 	}
 }
 
+func requireRGB11MailboxRecoveryOrder(t *testing.T, source string) {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "rgb11_dkvs.go", source, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "syncRGBMailbox" || fn.Recv == nil || len(fn.Recv.List) != 1 || fn.Body == nil {
+			continue
+		}
+		receiver, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
+		if !ok {
+			continue
+		}
+		kind, ok := receiver.X.(*ast.Ident)
+		if !ok || kind.Name != "rgb11Manager" {
+			continue
+		}
+		steps := []string{"requireAccountManagementRoot", "readAccountMailbox",
+			"acceptRGB11AddressDirect", "resumeReadyRGB11AddressTransfers"}
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			if _, nested := node.(*ast.FuncLit); nested || len(steps) == 0 {
+				return false
+			}
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			selector, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || selector.Sel.Name != steps[0] {
+				return true
+			}
+			if steps[0] == "readAccountMailbox" {
+				// Require the incoming verification options and read mode,
+				// not the exact spelling of the captured wallet expression.
+				params := fn.Type.Params.List
+				if len(call.Args) != 3 || len(params) != 4 {
+					t.Fatal("syncRGBMailbox must pass the wallet, verification options and read mode")
+				}
+				for i, parameter := range []*ast.Field{params[1], params[3]} {
+					arg, ok := call.Args[i+1].(*ast.Ident)
+					if !ok || len(parameter.Names) != 1 || arg.Name != parameter.Names[0].Name {
+						t.Fatal("syncRGBMailbox must forward its verification options and read mode")
+					}
+				}
+			}
+			steps = steps[1:]
+			return true
+		})
+		if len(steps) != 0 {
+			t.Fatalf("syncRGBMailbox: Direct lifecycle call missing or out of order: %s", steps[0])
+		}
+		return
+	}
+	t.Fatal("SDK Direct mailbox recovery method not found")
+}
+
 func TestRGB11DirectLifecycleAuthorityIsSDKOwned(t *testing.T) {
 	tabs := readRepoTextForTest(t, "../../pwa/components/asset/L1AssetsTabs.vue")
 	dialog := readRepoTextForTest(t, "../../pwa/components/wallet/RGB11SendDialog.vue")
@@ -160,11 +221,13 @@ func TestRGB11DirectLifecycleAuthorityIsSDKOwned(t *testing.T) {
 	requireSteps("SDK confirmation", view, "func (p *Manager) ConfirmRGBTransfer(", "case first.AddressMode:", "p.DeliverAndBroadcastConfiguredRGB11AddressTransfer(first.TransferID)")
 	requireSteps("account mailbox", readRepoTextForTest(t, "account_rgb_messages.go"), "mailboxSubscriptionTarget(id)", "p.ensureOwnedDKVSPrefix(target)", "p.watchAccountMailbox(wallet)", "store.ListMailboxVerified(id, verify)")
 	requireSteps("mailbox registration", readRepoTextForTest(t, "dkvs_registry.go"), "func (p *Manager) ensureOwnedDKVSPrefix(", "p.SubscribeDKVSPrefix(prefix)")
-	requireSteps("SDK Direct recovery", readRepoTextForTest(t, "rgb11_dkvs.go"),
-		"readAccountMailbox(p.wallet, verify, mode)", "p.resumeReadyRGB11AddressTransfers()", "p.continueRGB11AddressSend(state.TransferID)",
+	dkvs := readRepoTextForTest(t, "rgb11_dkvs.go")
+	requireRGB11MailboxRecoveryOrder(t, dkvs)
+	requireSteps("SDK Direct recovery", dkvs,
+		"func (p *rgb11Manager) resumeReadyRGB11AddressTransfers(", "p.continueRGB11AddressSend(state.TransferID)",
 		"p.scopeStates.sendFlights.Do(key,", "p.readRGB11AddressBatch(transferID)", "for _, item := range batch", "!rgbDeliveryReady(item)",
 		"p.broadcastRGB11PendingBatch(batch, nil)", "result, err := p.continueRGB11AddressSend(transferID)")
-	requireSteps("Direct delivery", readRepoTextForTest(t, "rgb11_dkvs.go"), "func rgbDeliveryReady(", "item.State.TransportMode == RGB11AddressTransport", "item.State.RelayDurability == rgbMailboxCommitted")
+	requireSteps("Direct delivery", dkvs, "func rgbDeliveryReady(", "item.State.TransportMode == RGB11AddressTransport", "item.State.RelayDurability == rgbMailboxCommitted")
 	requireSteps("broadcast", readRepoTextForTest(t, "rgb11_broadcast.go"), "func (p *rgb11Manager) broadcastRGB11PendingBatch(",
 		"pending.State.Status = rgb11StatusBroadcastAttempted", "CompareAndSavePendingTransferStates(intentBaseline, pendingList)",
 		"p.expectedRGB11TransactionStatus(first)", "if !visible && broadcastErr == nil", "p.evidence.Broadcast(first.SignedTx)")

@@ -397,11 +397,20 @@ func prepareSDKPWARegtestAssetsInternal(t *testing.T, existingOnly ...bool) (*wa
 	if needsFunding {
 		mine(a.GetWallet().GetAddressByIndex(1), 100)
 	}
+	// These fixture managers do not start the asset-summary publisher.
+	// Funding requires real, available plain outputs rather than a display summary.
+	availablePlainSats := func(manager *wallet.Manager, address string) *indexercommon.Decimal {
+		t.Helper()
+		balance, _, err := manager.GetAssetAmountForJS(address, indexercommon.ASSET_PLAIN_SAT.String())
+		require.NoError(t, err, "read available plain sats for Regtest funding")
+		require.NotNil(t, balance, "available plain sats must be known")
+		return balance
+	}
 	for _, manager := range []*wallet.Manager{a, b} {
-		require.GreaterOrEqual(t, matureFunds(manager.GetWallet().GetAddress()), int64(100000))
-		balance := manager.GetAssetBalance("", &indexercommon.ASSET_PLAIN_SAT)
-		if balance == nil || balance.Cmp(indexercommon.NewDecimal(100000, 0)) < 0 {
-			address := manager.GetWallet().GetAddress()
+		address := manager.GetWallet().GetAddress()
+		require.GreaterOrEqual(t, matureFunds(address), int64(100000))
+		balance := availablePlainSats(manager, address)
+		if balance.Cmp(indexercommon.NewDecimal(100000, 0)) < 0 {
 			var input *indexercommon.TxOutput
 			for _, point := range matureCoinbases[address] {
 				candidate, err := manager.GetIndexerClient().GetTxOutput(point)
@@ -450,9 +459,8 @@ func prepareSDKPWARegtestAssetsInternal(t *testing.T, existingOnly ...bool) (*wa
 				require.NoError(t, err, "actual Core acceptance of SDK-signed funding split")
 				mine(a.GetWallet().GetAddressByIndex(1), 1)
 			}
-			balance = manager.GetAssetBalance("", &indexercommon.ASSET_PLAIN_SAT)
+			balance = availablePlainSats(manager, address)
 		}
-		require.NotNil(t, balance)
 		require.GreaterOrEqual(t, balance.Cmp(indexercommon.NewDecimal(100000, 0)), 0)
 	}
 	asset := &indexercommon.AssetName{Protocol: "brc20", Type: "f", Ticker: "sgas"}

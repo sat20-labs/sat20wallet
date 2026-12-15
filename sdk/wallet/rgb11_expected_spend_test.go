@@ -625,11 +625,11 @@ type rgb11ExpectedRawSpendFallbackFixture struct {
 }
 
 func newRGB11ExpectedRawSpendFallbackFixture(t *testing.T) rgb11ExpectedRawSpendFallbackFixture {
-	return newExpectedRawSpendFixture(t, false)
+	return newExpectedRawSpendFixture(t, false, false)
 }
 
 func newRawSpendBGFixture(t *testing.T) rgb11ExpectedRawSpendFallbackFixture {
-	return newExpectedRawSpendFixture(t, true)
+	return newExpectedRawSpendFixture(t, true, false)
 }
 
 func recordAcceptedRawSpend(chain *rgb11AddressEvidence, rpc *rgb11FlowIndexer,
@@ -684,12 +684,63 @@ func recordAcceptedRawSpend(chain *rgb11AddressEvidence, rpc *rgb11FlowIndexer,
 	return nil
 }
 
-func newExpectedRawSpendFixture(t *testing.T, background bool) rgb11ExpectedRawSpendFallbackFixture {
+// Keep the original producer bytes, outputs, and confirmation count. Map
+// the flow fixture's synthetic height-one label to the same canonical hash
+// used in this test's mature checkpoint and leave later observations alone.
+type expectedRawSpendFundingEvidence struct {
+	rgbOfflineMinedFixture
+	seed        rgb11wallet.BitcoinTip
+	fundingHash string
+}
+
+func (e *expectedRawSpendFundingEvidence) GetTxStatus(txid string) (*rgb11wallet.BitcoinTxStatus, error) {
+	status, err := e.rgbOfflineMinedFixture.GetTxStatus(txid)
+	if err == nil && status != nil && status.Confirmed &&
+		status.BlockHeight == e.seed.Height && status.BlockHash == e.seed.BlockHash {
+		status.BlockHash = e.fundingHash // The fixture returns a copy.
+	}
+	return status, err
+}
+
+func newExpectedRawSpendFixture(t *testing.T, background, keepMempool bool) rgb11ExpectedRawSpendFallbackFixture {
 	t.Helper()
 	proxy := &rgb11ProxyTestServer{}
 	server := httptest.NewServer(http.HandlerFunc(proxy.serveHTTP))
 	t.Cleanup(server.Close)
-	sender, recipient, imported, chain, rpc := newRGB11GenericSendFixture(t)
+	var confirmedFunding *expectedRawSpendFundingEvidence
+	prepare := func(owner *Manager, _ *rgb11MemoryDKVSHTTP, evidence *rgb11AddressEvidence, _ *rgb11FlowIndexer) {
+		seed, err := evidence.GetTip()
+		if err != nil || seed == nil || seed.Height != 1 || seed.BlockHash == "" {
+			t.Fatalf("expected the existing height-one funding fixture: %v", err)
+		}
+		genesis, err := evidence.GetGenesisHash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fundingHash := l1CarrierFixturePoint(seed.Height, seed.BlockHash).Hash
+		const fundingConfirmations = 6
+		tipHeight := seed.Height + fundingConfirmations - 1
+		hashes := map[int64]string{0: genesis, seed.Height: fundingHash}
+		for height := seed.Height + 1; height <= tipHeight; height++ {
+			hashes[height] = l1CarrierFixturePoint(height, fmt.Sprintf("expected-raw-spend-depth-%d", height)).Hash
+		}
+		tip := l1CarrierPoint{Height: tipHeight, Hash: hashes[tipHeight]}
+		checkpoint, err := buildRGB11L1MonitorCheckpoint(RGB11L1ChainPoint(tip), func(height int64) (string, error) {
+			return hashes[height], nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := owner.rgbManager.saveRGB11L1MonitorCheckpoint(checkpoint); err != nil {
+			t.Fatal(err)
+		}
+		confirmedFunding = &expectedRawSpendFundingEvidence{
+			rgbOfflineMinedFixture: rgbOfflineMinedFixture{rgb11AddressEvidence: evidence, tip: tip},
+			seed:                   *seed, fundingHash: fundingHash,
+		}
+		owner.rgbManager.evidence = confirmedFunding
+	}
+	sender, recipient, imported, chain, rpc := newRGB11GenericSendFixtureWithCarrier(t, 10_000, prepare)
 	if background {
 		t.Cleanup(func() {
 			sender.rgbManager.scopeStates.stopReconciliations()
@@ -700,16 +751,13 @@ func newExpectedRawSpendFixture(t *testing.T, background bool) rgb11ExpectedRawS
 		sender.rgbManager.scopeStates.stopReconciliations()
 		recipient.rgbManager.scopeStates.stopReconciliations()
 	}
+	recipient.rgbManager.evidence = confirmedFunding
 	balance, err := sender.GetRGB11AssetBalance(&imported.AssetName)
 	if err != nil || balance == nil || balance.Sign() <= 0 {
 		t.Fatalf("balance=%v err=%v", balance, err)
 	}
 	source := rgb11GenericFixtureSource(t, sender, imported)
-	// Bring the source proof up to the fixture's already-confirmed chain
-	// state before testing the spending transaction's unknown status.
-	if _, err := sender.RefreshRGB11State(context.Background()); err != nil {
-		t.Fatalf("refresh confirmed source before preparing spend: %v", err)
-	}
+	// The ordinary issuance above must already have observed the mature funding.
 	proof, err := sender.rgbManager.projectionStore.LoadProof(source, imported.AssetName)
 	if err != nil || proof == nil || proof.Status != "settled" || proof.Confirmations != 6 {
 		t.Fatalf("expected the settled six-confirmation source before preparing spend: proof=%+v err=%v", proof, err)
@@ -727,7 +775,6 @@ func newExpectedRawSpendFixture(t *testing.T, background bool) rgb11ExpectedRawS
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedRGB11ProxyFlowAnchor(t, sender, chain)
 	prepared, err := sender.PrepareRGB11Transfer(context.Background(), RGB11SendRequest{
 		Invoice: request.Invoice, FeeRate: 2, MinConfirmations: 1,
 	})
@@ -739,13 +786,19 @@ func newExpectedRawSpendFixture(t *testing.T, background bool) rgb11ExpectedRawS
 		t.Fatalf("load full-send preparation: pending=%+v err=%v", pending, err)
 	}
 	fault := &delayedSpendEvidence{
-		BitcoinEvidenceProvider: chain, txid: pending.State.WitnessTxID,
+		BitcoinEvidenceProvider: confirmedFunding, txid: pending.State.WitnessTxID,
 		outpoint: source, hiddenOutputs: make(map[string]bool, len(pending.State.OutputOutPoints)),
 	}
 	for _, output := range pending.State.OutputOutPoints {
 		fault.hiddenOutputs[output] = true
 	}
 	fault.onAccepted = func(raw []byte, txid string) error {
+		if keepMempool {
+			if txid != pending.State.WitnessTxID {
+				return errors.New("mempool broadcast did not match the prepared transaction")
+			}
+			return acceptRGB11FlowTx(chain, rpc, raw, txid)
+		}
 		return recordAcceptedRawSpend(chain, rpc, pending, raw, txid, ownedScript)
 	}
 	sender.rgbManager.evidence = fault
@@ -810,12 +863,11 @@ func TestRGB11ExpectedRawSpendFallbackRejectsUnverified(t *testing.T) {
 		fallbackRawErr    error
 		rawOverride       bool
 		wantRawCalls      int
+		keepMempool       bool
 	}{
 		{
-			name: "mempool_only",
-			fallbackStatus: &rgb11wallet.BitcoinTxStatus{
-				InMempool: true,
-			},
+			name:        "mempool_only",
+			keepMempool: true,
 		},
 		{
 			name:              "status_read_error",
@@ -841,9 +893,9 @@ func TestRGB11ExpectedRawSpendFallbackRejectsUnverified(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			fixture := newRGB11ExpectedRawSpendFallbackFixture(t)
+			fixture := newExpectedRawSpendFixture(t, false, test.keepMempool)
 			fault := fixture.fault
-			fault.statusOverride = true
+			fault.statusOverride = !test.keepMempool
 			fault.fallbackStatusErr = test.fallbackStatusErr
 			if test.fallbackStatus != nil {
 				status := *test.fallbackStatus
@@ -871,6 +923,30 @@ func TestRGB11ExpectedRawSpendFallbackRejectsUnverified(t *testing.T) {
 
 			if len(fixture.pending.State.InputOutPoints) == 0 {
 				t.Fatal("prepared transfer has no pending inputs")
+			}
+			if test.keepMempool {
+				evidence := fault.BitcoinEvidenceProvider
+				status, err := evidence.GetTxStatus(fault.txid)
+				if err != nil || status == nil || status.TxID != fault.txid ||
+					!status.InMempool || status.Confirmed || status.Confirmations != 0 {
+					t.Fatalf("original broadcast was not in the fixture mempool: %v", err)
+				}
+				raw, err := evidence.GetRawTx(fault.txid)
+				if err != nil || len(raw) == 0 || !bytes.Equal(raw, fixture.pending.SignedTx) {
+					t.Fatalf("mempool observation differs from the original signed transaction: %v", err)
+				}
+				for _, point := range fixture.pending.State.InputOutPoints {
+					spend, err := evidence.GetOutspend(point)
+					if err != nil || spend == nil || !spend.Spent || spend.SpendingTx != fault.txid {
+						t.Fatalf("fixture input is not spent by the original mempool transaction: %v", err)
+					}
+				}
+				for _, point := range fixture.pending.State.OutputOutPoints {
+					coin, err := evidence.GetUTXO(point)
+					if err != nil || coin == nil || coin.OutPoint != point || coin.Confirmations != 0 {
+						t.Fatalf("fixture output is not from the same mempool transaction: %v", err)
+					}
+				}
 			}
 			locksBefore := fixture.sender.utxoLockerL1.GetLockedUtxoList()
 			reservationIDs := make(map[string]string, len(fixture.pending.State.InputOutPoints))
@@ -975,6 +1051,12 @@ func TestRGB11ExpectedRawSpendFallbackRejectsUnverified(t *testing.T) {
 			fixture.evidence.mu.Unlock()
 			if broadcastsAfter != broadcastsBefore {
 				t.Fatalf("refresh broadcast count changed: before=%d after=%d", broadcastsBefore, broadcastsAfter)
+			}
+			if test.keepMempool {
+				if fault.postAcceptCalls < 2 {
+					t.Fatal("fallback did not observe the original mempool status")
+				}
+				t.Log("original signed transaction in the fixture mempool was not settled or rebroadcast; pending reservations stayed intact")
 			}
 		})
 	}

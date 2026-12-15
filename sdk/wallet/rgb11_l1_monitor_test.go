@@ -118,6 +118,16 @@ type rgb11MonitorReceiveFixture struct {
 
 func newRGB11MonitorReceiveFixture(t *testing.T, blind ...bool) rgb11MonitorReceiveFixture {
 	t.Helper()
+	return buildRGB11MonitorReceiveFixture(t, len(blind) != 0 && blind[0], false)
+}
+
+func newRGB11PendingReceiveFixture(t *testing.T) rgb11MonitorReceiveFixture {
+	t.Helper()
+	return buildRGB11MonitorReceiveFixture(t, false, true)
+}
+
+func buildRGB11MonitorReceiveFixture(t *testing.T, blind, mempool bool) rgb11MonitorReceiveFixture {
+	t.Helper()
 	ctx := context.Background()
 	sender, receiver, issued, flow, rpc := newRGB11GenericSendFixture(t)
 	sender.rgbManager.scopeStates.stopReconciliations()
@@ -126,7 +136,7 @@ func newRGB11MonitorReceiveFixture(t *testing.T, blind ...bool) rgb11MonitorRece
 		Mode: "witness", TransportMode: "out-of-band", ContractID: issued.ContractID, AmountRaw: "20000",
 		WitnessVout: 1, Expiry: time.Now().Add(time.Hour).Unix(),
 	}
-	if len(blind) != 0 && blind[0] {
+	if blind {
 		request.Mode, request.WitnessVout = "blind", 0
 		script, err := AddrToPkScript(receiver.wallet.GetAddress(), GetChainParam())
 		if err != nil {
@@ -166,19 +176,37 @@ func newRGB11MonitorReceiveFixture(t *testing.T, blind ...bool) rgb11MonitorRece
 	if err := signed.Deserialize(bytes.NewReader(raw)); err != nil || !signed.HasWitness() || signed.TxID() != prepared.TxID || count != 1 {
 		t.Fatalf("fixture confirmation needs the one actual signed RGB witness: %v", err)
 	}
-	if err := recordAcceptedRawSpend(flow, rpc, pending, raw, prepared.TxID, script); err != nil {
+	if mempool {
+		// On the first accept, the exact signed witness is visible but not mined.
+		if err := acceptRGB11FlowTx(flow, rpc, raw, prepared.TxID); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := recordAcceptedRawSpend(flow, rpc, pending, raw, prepared.TxID, script); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := receiver.AcceptRGB11Consignment(ctx, invoice.RequestID, []byte(prepared.RecipientConsignment)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := receiver.RefreshRGB11State(ctx); err != nil {
-		t.Fatal(err)
+	wantStatus := "pending"
+	if mempool {
+		// The caller owns subsequent foreground observations of this receipt.
+		receiver.stopAccountBackgroundTasks()
+	} else {
+		wantStatus = "settled"
+		if _, err := receiver.RefreshRGB11State(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	local, err := receiver.GetRGB11State()
 	if err != nil || local == nil || len(local.Proofs) != 1 || len(local.Transfers) != 1 ||
-		local.Transfers[0].Status != "settled" || local.Transfers[0].WitnessTxID != prepared.TxID {
-		t.Fatalf("fixture has no settled real receive with receipt and carrier: state=%+v err=%v", local, err)
+		local.Transfers[0].Status != wantStatus || local.Transfers[0].WitnessTxID != prepared.TxID {
+		t.Fatalf("fixture has no %s real receive with receipt and carrier: state=%+v err=%v", wantStatus, local, err)
+	}
+	if mempool {
+		view, err := receiver.rgbManager.publishedView()
+		if err != nil || view == nil || !view.pendingChain || local.Proofs[0].Confirmations != 0 {
+			t.Fatalf("fixture did not publish an unconfirmed receive for reconciliation: %v", err)
+		}
 	}
 	probe := &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: flow}
 	receiver.rgbManager.evidence = probe

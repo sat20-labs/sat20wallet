@@ -14,6 +14,7 @@ import (
 	coreissuance "github.com/sat20-labs/rgb11/issuance"
 	"github.com/sat20-labs/rgb11/schemas"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRGB11HiddenFeeHistory(t *testing.T) {
@@ -45,12 +46,22 @@ func TestRGB11HiddenFeeHistory(t *testing.T) {
 	if err != nil || other.Projected != 2 {
 		t.Fatalf("import second contract: %+v err=%v", other, err)
 	}
+	previous, _ := sender.rgbManager.publishedView()
 	if err := sender.rgbManager.projectionStore.DeleteProjections([]string{hidden}); err != nil {
 		t.Fatal(err)
 	}
 	if err := sender.utxoLockerL1.UnlockUtxo(hidden); err != nil {
 		t.Fatal(err)
 	}
+	// Deletion retires the old generation; the balance reader must not
+	// build a replacement. Wait for the fixture's publisher instead.
+	sender.startRGBAssetPublication()
+	t.Cleanup(sender.stopAccountBackgroundTasks)
+	require.Eventually(t, func() bool {
+		view, err := sender.rgbManager.publishedView()
+		return err == nil && view != nil && view != previous
+	}, 3*time.Second, 10*time.Millisecond, "publish the RGB11 scope after removing the projection")
+
 	before, err := sender.GetRGB11AssetBalance(&other.AssetName)
 	if err != nil || before == nil || before.Value.Uint64() != 1 {
 		t.Fatalf("remaining second asset=%v err=%v", before, err)

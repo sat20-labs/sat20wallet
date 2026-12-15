@@ -2387,6 +2387,35 @@ export async function runPwaPosCases(t, fixture) {
       const channel = await readyChannelUI()
       assert.equal(channel.capacity, preview.channelCapacity)
       assertSignedAnchor(signed, anchor, channel)
+      if (process.env.SAT20_PWA_CLOSE_AFTER_SPLICE === '1') {
+        // The next step restarts Core. Observe its original opening finish
+        // before this browser leaf returns and the test runner stops Core.
+        assert.ok(network === 'regtest' && fixture.pos_v2_active === true && fixture.activation_height === 1 &&
+          fixture.resumePrivateChannel === false, 'POS v2 opening handoff requires the owned first-opening fixture')
+        assert.equal(channel.channelId, fixture.privateChannelID, 'opening must use the original B0 channel')
+        assert.equal(channel.chanPoint, anchor.funding_outpoint, 'local READY must refer to the confirmed funding outpoint')
+        const peers = fixture.config.Peers.filter(peer => peer.startsWith('s@'))
+        assert.equal(peers.length, 1, 'opening handoff requires the original Core STP peer')
+        const [, pubkey, endpoint] = peers[0].split('@')
+        assert.equal(channel.peer, pubkey, 'opening must use the configured Core peer')
+        const base = new URL(endpoint)
+        assert.ok(base.protocol === 'http:' && base.hostname === '127.0.0.1' && base.port &&
+          base.pathname === '/regtest' && !base.username && !base.password && !base.search && !base.hash,
+        'Core readiness read must stay in the isolated Regtest')
+        const url = new URL('/regtest/info/channel/' + encodeURIComponent(channel.channelId), base)
+        let observed
+        await expect.poll(async () => {
+          const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(5000) })
+          if (!response.ok) return { httpStatus: response.status }
+          const result = await response.json()
+          observed = { code: result.code, status: result.channel?.status,
+            sameChannel: result.channel?.channelId === channel.channelId,
+            sameFunding: result.channel?.chanPoint === channel.chanPoint }
+          return observed
+        }, { ...pollOptions, timeout: 30000, message: 'Core must reach READY for the exact original funding before teardown' })
+          .toEqual({ code: 0, status: 16, sameChannel: true, sameFunding: true })
+        console.log(JSON.stringify({ posV2OpeningCoreReady: observed }))
+      }
     })
 
     await check(requiredPwaPosCases[25], async () => {

@@ -25,6 +25,7 @@ import (
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sat20-labs/satoshinet/btcec"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -654,11 +655,21 @@ func TestRGB11IssueFirstReleaseSchemas(t *testing.T) {
 			}
 			for index := 0; index < 3; index++ {
 				outpoint := seedRGB11FlowEvidenceUTXO(t, evidence, walletScript, 10_000, byte(110+testIndex*10+index))
+				point, err := wire.NewOutPointFromString(outpoint)
+				if err != nil {
+					t.Fatal(err)
+				}
+				confirmed := evidence.txStatuses[point.Hash.String()]
+				if confirmed == nil || !confirmed.Confirmed || confirmed.BlockHeight <= 0 || confirmed.BlockHash == "" {
+					t.Fatal("issued carrier fixture must have confirmed producer evidence")
+				}
 				output := indexer.NewTxOutput(10_000)
+				// Both indexer views reflect the same block as the seeded producer.
+				output.UtxoId = indexer.ToUtxoId(int(confirmed.BlockHeight), index+1, int(point.Index))
 				output.OutPointStr = outpoint
 				output.OutValue.PkScript = append([]byte(nil), walletScript...)
 				rpc.outputs[outpoint] = output
-				rpc.plain = append(rpc.plain, &indexerwire.TxOutputInfo{OutPoint: outpoint, Value: 10_000, PkScript: walletScript})
+				rpc.plain = append(rpc.plain, &indexerwire.TxOutputInfo{OutPoint: outpoint, Value: 10_000, PkScript: walletScript, UtxoId: output.UtxoId})
 				evidence.utxos[outpoint] = &rgb11wallet.BitcoinUTXO{
 					OutPoint: outpoint, Value: 10_000, PkScript: walletScript, Confirmations: 6,
 				}
@@ -1462,37 +1473,87 @@ func TestRGB11RefreshTracksIncomingTransferConfirmationAndReorg(t *testing.T) {
 
 func TestRGB11RejectedStaysTerminal(t *testing.T) {
 	manager := newRGB11MultiDeviceManager(t, newRGB11StatusPrivateKey(t), 56, accountGroupInactive)
-	evidence := &rgb11StatusEvidence{
-		statuses:  make(map[string]*rgb11wallet.BitcoinTxStatus),
-		outspends: make(map[string]*rgb11wallet.BitcoinOutspend),
+	chain := newCoreE2EChain()
+	chain.fund(t, manager.wallet.GetAddress(), 1)
+	if len(chain.outputs) != 1 {
+		t.Fatal("fixture requires one ordinary Bitcoin output")
 	}
-	manager.rgbManager.evidence = evidence
+	var point string
+	for known := range chain.outputs {
+		point = known
+	}
+	outpoint, err := wire.NewOutPointFromString(point)
+	if err != nil {
+		t.Fatal(err)
+	}
 	state := &rgb11wallet.TransferState{
 		TransferID: "rejected-receive", Direction: "receive", Status: "rejected",
 		AckStatus: "rejected", RejectReason: "validation-failed",
-		WitnessTxID: "rejected-witness", OutputOutPoints: []string{"rejected-witness:1"},
+		WitnessTxID: outpoint.Hash.String(), OutputOutPoints: []string{point},
 		MinConfirmations: 1,
 	}
-	if err := manager.rgbManager.projectionStore.SaveTransferState(state); err != nil {
+	// Seed only the existing terminal history. The fixture needs no invalid
+	// consignment or witness to test an ordinary public refresh.
+	store := manager.rgbManager.projectionStore
+	if err := store.SaveTransferState(state); err != nil {
 		t.Fatal(err)
 	}
-	evidence.statuses[state.WitnessTxID] = &rgb11wallet.BitcoinTxStatus{
-		TxID: state.WitnessTxID, Confirmed: true, Confirmations: 2,
+	before, err := store.ReadLocalRecords()
+	if err != nil {
+		t.Fatal(err)
 	}
+	prior, err := store.LoadTransferState(state.TransferID)
+	if err != nil || prior == nil || prior.Status != "rejected" || prior.WitnessTxID != state.WitnessTxID {
+		t.Fatalf("missing exact terminal history before the refresh: %v", err)
+	}
+	locks := manager.utxoLockerL1.GetLockedUtxoList()
 
+	// Bitcoin may later report an ordinary confirmation for that txid. Set
+	// accurate coordinates from the same local chain's indexed output.
+	rpc := &coreE2EL1Indexer{chain: chain}
+	output := chain.outputs[point]
+	hash, err := rpc.GetBlockHash(output.Height())
+	if err != nil || !canonicalSettlementTxID(hash) {
+		t.Fatalf("ordinary Bitcoin observation has no canonical block: %v", err)
+	}
+	observation := chain.status[state.WitnessTxID]
+	observation.BlockHeight, observation.BlockHash = int64(output.Height()), hash
+	chain.status[state.WitnessTxID] = observation
+	evidence := &reviewRGB11EvidenceReads{BitcoinEvidenceProvider: chain}
+	manager.rgbManager.evidence = evidence
+	observed, err := evidence.GetTxStatus(state.WitnessTxID)
+	tip, tipErr := evidence.GetTip()
+	if err != nil || tipErr != nil || observed == nil || tip == nil || observed.TxID != state.WitnessTxID ||
+		!observed.Confirmed || observed.BlockHash != hash || observed.Confirmations < int64(state.MinConfirmations) ||
+		observed.Confirmations != tip.Height-observed.BlockHeight+1 {
+		t.Fatalf("public refresh lacks the exact late confirmation: statusErr=%v tipErr=%v", err, tipErr)
+	}
+	reads := func() [5]int {
+		return [5]int{evidence.statuses, evidence.raw, evidence.utxos, evidence.outspends, evidence.tips}
+	}
+	beforeReads := reads()
 	result, err := manager.RefreshRGB11State(context.Background())
-	// Rejected candidates publish no result; terminal rejection must remain durable.
-	if !errors.Is(err, ErrRGB11Inconsistent) || result != nil {
-		t.Fatalf("terminal witness result=%+v err=%v", result, err)
+	if err != nil || result == nil || result.Settled != 0 || result.Pending != 0 || result.Reorged != 0 ||
+		result.Conflicted != 0 || result.Unresolved != 0 || len(result.Inconsistent) != 0 {
+		t.Fatalf("ordinary refresh changed a terminal receive: result=%+v err=%v", result, err)
 	}
-	stored, loadErr := manager.rgbManager.projectionStore.LoadTransferState(state.TransferID)
-	if loadErr != nil || stored.Status != "rejected" || stored.AckStatus != "rejected" ||
+	stored, loadErr := store.LoadTransferState(state.TransferID)
+	if loadErr != nil || stored == nil || stored.Status != "rejected" || stored.AckStatus != "rejected" ||
 		stored.RejectReason != "validation-failed" || stored.WitnessTxID != state.WitnessTxID {
-		t.Fatalf("rejected receive revived: state=%+v err=%v", stored, loadErr)
+		t.Fatalf("rejected receive revived: %v", loadErr)
 	}
-	if lock := manager.utxoLockerL1.GetLockedUtxoList()[state.OutputOutPoints[0]]; lock != nil {
-		t.Fatalf("rejected receive relocked output: %+v", lock)
+	if manager.utxoLockerL1.GetLockedUtxoList()[point] != nil {
+		t.Fatal("rejected receive relocked the confirmed Bitcoin output")
 	}
+	after, err := store.ReadLocalRecords()
+	if err != nil || !reflect.DeepEqual(before, after) ||
+		!reflect.DeepEqual(locks, manager.utxoLockerL1.GetLockedUtxoList()) {
+		t.Fatalf("terminal refresh changed persisted projection rows or locks: %v", err)
+	}
+	if reads() != beforeReads || chain.broadcastCount() != 0 {
+		t.Fatal("ordinary refresh reread terminal Bitcoin evidence or broadcast")
+	}
+	t.Log("late confirmed Bitcoin available; public refresh was a no-op; rejected row/locks unchanged; terminal reads=0 broadcasts=0")
 }
 
 func newRGB11StatusPrivateKey(t *testing.T) *btcec.PrivateKey {

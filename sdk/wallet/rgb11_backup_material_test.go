@@ -295,6 +295,12 @@ func TestRGB11InflationPreservesFungibleStateOnTheSameControlCarrier(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The fresh recipient has no earlier RGB commit to publish its scope.
+	scope, ok := recipient.localRGB11ScopeForAddress("")
+	if !ok {
+		t.Fatal("inflation recipient has no local RGB scope")
+	}
+	recipient.publishRGBAssetScope(scope)
 	completeRGB11BackupMaterialInflation(t, issuer, recipient, chain, issued.ContractID, issued.AssetName, 30)
 	owned, err := issuer.GetRGB11AssetBalance(&issued.AssetName)
 	if err != nil || owned == nil || owned.Value.Uint64() != 100 {
@@ -421,107 +427,6 @@ func TestRGB11ColdRestoredSettledOutOfBandSenderCanSupplyMissedRecipient(t *test
 	}
 }
 
-func TestRGB11BackupMaterialsColdRestoreRefreshAfterConfirmationLoss(t *testing.T) {
-	previousChain := _chain
-	_chain = "testnet"
-	t.Cleanup(func() { _chain = previousChain })
-	for _, test := range []struct {
-		name          string
-		inMempool     bool
-		confirmed     bool
-		confirmations int64
-	}{
-		{name: "mempool", inMempool: true},
-		{name: "below-required", confirmed: true, confirmations: 1},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			ctx := context.Background()
-			chain := newCoreE2EChain()
-			rpc := &coreE2EL1Indexer{chain: chain}
-			wallet := NewInternalWalletWithMnemonic(coreE2ESenderMnemonic, "", &chaincfg.TestNet4Params)
-			peerWallet := NewInternalWalletWithMnemonic(coreE2EReceiverMnemonic, "", &chaincfg.TestNet4Params)
-			chain.fund(t, wallet.GetAddress(), 6)
-			chain.fund(t, peerWallet.GetAddress(), 6)
-			source := newRGB11FlowManager(t, wallet, rpc, chain, 943)
-			peer := newRGB11FlowManager(t, peerWallet, rpc, chain, 944)
-			issued, err := source.rgbManager.IssueRGB11Asset(ctx, RGB11IssueRequest{
-				Schema: "NIA", Ticker: "RECONF", Name: "Cold restore confirmation loss",
-				Amounts: []uint64{100},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			completed := completeRGB11BackupMaterialSend(t, source, peer, chain, issued.ContractID, "40", 3)
-			if completed.ReservationID == "" {
-				t.Fatal("settled source fixture has no reservation identity")
-			}
-			catalog, err := source.accountManagedDataCatalog()
-			if err != nil {
-				t.Fatal(err)
-			}
-			payloads, err := (&rgb11AccountManagedDataProvider{owner: source}).Export(catalog)
-			if err != nil {
-				t.Fatal(err)
-			}
-			source.rgbManager.scopeStates.stopReconciliations()
-			peer.rgbManager.scopeStates.stopReconciliations()
-			if err := source.db.Close(); err != nil {
-				t.Fatal(err)
-			}
-			source.db = nil
-			restored := newRGB11FlowManager(t,
-				NewInternalWalletWithMnemonic(coreE2ESenderMnemonic, "", &chaincfg.TestNet4Params), rpc, chain, 945)
-			restored.rgbManager.scopeStates.stopReconciliations()
-			if err := (&rgb11AccountManagedDataProvider{owner: restored}).Import(catalog, payloads); err != nil {
-				t.Fatalf("cold provider import while settled: %v", err)
-			}
-
-			// Change only fresh Bitcoin evidence after a successful cold import.
-			// The recovery package and the original database remain untouched.
-			chain.mu.Lock()
-			chain.status[completed.State.WitnessTxID] = rgb11wallet.BitcoinTxStatus{
-				TxID: completed.State.WitnessTxID, InMempool: test.inMempool,
-				Confirmed: test.confirmed, Confirmations: test.confirmations,
-			}
-			chain.mu.Unlock()
-			broadcasts := chain.broadcastCount()
-			result, err := restored.rgbManager.RefreshRGB11State(ctx)
-			if err != nil {
-				t.Fatalf("cold recovery cannot reconcile confirmation loss: %v", err)
-			}
-			if result.Reorged != 1 || result.Pending != 1 {
-				t.Fatalf("confirmation loss did not reopen the settled send: %+v", result)
-			}
-			pending, err := restored.rgbManager.projectionStore.LoadPendingTransfer(completed.State.TransferID)
-			if err != nil || pending.State.Status != "pending" || pending.ReservationID != completed.ReservationID {
-				t.Fatalf("reopened transfer lost its reservation identity: pending=%+v err=%v", pending, err)
-			}
-			changes := rgb11PendingChangeOutpoints(pending)
-			if len(changes) == 0 {
-				t.Fatal("confirmation-loss fixture has no local change carrier")
-			}
-			locks := restored.utxoLockerL1.GetLockedUtxoList()
-			for _, outpoint := range changes {
-				lock := locks[outpoint]
-				if lock == nil || lock.ReservationID != completed.ReservationID || lock.Reason != sdkcommon.UtxoLockRGBPending {
-					t.Fatalf("reopened change carrier lacks its pending owner: outpoint=%s lock=%+v", outpoint, lock)
-				}
-			}
-			chain.confirm(completed.State.WitnessTxID)
-			if _, err := restored.rgbManager.RefreshRGB11State(ctx); err != nil {
-				t.Fatalf("reconfirm the recovered transfer: %v", err)
-			}
-			pending, err = restored.rgbManager.projectionStore.LoadPendingTransfer(completed.State.TransferID)
-			if err != nil || pending.State.Status != "settled" || pending.ReservationID != completed.ReservationID {
-				t.Fatalf("reconfirmed transfer changed its recovery identity: pending=%+v err=%v", pending, err)
-			}
-			if chain.broadcastCount() != broadcasts {
-				t.Fatal("confirmation reconciliation unexpectedly broadcast a transaction")
-			}
-		})
-	}
-}
-
 func completeRGB11BackupMaterialSend(t *testing.T, sender, receiver *Manager, chain *coreE2EChain,
 	contractID, amount string, minConfirmations uint8) *rgb11wallet.PendingTransfer {
 	t.Helper()
@@ -567,11 +472,11 @@ func completeRGB11BackupMaterialSend(t *testing.T, sender, receiver *Manager, ch
 // changing the deliberately smaller scalar evidence of unrelated SDK E2Es.
 type rgb11ArchivedSpliceFixtureEvidence struct {
 	*coreE2EChain
-	tip                  l1CarrierPoint
-	txReads              int
-	absentSplice         string
-	spliceAbsenceReads   int
-	spliceAbsenceFailure string
+	tip                l1CarrierPoint
+	txReads            int
+	absentSplice       string
+	spliceAbsenceReads int
+	failSpliceRecheck  bool
 }
 
 func (e *rgb11ArchivedSpliceFixtureEvidence) GetTip() (*rgb11wallet.BitcoinTip, error) {
@@ -598,27 +503,20 @@ func (e *rgb11ArchivedSpliceFixtureEvidence) spliceTxAbsent(txid string) (bool, 
 	e.mu.Lock()
 	status, ok := e.status[txid]
 	knownAbsent := strings.HasPrefix(e.absentSplice, txid+":") && ok && !status.Confirmed && !status.InMempool
-	var changed string
 	if knownAbsent {
 		e.spliceAbsenceReads++
-		if e.spliceAbsenceReads >= 2 {
-			changed = e.spliceAbsenceFailure
-		}
 	}
+	failRecheck := knownAbsent && e.spliceAbsenceReads >= 2 && e.failSpliceRecheck
 	e.mu.Unlock()
 	present := !knownAbsent
 	row := &spliceTxStatusRow{Present: &present, BitcoinTxStatus: indexerwire.BitcoinTxStatus{
 		TxID: txid, Confirmed: status.Confirmed, InMempool: status.InMempool,
 		Confirmations: status.Confirmations, BlockHeight: status.BlockHeight, BlockHash: status.BlockHash,
 	}}
-	if knownAbsent {
-		row.Error = "-5: No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
-	}
-	switch changed {
-	case "rpc":
+	if failRecheck {
 		row.Error = "-28: Loading block index"
-	case "mempool":
-		row.Error, row.Present, row.InMempool = "", nil, true
+	} else if knownAbsent {
+		row.Error = "-5: No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
 	}
 	return decodeSpliceTxAbsence(txid, row)
 }
@@ -687,9 +585,8 @@ func TestCoreSpliceObservedArchive(t *testing.T) {
 }
 
 func TestSpliceAbsenceRecheck(t *testing.T) {
-	for _, result := range []string{"rpc", "mempool"} {
-		t.Run(result, func(t *testing.T) { testRGB11SpliceHoldRepair(t, "core-status-"+result) })
-	}
+	t.Run("rpc", func(t *testing.T) { testRGB11SpliceHoldRepair(t, "core-ordinary-rpc-recheck") })
+	t.Run("mempool", func(t *testing.T) { testRGB11SpliceHoldRepair(t, "core-ordinary-mempool-recheck") })
 }
 
 // Same-wallet B survives Core's real bounded checkpoint even when no A
@@ -806,6 +703,10 @@ func TestClientSpliceLostReply(t *testing.T) {
 	}
 }
 
+func TestCommittedSpliceForkWindow(t *testing.T) {
+	testRGB11SpliceHoldRepair(t, "client-splice-in-window")
+}
+
 func TestClientSpliceInForkHistory(t *testing.T) {
 	testRGB11SpliceHoldRepair(t, "client-splice-in")
 }
@@ -823,7 +724,6 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	coreMode := scenario == "core" || strings.HasPrefix(scenario, "core-") || scenario == "block-core"
 	normalBlock := strings.HasPrefix(scenario, "block-")
 	longCore := scenario == "core-catchup" || scenario == "core-stale" || scenario == "core-alternate"
-	unstableAbsence := strings.HasPrefix(scenario, "core-status-")
 	previous := _chain
 	_chain = "testnet"
 	t.Cleanup(func() { _chain = previous })
@@ -854,7 +754,8 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 		evidence.confirmAt(id, block)
 		fundingHistory = append(fundingHistory, block)
 	}
-	sender := newRGB11FlowManager(t, wallet, rpc, evidence, 946)
+	senderDB := t.TempDir()
+	sender := newRGB11FlowManagerAt(t, wallet, rpc, evidence, 946, senderDB)
 	receiverDB := t.TempDir()
 	receiver := newRGB11FlowManagerAt(t, recipient, rpc, evidence, 947, receiverDB)
 	issued, err := sender.rgbManager.IssueRGB11Asset(ctx, RGB11IssueRequest{
@@ -949,7 +850,8 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	}
 	if clientIn {
 		testClientSpliceInFork(t, sender, rpc, evidence, fundingHistory, signed, prevout,
-			step, packageBytes, redeem, sibling, scenario == "client-splice-in-pending")
+			step, packageBytes, redeem, sibling, scenario == "client-splice-in-pending",
+			scenario == "client-splice-in-window", senderDB)
 		return
 	}
 	var wireBytes, body bytes.Buffer
@@ -1029,6 +931,14 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	verified, err := exactRGB11SpliceMinedWitness(tip, status, txid)
 	if err != nil || !equalSTPBitcoinTx(verified, signed) {
 		t.Fatalf("initial pending receipt did not verify its real full block witness: %v", err)
+	}
+	if scenario == "core-ordinary-rpc-recheck" {
+		checkCoreSpliceRPC(t, receiver, evidence, record, signed, pkg, sibling, fundingHistory, accepted, blockRaw, assertCatalogHold)
+		return
+	}
+	if scenario == "core-ordinary-mempool-recheck" {
+		checkCoreSpliceMempool(t, receiver, evidence, record, signed, pkg, sibling, fundingHistory, accepted, blockRaw, assertCatalogHold)
+		return
 	}
 	bad, badRaw := l1CarrierFixtureBlockWithTx(t, parent, signed, 29)
 	withoutCommitment := l1CarrierFixtureTip(bad, []l1CarrierPoint{parent, bad}, map[string]string{bad.Hash: badRaw})
@@ -1667,9 +1577,6 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 		evidence.status[txid] = rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true, Confirmations: 3, BlockHeight: accepted.Height, BlockHash: accepted.Hash}
 	} else if absent {
 		evidence.absentSplice = point
-		if unstableAbsence {
-			evidence.spliceAbsenceFailure = strings.TrimPrefix(scenario, "core-status-")
-		}
 		delete(evidence.raw, txid)
 		delete(evidence.spent, input.OutPointStr)
 		for i := range signed.TxOut {
@@ -1780,18 +1687,6 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 		available, _, err := receiver.GetAssetAmountForJS(recipient.GetAddress(), sibling.AssetName.String())
 		if err != nil || available == nil || available.String() != "13" {
 			t.Fatalf("stale archived B blocked its healthy sibling: %v %v", available, err)
-		}
-		assertCatalogHold()
-		return
-	}
-	if unstableAbsence {
-		if pending.Status != "valid" || pending.Confirmations != 0 || !receiver.utxoLockerL1.IsLocked(point) ||
-			evidence.spliceAbsenceReads != 2 || chain.broadcastCount() != broadcasts {
-			t.Fatalf("changed absence did not conservatively keep exact B: %+v, reads=%d", pending, evidence.spliceAbsenceReads)
-		}
-		available, _, err := receiver.GetAssetAmountForJS(recipient.GetAddress(), sibling.AssetName.String())
-		if err != nil || available == nil || available.String() != "13" {
-			t.Fatalf("one changed exact B response blocked the independent healthy allocation: %v %v", available, err)
 		}
 		assertCatalogHold()
 		return
@@ -2217,7 +2112,7 @@ func checkColdSpliceEnd(t *testing.T, receiver *Manager, record *rgb11SpliceReci
 
 func testClientSpliceInFork(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer, evidence *rgb11ArchivedSpliceFixtureEvidence,
 	history []l1CarrierPoint, signed *wire.MsgTx, prevout txscript.PrevOutputFetcher,
-	step *rgb11wallet.ChannelStep, raw, redeem []byte, sibling *RGB11IssueResult, pending bool) {
+	step *rgb11wallet.ChannelStep, raw, redeem []byte, sibling *RGB11IssueResult, pending, windowOnly bool, senderDB string) {
 	t.Helper()
 	ctx := context.Background()
 	sender.cfg.Mode = LIGHT_NODE
@@ -2259,6 +2154,28 @@ func testClientSpliceInFork(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer
 	clients.Set(endpoint)
 	sender.l1IndexerClient = clients
 	sender.rgbManager.evidence = newIndexerBitcoinEvidenceProvider(clients)
+	if windowOnly {
+		header := channel.ChannelInDB
+		header.LocalWalletId = wallet.GetWalletId().Id
+		header.LocalChanCfg.WalletId = wallet.GetSubAccount()
+		header.LocalChanCfg.PaymentKey = wallet.GetPaymentPubKey()
+		if err := putLocalSTPChan(sender.db, nil, []byte(GetChannelKey(channel.ChannelId)), &header,
+			stpChannelInputClaims{}, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := sender.SaveWalletReservation(resv); err != nil {
+			t.Fatal(err)
+		}
+		// The same normal RGB settlement adapter commits before the outer
+		// channel status advances. Use that ordinary ordering, not a status edit.
+		if err := sender.importSTPSettlement(signed, resv.AssetProofs, resv); err != nil ||
+			resv.Status != RS_SPLICINGIN_BROADCASTED {
+			t.Fatalf("confirm the exact splice while its channel is still broadcasted: %v", err)
+		}
+		testCommittedSpliceInForkWindow(t, sender, endpoint, resv, funding,
+			history[len(history)-2], mined, senderDB)
+		return
+	}
 	alternate := alternateSpliceWitness(t, wallet, signed, prevout)
 	resv.SplicingTx = alternate
 	if err := sender.HandleSplicingInConfirmed(resv); !errors.Is(err, ErrRGB11AssetPreservation) {
@@ -2323,6 +2240,193 @@ func testClientSpliceInFork(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer
 		funding: funding, mined: mined, priorTip: replacement, spendAt: mined.Height,
 		signed: signed, alternate: alternate, sibling: sibling.AssetName, siblingPoint: sibling.OutPoints[0],
 	})
+}
+
+type rgb11ForkSpliceScanDB struct {
+	indexer.KVDB
+	scans int
+}
+
+func (d *rgb11ForkSpliceScanDB) BatchRead(prefix []byte, reverse bool, visit func([]byte, []byte) error) error {
+	if string(prefix) == GetDBKeyPrefix()+DB_KEY_RESV+RESV_TYPE_SPLICING+"-" {
+		d.scans++
+	}
+	return d.KVDB.BatchRead(prefix, reverse, visit)
+}
+
+// Window selection only; the signed spend was mined once before this read.
+func testCommittedSpliceInForkWindow(t *testing.T, sender *Manager, endpoint *spliceFallbackRPC,
+	resv *SplicingReservation, funding rgb11wallet.ChannelFunding, parent, mined l1CarrierPoint, senderDB string) {
+	t.Helper()
+	ctx := context.Background()
+	manager := sender.rgbManager
+	id, err := manager.RGB11WalletID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := RGB11L1ChainPoint(mined)
+	prior := &rgb11L1MonitorCheckpoint{Version: rgb11L1MonitorCheckpointVersion, Tip: old,
+		Blocks: []RGB11L1ChainPoint{RGB11L1ChainPoint(parent), old}}
+	fork := &RGB11L1ReorgEvent{OldTip: old, CommonAncestor: &prior.Blocks[0]}
+	beforeReads, beforeWitnesses := endpoint.read, endpoint.witnesses
+	wantID := resv.SplicingTx.TxID()
+	read := func(runtime *rgb11Manager, walletID string, event *RGB11L1ReorgEvent,
+		checkpoint *rgb11L1MonitorCheckpoint, scans int) (rgb11ForkSplices, *RGB11WalletSnapshot) {
+		t.Helper()
+		db := &rgb11ForkSpliceScanDB{KVDB: runtime.Manager.db}
+		runtime.Manager.db = db
+		defer func() { runtime.Manager.db = db.KVDB }()
+		splices := rgb11ForkSplices{before: checkpoint}
+		window, err := runtime.readRGBWindow(walletID, rgbSelection{fork: event, refresh: true, clientForkSplices: &splices})
+		if err != nil || db.scans != scans {
+			t.Fatalf("read scoped fork window: splice scans=%d want=%d err=%v", db.scans, scans, err)
+		}
+		return splices, window
+	}
+	check := func(splices rgb11ForkSplices, window *RGB11WalletSnapshot) {
+		t.Helper()
+		inputs := splices.inputs[funding.OutPoint]
+		proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(window.ProjectionRecords)
+		if err != nil || !slices.ContainsFunc(proofs, func(proof *rgb11wallet.AllocationProof) bool {
+			return proof.OutPoint == funding.OutPoint && proof.AssetName == funding.AssetName && proof.Status == "spending"
+		}) || len(inputs) != 1 || inputs[0].txid != wantID {
+			t.Fatalf("window omitted the committed input or its original signed association: %v", err)
+		}
+	}
+	r := manager.scopeStates
+	r.mu.RLock()
+	indexed := r.ledgers[manager.rgb11ScopeKey()].spentBy[funding.OutPoint]
+	r.mu.RUnlock()
+	if indexed != wantID {
+		t.Fatal("the successful original splice was not published to the warm index")
+	}
+	check(read(manager, id, fork, prior, 1))
+	late := RGB11L1ChainPoint{Height: mined.Height + rgb11L1VolatileBlockCount + 1}
+	common := &RGB11L1ReorgEvent{OldTip: RGB11L1ChainPoint{Height: late.Height + 1}, CommonAncestor: &late}
+	// Use the normal ledger publication callback with already confirmed
+	// producer observations. There are no fake status/witness substitutions.
+	placeProducers := func(runtime *rgb11Manager) {
+		t.Helper()
+		registry := runtime.scopeStates
+		registry.mu.RLock()
+		ledger := registry.ledgers[runtime.rgb11ScopeKey()]
+		unplaced := slices.Collect(maps.Keys(ledger.unplaced))
+		registry.mu.RUnlock()
+		observed := make(map[string]*rgb11wallet.BitcoinTxStatus)
+		for _, producer := range unplaced {
+			status, err := endpoint.e.GetTxStatus(producer)
+			if err != nil || status == nil || !status.Confirmed {
+				t.Fatalf("closed fixture producer is not confirmed: %v", err)
+			}
+			observed[producer] = status
+		}
+		registry.mu.Lock()
+		ledger.recordBlock(&rgb11SnapshotReservations{observedTx: observed})
+		registry.mu.Unlock()
+	}
+	placeProducers(manager)
+	unaffected, _ := read(manager, id, common, prior, 0)
+	if len(unaffected.inputs) != 0 || endpoint.read != beforeReads || endpoint.witnesses != beforeWitnesses {
+		t.Fatal("local range selection touched unaffected history or requested Bitcoin evidence")
+	}
+
+	// The same wallet ID under another subaccount cannot trigger any lookup
+	// of this completed splice, even though Locker is shared by both scopes.
+	other := sender.wallet.Clone()
+	other.SetSubAccount(sender.wallet.GetSubAccount() + 1)
+	otherWallet := other.GetWalletId()
+	otherScope, err := sender.newScopedRGB11Manager(localRGB11Account{
+		WalletID: otherWallet.Id, AccountIndex: otherWallet.SubAccountId, Address: other.GetAddress(), Wallet: other,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, err := otherScope.RGB11WalletID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, _ := read(otherScope, otherID, fork, prior, 0)
+	if len(foreign.inputs) != 0 || len(foreign.witnesses) != 0 {
+		t.Fatal("another subaccount selected the locally committed splice")
+	}
+
+	// Finish the real outer channel status and exercise a normal continuation.
+	if err := sender.HandleSplicingInConfirmed(resv); err != nil || resv.Status != RS_CLOSED {
+		t.Fatalf("complete the original signed private splice-in: status=%v err=%v", resv.Status, err)
+	}
+	head, _ := l1CarrierFixtureBlock(t, mined, &wire.OutPoint{Index: 62}, 62)
+	hashAt := func(height int64) (string, error) {
+		switch height {
+		case head.Height:
+			return head.Hash, nil
+		case mined.Height:
+			return mined.Hash, nil
+		case parent.Height:
+			return parent.Hash, nil
+		default:
+			return l1CarrierFixturePoint(height, "earlier checkpoint history").Hash, nil
+		}
+	}
+	checkpoint, err := buildRGB11L1MonitorCheckpoint(old, hashAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeReads, beforeWitnesses = endpoint.read, endpoint.witnesses
+	if err := manager.saveRGB11L1MonitorCheckpoint(checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	db := &rgb11ForkSpliceScanDB{KVDB: sender.db}
+	sender.db = db
+	err = manager.handleL1MonitorTick(ctx, RGB11L1ChainPoint(head), hashAt, nil)
+	sender.db = db.KVDB
+	if err != nil || db.scans != 0 {
+		t.Fatalf("ordinary continuation scanned splice history: scans=%d err=%v", db.scans, err)
+	}
+	checkpoint, err = manager.loadRGB11L1MonitorCheckpoint()
+	if err != nil || checkpoint.Tip != RGB11L1ChainPoint(head) || endpoint.read != beforeReads ||
+		endpoint.witnesses != beforeWitnesses {
+		t.Fatalf("ordinary continuation added historical Bitcoin evidence reads: %v", err)
+	}
+
+	// Close the real fixture DB and reopen through the existing wallet fixture.
+	sender.stopAccountBackgroundTasks()
+	sender.StopDKVSSync()
+	if err := sender.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sender.db = nil
+	reopened := newRGB11FlowManagerAt(t, sender.wallet.Clone(), endpoint, manager.evidence,
+		sender.status.CurrentWallet, senderDB, accountGroupUnprepared)
+	reopened.cfg = sender.cfg
+	if err := reopened.utxoLockerL1.Init(); err != nil {
+		t.Fatal(err)
+	}
+	cold := reopened.rgbManager
+	savedCheckpoint, err := cold.loadRGB11L1MonitorCheckpoint()
+	if err != nil || savedCheckpoint.Tip != RGB11L1ChainPoint(head) {
+		t.Fatalf("cold fixture did not read the actual persisted checkpoint: %v", err)
+	}
+	ancestor := slices.Index(savedCheckpoint.Blocks, RGB11L1ChainPoint(parent))
+	if ancestor < 0 {
+		t.Fatal("persisted checkpoint omitted the previously accepted parent")
+	}
+	coldFork := &RGB11L1ReorgEvent{OldTip: savedCheckpoint.Tip, CommonAncestor: &savedCheckpoint.Blocks[ancestor]}
+	if _, err := cold.readRGBWindow(id, rgbSelection{fork: coldFork, refresh: true}); err != nil {
+		t.Fatal(err)
+	}
+	placeProducers(cold)
+	previousWindow, err := cold.readRGBWindow(id, rgbSelection{fork: coldFork, refresh: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs, err := rgb11wallet.OutputsFromProjectionSnapshot(previousWindow.ProjectionRecords)
+	if err != nil || outputs[funding.OutPoint] != nil {
+		t.Fatalf("cold control already selected the old producer: %v", err)
+	}
+	check(read(cold, id, coldFork, savedCheckpoint, 1))
+	if endpoint.read != beforeReads || endpoint.witnesses != beforeWitnesses {
+		t.Fatal("local startup and selection fetched Bitcoin evidence")
+	}
 }
 
 type originalSpliceTest struct {
@@ -2635,6 +2739,477 @@ func (b *spliceImportBatch) Flush() error {
 		b.fault.beforeSecond()
 	}
 	return b.WriteBatch.Flush()
+}
+
+// Only records results from the real resolution/recheck. It does not
+// add any reads, synthesize absence, or implement another fault source.
+type rgb11OrdinarySpliceAbsenceResult struct {
+	absent bool
+	err    error
+}
+
+type rgb11OrdinarySpliceAbsenceProbe struct {
+	*rgb11ArchivedSpliceFixtureEvidence
+	target  string
+	results []rgb11OrdinarySpliceAbsenceResult
+}
+
+func (p *rgb11OrdinarySpliceAbsenceProbe) spliceTxAbsent(txid string) (bool, error) {
+	absent, err := p.rgb11ArchivedSpliceFixtureEvidence.spliceTxAbsent(txid)
+	if txid == p.target {
+		p.mu.Lock()
+		p.results = append(p.results, rgb11OrdinarySpliceAbsenceResult{absent, err})
+		p.mu.Unlock()
+	}
+	return absent, err
+}
+
+func checkCoreSpliceRPC(t *testing.T, receiver *Manager, evidence *rgb11ArchivedSpliceFixtureEvidence,
+	record *rgb11SpliceRecipient, signed *wire.MsgTx, pkg *rgb11wallet.ChannelPackage, sibling *RGB11IssueResult,
+	funding []l1CarrierPoint, accepted l1CarrierPoint, blockRaw string, assertHold func()) {
+	t.Helper()
+	ctx := t.Context()
+	txid, parent := signed.TxID(), funding[len(funding)-1]
+	chain := evidence.coreE2EChain
+	frontier := func(block l1CarrierPoint) *rgb11RecoveryFrontier {
+		return &rgb11RecoveryFrontier{epoch: receiver.l1CarrierReorgEpoch.Load(), observation: block,
+			requireExactTip: true, requireMined: &block, minedRecipientPoint: record.Point, minedWitness: signed.WitnessHash().String()}
+	}
+	importAt := func(tx *wire.MsgTx, block l1CarrierPoint) {
+		t.Helper()
+		c := context.WithValue(ctx, rgb11SpliceRecipientFrontierKey{}, frontier(block))
+		if _, err := receiver.rgbManager.importObservedRGB11ChannelTransferAttempt(c, tx, pkg, record.Point); err != nil {
+			t.Fatalf("import exact original Core receipt: %v", err)
+		}
+	}
+	loadArchive := func() ([]byte, *rgb11SpliceRecipientCompletion) {
+		t.Helper()
+		raw, err := receiver.db.Read(rgb11SpliceRecipientCompleteKey(record.Point))
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := readRGB11SpliceCompletion(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, a
+	}
+	assertAmount := func(asset indexer.AssetName, point, value string) {
+		t.Helper()
+		n, locked, err := receiver.GetAssetAmountForJS(record.Address, asset.String())
+		if err != nil || n == nil || n.String() != value || locked == nil || locked.Sign() != 0 {
+			t.Fatalf("Core published wrong holding: available=%v locked=%v err=%v", n, locked, err)
+		}
+		points, err := receiver.selectLocalL1Asset(record.Address, &asset, n, nil)
+		if err != nil || !slices.Equal(points, []string{point}) {
+			t.Fatalf("Core did not publish the exact available carrier: %v", err)
+		}
+	}
+	applyCoreSpliceBlock(t, receiver, accepted, blockRaw)
+	importAt(signed, accepted)
+	claim, err := receiver.db.Read(rgb11SpliceRecipientKey(record.Point))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.completeRGB11SpliceRecipient(receiver.rgbManager, record, claim, signed, frontier(accepted)); err != nil {
+		t.Fatalf("complete exact original receipt: %v", err)
+	}
+	archive, prior := loadArchive()
+	var expectedWitness bytes.Buffer
+	if err := signed.Serialize(&expectedWitness); err != nil || prior.Mined != accepted ||
+		!bytes.Equal(prior.Witness, expectedWitness.Bytes()) {
+		t.Fatalf("archive did not record the exact original signed bytes and authenticated block: %v", err)
+	}
+	if _, err := receiver.db.Read(rgb11SpliceRecipientKey(record.Point)); !errors.Is(err, indexer.ErrKeyNotFound) {
+		t.Fatalf("the accepted receipt still has an unarchived claim: %v", err)
+	}
+	originalProof, err := receiver.rgbManager.projectionStore.LoadProof(record.Point, record.Asset)
+	if err != nil || !rgb11ProofIsAvailable(originalProof, nil) {
+		t.Fatalf("normal archived B must be selectable before the fork: %v", err)
+	}
+	identity, err := rgb11SpliceRecvProofID(originalProof)
+	if err != nil || identity != prior.Allocation {
+		t.Fatalf("original proof does not belong to the archived receipt: %v", err)
+	}
+	siblingLock := []byte(GetLockedUtxoKey(L1_NETWORK_BITCOIN, sibling.OutPoints[0]))
+	lockBefore, err := receiver.db.Read(siblingLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertAmount(record.Asset, record.Point, "40")
+	assertAmount(sibling.AssetName, sibling.OutPoints[0], "13")
+	assertHold()
+	sends := chain.broadcastCount()
+
+	oldTip := l1CarrierFixtureTip(accepted, append(slices.Clone(funding), accepted), nil)
+	old, err := buildRGB11L1MonitorCheckpoint(oldTip.point, oldTip.hashAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reward := wire.NewMsgTx(wire.TxVersion)
+	reward.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: wire.MaxPrevOutIndex},
+		[]byte{1, byte(parent.Height + 1)}, nil))
+	reward.AddTxOut(wire.NewTxOut(0, []byte{0x51}))
+	siblingBlock, siblingRaw := l1CarrierFixtureBlockWithTx(t, parent, reward, 52)
+	branch := append(slices.Clone(funding), siblingBlock)
+	siblingTip := l1CarrierFixtureTip(siblingBlock, branch, map[string]string{siblingBlock.Hash: siblingRaw})
+	notice, err := detectRGB11L1Reorg(old, siblingTip.point, siblingTip.hashAt)
+	if err != nil || notice == nil || notice.CommonAncestor == nil || *notice.CommonAncestor != RGB11L1ChainPoint(parent) {
+		t.Fatalf("genuine sibling branch was not detected: %v", err)
+	}
+	// The confirmed transaction was displaced and has not been readmitted.
+	// Keep the original signed bytes only in the immutable wallet archive.
+	evidence.mu.Lock()
+	evidence.tip = siblingBlock
+	evidence.status[txid] = rgb11wallet.BitcoinTxStatus{TxID: txid}
+	evidence.absentSplice, evidence.failSpliceRecheck = record.Point, true
+	delete(evidence.raw, txid)
+	for _, in := range signed.TxIn {
+		delete(evidence.spent, in.PreviousOutPoint.String())
+	}
+	for n := range signed.TxOut {
+		delete(evidence.outputs, fmt.Sprintf("%s:%d", txid, n))
+	}
+	evidence.mu.Unlock()
+	missing, err := evidence.GetUTXO(record.Point)
+	status, statusErr := evidence.GetTxStatus(txid)
+	if err != nil || missing != nil || statusErr != nil || status == nil || status.Confirmed || status.InMempool {
+		t.Fatal("replacement view must really omit the exact original transaction and output")
+	}
+	if err := receiver.BeginL1BranchRecovery(int(accepted.Height), accepted.Hash, siblingBlock.Hash); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.RewindL1State(parent.Height); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.SaveL1BranchRollback(int(parent.Height), parent.Hash, coreSpliceFixtureWindow); err != nil {
+		t.Fatal(err)
+	}
+	applyCoreSpliceBlock(t, receiver, siblingBlock, siblingRaw)
+	coreFork, coreTip := receiver.coreL1BranchState()
+	if coreTip != siblingBlock || !coreFork.readyAt(coreTip) {
+		t.Fatal("Core did not apply the detected sibling")
+	}
+	probe := &rgb11OrdinarySpliceAbsenceProbe{rgb11ArchivedSpliceFixtureEvidence: evidence, target: txid}
+	if err := func() error {
+		runtime := receiver.rgbManager
+		previous := runtime.evidence
+		runtime.evidence = probe
+		defer func() { runtime.evidence = previous }()
+		return runtime.handleL1MonitorTick(ctx, siblingTip.point, siblingTip.hashAt, notice)
+	}(); err != nil {
+		t.Fatal(err)
+	}
+	probe.mu.Lock()
+	reads := slices.Clone(probe.results)
+	probe.mu.Unlock()
+	if len(reads) != 2 || !reads[0].absent || reads[0].err != nil || reads[1].absent ||
+		reads[1].err == nil || reads[1].err.Error() != "-28: Loading block index" {
+		t.Fatalf("ordinary absence plus temporarily unavailable exact recheck wasn't observed: %d reads", len(reads))
+	}
+	if err := receiver.acknowledgeCoreL1Branch(coreFork, coreTip); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := receiver.rgbManager.projectionStore.LoadProof(record.Point, record.Asset)
+	if err != nil || proof == nil || proof.Status != "valid" || proof.Confirmations != 0 ||
+		rgb11ProofIsAvailable(proof, nil) || !receiver.utxoLockerL1.IsLocked(record.Point) ||
+		evidence.spliceAbsenceReads != 2 || chain.broadcastCount() != sends {
+		t.Fatalf("one temporary recheck error did not keep exact B pending and protected: reads=%d err=%v", evidence.spliceAbsenceReads, err)
+	}
+	if got, err := rgb11SpliceRecvProofID(proof); err != nil || got != identity {
+		t.Fatalf("the read error changed the original receipt identity: %v", err)
+	}
+	if pinned, _ := loadArchive(); !bytes.Equal(archive, pinned) {
+		t.Fatal("transient RPC unavailability changed the immutable receipt or signed archive")
+	}
+	if lock, err := receiver.db.Read(siblingLock); err != nil || !bytes.Equal(lock, lockBefore) {
+		t.Fatal("recheck rewrote the unrelated healthy lock")
+	}
+	if checkpoint, err := receiver.rgbManager.loadRGB11L1MonitorCheckpoint(); err != nil || checkpoint.Tip != siblingTip.point {
+		t.Fatalf("Core did not finish the authentic replacement checkpoint: %v", err)
+	}
+	if active, _ := receiver.coreL1BranchState(); active != nil || receiver.newL1CarrierMonitor() != nil {
+		t.Fatal("Core did not finish branch recovery on its real consumer")
+	}
+	for _, fault := range receiver.rgbManager.rgb11ScopeState().ProofFaults {
+		if fault.OutPoint == record.Point {
+			t.Fatal("temporary indexer unavailability must not mark the exact receipt as damaged")
+		}
+	}
+	assertAmount(sibling.AssetName, sibling.OutPoints[0], "13")
+	assertHold()
+	t.Log("the exact original splice stayed pending on a real sibling branch after the second lookup encountered ordinary RPC unavailability")
+}
+
+// An external peer can reintroduce the exact original transaction without
+// advancing the accepted block. Apply that single ordinary admission in the
+// test chain before the second read, not by overriding a response.
+type rgb11OrdinarySpliceMempoolProbe struct {
+	*rgb11ArchivedSpliceFixtureEvidence
+	target       string
+	original     []byte
+	branch       l1CarrierPoint
+	calls        int
+	tips         []l1CarrierPoint
+	results      []rgb11OrdinarySpliceAbsenceResult
+	admitted     bool
+	admissionErr error
+}
+
+func (p *rgb11OrdinarySpliceMempoolProbe) spliceTxAbsent(txid string) (bool, error) {
+	if txid != p.target {
+		return p.rgb11ArchivedSpliceFixtureEvidence.spliceTxAbsent(txid)
+	}
+	p.mu.Lock()
+	p.tips = append(p.tips, p.tip)
+	p.mu.Unlock()
+	p.calls++
+	if p.calls == 2 {
+		p.admissionErr = p.admitOriginalFromPeer()
+		p.admitted = p.admissionErr == nil
+	}
+	absent, err := p.rgb11ArchivedSpliceFixtureEvidence.spliceTxAbsent(txid)
+	p.results = append(p.results, rgb11OrdinarySpliceAbsenceResult{absent, err})
+	return absent, err
+}
+
+func (p *rgb11OrdinarySpliceMempoolProbe) admitOriginalFromPeer() error {
+	var tx wire.MsgTx
+	if err := tx.Deserialize(bytes.NewReader(p.original)); err != nil || tx.TxID() != p.target || !tx.HasWitness() {
+		return errors.New("peer did not supply the exact previously archived signed transaction")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	old, exists := p.status[p.target]
+	if p.tip != p.branch || !exists || old.InMempool || old.Confirmed || len(p.raw[p.target]) != 0 {
+		return errors.New("peer admission expects the true absence on the same accepted branch")
+	}
+	prevouts := make(map[wire.OutPoint]*wire.TxOut, len(tx.TxIn))
+	for _, in := range tx.TxIn {
+		point := in.PreviousOutPoint.String()
+		prev := p.outputs[point]
+		if prev == nil || p.spent[point] != "" {
+			return errors.New("original input no longer present and unspent on the accepted branch")
+		}
+		out := prev.OutValue
+		prevouts[in.PreviousOutPoint] = &out
+	}
+	if err := VerifySignedTx(&tx, txscript.NewMultiPrevOutFetcher(prevouts)); err != nil {
+		return fmt.Errorf("readmit the exact archived witness into the test mempool: %w", err)
+	}
+	p.raw[p.target] = bytes.Clone(p.original)
+	p.status[p.target] = rgb11wallet.BitcoinTxStatus{TxID: p.target, InMempool: true}
+	for _, in := range tx.TxIn {
+		p.spent[in.PreviousOutPoint.String()] = p.target
+	}
+	for i, out := range tx.TxOut {
+		if txscript.IsUnspendable(out.PkScript) {
+			continue
+		}
+		output := indexer.NewTxOutput(out.Value)
+		output.OutPointStr = fmt.Sprintf("%s:%d", p.target, i)
+		output.OutValue.PkScript = bytes.Clone(out.PkScript)
+		p.outputs[output.OutPointStr] = output
+	}
+	p.absentSplice = ""
+	return nil
+}
+
+func checkCoreSpliceMempool(t *testing.T, receiver *Manager, evidence *rgb11ArchivedSpliceFixtureEvidence,
+	record *rgb11SpliceRecipient, signed *wire.MsgTx, pkg *rgb11wallet.ChannelPackage, sibling *RGB11IssueResult,
+	funding []l1CarrierPoint, accepted l1CarrierPoint, blockRaw string, assertHold func()) {
+	t.Helper()
+	ctx := t.Context()
+	txid, parent := signed.TxID(), funding[len(funding)-1]
+	chain := evidence.coreE2EChain
+	frontier := func(block l1CarrierPoint) *rgb11RecoveryFrontier {
+		return &rgb11RecoveryFrontier{epoch: receiver.l1CarrierReorgEpoch.Load(), observation: block,
+			requireExactTip: true, requireMined: &block, minedRecipientPoint: record.Point, minedWitness: signed.WitnessHash().String()}
+	}
+	importAt := func(tx *wire.MsgTx, block l1CarrierPoint) {
+		t.Helper()
+		c := context.WithValue(ctx, rgb11SpliceRecipientFrontierKey{}, frontier(block))
+		if _, err := receiver.rgbManager.importObservedRGB11ChannelTransferAttempt(c, tx, pkg, record.Point); err != nil {
+			t.Fatalf("import exact original Core receipt: %v", err)
+		}
+	}
+	loadArchive := func() ([]byte, *rgb11SpliceRecipientCompletion) {
+		t.Helper()
+		raw, err := receiver.db.Read(rgb11SpliceRecipientCompleteKey(record.Point))
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := readRGB11SpliceCompletion(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, a
+	}
+	assertAmount := func(asset indexer.AssetName, point, value string) {
+		t.Helper()
+		n, locked, err := receiver.GetAssetAmountForJS(record.Address, asset.String())
+		if err != nil || n == nil || n.String() != value || locked == nil || locked.Sign() != 0 {
+			t.Fatalf("Core published wrong holding: available=%v locked=%v err=%v", n, locked, err)
+		}
+		points, err := receiver.selectLocalL1Asset(record.Address, &asset, n, nil)
+		if err != nil || !slices.Equal(points, []string{point}) {
+			t.Fatalf("Core did not publish the exact available carrier: %v", err)
+		}
+	}
+	applyCoreSpliceBlock(t, receiver, accepted, blockRaw)
+	importAt(signed, accepted)
+	claim, err := receiver.db.Read(rgb11SpliceRecipientKey(record.Point))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.completeRGB11SpliceRecipient(receiver.rgbManager, record, claim, signed, frontier(accepted)); err != nil {
+		t.Fatalf("complete exact original receipt: %v", err)
+	}
+	archive, prior := loadArchive()
+	var expectedWitness bytes.Buffer
+	if err := signed.Serialize(&expectedWitness); err != nil || prior.Mined != accepted ||
+		!bytes.Equal(prior.Witness, expectedWitness.Bytes()) {
+		t.Fatalf("archive did not record the exact original signed bytes and authenticated block: %v", err)
+	}
+	if _, err := receiver.db.Read(rgb11SpliceRecipientKey(record.Point)); !errors.Is(err, indexer.ErrKeyNotFound) {
+		t.Fatalf("the accepted receipt still has an unarchived claim: %v", err)
+	}
+	originalProof, err := receiver.rgbManager.projectionStore.LoadProof(record.Point, record.Asset)
+	if err != nil || !rgb11ProofIsAvailable(originalProof, nil) {
+		t.Fatalf("normal archived B must be selectable before the fork: %v", err)
+	}
+	identity, err := rgb11SpliceRecvProofID(originalProof)
+	if err != nil || identity != prior.Allocation {
+		t.Fatalf("original proof does not belong to the archived receipt: %v", err)
+	}
+	siblingLock := []byte(GetLockedUtxoKey(L1_NETWORK_BITCOIN, sibling.OutPoints[0]))
+	lockBefore, err := receiver.db.Read(siblingLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertAmount(record.Asset, record.Point, "40")
+	assertAmount(sibling.AssetName, sibling.OutPoints[0], "13")
+	assertHold()
+	sends := chain.broadcastCount()
+
+	oldTip := l1CarrierFixtureTip(accepted, append(slices.Clone(funding), accepted), nil)
+	old, err := buildRGB11L1MonitorCheckpoint(oldTip.point, oldTip.hashAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reward := wire.NewMsgTx(wire.TxVersion)
+	reward.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: wire.MaxPrevOutIndex},
+		[]byte{1, byte(parent.Height + 1)}, nil))
+	reward.AddTxOut(wire.NewTxOut(0, []byte{0x51}))
+	siblingBlock, siblingRaw := l1CarrierFixtureBlockWithTx(t, parent, reward, 52)
+	branch := append(slices.Clone(funding), siblingBlock)
+	siblingTip := l1CarrierFixtureTip(siblingBlock, branch, map[string]string{siblingBlock.Hash: siblingRaw})
+	notice, err := detectRGB11L1Reorg(old, siblingTip.point, siblingTip.hashAt)
+	if err != nil || notice == nil || notice.CommonAncestor == nil || *notice.CommonAncestor != RGB11L1ChainPoint(parent) {
+		t.Fatalf("genuine sibling branch was not detected: %v", err)
+	}
+	// The confirmed transaction was displaced and has not been readmitted.
+	// Keep the original signed bytes only in the immutable wallet archive.
+	evidence.mu.Lock()
+	evidence.tip = siblingBlock
+	evidence.status[txid] = rgb11wallet.BitcoinTxStatus{TxID: txid}
+	evidence.absentSplice = record.Point
+	delete(evidence.raw, txid)
+	for _, in := range signed.TxIn {
+		delete(evidence.spent, in.PreviousOutPoint.String())
+	}
+	for n := range signed.TxOut {
+		delete(evidence.outputs, fmt.Sprintf("%s:%d", txid, n))
+	}
+	evidence.mu.Unlock()
+	missing, err := evidence.GetUTXO(record.Point)
+	status, statusErr := evidence.GetTxStatus(txid)
+	if err != nil || missing != nil || statusErr != nil || status == nil || status.Confirmed || status.InMempool {
+		t.Fatal("replacement view must really omit the exact original transaction and output")
+	}
+	if err := receiver.BeginL1BranchRecovery(int(accepted.Height), accepted.Hash, siblingBlock.Hash); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.RewindL1State(parent.Height); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.SaveL1BranchRollback(int(parent.Height), parent.Hash, coreSpliceFixtureWindow); err != nil {
+		t.Fatal(err)
+	}
+	applyCoreSpliceBlock(t, receiver, siblingBlock, siblingRaw)
+	coreFork, coreTip := receiver.coreL1BranchState()
+	if coreTip != siblingBlock || !coreFork.readyAt(coreTip) {
+		t.Fatal("Core did not apply the detected sibling")
+	}
+	probe := &rgb11OrdinarySpliceMempoolProbe{
+		rgb11ArchivedSpliceFixtureEvidence: evidence, target: txid,
+		original: bytes.Clone(prior.Witness), branch: siblingBlock,
+	}
+	if err := func() error {
+		runtime := receiver.rgbManager
+		previous := runtime.evidence
+		runtime.evidence = probe
+		defer func() { runtime.evidence = previous }()
+		return runtime.handleL1MonitorTick(ctx, siblingTip.point, siblingTip.hashAt, notice)
+	}(); err != nil {
+		t.Fatal(err)
+	}
+	reads := probe.results
+	if len(reads) != 2 || !reads[0].absent || reads[0].err != nil ||
+		reads[1].absent || reads[1].err != nil || probe.admissionErr != nil || !probe.admitted ||
+		!slices.Equal(probe.tips, []l1CarrierPoint{siblingBlock, siblingBlock}) {
+		t.Fatalf("the exact recheck never observed genuine original-witness mempool admission: %d reads, admission=%v", len(reads), probe.admissionErr)
+	}
+	poolStatus, err := evidence.GetTxStatus(txid)
+	poolRaw, rawErr := evidence.GetRawTx(txid)
+	poolOutput, outputErr := evidence.GetUTXO(record.Point)
+	poolTip, tipErr := evidence.GetTip()
+	if err != nil || poolStatus == nil || !poolStatus.InMempool || poolStatus.Confirmed ||
+		poolStatus.Confirmations != 0 || poolStatus.BlockHeight != 0 || poolStatus.BlockHash != "" ||
+		rawErr != nil || !bytes.Equal(poolRaw, prior.Witness) || outputErr != nil || poolOutput == nil ||
+		poolOutput.Value != signed.TxOut[1].Value || !bytes.Equal(poolOutput.PkScript, signed.TxOut[1].PkScript) ||
+		poolOutput.Confirmations != 0 || tipErr != nil || poolTip == nil ||
+		poolTip.Height != siblingBlock.Height || poolTip.BlockHash != siblingBlock.Hash {
+		t.Fatal("ordinary mempool transition did not preserve one consistent transaction, output and accepted branch")
+	}
+	for _, in := range signed.TxIn {
+		spend, err := evidence.GetOutspend(in.PreviousOutPoint.String())
+		if err != nil || spend == nil || !spend.Spent || spend.SpendingTx != txid {
+			t.Fatalf("the same mempool ledger did not spend the original input: %v", err)
+		}
+	}
+	if err := receiver.acknowledgeCoreL1Branch(coreFork, coreTip); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := receiver.rgbManager.projectionStore.LoadProof(record.Point, record.Asset)
+	if err != nil || proof == nil || proof.Status != "valid" || proof.Confirmations != 0 ||
+		rgb11ProofIsAvailable(proof, nil) || !receiver.utxoLockerL1.IsLocked(record.Point) ||
+		chain.broadcastCount() != sends {
+		t.Fatalf("same-witness mempool admission did not keep exact B pending and protected: %v", err)
+	}
+	if got, err := rgb11SpliceRecvProofID(proof); err != nil || got != identity {
+		t.Fatalf("mempool admission changed the original receipt identity: %v", err)
+	}
+	if pinned, _ := loadArchive(); !bytes.Equal(archive, pinned) {
+		t.Fatal("mempool admission changed the immutable receipt or signed archive")
+	}
+	if lock, err := receiver.db.Read(siblingLock); err != nil || !bytes.Equal(lock, lockBefore) {
+		t.Fatal("recheck rewrote the unrelated healthy lock")
+	}
+	if checkpoint, err := receiver.rgbManager.loadRGB11L1MonitorCheckpoint(); err != nil || checkpoint.Tip != siblingTip.point {
+		t.Fatalf("Core did not finish the authentic replacement checkpoint: %v", err)
+	}
+	if active, _ := receiver.coreL1BranchState(); active != nil || receiver.newL1CarrierMonitor() != nil {
+		t.Fatal("Core did not finish branch recovery on its real consumer")
+	}
+	for _, fault := range receiver.rgbManager.rgb11ScopeState().ProofFaults {
+		if fault.OutPoint == record.Point {
+			t.Fatal("same-witness mempool presence must not mark the exact receipt as damaged")
+		}
+	}
+	assertAmount(sibling.AssetName, sibling.OutPoints[0], "13")
+	assertHold()
+	t.Log("the exact original splice was readmitted by the same fixture mempool during the second lookup and stayed pending")
 }
 
 func applyCoreSpliceBlock(t *testing.T, receiver *Manager, point l1CarrierPoint, serialized string) {

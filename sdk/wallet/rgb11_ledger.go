@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -24,6 +25,8 @@ type rgbLedger struct {
 	locations                                 map[string]int64
 	unplaced                                  map[string]bool
 	spentBy                                   map[string]string
+	spending                                  map[string]string // scoped proof key -> retired carrier
+	privateSplices                            map[string]string // committed private splice input -> exact consumer
 }
 type rgbBlock struct {
 	hash         string
@@ -95,6 +98,9 @@ func (l *rgbLedger) replace(key string, value []byte, points map[string]bool) er
 	if old, ok := l.rows[key]; ok {
 		l.link(key, old, false, points)
 		delete(l.rows, key)
+		if old.status == "spending" {
+			delete(l.spending, key)
+		}
 		delete(l.outbound, key)
 		delete(l.active, key)
 		delete(l.uncertain, key)
@@ -119,6 +125,12 @@ func (l *rgbLedger) replace(key string, value []byte, points map[string]bool) er
 				e.tx, _, _ = strings.Cut(point, ":")
 			}
 			e.hashes = []string{proof.ConsignmentHash}
+			if proof.Status == "spending" {
+				if l.spending == nil {
+					l.spending = make(map[string]string)
+				}
+				l.spending[key] = point
+			}
 		} // SplitLocalProjection independently authenticates or quarantines damage.
 	case strings.HasPrefix(key, "output-"):
 		point := key[len("output-"):]
@@ -246,6 +258,7 @@ type rgbSelection struct {
 	points, txs, requests, transfers, hashes, keys []string
 	refresh                                        bool
 	fork                                           *RGB11L1ReorgEvent
+	clientForkSplices                              *rgb11ForkSplices
 }
 
 func (s *rgbSelection) addState(t *rgb11wallet.TransferState) {
@@ -400,7 +413,11 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 		return nil, ErrRGB11WalletLocked
 	}
 	release := p.beginRGB11ReservationRead()
-	defer release()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	r.mu.RLock()
 	l, rev := r.ledgers[scope], r.revisions[scope]
 	r.mu.RUnlock()
@@ -427,14 +444,99 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 		r.mu.Unlock()
 	}
 	r.mu.RLock()
+	clientFork := s.clientForkSplices != nil && s.fork != nil && s.fork.CommonAncestor != nil
+	if clientFork {
+		l = r.ledgers[scope]
+		if l == nil || r.revisions[scope] != rev {
+			r.mu.RUnlock()
+			return nil, errRGB11StaleLocal
+		}
+	}
 	if s.fork != nil {
 		l.selectFork(&s)
+	}
+	if clientFork {
+		// The exact committed private spend is known even if its independent
+		// reservation record can no longer be read. Keep that work explicit.
+		for point, tx := range l.privateSplices {
+			if l.spentBy[point] != tx || l.locations[tx] <= s.fork.CommonAncestor.Height {
+				continue
+			}
+			for key := range l.byPoint[point] {
+				if l.spending[key] == point {
+					if s.clientForkSplices.committed == nil {
+						s.clientForkSplices.committed = make(map[string]string)
+					}
+					s.clientForkSplices.committed[point] = tx
+					s.points = append(s.points, point)
+					break
+				}
+			}
+		}
 	}
 	for _, fault := range r.states[scope].ProofFaults {
 		s.points = append(s.points, fault.OutPoint)
 	}
 	keys, requests := l.selectRows(s, false)
+	generation := r.assetGenerations[scope]
+	hasOutput := false
+	if clientFork {
+		for key := range keys {
+			if _, exists := l.rows[key]; exists && strings.HasPrefix(key, "output-") {
+				hasOutput = true
+				break
+			}
+		}
+	}
 	r.mu.RUnlock()
+	if clientFork {
+		retired, err := p.rgb11ForkRetiredProofs(l, keys, s.fork.CommonAncestor.Height)
+		if err != nil {
+			return nil, err
+		}
+		if hasOutput || len(retired) != 0 || len(s.clientForkSplices.committed) != 0 {
+			// Locate signed witnesses for the eventual window, not just its
+			// original keys. This RAM-only superset does not read or edit any
+			// extra projection record. Only proved points enter the window.
+			r.mu.RLock()
+			lookup := keys
+			if len(retired) != 0 {
+				potential := s
+				potential.points = append(slices.Clone(s.points), slices.Collect(maps.Keys(rgb11RetiredSplicePoints(retired)))...)
+				lookup, _ = l.selectRows(potential, false)
+			}
+			txids := make(map[string]bool)
+			for key := range lookup {
+				if id := l.rows[key].tx; id != "" {
+					txids[id] = true
+				}
+			}
+			r.mu.RUnlock()
+			// The existing signed-reservation scan stays off the read gate.
+			// Pin the same scoped generation before reading any new points.
+			account := p.scopeAccount()
+			release()
+			release = nil
+			points, err := p.loadRGB11ForkSplices(account, keys, lookup, txids, retired, s.clientForkSplices)
+			if err != nil {
+				return nil, err
+			}
+			release = p.beginRGB11ReservationRead()
+			if p.rgb11ScopeKey() != scope {
+				return nil, ErrRGB11OperationScopeChanged
+			}
+			r.mu.RLock()
+			if r.revisions[scope] != rev || r.ledgers[scope] != l || r.assetGenerations[scope] != generation {
+				r.mu.RUnlock()
+				return nil, errRGB11StaleLocal
+			}
+			if len(points) != 0 {
+				s.points = append(s.points, points...)
+				keys, requests = l.selectRows(s, false)
+			}
+			r.mu.RUnlock()
+		}
+	}
 	current := &RGB11WalletSnapshot{Version: rgb11WalletSnapshotVersion, WalletID: id,
 		AccountIndex: p.scopeAccount().Wallet.GetSubAccount(), EngineBuildID: rgb11wallet.RGB11EngineBuildID}
 	if err := current.ReadWindow(p.Manager.db, scope, rev, keys, requests); err != nil {
@@ -449,6 +551,39 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 	}
 	p.noteRGB11ProofFaults(view)
 	return current, nil
+}
+
+// Join this scope's retired proof index to already loaded Locker heights.
+// An empty scope does not read the database or walk other wallets' history.
+func (p *rgb11Manager) rgb11ForkRetiredProofs(l *rgbLedger, keys map[string]bool, ancestor int64) (map[string]int64, error) {
+	locker := p.Manager.utxoLockerL1
+	if locker == nil {
+		return nil, nil
+	}
+	r := p.scopeStates
+	r.mu.RLock()
+	points := make(map[string]string)
+	for key, point := range l.spending {
+		if !keys["output-"+point] {
+			points[key] = point
+		}
+	}
+	r.mu.RUnlock()
+	if len(points) == 0 {
+		return nil, nil
+	}
+	locker.mutex.RLock()
+	defer locker.mutex.RUnlock()
+	retired := make(map[string]int64)
+	for key, point := range points {
+		if height := locker.confirmedCarrierSpends[point]; height > 0 && height > ancestor {
+			retired[key] = height
+		}
+	}
+	if len(retired) != 0 && (!locker.loaded || locker.loadErr != nil) {
+		return nil, errL1BranchRecoveryInProgress
+	}
+	return retired, nil
 }
 
 // A direct store read can precede cold publication. In that case read the
@@ -552,6 +687,35 @@ type rgbSpendBlock struct {
 	consumers map[string]string
 }
 
+type rgb11PrivateSpliceSpendKey struct{}
+
+// Reuse the normal scoped fork index after the exact original wallet splice
+// and its carrier marker actually committed. This callback does no I/O.
+func (p *rgb11Manager) committedRGB11PrivateSplice(ctx context.Context, local *rgb11ResolvedRecoveryProjection,
+	plan *rgb11LockPlan) *rgbSpendBlock {
+	splice, _ := ctx.Value(rgb11PrivateSpliceSpendKey{}).(*rgb11SpliceInEvidence)
+	if splice == nil || len(local.clientSpends) == 0 || len(plan.ConfirmedMarkers) == 0 {
+		return nil
+	}
+	locker := p.Manager.utxoLockerL1
+	locker.mutex.RLock()
+	defer locker.mutex.RUnlock()
+	var spend *rgbSpendBlock
+	for point := range splice.sources {
+		at := local.clientSpends[point]
+		if !at.valid() || plan.ConfirmedMarkers[point] != at.Height || locker.confirmedCarrierSpends[point] != at.Height {
+			continue
+		}
+		if spend == nil {
+			spend = &rgbSpendBlock{block: at, consumers: make(map[string]string)}
+		}
+		if spend.block == at {
+			spend.consumers[point] = splice.txid
+		}
+	}
+	return spend
+}
+
 // These are lookup hints only. A block proves the exact Bitcoin spend. It
 // cannot authorize any RGB output without its own validated assignment.
 func (l *rgbLedger) locate(tx string, at l1CarrierPoint, points []string) {
@@ -601,6 +765,14 @@ func (l *rgbLedger) recordBlock(stage *rgb11SnapshotReservations) {
 		}
 		if tx != "" {
 			l.spentBy[point] = tx
+			if stage.privateSplice {
+				if l.privateSplices == nil {
+					l.privateSplices = make(map[string]string)
+				}
+				l.privateSplices[point] = tx
+			} else if l.privateSplices[point] != tx {
+				delete(l.privateSplices, point)
+			}
 			groups[tx] = append(groups[tx], point)
 		}
 	}
