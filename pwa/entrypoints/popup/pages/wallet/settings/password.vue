@@ -47,7 +47,7 @@ const { t } = useI18n()
 import LayoutSecond from '@/components/layout/LayoutSecond.vue'
 import { ref, computed } from 'vue'
 import { useRouter } from 'vue-router'
-import { useWalletStore } from '@/store/wallet'
+import { getWalletIdentityState } from '@/lib/identity-boundary'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import * as z from 'zod'
@@ -77,30 +77,42 @@ const { handleSubmit, resetForm } = useForm({
   validationSchema: formSchema
 })
 
-const walletStore = useWalletStore()
 const router = useRouter()
 const { toast } = useToast()
 const isLoading = ref(false)
 
 const onSubmit = handleSubmit(async (values) => {
+  if (isLoading.value) return
+  const generation = getWalletIdentityState().generation
+  const isCurrent = () => getWalletIdentityState().generation === generation
   isLoading.value = true
+
   try {
-		const [err] = await walletManager.changePassword(values.oldPassword, values.newPassword)
-    if (err) {
-      toast({ title: t('settingsUi.changeFailed'), description: err.message || t('settingsUi.checkPassword'), variant: 'destructive' })
+    const [error] = await walletManager.changePassword(values.oldPassword, values.newPassword)
+    if (!isCurrent()) return
+    if (error) {
+      toast({
+        title: t('settingsUi.changeFailed'),
+        description: error.message || t('settingsUi.checkPassword'),
+        variant: 'destructive',
+      })
       return
     }
+
     const cleared = await biometricCredentialManager.clearAllCredentials()
-    toast({ title: t('settingsUi.changeSuccess'), description: cleared.success
-      ? t('settingsUi.passwordUpdated')
-      : t('settingsUi.biometricClearFailed', { error: cleared.error }),
-      variant: cleared.success ? 'success' : 'info' })
-    await router.replace('/wallet/setting')
-  } catch (err: any) {
-    toast({ title: t('settingsUi.changeFailed'), description: err?.message || t('settingsUi.checkPassword'), variant: 'destructive' })
+    if (!isCurrent()) return
+    toast({
+      title: t('settingsUi.changeSuccess'),
+      description: cleared.success ? t('settingsUi.passwordUpdated')
+        : t('settingsUi.biometricClearFailed', { error: cleared.error || t('settingsUi.unknownError') }),
+      variant: cleared.success ? 'success' : 'info',
+    })
+    void router.replace('/wallet/setting')
   } finally {
-    resetForm()
-    isLoading.value = false
+    if (isCurrent()) {
+      resetForm()
+      isLoading.value = false
+    }
   }
 })
 </script>

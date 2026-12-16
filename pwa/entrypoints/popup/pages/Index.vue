@@ -5,6 +5,7 @@
     <p class="text-muted-foreground/80 mb-4 text-center">
       {{ $t('index.subtitle') }}
     </p>
+    <NetworkSelect class="mb-3" />
     <div class="space-y-4 w-full p-2 max-w-md">
       <slot>
         <Button size="lg" as-child class="w-full">
@@ -29,6 +30,7 @@
 
 <script setup lang="ts">
 import { Button } from '@/components/ui/button'
+import NetworkSelect from '@/components/common/NetworkSelect.vue'
 import { versionPolicy } from '@/utils/pwaVersionPolicy'
 
 const { local, build } = versionPolicy

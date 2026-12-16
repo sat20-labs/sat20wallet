@@ -1,13 +1,13 @@
 /**
  * WebAuthn PRF based biometric unlock.
  *
- * The wallet password hash is never stored directly. Enabling biometric unlock
- * wraps the current wallet password hash with an AES-GCM key derived from the
- * platform authenticator PRF output. Unlocking requires user verification on
- * the same authenticator to reproduce that PRF output and decrypt the hash.
+ * Biometric unlock wraps this network's wallet password with an AES-GCM key
+ * derived from the platform authenticator PRF output. Unlocking requires user
+ * verification on the same authenticator to reproduce that output.
  */
 
 import { Storage } from '@/lib/storage-adapter'
+import { walletRequestSessionGuard } from '@/lib/walletSession'
 import { biometricService, getWebAuthnOriginError } from './biometric'
 import { isDebugEnabled } from './debug'
 
@@ -238,27 +238,40 @@ const decryptPasswordWithPrf = async (
   return decryptPasswordWithKey(encryptedPassword, iv, await deriveAesKey(prfOutput))
 }
 
+const decodeCredentials = (value: string | null): Map<string, BiometricCredential> => {
+  if (value === null) return new Map()
+  const records = JSON.parse(value) as Record<string, BiometricCredential>
+  if (!records || typeof records !== 'object' || Array.isArray(records)) {
+    throw new Error('Invalid biometric credentials')
+  }
+  const entries = Object.entries(records)
+  if (entries.some(([id, credential]) => !id || credential?.id !== id)) {
+    throw new Error('Invalid biometric credential ID')
+  }
+  return new Map(entries)
+}
+
 export class BiometricCredentialManager {
-  private credentials: Map<string, BiometricCredential> = new Map()
-  private initialized = false
-
-  private async ensureLoaded(): Promise<void> {
-    if (this.initialized) return
-
+  private async readCredentials(checkSession: () => void): Promise<Map<string, BiometricCredential>> {
     const { value } = await Storage.get({ key: CREDENTIALS_STORAGE_KEY })
-    if (value) {
-      const credentialsData = JSON.parse(value) as Record<string, BiometricCredential>
-      this.credentials = new Map(Object.entries(credentialsData))
-    }
-    this.initialized = true
+    checkSession()
+    return decodeCredentials(value)
   }
 
-  private async saveCredentials(): Promise<void> {
-    const credentialsObject = Object.fromEntries(this.credentials)
-    await Storage.set({
+  private async updateCredentials(
+    checkSession: () => void,
+    update: (credentials: Map<string, BiometricCredential>) => void,
+  ): Promise<void> {
+    await Storage.update({
       key: CREDENTIALS_STORAGE_KEY,
-      value: JSON.stringify(credentialsObject),
+      update: value => {
+        checkSession()
+        const credentials = decodeCredentials(value)
+        update(credentials)
+        return JSON.stringify(Object.fromEntries(credentials))
+      },
     })
+    checkSession()
   }
 
   private getRpName(): string {
@@ -292,7 +305,7 @@ export class BiometricCredentialManager {
     return extensionResults.prf?.enabled === true
   }
 
-  private async createWebAuthnCredential(salt: Uint8Array): Promise<{
+  private async createWebAuthnCredential(salt: Uint8Array, checkSession: () => void): Promise<{
     credentialId: string
     prfOutput?: ArrayBuffer
     transports?: AuthenticatorTransport[]
@@ -366,6 +379,7 @@ export class BiometricCredentialManager {
       throw normalizeWebAuthnError(error)
     }
 
+    checkSession()
     if (!credential) {
       throw new Error('未创建 WebAuthn 凭据')
     }
@@ -397,7 +411,8 @@ export class BiometricCredentialManager {
 
   private async tryGetPrfOutput(
     credential: BiometricCredential,
-    mode: WebAuthnPrfMode
+    mode: WebAuthnPrfMode,
+    checkSession: () => void,
   ): Promise<ArrayBuffer | undefined> {
     const salt = fromBase64Url(credential.salt)
     const prf = mode === 'evalByCredential'
@@ -440,8 +455,12 @@ export class BiometricCredentialManager {
       throw normalizeWebAuthnError(error)
     }
 
+    checkSession()
     if (!assertion) {
       throw new Error('未完成 WebAuthn 验证')
+    }
+    if (toBase64Url(assertion.rawId) !== credential.id) {
+      throw new Error('Unexpected WebAuthn credential ID')
     }
 
     debugWebAuthn('get', {
@@ -455,7 +474,7 @@ export class BiometricCredentialManager {
     return this.readPrfOutput(assertion)
   }
 
-  private async getPrfOutput(credential: BiometricCredential): Promise<{
+  private async getPrfOutput(credential: BiometricCredential, checkSession: () => void): Promise<{
     output: ArrayBuffer
     mode: WebAuthnPrfMode
   }> {
@@ -465,11 +484,13 @@ export class BiometricCredentialManager {
 
     for (const mode of modes) {
       try {
-        const output = await this.tryGetPrfOutput(credential, mode)
+        checkSession()
+        const output = await this.tryGetPrfOutput(credential, mode, checkSession)
         if (output) {
           return { output, mode }
         }
       } catch (error) {
+        checkSession()
         debugWebAuthn('get-prf-mode-failed', {
           mode,
           credentialId: credential.id,
@@ -499,150 +520,121 @@ export class BiometricCredentialManager {
   }
 
   public async createCredential(
-		password: string,
-    name = 'SAT20 钱包生物识别凭据'
+    password: string,
+    name = 'SAT20 钱包生物识别凭据',
   ): Promise<{ success: boolean; credentialId?: string; error?: string }> {
     try {
-      await this.ensureLoaded()
+      const checkSession = walletRequestSessionGuard('manageBiometrics')
+      await this.readCredentials(checkSession)
 
       const salt = randomBytes(32)
-      const createdCredential = await this.createWebAuthnCredential(salt)
-      const credentialId = createdCredential.credentialId
+      const created = await this.createWebAuthnCredential(salt, checkSession)
       const credential: BiometricCredential = {
-        id: credentialId,
+        id: created.credentialId,
         name,
         createdAt: Date.now(),
         isActive: true,
         salt: toBase64Url(salt),
         iv: '',
         encryptedPassword: '',
-        transports: createdCredential.transports,
+        transports: created.transports,
       }
-
-      const prfResult = createdCredential.prfOutput
-        ? { output: createdCredential.prfOutput, mode: 'eval' as WebAuthnPrfMode }
-        : await this.getPrfOutput(credential)
-
-      credential.prfMode = prfResult.mode
-		const encrypted = await encryptPasswordWithPrf(password, prfResult.output)
-
-      credential.iv = encrypted.iv
-      credential.encryptedPassword = encrypted.encryptedPassword
-
-      this.credentials.clear()
-      this.credentials.set(credentialId, credential)
-      await this.saveCredentials()
-
-      return { success: true, credentialId }
+      const prf = created.prfOutput
+        ? { output: created.prfOutput, mode: 'eval' as WebAuthnPrfMode }
+        : await this.getPrfOutput(credential, checkSession)
+      const encrypted = await encryptPasswordWithPrf(password, prf.output)
+      checkSession()
+      await this.updateCredentials(checkSession, records => {
+        records.clear()
+        records.set(credential.id, { ...credential, ...encrypted, prfMode: prf.mode })
+      })
+      return { success: true, credentialId: credential.id }
     } catch (error) {
-      console.error('创建生物识别凭据失败:', error)
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : '创建凭据失败',
-      }
+      return { success: false, error: error instanceof Error ? error.message : '创建凭据失败' }
     }
   }
 
   public async verifyCredential(): Promise<CredentialVerificationResult> {
     try {
-      await this.ensureLoaded()
+      const checkSession = walletRequestSessionGuard('unlockWallet')
+      const credentials = await this.readCredentials(checkSession)
+      const credential = [...credentials.values()].find(item => item.isActive === true)
+      if (!credential) return { valid: false, error: '未找到活跃的生物识别凭据' }
 
-      const credential = this.getActiveCredentialsSync()[0]
-      if (!credential) {
-        return { valid: false, error: '未找到活跃的生物识别凭据' }
-      }
-
-      const prfResult = await this.getPrfOutput(credential)
-      const password = await decryptPasswordWithPrf(
-        credential.encryptedPassword,
-        credential.iv,
-        prfResult.output
-      )
-      credential.prfMode = prfResult.mode
-
-      credential.lastUsed = Date.now()
-      await this.saveCredentials()
-
-      return { valid: true, credential, password }
+      const prf = await this.getPrfOutput(credential, checkSession)
+      const password = await decryptPasswordWithPrf(credential.encryptedPassword, credential.iv, prf.output)
+      checkSession()
+      const lastUsed = Date.now()
+      await this.updateCredentials(checkSession, records => {
+        const stored = records.get(credential.id)
+        if (stored?.isActive !== true || stored.encryptedPassword !== credential.encryptedPassword ||
+          stored.salt !== credential.salt || stored.iv !== credential.iv) {
+          throw new Error('Biometric credential binding changed')
+        }
+        records.set(credential.id, { ...stored, prfMode: prf.mode, lastUsed })
+      })
+      return { valid: true, credential: { ...credential, prfMode: prf.mode, lastUsed }, password }
     } catch (error) {
-      console.error('验证生物识别凭据失败:', error)
       const message = error instanceof Error ? error.message : '验证凭据失败'
-      const shouldRecreateCredential = message.includes('通行密钥') || message.includes('credential') || message.includes('Credential')
-
+      const shouldRecreate = /通行密钥|credential/i.test(message)
       return {
         valid: false,
-        error: shouldRecreateCredential
+        error: shouldRecreate
           ? '未找到可用的本机生物识别凭据，请使用密码解锁后，在安全设置中关闭并重新开启生物识别'
           : message,
       }
     }
   }
 
-  private getActiveCredentialsSync(): BiometricCredential[] {
-    return Array.from(this.credentials.values()).filter((credential) => credential.isActive)
-  }
-
   public async getCredentials(): Promise<BiometricCredential[]> {
-    await this.ensureLoaded()
-    return Array.from(this.credentials.values())
+    const records = await this.readCredentials(walletRequestSessionGuard('unlockWallet'))
+    return [...records.values()]
   }
 
   public async getActiveCredentials(): Promise<BiometricCredential[]> {
-    await this.ensureLoaded()
-    return this.getActiveCredentialsSync()
+    return (await this.getCredentials()).filter(credential => credential.isActive === true)
   }
 
   public async deleteCredential(credentialId: string): Promise<{ success: boolean; error?: string }> {
     try {
-      await this.ensureLoaded()
-      if (!this.credentials.has(credentialId)) {
-        return { success: false, error: '凭据不存在' }
-      }
-
-      this.credentials.delete(credentialId)
-      await this.saveCredentials()
+      const checkSession = walletRequestSessionGuard('manageBiometrics')
+      await this.updateCredentials(checkSession, records => {
+        if (!records.delete(credentialId)) throw new Error('凭据不存在')
+      })
       return { success: true }
     } catch (error) {
-      console.error('删除凭据失败:', error)
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : '删除凭据失败',
-      }
+      return { success: false, error: error instanceof Error ? error.message : '删除凭据失败' }
     }
   }
 
   public async disableCredential(credentialId: string): Promise<{ success: boolean; error?: string }> {
     try {
-      await this.ensureLoaded()
-      const credential = this.credentials.get(credentialId)
-      if (!credential) {
-        return { success: false, error: '凭据不存在' }
-      }
-
-      credential.isActive = false
-      await this.saveCredentials()
+      const checkSession = walletRequestSessionGuard('manageBiometrics')
+      await this.updateCredentials(checkSession, records => {
+        const record = records.get(credentialId)
+        if (!record) throw new Error('凭据不存在')
+        records.set(credentialId, { ...record, isActive: false })
+      })
       return { success: true }
     } catch (error) {
-      console.error('禁用凭据失败:', error)
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : '禁用凭据失败',
-      }
+      return { success: false, error: error instanceof Error ? error.message : '禁用凭据失败' }
     }
   }
 
   public async clearAllCredentials(): Promise<{ success: boolean; error?: string }> {
     try {
-      await this.ensureLoaded()
-      await Storage.remove({ key: CREDENTIALS_STORAGE_KEY })
-      this.credentials.clear()
+      const checkSession = walletRequestSessionGuard('manageBiometrics')
+      await Storage.update({
+        key: CREDENTIALS_STORAGE_KEY,
+        update: () => {
+          checkSession()
+          return '{}'
+        },
+      })
+      checkSession()
       return { success: true }
     } catch (error) {
-      console.error('清除所有凭据失败:', error)
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : '清除凭据失败',
-      }
+      return { success: false, error: error instanceof Error ? error.message : '清除凭据失败' }
     }
   }
 

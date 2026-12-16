@@ -2,7 +2,8 @@ import walletManager from '@/utils/sat20'
 import { getConfig, logLevel } from '@/config/wasm'
 import { Network } from '@/types'
 import { walletStorage } from '@/lib/walletStorage'
-import { migrateWallet038 } from '@/lib/wallet-upgrade-038'
+import { bindWalletStorageScope } from '@/lib/storage-adapter'
+import { assertWalletIdentityReady } from '@/lib/identity-boundary'
 import { isRegtestBuild } from '@/utils/networkMode'
 import { WASM_INTEGRITY_MANIFEST } from '@/generated/wasm-integrity'
 import { noteWasmOperation, snapshotWasmRuntimeDiagnostics } from '@/utils/wasmRuntimeDiagnostics'
@@ -104,7 +105,7 @@ const loadVerifiedGoRuntime = async () => {
 const getRuntimeConfig = async () => {
   await walletStorage.initializeState()
   if (isRegtestBuild) return getConfig('dev', Network.REGTEST)
-  const network = walletStorage.getValue('network') || Network.MAINNET
+  const network = walletStorage.getValue('network')
   return getConfig('prd', network)
 }
 
@@ -163,20 +164,17 @@ let loadTask: Promise<void> | undefined
 const loadRuntime = () => runtimeTask ??= instantiateGoWasm()
 
 const loadWalletWasm = async () => {
-  const { runtimeFailure } = await loadRuntime()
-  if (!isRegtestBuild) {
-    const network = await migrateWallet038()
-    if (network) {
-      await walletStorage.initializeState()
-      await walletStorage.setValue('network', network)
-    }
-  }
+  const generation = assertWalletIdentityReady()
   const config = await getRuntimeConfig()
+  const { runtimeFailure } = await loadRuntime()
+  assertWalletIdentityReady(generation)
   const [initError] = await Promise.race([
     walletManager.init(config, logLevel),
     runtimeFailure,
   ])
   if (initError) throw runtimeError('Wallet WASM initialization failed', initError)
+  assertWalletIdentityReady(generation)
+  bindWalletStorageScope(config.Chain)
 }
 
 export const loadWasm = () => {

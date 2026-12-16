@@ -20,7 +20,10 @@
     <main v-else-if="startupSlow || startupError" class="min-h-screen flex flex-col items-center justify-center gap-4 bg-background text-foreground p-6 text-center">
       <h1 class="text-lg font-semibold">{{ $t('startup.title') }}</h1>
       <p :role="startupError ? 'alert' : 'status'">{{ $t(startupError ? 'startup.error' : 'startup.slow') }}</p>
-      <Button variant="outline" @click="retryStartup">{{ $t('startup.retry') }}</Button>
+      <Button v-if="walletStorage.preferencesReady()" variant="outline" @click="retryStartup">
+        {{ $t('startup.retry') }}
+      </Button>
+      <NetworkSelect v-if="startupError && walletStorage.preferencesReady()" />
     </main>
     <div
       v-if="showInstallPanel && !isStandaloneApp()"
@@ -89,6 +92,8 @@ import WalletPasswordDialog from "@/components/common/WalletPasswordDialog.vue";
 import WalletStorageGate from "@/components/wallet/WalletStorageGate.vue";
 import { skipWalletPersistence } from "@/lib/walletPersistence";
 import { useGlobalStore, useWalletStore } from "@/store";
+import NetworkSelect from "@/components/common/NetworkSelect.vue";
+import { walletStorage } from "@/lib/walletStorage";
 import { useAccountManagementStore } from "@/store/accountManagement";
 import { useAppVersion } from "@/composables/useAppVersion";
 import { storeToRefs } from "pinia";
@@ -282,8 +287,9 @@ watch(() => catalogRefreshPending.value && canRefreshManagedWalletCatalog(), asy
 const getWalletStatus = async () => {
   const [err, res] = await walletManager.isWalletExist();
   if (err) throw err;
+  if (typeof res?.exists !== "boolean") throw new Error("Wallet availability could not be verified");
 
-  if (res?.exists) {
+  if (res.exists) {
     await walletStore.setHasWallet(true);
     const currentPath = router.currentRoute.value.path;
     // An interrupted module import has already installed the wallet catalog.

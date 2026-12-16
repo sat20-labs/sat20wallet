@@ -5,6 +5,7 @@
         <div class="flex flex-col items-center justify-center gap-2 mb-6">
           <img src="@/assets/sat20-logo.svg" alt="ORDX" class="w-14 h-14 mb-2" />
           <h1 class="text-2xl font-semibold mb-2 text-center">{{ $t('unlock.title') }}</h1>
+          <NetworkSelect :disabled="loading || biometricLoading" />
         </div>
         <!-- <p class="text-gray-600 dark:text-gray-400 mb-4">
           {{ $t('unlock.subtitle') }}
@@ -144,6 +145,7 @@ import { ref, onMounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useToast } from '@/components/ui/toast-new'
 import { Button } from '@/components/ui/button'
+import NetworkSelect from '@/components/common/NetworkSelect.vue'
 import { Input } from '@/components/ui/input'
 import { useForm } from 'vee-validate'
 import { Icon } from '@iconify/vue'
@@ -164,6 +166,7 @@ import { useI18n } from 'vue-i18n'
 import { biometricService } from '@/utils/biometric'
 import { biometricCredentialManager } from '@/utils/biometricCredentials'
 import { localWalletError } from '@/lib/walletPersistence'
+import { getWalletIdentityState } from '@/lib/identity-boundary'
 
 const formSchema = toTypedSchema(unlockPasswordSchema)
 
@@ -184,6 +187,11 @@ const showPasswordInput = ref(false)
 
 const showPassword = ref(false)
 
+const captureIdentity = () => {
+  const generation = getWalletIdentityState().generation
+  return () => getWalletIdentityState().generation === generation
+}
+
 const showToast = (
   variant: 'default' | 'destructive' | 'success',
   title: string,
@@ -199,14 +207,14 @@ const showToast = (
 
 // 测试函数
 // 检查生物识别支持
-const checkBiometricSupport = async () => {
+const checkBiometricSupport = async (isCurrent: () => boolean) => {
   try {
     const supportResult = await biometricService.checkBiometricSupport()
-    if (supportResult.supported && supportResult.available) {
+    if (isCurrent() && supportResult.supported && supportResult.available) {
       // 检查是否有活跃的生物识别凭据
       const hasCredentials = await biometricCredentialManager.hasActiveCredentials()
 
-      if (hasCredentials) {
+      if (isCurrent() && hasCredentials) {
         showBiometricButton.value = true
         // 根据生物识别类型设置按钮文本
         const biometryType = supportResult.biometryType
@@ -220,17 +228,20 @@ const checkBiometricSupport = async () => {
       }
     }
   } catch (error) {
-    console.warn('检查生物识别支持失败:', error)
+    if (isCurrent()) console.warn('检查生物识别支持失败:', error)
   }
 }
 
 // 生物识别解锁
 const performBiometricUnlock = async () => {
+  if (biometricLoading.value || loading.value || walletStore.isSwitchingNetwork) return
+  const isCurrent = captureIdentity()
   biometricLoading.value = true
 
   try {
     // 直接进行生物识别验证，不需要输入密码
     const credentialResult = await biometricCredentialManager.verifyCredential()
+    if (!isCurrent() || walletStore.isSwitchingNetwork) return
 
     if (!credentialResult.valid) {
       showToast('destructive', t('common.error'), credentialResult.error || t('unlock.biometricAuthFailed'))
@@ -240,8 +251,7 @@ const performBiometricUnlock = async () => {
       return
     }
 
-    // 生物识别成功，使用获取的哈希密码解锁钱包
-		const password = credentialResult.password
+    const password = credentialResult.password
 		if (!password) {
       showToast('destructive', t('common.error'), t('unlock.cannotGetStoredPassword'))
       showPasswordInput.value = true
@@ -249,7 +259,8 @@ const performBiometricUnlock = async () => {
       return
     }
 
-		const [err, result] = await walletStore.unlockWallet(password)
+    const [err, result] = await walletStore.unlockWallet(password)
+    if (!isCurrent()) return
 
     if (!err && result) {
       showToast('success', t('unlock.biometricUnlockSuccess'), t('unlock.biometricVerifySuccess'))
@@ -261,21 +272,24 @@ const performBiometricUnlock = async () => {
       showPasswordInput.value = true
     }
   } catch (error) {
+    if (!isCurrent()) return
     showToast('destructive', t('common.error'), error instanceof Error ? error.message : t('unlock.biometricUnlockFailed'))
     // 发生异常，显示密码输入界面
     showPasswordInput.value = true
   } finally {
-    biometricLoading.value = false
+    if (isCurrent()) biometricLoading.value = false
   }
 }
 
 
 const onSubmit = form.handleSubmit(async (values) => {
-  if (loading.value) return
+  if (loading.value || biometricLoading.value || walletStore.isSwitchingNetwork) return
+  const isCurrent = captureIdentity()
   loading.value = true
 
   try {
     const [err, result] = await walletStore.unlockWallet(values.password)
+    if (!isCurrent()) return
     if (!err && result) {
       const redirectPath = route.query.redirect as string
       await router.replace(redirectPath || '/wallet')
@@ -283,26 +297,16 @@ const onSubmit = form.handleSubmit(async (values) => {
     }
     showToast('destructive', t('common.error'), localWalletError(t, err) || t('unlock.unlockFailed'))
   } catch (error) {
-    showToast('destructive', t('common.error'), localWalletError(t, error) || t('unlock.unlockFailed'))
+    if (isCurrent()) showToast('destructive', t('common.error'), localWalletError(t, error) || t('unlock.unlockFailed'))
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 })
 
 // 组件挂载时检查生物识别支持
 onMounted(async () => {
-  await checkBiometricSupport()
-
-  // 如果支持生物识别且已创建加密凭据，默认显示生物识别界面
-  if (showBiometricButton.value && await biometricCredentialManager.hasActiveCredentials()) {
-    showPasswordInput.value = false
-  } else {
-    showPasswordInput.value = true
-  }
+  const isCurrent = captureIdentity()
+  await checkBiometricSupport(isCurrent)
+  if (isCurrent()) showPasswordInput.value = !showBiometricButton.value
 })
-
-// const deleteWallet = async () => {
-//   // localStorage.clear()
-//   // location.href = '/'
-// }
 </script>

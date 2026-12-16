@@ -4,6 +4,7 @@ import { Network } from '@/types'
 import { BoundedApprovalQueue } from '@/lib/approval-queue'
 import { assertWalletIdentityReady, subscribeWalletIdentity } from '@/lib/identity-boundary'
 import { walletRequestSessionGuard } from '@/lib/walletSession'
+import { walletStorage } from '@/lib/walletStorage'
 
 export interface ApproveRequest {
   id: string
@@ -46,9 +47,21 @@ export const useApproveStore = () => {
   const isVisible = computed(() => state.value.isVisible)
   const queueSize = computed(() => state.value.queueSize)
 
+  const checkNetworkRequest = (target: unknown): Network => {
+    walletRequestSessionGuard('approve')()
+    if (typeof target !== 'string' || !Object.values(Network).includes(target as Network)) {
+      throw new Error('Invalid target network')
+    }
+    if (target !== walletStorage.getValue('network')) {
+      throw new Error('Switch networks manually using the wallet network selector')
+    }
+    return target as Network
+  }
+
   const showApprove = async (request: Omit<ApproveRequest, 'id'> & { id?: string }) => {
     walletRequestSessionGuard('approve')()
     assertWalletIdentityReady(request.metadata?.identityGeneration)
+    if (request.action === Message.MessageAction.SWITCH_NETWORK) checkNetworkRequest(request.data?.network)
     const id = request.id || `approve_${Date.now()}_${crypto.randomUUID()}`
     const origin = String(request.metadata?.origin ?? '')
     const approvalRequest: ApproveRequest = { ...request, id }
@@ -66,22 +79,15 @@ export const useApproveStore = () => {
     walletRequestSessionGuard('approve')()
   }
 
-  const executeNetworkSwitch = (id: string, switchNetwork: (network: Network) => Promise<boolean>) => {
+  const confirmNetwork = (id: string) => {
     const entry = queue.current
-    if (!entry || entry.id !== id || entry.request.action !== Message.MessageAction.SWITCH_NETWORK) {
-      throw new Error('Network switch approval is no longer current')
+    if (!entry || entry.id !== id || entry.request.action !== Message.MessageAction.SWITCH_NETWORK) return
+    try {
+      assertCurrent(id)
+      queue.confirm(id, checkNetworkRequest(entry.request.data?.network))
+    } catch (error) {
+      queue.reject(id, error instanceof Error ? error : new Error('Network approval failed'))
     }
-    const target = entry.request.data?.network
-    if (typeof target !== 'string' || !Object.values(Network).includes(target as Network)) throw new Error('Invalid target network')
-    const generation = assertWalletIdentityReady(entry.request.metadata?.identityGeneration)
-    walletRequestSessionGuard('approve')()
-    queue.execute(id, async () => {
-      assertWalletIdentityReady(generation)
-      queue.rejectAll(new Error('Wallet network is changing; pending approvals were cancelled'))
-      if (!await switchNetwork(target as Network)) throw new Error('Wallet network switch did not complete')
-      assertWalletIdentityReady()
-      return target
-    })
   }
 
   const reject = (id: string, error?: Error) => {
@@ -100,7 +106,8 @@ export const useApproveStore = () => {
     showApprove,
     confirm,
     assertCurrent,
-    executeNetworkSwitch,
+    checkNetworkRequest,
+    confirmNetwork,
     reject,
     hideApprove
   }

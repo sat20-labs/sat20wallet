@@ -56,7 +56,7 @@
             <div class="space-y-0.5">
               <Label>{{ $t('securitySetting.biometricUnlock') }}</Label>
               <div class="text-sm text-muted-foreground">
-                {{ $t('securitySetting.biometricUnlockDescription') }}
+                {{ $t('securitySetting.biometricUnlockDescription', { network: networkLabel }) }}
               </div>
             </div>
             <Button
@@ -170,6 +170,8 @@ import {
 import { useGlobalStore } from '@/store/global'
 import { useWalletStore } from '@/store/wallet'
 import { withWalletPassword } from '@/lib/walletPasswordPrompt'
+import { getWalletIdentityState } from '@/lib/identity-boundary'
+import { Network } from '@/types'
 import { storeToRefs } from 'pinia'
 import { biometricService } from '@/utils/biometric'
 import { biometricCredentialManager } from '@/utils/biometricCredentials'
@@ -181,6 +183,13 @@ const isExpanded = ref(false)
 const globalStore = useGlobalStore()
 const walletStore = useWalletStore()
 const { autoLockTime, hideBalance } = storeToRefs(globalStore)
+const networkLabel = computed(() => t(walletStore.network === Network.REGTEST ? 'networkSelect.Regtest'
+  : walletStore.network === Network.TESTNET ? 'networkSelect.Testnet' : 'networkSelect.Mainnet'))
+
+const captureIdentity = () => {
+  const generation = getWalletIdentityState().generation
+  return () => getWalletIdentityState().generation === generation
+}
 
 // 生物识别相关状态
 const biometricEnabled = ref(false)
@@ -221,8 +230,9 @@ const showAlert = (message: string, type: 'info' | 'warning' | 'error' | 'succes
     type
   }
   if (type === 'success' || type === 'info') {
+    const isCurrent = captureIdentity()
     setTimeout(() => {
-      alertDialog.value.open = false
+      if (isCurrent()) alertDialog.value.open = false
     }, 3000)
   }
 }
@@ -295,171 +305,120 @@ const toggleHideBalance = async () => {
   await globalStore.setHideBalance(!hideBalance.value)
 }
 
-// 检查生物识别支持
-const checkBiometricSupport = async () => {
-  try {
-    const result = await biometricService.checkBiometricSupport()
-    biometricStatus.value = result
-    // 在原生环境中检查是否有活跃凭据来确定启用状态
-    if (result.supported) {
-      biometricEnabled.value = await biometricCredentialManager.hasActiveCredentials()
-    }
-  } catch (error) {
-    console.warn('检查生物识别支持失败:', error)
-    biometricStatus.value = {
-      supported: false,
-      available: false,
-      availability: 'inconclusive',
-      error: error instanceof Error ? error.message : t('settingsUi.unknownError')
-    }
-  }
-}
-
-// 检查凭据状态
 const checkCredentialStatus = async () => {
+  const isCurrent = captureIdentity()
   try {
-    hasCredentials.value = await biometricCredentialManager.hasActiveCredentials()
-    biometricEnabled.value = hasCredentials.value
+    const active = await biometricCredentialManager.hasActiveCredentials()
+    if (!isCurrent()) return
+    hasCredentials.value = active
+    biometricEnabled.value = active
   } catch (error) {
-    console.warn('检查凭据状态失败:', error)
-    hasCredentials.value = false
-    biometricEnabled.value = false
+    if (isCurrent()) showAlert(error instanceof Error ? error.message : t('settingsUi.unknownError'), 'error')
   }
 }
 
-// 处理生物识别开关切换
-const handleBiometricToggle = async (newValue: boolean) => {
-  if (newValue) {
-    if (biometricExplicitlyUnavailable.value) {
-      showAlert(biometricStatus.value.error || t('securitySetting.biometricUnavailable'), 'warning')
-      return
-    }
-    const originError = getLocalWebAuthnOriginError()
-    if (originError) {
-      biometricStatus.value = {
-        supported: false,
-        available: false,
-        availability: 'unavailable',
-        error: originError,
-      }
-      showAlert(originError, 'warning')
-      await checkCredentialStatus()
-      return
-    }
+const createBiometricCredential = async () => {
+  if (biometricLoading.value) return
+  if (walletStore.locked) {
+    showAlert(t('securitySetting.walletLockedError'), 'error')
+    return
   }
 
+  const isCurrent = captureIdentity()
   biometricLoading.value = true
-
   try {
-    if (newValue) {
-      const success = await createBiometricCredential()
-      if (success) {
-        biometricEnabled.value = true
-      }
-    } else {
-      // 用户关闭生物识别
-      const confirmed = await showConfirm(t('securitySetting.disableBiometricConfirm'), 'warning')
-
-      if (confirmed) {
-        const result = await biometricCredentialManager.clearAllCredentials()
-        if (result.success) {
-          hasCredentials.value = false
-          biometricEnabled.value = false
-          showAlert(t('securitySetting.biometricDisabled'), 'success')
-        } else {
-          showAlert(t('securitySetting.clearBiometricFailed', { error: t('settingsUi.unknownError') }), 'error')
-        }
-      }
-    }
-  } finally {
-    biometricLoading.value = false
-  }
-}
-
-// 创建生物识别凭据
-const createBiometricCredential = async (): Promise<boolean> => {
-  try {
-    // 检查钱包是否已解锁
-    if (walletStore.locked) {
-      showAlert(t('securitySetting.walletLockedError'), 'error')
-      return false
-    }
-
-    // Use the confirmed password only for this credential-creation operation.
     const result = await withWalletPassword(password => withBiometricTimeout(
-      biometricCredentialManager.createCredential(
-        password,
-        t('settingsUi.credentialName')
-      )
+      biometricCredentialManager.createCredential(password, t('settingsUi.credentialName')),
     ))
-    if (result === undefined) return false
-
+    if (!isCurrent() || result === undefined) return
     if (result.success) {
       hasCredentials.value = true
       biometricEnabled.value = true
       showAlert(t('securitySetting.createCredentialSuccess'), 'success')
-      return true
-    } else {
-      const message = result.error || t('securitySetting.unknownError')
-      if (isBiometricUnavailableError(message)) {
-        markBiometricUnavailable(message)
-      }
-      showAlert(t('securitySetting.createCredentialFailed', { error: message }), 'error')
-      return false
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : t('securitySetting.unknownError')
-    if (isBiometricUnavailableError(message)) {
-      markBiometricUnavailable(message)
-    }
-    showAlert(t('securitySetting.createCredentialFailed', { error: message }), 'error')
-    return false
-  } finally {
-    biometricLoading.value = false
-  }
-}
-
-// 删除生物识别凭据
-const deleteBiometricCredential = async () => {
-  biometricLoading.value = true
-
-  try {
-    const confirmed = await showConfirm(t('securitySetting.deleteCredentialConfirm'), 'danger')
-    if (!confirmed) {
       return
     }
-
-    const credentials = await biometricCredentialManager.getActiveCredentials()
-
-    if (credentials.length > 0) {
-      const result = await biometricCredentialManager.deleteCredential(credentials[0].id)
-
-      if (result.success) {
-        hasCredentials.value = false
-        biometricEnabled.value = false
-        showAlert(t('securitySetting.deleteCredentialSuccess'), 'success')
-      } else {
-        showAlert(t('securitySetting.deleteCredentialFailed', { error: t('settingsUi.unknownError') }), 'error')
-      }
-    }
+    const message = result.error || t('securitySetting.unknownError')
+    if (isBiometricUnavailableError(message)) markBiometricUnavailable(message)
+    showAlert(t('securitySetting.createCredentialFailed', { error: message }), 'error')
   } catch (error) {
-    showAlert(t('securitySetting.deleteCredentialFailed', { error: error instanceof Error ? error.message : t('securitySetting.unknownError') }), 'error')
+    if (!isCurrent()) return
+    const message = error instanceof Error ? error.message : t('securitySetting.unknownError')
+    if (isBiometricUnavailableError(message)) markBiometricUnavailable(message)
+    showAlert(t('securitySetting.createCredentialFailed', { error: message }), 'error')
   } finally {
-    biometricLoading.value = false
+    if (isCurrent()) biometricLoading.value = false
   }
 }
 
-// 组件挂载时检查状态
+const handleBiometricToggle = async (enabled: boolean) => {
+  if (biometricLoading.value) return
+  if (enabled) {
+    const originError = getLocalWebAuthnOriginError()
+    if (originError || biometricExplicitlyUnavailable.value) {
+      showAlert(originError || biometricStatus.value.error || t('securitySetting.biometricUnavailable'), 'warning')
+      return
+    }
+    await createBiometricCredential()
+    return
+  }
+
+  const isCurrent = captureIdentity()
+  biometricLoading.value = true
+  try {
+    const confirmed = await showConfirm(t('securitySetting.disableBiometricConfirm'), 'warning')
+    if (!confirmed || !isCurrent()) return
+    const result = await biometricCredentialManager.clearAllCredentials()
+    if (!isCurrent()) return
+    if (result.success) {
+      hasCredentials.value = false
+      biometricEnabled.value = false
+      showAlert(t('securitySetting.biometricDisabled'), 'success')
+    } else {
+      showAlert(t('securitySetting.clearBiometricFailed', { error: result.error || t('settingsUi.unknownError') }), 'error')
+    }
+  } finally {
+    if (isCurrent()) biometricLoading.value = false
+  }
+}
+
+const deleteBiometricCredential = async () => {
+  const isCurrent = captureIdentity()
+  biometricLoading.value = true
+  try {
+    const confirmed = await showConfirm(t('securitySetting.deleteCredentialConfirm'), 'danger')
+    if (!confirmed || !isCurrent()) return
+    const [credential] = await biometricCredentialManager.getActiveCredentials()
+    if (!credential || !isCurrent()) return
+
+    const result = await biometricCredentialManager.deleteCredential(credential.id)
+    if (!isCurrent()) return
+    if (!result.success) throw new Error(result.error || t('settingsUi.unknownError'))
+    await checkCredentialStatus()
+    if (isCurrent()) showAlert(t('securitySetting.deleteCredentialSuccess'), 'success')
+  } catch (error) {
+    if (isCurrent()) showAlert(t('securitySetting.deleteCredentialFailed', {
+      error: error instanceof Error ? error.message : t('securitySetting.unknownError'),
+    }), 'error')
+  } finally {
+    if (isCurrent()) biometricLoading.value = false
+  }
+}
+
 onMounted(async () => {
-  await checkBiometricSupport()
-  await checkCredentialStatus()
+  const isCurrent = captureIdentity()
+  try {
+    const result = await biometricService.checkBiometricSupport()
+    if (isCurrent()) biometricStatus.value = result
+  } catch (error) {
+    if (isCurrent()) biometricStatus.value = {
+      supported: false,
+      available: false,
+      availability: 'inconclusive',
+      error: error instanceof Error ? error.message : t('settingsUi.unknownError'),
+    }
+  }
+  if (isCurrent()) await checkCredentialStatus()
 })
 
-// 组件激活时重新检查状态（处理从其他页面返回时的状态同步）
-onActivated(async () => {
-  await checkCredentialStatus()
-  // 同步 biometricEnabled 状态
-  biometricEnabled.value = await biometricCredentialManager.hasActiveCredentials()
-})
-
+onActivated(checkCredentialStatus)
 </script>

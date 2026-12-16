@@ -1,6 +1,6 @@
 <template>
   <div>
-    <Button size="sm" variant="outline" :disabled="switching" @click="isOpen = true" class="min-h-10 gap-1 px-2" :aria-label="$t('networkSelect.selectNetwork')">
+    <Button size="sm" variant="outline" :disabled="disabled || switching || isRegtestBuild" @click="isOpen = true" class="min-h-10 gap-1 px-2" :aria-label="$t('networkSelect.selectNetwork')">
       <Icon v-if="switching" icon="lucide:loader-2" class="size-4 animate-spin" aria-hidden="true" />
       <span v-if="showNetwork" class="text-xs">{{ $t(`networkSelect.${showNetwork.name}`) }}</span>
       <ChevronDown class="h-4 w-4" />
@@ -16,7 +16,7 @@
             v-for="n in networks"
             :key="n.value"
             @click="selectNetwork(n)"
-            :disabled="switching"
+            :disabled="disabled || switching"
             :variant="n.value === network ? 'secondary' : 'outline'"
             class="w-full justify-start h-12"
           >
@@ -42,16 +42,15 @@ import {
 import { Button } from '@/components/ui/button'
 import { ChevronDown } from 'lucide-vue-next'
 import { Icon } from '@iconify/vue'
-import walletManager from '@/utils/sat20'
 import { Network } from '@/types'
 import { useWalletStore } from '@/store'
-import { ref, computed, nextTick } from 'vue'
+import { ref, computed } from 'vue'
 import { storeToRefs } from 'pinia'
-import { restartApp } from '@/utils/app-restart'
 import { useToast } from '@/components/ui/toast-new'
 import { isRegtestBuild } from '@/utils/networkMode'
 
 const { t } = useI18n()
+const props = defineProps<{ disabled?: boolean }>()
 
 interface NetworkItem {
   name: string
@@ -89,14 +88,12 @@ const switching = ref(false)
 const { toast } = useToast()
 
 const selectNetwork = async (item: NetworkItem) => {
-  if (switching.value) return
+  if (props.disabled || switching.value || isRegtestBuild) return
   isOpen.value = false
   if (item.value === network.value) return
-  await nextTick()
   switching.value = true
   try {
-    const changed = await walletStore.prepareNetworkReload(item.value)
-    if (changed) restartApp()
+    await walletStore.prepareNetworkReload(item.value)
   } catch (error) {
     console.error('Network switch failed:', error)
     toast({

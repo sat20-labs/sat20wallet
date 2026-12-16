@@ -19,19 +19,24 @@ const indexedDBName = "sat20-wallet-sdk"
 const indexedDBStore = "kv"
 
 type jsDB struct {
-	mu sync.Mutex
-	db js.Value
+	mu   sync.Mutex
+	db   js.Value
+	name string
 }
 
 // Pages and extension-owned contexts use the same transactional backend.
 // Opening is lazy so storage failures can be returned through the KVDB methods.
 func NewKVDB() common.KVDB {
+	return newKVDB(indexedDBName)
+}
+
+func newKVDB(name string) common.KVDB {
 	factory := js.Global().Get("indexedDB")
 	if factory.IsUndefined() || factory.IsNull() {
 		Log.Errorf("IndexedDB is unavailable")
 		return nil
 	}
-	return &jsDB{db: js.Undefined()}
+	return &jsDB{db: js.Undefined(), name: name}
 }
 
 // JavaScript storage exceptions must not escape into the wallet as panics.
@@ -60,7 +65,7 @@ func (p *jsDB) open() error {
 		return nil
 	}
 	return storageCall(func() error {
-		request := js.Global().Get("indexedDB").Call("open", indexedDBName, 1)
+		request := js.Global().Get("indexedDB").Call("open", p.name, 1)
 		done := make(chan error, 1)
 		var upgradeErr error
 		upgrade := js.FuncOf(func(_ js.Value, _ []js.Value) any {

@@ -1,5 +1,5 @@
 import { Network, Balance, Chain, WalletAccount, WalletData, Language } from '@/types'
-import { Storage } from './storage-adapter'
+import { Storage, WALLET_PREFS_KEY } from './storage-adapter'
 import { defaultWalletEnv, defaultWalletNetwork, isRegtestBuild } from '@/utils/networkMode'
 
 export type AccountRecoveryState = Pick<RootAccountRecoveryResult, 'status' | 'code'> & {
@@ -67,54 +67,21 @@ const defaultState: WalletState = {
 class WalletStorage {
   private static instance: WalletStorage | null = null
   private state: WalletState
-  private storageType: 'local' | 'session'
   private listeners: Set<StateChangeCallback>
-  private initialized: boolean = false
+  private initialized = false
+  private initializing?: Promise<void>
 
-  private constructor({
-    storageType = 'local',
-  }: {
-    storageType: 'local' | 'session'
-  }) {
-    this.storageType = storageType
-    this.state = JSON.parse(JSON.stringify(defaultState))
+  private constructor() {
+    this.state = this.cloneState(defaultState)
     this.listeners = new Set()
   }
 
-  public static getInstance(
-    config: { storageType: 'local' | 'session' } = { storageType: 'local' }
-  ): WalletStorage {
-    if (!WalletStorage.instance) {
-      WalletStorage.instance = new WalletStorage(config)
-    }
-    return WalletStorage.instance
-  }
-
-  private getStorageKey(
-    key: string
-  ): `${typeof this.storageType}:wallet_${string}` {
-    return `${this.storageType}:wallet_${key}`
-  }
-
-  private getSnapshotKey(): `${typeof this.storageType}:wallet_${string}` {
-    return this.getStorageKey('state_snapshot_v1')
+  public static getInstance(): WalletStorage {
+    return WalletStorage.instance ??= new WalletStorage()
   }
 
   private cloneState(value: WalletState): WalletState {
     return JSON.parse(JSON.stringify(value)) as WalletState
-  }
-
-  private migrateNetworkNames(state: WalletState): boolean {
-    let changed = false
-    if ((state.network as string) === 'livenet') {
-      state.network = Network.MAINNET
-      changed = true
-    }
-    if (state.accountRecovery && (state.accountRecovery.network as string) === 'livenet') {
-      state.accountRecovery.network = Network.MAINNET
-      changed = true
-    }
-    return changed
   }
 
   private parseSnapshot(value: string | null): WalletStateSnapshot {
@@ -124,15 +91,19 @@ class WalletStorage {
       !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0 || snapshot.revision >= Number.MAX_SAFE_INTEGER) {
       throw new Error('Invalid wallet state snapshot')
     }
-    const state = { ...this.cloneState(defaultState), ...preferences(snapshot.state) }
-    if (state.network === Network.REGTEST) state.network = Network.MAINNET
+    const state = { ...this.cloneState(defaultState), network: Network.MAINNET, ...preferences(snapshot.state) }
+    if (state.network !== Network.MAINNET && state.network !== Network.TESTNET) {
+      throw new Error('Invalid startup network preference')
+    }
     return { ...snapshot, state }
   }
 
-  private applySnapshot(snapshot: WalletStateSnapshot): void {
+  private applySnapshot(snapshot: WalletStateSnapshot, startup = false): void {
     const oldState = this.state
-    this.state = { ...this.state, ...preferences(snapshot.state) }
-    if (isRegtestBuild) this.state.network = Network.REGTEST
+    const next = preferences(snapshot.state)
+    delete next.network
+    const network = startup && !isRegtestBuild ? snapshot.state.network : oldState.network
+    this.state = { ...oldState, ...next, network }
     for (const key of Object.keys(defaultState) as StateKey[]) {
       if (JSON.stringify(oldState[key]) !== JSON.stringify(this.state[key])) {
         this.notifyListeners(key, this.state[key], oldState[key])
@@ -143,11 +114,15 @@ class WalletStorage {
   // Startup reads preferences; wallet identity is read from the SDK on unlock.
   public async initializeState(): Promise<void> {
     if (this.initialized) return
-    const { value } = await Storage.get({ key: this.getSnapshotKey() })
-    const snapshot = this.parseSnapshot(value)
-    this.migrateNetworkNames(snapshot.state)
-    this.applySnapshot(snapshot)
-    this.initialized = true
+    this.initializing ??= Storage.get({ key: WALLET_PREFS_KEY }).then(({ value }) => {
+      this.applySnapshot(this.parseSnapshot(value), true)
+      this.initialized = true
+    }).finally(() => { this.initializing = undefined })
+    await this.initializing
+  }
+
+  public preferencesReady(): boolean {
+    return this.initialized
   }
 
   // 获取状态
@@ -169,10 +144,9 @@ class WalletStorage {
 
   public async batchUpdate(updates: BatchUpdateData): Promise<void> {
     const safeUpdates = { ...updates }
-    // The isolated build gets its environment and network from its build mode,
-    // not from a persisted preference or a preference write on every update.
+    // Only the startup path may change the active page network.
     delete safeUpdates.env
-    if (isRegtestBuild) delete safeUpdates.network
+    delete safeUpdates.network
     const durable = preferences(safeUpdates)
     if (!Object.keys(durable).length) {
       this.applyRuntimeUpdates(safeUpdates)
@@ -185,15 +159,22 @@ class WalletStorage {
 
   // The old page must retain its network until it has invalidated its old
   // identity. Only the next page should read this preference as its network.
-  public async persistNetworkForReload(network: Network.MAINNET | Network.TESTNET): Promise<void> {
-    if (isRegtestBuild) throw new Error('The isolated build cannot switch to a public network')
-    await this.commitPreferences({ network })
+  public async persistNetworkForReload(
+    network: Network.MAINNET | Network.TESTNET,
+    checkCurrent: () => void,
+  ): Promise<void> {
+    if (isRegtestBuild || (network !== Network.MAINNET && network !== Network.TESTNET)) {
+      throw new Error('Unsupported network for this wallet build')
+    }
+    if (!this.initialized) throw new Error('Wallet preferences are unavailable')
+    await this.commitPreferences({ network }, checkCurrent)
   }
 
-  private commitPreferences(durable: Partial<WalletState>): Promise<string> {
+  private commitPreferences(durable: Partial<WalletState>, checkCurrent?: () => void): Promise<string> {
     return Storage.update({
-      key: this.getSnapshotKey(),
+      key: WALLET_PREFS_KEY,
       update: value => {
+        checkCurrent?.()
         const previous = this.parseSnapshot(value)
         const nextState = {
           ...this.cloneState(defaultState),
@@ -244,27 +225,6 @@ class WalletStorage {
         console.error('Error in state change listener:', errorMessage)
       }
     })
-  }
-
-  // 清除所有状态
-  public async clear(): Promise<void> {
-    try {
-      await Storage.clear()
-
-      const oldState = { ...this.state }
-      this.state = this.cloneState(defaultState)
-
-      // 通知所有状态的变化
-      Object.keys(oldState).forEach((key) => {
-        const typedKey = key as StateKey
-        this.notifyListeners(typedKey, this.state[typedKey], oldState[typedKey])
-      })
-    } catch (error: unknown) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Unknown error'
-      console.error('Failed to clear storage:', error)
-      throw new Error(`Failed to clear storage: ${errorMessage}`)
-    }
   }
 }
 

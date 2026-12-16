@@ -1,13 +1,11 @@
 import { defineStore } from 'pinia'
 import { walletStorage, type AccountRecoveryState } from '@/lib/walletStorage'
-import { finishWallet038, upgradeWallet038Password } from '@/lib/wallet-upgrade-038'
 import { Network, Chain, WalletData } from '@/types'
 import walletManager, { type MnemonicValidation } from '@/utils/sat20'
 import satsnetStp from '@/utils/stp'
 import { useChannelStore } from './channel'
 import { ref, computed, toRaw } from 'vue'
-import { sendNetworkChangedEvent, sendAccountsChangedEvent } from '@/lib/utils'
-import { getConfig, logLevel } from '@/config/wasm'
+import { sendAccountsChangedEvent } from '@/lib/utils'
 import { awaitAccountChannelRefresh } from '@/lib/accountSwitchChannel'
 import {
 	isWalletSessionUnlocked,
@@ -15,17 +13,14 @@ import {
 	setWalletRuntimeUnlocked,
 	walletRequestSessionGuard,
 } from '@/lib/walletSession'
-import { withWalletPassword } from '@/lib/walletPasswordPrompt'
 import {
 	beginWalletIdentityTransition,
 	completeWalletIdentityTransition,
 	getWalletIdentityState,
-	assertWalletIdentityReady,
 	setWalletIdentityPhase,
 } from '@/lib/identity-boundary'
 import { clearSessionDappGrants } from '@/lib/authorized-origins'
-import accountManagementSDK from '@/utils/accountManagement'
-import { isRegtestBuild } from '@/utils/networkMode'
+import { selectWalletNetwork } from '@/lib/network-reload'
 
 
 export const useWalletStore = defineStore('wallet', () => {
@@ -171,53 +166,6 @@ export const useWalletStore = defineStore('wallet', () => {
     })
     return { catalog, walletId: result.current_wallet_id, accountIndex: result.current_account_index, rootAccountId: result.root_account_id }
   }
-  const readWalletCatalog = async (): Promise<WalletData[]> => (await readWalletCatalogState()).catalog
-  const walletTopologySignature = (catalog: WalletData[]) => JSON.stringify(
-    catalog.map(item => ({
-      fingerprint: item.fingerprint || '',
-      accounts: item.accounts.map(account => Number(account.index)).sort((a, b) => a - b),
-    })).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint)),
-  )
-
-  const assertWalletTopologyCompatible = (before: WalletData[], after: WalletData[], allowExpansion: boolean) => {
-    if (walletTopologySignature(before) === walletTopologySignature(after)) return
-    if (!allowExpansion) throw new Error('Wallet topology changed while switching networks')
-    for (const sourceWallet of before) {
-      if (!sourceWallet.fingerprint) throw new Error('Source wallet is missing its stable fingerprint')
-      const targetWallet = after.find(item => item.fingerprint === sourceWallet.fingerprint)
-      if (!targetWallet) throw new Error('A source wallet is missing after network recovery')
-      const targetAccounts = new Set(targetWallet.accounts.map(account => Number(account.index)))
-      if (sourceWallet.accounts.some(account => !targetAccounts.has(Number(account.index)))) {
-        throw new Error('A source subaccount is missing after network recovery')
-      }
-    }
-  }
-
-  const walletByRootAccountId = (catalog: WalletData[], candidate?: string) => candidate
-    ? catalog.find(item => item.accounts.some(account =>
-      Number(account.index) === 0 && account.accountId === candidate))
-    : undefined
-
-  const backfillTrustedRootAccountId = async (catalog: WalletData[]) => {
-    if (rootAccountId.value) {
-      if (!walletByRootAccountId(catalog, rootAccountId.value)) {
-        throw new Error('Root account is missing from the local wallet catalog')
-      }
-      return rootAccountId.value
-    }
-    const status = await accountManagementSDK.getAccountView()
-    const managedRoot = status.active && status.account_id
-      ? String(status.account_id)
-      : ''
-    if (managedRoot && !walletByRootAccountId(catalog, managedRoot)) {
-      throw new Error('Managed root account is missing from the local wallet catalog')
-    }
-    if (managedRoot) {
-      await setRootAccountId(managedRoot)
-      return managedRoot
-    }
-    return ''
-  }
   const setBtcFeeRate = async (value: number) => {
     btcFeeRate.value = value
   }
@@ -231,196 +179,14 @@ export const useWalletStore = defineStore('wallet', () => {
 	setWalletRuntimeUnlocked(true)
   }
 
-  const setNetwork = async (value: Network) => {
-    if (isRegtestBuild && value !== Network.REGTEST) {
-      throw new Error('The isolated regtest build cannot switch to a public network')
-    }
-    if (value === network.value) return true
-    if (isSwitchingNetwork.value) return false
-    // Confirm before releasing the current manager. The password is local to
-    // this switch (including rollback), never retained by the session/store.
-    return (await withWalletPassword(password => changeNetwork(value, password))) ?? false
-  }
-
   const prepareNetworkReload = async (value: Network) => {
-    if (value === network.value || isSwitchingNetwork.value) return false
-    if (isRegtestBuild || (value !== Network.MAINNET && value !== Network.TESTNET)) {
-      throw new Error('Unsupported network for this wallet build')
-    }
-    const generation = assertWalletIdentityReady()
-    walletRequestSessionGuard('prepareNetworkReload')()
+    if (isSwitchingNetwork.value || isSwitchingWallet.value || isSwitchingAccount.value) return false
+    const generation = getWalletIdentityState().generation
     isSwitchingNetwork.value = true
-    setWalletSessionUnlocked(false)
     try {
-      await walletStorage.persistNetworkForReload(value)
-    } catch (error) {
-      if (getWalletIdentityState().generation === generation && !locked.value) {
-        setWalletSessionUnlocked(true)
-      }
-      isSwitchingNetwork.value = false
-      throw error
-    }
-    // Publish the transition after the preference is durable so other tabs
-    // also start on the target network. The next page authenticates normally.
-    lockWallet()
-    channelStore.invalidateCurrentChannel()
-    try {
-      const [error] = await walletManager.release()
-      if (error) console.warn('Wallet shutdown before network reload failed:', error)
-    } catch (error) {
-      console.warn('Wallet shutdown before network reload failed:', error)
-    }
-    setWalletRuntimeUnlocked(false)
-    return true
-  }
-
-  const recoverTargetNetworkAccount = async (password: string, expectedRootAccountId: string) => {
-	const initialCatalog = await readWalletCatalog()
-	const rootWallet = walletByRootAccountId(initialCatalog, expectedRootAccountId)
-	if (!rootWallet) throw new Error('Target network is missing the root account wallet')
-	const [rootWalletErr] = await walletManager.switchWallet(rootWallet.id)
-	if (rootWalletErr) throw rootWalletErr
-	const [rootAccountErr] = await walletManager.switchAccount(0)
-	if (rootAccountErr) throw rootAccountErr
-    const [recoveryErr, recovery] = await walletManager.recoverAccountManagementFromCurrentWallet(
-	  password,
-    )
-    if (recoveryErr || !recovery) {
-	  throw recoveryErr || new Error('Root account discovery failed after network switch')
-	}
-	if (!recovery.accountId || recovery.accountId !== expectedRootAccountId) {
-	  throw new Error('Target network recovery returned a different root account')
-	}
-    // Pending means the SDK has registered the deterministic DKVS paths and
-    // scheduled background synchronization. It is valid target-network state,
-    // not a reason to hold the wallet switch behind an HTTP retry window.
-    return recovery
-  }
-
-  const changeNetwork = async (value: Network, password: string) => {
-    if (value === network.value || isSwitchingNetwork.value) return false
-    const sourceCatalog = await readWalletCatalog()
-    const fixedRootAccountId = rootAccountId.value || await backfillTrustedRootAccountId(sourceCatalog)
-    if (!fixedRootAccountId || !walletByRootAccountId(sourceCatalog, fixedRootAccountId)) {
-      throw new Error('Root account is not explicitly available for network switch')
-    }
-    isSwitchingNetwork.value = true
-    const env: 'dev' | 'prd' = isRegtestBuild ? 'dev' : 'prd'
-    const previousNetwork = network.value
-    const previousConfig = getConfig(env, previousNetwork)
-    const targetConfig = getConfig(env, value)
-    const previousWalletId = walletId.value
-    const previousAccountIndex = Number(accountIndex.value ?? 0)
-    const previousWalletFingerprint = sourceCatalog.find(item => item.id === previousWalletId)?.fingerprint
-    if (!previousWalletFingerprint) throw new Error('Current wallet is missing its stable fingerprint')
-    const sourceRecoveryWasComplete = accountRecovery.value?.status === 'found'
-    let managerTransitioned = false
-	const identityGeneration = beginWalletIdentityTransition()
-
-    const restorePreviousManager = async () => {
-      const [restoreReleaseErr] = await walletManager.release()
-      setWalletRuntimeUnlocked(false)
-      if (restoreReleaseErr && !/not initialized/i.test(restoreReleaseErr.message || '')) {
-        throw restoreReleaseErr
-      }
-      const [restoreInitErr] = await walletManager.init(previousConfig, logLevel)
-      if (restoreInitErr) throw restoreInitErr
-      const [restoreUnlockErr] = await walletManager.unlockWallet(password)
-      if (restoreUnlockErr) throw restoreUnlockErr
-      setWalletRuntimeUnlocked(true)
-      const restoredCatalog = await readWalletCatalog()
-      const restoredWallet = restoredCatalog.find(item => item.fingerprint === previousWalletFingerprint)
-      if (!restoredWallet) throw new Error('Previous wallet is unavailable after network switch rollback')
-      if (restoredWallet.id) {
-        const [restoreWalletErr] = await walletManager.switchWallet(
-          restoredWallet.id,
-        )
-        if (restoreWalletErr) throw restoreWalletErr
-      }
-      const [restoreAccountErr] = await walletManager.switchAccount(previousAccountIndex)
-      if (restoreAccountErr) throw restoreAccountErr
-      channelStore.invalidateCurrentChannel()
-      refreshCurrentChannelInBackground('network switch rollback')
-    }
-
-    try {
-      channelStore.invalidateCurrentChannel()
-	  setWalletIdentityPhase(identityGeneration, 'REBUILDING')
-      const [releaseErr] = await walletManager.release()
-      setWalletRuntimeUnlocked(false)
-      if (releaseErr) throw releaseErr
-      managerTransitioned = true
-
-      const [initErr] = await walletManager.init(targetConfig, logLevel)
-      if (initErr) throw initErr
-		const [unlockErr] = await walletManager.unlockWallet(password)
-      if (unlockErr) throw unlockErr
-      setWalletRuntimeUnlocked(true)
-
-      const recovery = await recoverTargetNetworkAccount(password, fixedRootAccountId)
-      const targetRecovery = {
-        status: recovery.status,
-        code: recovery.code,
-        env,
-        network: value,
-        rootAccountId: fixedRootAccountId,
-      }
-      const targetCatalog = await readWalletCatalog()
-      assertWalletTopologyCompatible(sourceCatalog, targetCatalog, !sourceRecoveryWasComplete)
-      if (!walletByRootAccountId(targetCatalog, fixedRootAccountId)) {
-        throw new Error('Recovered target catalog does not contain the root account')
-      }
-      const targetWallet = targetCatalog.find(item => item.fingerprint === previousWalletFingerprint)
-      if (!targetWallet) throw new Error('Current wallet is unavailable after target recovery')
-      const [selectWalletErr] = await walletManager.switchWallet(targetWallet.id)
-      if (selectWalletErr) throw selectWalletErr
-      const [selectAccountErr] = await walletManager.switchAccount(previousAccountIndex)
-      if (selectAccountErr) throw selectAccountErr
-
-	  setWalletIdentityPhase(identityGeneration, 'VERIFYING')
-      const identity = await readWalletIdentity(previousAccountIndex)
-      await walletStorage.batchUpdate({
-        network: value,
-        walletId: targetWallet.id,
-        accountIndex: previousAccountIndex,
-        address: identity.address,
-        pubkey: identity.pubKey,
-        accountRecovery: targetRecovery,
-		rootAccountId: fixedRootAccountId,
-		wallets: toRaw(targetCatalog),
-		hasWallet: targetCatalog.length > 0,
-      })
-      accountRecovery.value = targetRecovery
-	  completeWalletIdentityTransition(identityGeneration)
-
-      refreshCurrentChannelInBackground('network switch')
-
-      try {
-        console.log(`Sending NETWORK_CHANGED message with payload: ${value}`)
-        await sendNetworkChangedEvent(value)
-      } catch (error) {
-        console.error('Failed to send NETWORK_CHANGED message to background:', error)
-      }
-      return true
-    } catch (error) {
-      if (managerTransitioned) {
-        try {
-		  setWalletIdentityPhase(identityGeneration, 'REBUILDING')
-          await restorePreviousManager()
-		  setWalletIdentityPhase(identityGeneration, 'VERIFYING')
-		  await readWalletIdentity(previousAccountIndex)
-		  completeWalletIdentityTransition(identityGeneration)
-        } catch (rollbackError) {
-          throw new AggregateError([error, rollbackError], 'Network switch and rollback both failed')
-        }
-	  } else {
-		setWalletIdentityPhase(identityGeneration, 'VERIFYING')
-		await readWalletIdentity(previousAccountIndex)
-		completeWalletIdentityTransition(identityGeneration)
-      }
-      throw error
+      return await selectWalletNetwork(value)
     } finally {
-      isSwitchingNetwork.value = false
+      if (getWalletIdentityState().generation === generation) isSwitchingNetwork.value = false
     }
   }
 
@@ -740,17 +506,7 @@ export const useWalletStore = defineStore('wallet', () => {
 
   const unlockWallet = async (password: string) => {
     const checkSession = walletRequestSessionGuard('unlockWallet')
-    let [err, result] = await walletManager.unlockWallet(password)
-    if (err) {
-      try {
-        if (await upgradeWallet038Password(password, err)) {
-          checkSession()
-          ;[err, result] = await walletManager.unlockWallet(password)
-        }
-      } catch (error) {
-        return [error, undefined]
-      }
-    }
+    const [err, result] = await walletManager.unlockWallet(password)
 
     if (!err && result) {
       try {
@@ -765,7 +521,6 @@ export const useWalletStore = defineStore('wallet', () => {
         // UI unlock must not switch/rebuild a live channel with pending work.
         completeWalletIdentityTransition(getWalletIdentityState().generation)
         refreshCurrentChannelInBackground('unlockWallet')
-        await finishWallet038().catch(() => console.warn('Legacy wallet cleanup can be retried after unlock'))
         checkSession()
         return [undefined, result]
       } catch (error) {
@@ -984,7 +739,6 @@ export const useWalletStore = defineStore('wallet', () => {
     rootAccountId,
     setRootAccountId,
     network,
-    setNetwork,
     prepareNetworkReload,
     chain,
     setChain,

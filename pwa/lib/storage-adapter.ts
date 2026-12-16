@@ -1,70 +1,103 @@
-const DB_NAME = 'sat20-wallet-pwa'
+import { isRegtestBuild } from '@/utils/networkMode'
+
+export const WALLET_PREFS_KEY = 'preferences'
 const DB_VERSION = 1
 const STORE_NAME = 'wallet-state'
+const PREFS_DB = 'sat20-wallet-pwa-prefs-v1'
+const ASSET_CACHE_DB = 'sat20-wallet-pwa-asset-cache-v1'
+const authKeys = new Set(['local:wallet_biometric_credentials', 'local:dapp_grants_v2'])
+const dbPromises = new Map<string, Promise<IDBDatabase>>()
 
-let dbPromise: Promise<IDBDatabase> | null = null
+let authDb: string | undefined
 
-const shouldUseIndexedDb = (key: string) => {
-  return key.startsWith('local:wallet_') ||
-    key.startsWith('session:wallet_') ||
-    key.startsWith('local:dapp_') ||
-    key.startsWith('local:authorized_origins')
+// The loader binds this once, from the Chain accepted by the PWA WASM.
+export const bindWalletStorageScope = (chain: string): void => {
+  let name: string
+  if (isRegtestBuild && chain === 'regtest') name = 'sat20-wallet-pwa-auth-v1-regtest'
+  else if (!isRegtestBuild && chain === 'mainnet') name = 'sat20-wallet-pwa-auth-v1-mainnet'
+  else if (!isRegtestBuild && chain === 'testnet') name = 'sat20-wallet-pwa-auth-v1-testnet4'
+  else throw new Error('Invalid PWA wallet storage scope')
+
+  if (authDb !== undefined && authDb !== name) throw new Error('Wallet storage scope requires a page reload')
+  authDb = name
 }
 
-const openDatabase = (): Promise<IDBDatabase> => {
-  if (!dbPromise) {
-    dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open(DB_NAME, DB_VERSION)
-
-      request.onupgradeneeded = () => {
-        const db = request.result
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME)
-        }
-      }
-
-      request.onsuccess = () => {
-        const db = request.result
-        db.onversionchange = () => { db.close(); dbPromise = null }
-        db.onclose = () => { dbPromise = null }
-        resolve(db)
-      }
-      request.onerror = () => reject(request.error)
-    }).catch(error => { dbPromise = null; throw error })
+const databaseFor = (key: string): string | undefined => {
+  if (key === WALLET_PREFS_KEY) return PREFS_DB
+  if (authKeys.has(key)) {
+    if (authDb === undefined) throw new Error('Wallet storage scope is not initialized')
+    return authDb
   }
-
-  return dbPromise!
+  if (key.startsWith('local:wallet_asset_snapshot:')) return ASSET_CACHE_DB
+  if (key.startsWith('local:wallet_') || key.startsWith('session:wallet_') ||
+    key.startsWith('local:dapp_') || key.startsWith('local:authorized_origins')) {
+    throw new Error('Unsupported wallet storage key')
+  }
+  return undefined
 }
 
-const readIndexedDb = async (key: string): Promise<string | null> => {
-  const db = await openDatabase()
+const openDatabase = (name: string): Promise<IDBDatabase> => {
+  const pending = dbPromises.get(name)
+  if (pending) return pending
 
+  const forget = () => {
+    if (dbPromises.get(name) === opening) dbPromises.delete(name)
+  }
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(name, DB_VERSION)
+    request.onupgradeneeded = () => {
+      const db = request.result
+      if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME)
+    }
+    request.onsuccess = () => {
+      const db = request.result
+      db.onversionchange = () => { db.close(); forget() }
+      db.onclose = forget
+      resolve(db)
+    }
+    request.onerror = () => reject(request.error ?? new Error('IndexedDB open failed'))
+  }).catch(error => { forget(); throw error })
+  dbPromises.set(name, opening)
+  return opening
+}
+
+const storedString = (value: unknown): string | null => {
+  if (value === undefined) return null
+  if (typeof value !== 'string') throw new Error('Invalid IndexedDB record')
+  return value
+}
+
+const readIndexedDb = async (name: string, key: string): Promise<string | null> => {
+  const db = await openDatabase(name)
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_NAME, 'readonly')
-    const store = transaction.objectStore(STORE_NAME)
-    const request = store.get(key)
-
-    request.onsuccess = () => resolve(request.result ?? null)
-    request.onerror = () => reject(request.error)
+    const request = transaction.objectStore(STORE_NAME).get(key)
+    transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB read aborted'))
+    transaction.oncomplete = () => {
+      try { resolve(storedString(request.result)) }
+      catch (error) { reject(error) }
+    }
   })
 }
 
-const writeIndexedDb = async (key: string, value: string): Promise<void> => {
-  const db = await openDatabase()
-
+const writeIndexedDb = async (name: string, key: string, value: string | null): Promise<void> => {
+  const db = await openDatabase(name)
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_NAME, 'readwrite')
     const store = transaction.objectStore(STORE_NAME)
     transaction.oncomplete = () => resolve()
     transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB write aborted'))
-    store.put(value, key)
+    if (value === null) store.delete(key)
+    else store.put(value, key)
   })
 }
 
-// Read and merge under the same transaction so another tab's committed fields
-// cannot be replaced by this tab's cached snapshot.
-const updateIndexedDb = async (key: string, update: (value: string | null) => string): Promise<string> => {
-  const db = await openDatabase()
+// Read and merge within one transaction so pages cannot overwrite one
+// another's independently committed fields.
+const updateIndexedDb = async (
+  name: string, key: string, update: (value: string | null) => string,
+): Promise<string> => {
+  const db = await openDatabase(name)
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_NAME, 'readwrite')
     const store = transaction.objectStore(STORE_NAME)
@@ -75,7 +108,7 @@ const updateIndexedDb = async (key: string, update: (value: string | null) => st
     const request = store.get(key)
     request.onsuccess = () => {
       try {
-        value = update(request.result ?? null)
+        value = update(storedString(request.result))
         if (value !== request.result) store.put(value, key)
       } catch (error) {
         failure = error
@@ -85,37 +118,13 @@ const updateIndexedDb = async (key: string, update: (value: string | null) => st
   })
 }
 
-const removeIndexedDb = async (key: string): Promise<void> => {
-  const db = await openDatabase()
-
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, 'readwrite')
-    const store = transaction.objectStore(STORE_NAME)
-    transaction.oncomplete = () => resolve()
-    transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB delete aborted'))
-    store.delete(key)
-  })
-}
-
-const clearIndexedDb = async (): Promise<void> => {
-  const db = await openDatabase()
-
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, 'readwrite')
-    const store = transaction.objectStore(STORE_NAME)
-    transaction.oncomplete = () => resolve()
-    transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB clear aborted'))
-    store.clear()
-  })
-}
-
-// Exercise the real PWA store without leaving a record or touching any wallet key.
+// Exercise the preferences store without leaving a record.
 export const probeWalletStorage = async (): Promise<void> => {
-  const db = await openDatabase()
+  const db = await openDatabase(PREFS_DB)
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_NAME, 'readwrite')
     const store = transaction.objectStore(STORE_NAME)
-    const key = ['wallet-storage-probe'] // Wallet keys are strings.
+    const key = ['wallet-storage-probe']
     const value = 'probe'
     transaction.oncomplete = () => resolve()
     transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB storage check aborted'))
@@ -131,72 +140,27 @@ export const probeWalletStorage = async (): Promise<void> => {
   })
 }
 
-/**
- * PWA preferences, DApp authorization and biometric bindings use IndexedDB.
- * Wallet catalog, selection and identity are persisted by the SDK. Other
- * non-core cached data can still use localStorage.
- */
 export const Storage = {
   async get({ key }: { key: string }): Promise<{ value: string | null }> {
-    try {
-      if (shouldUseIndexedDb(key)) {
-        return { value: await readIndexedDb(key) }
-      }
-      const value = localStorage.getItem(key)
-      return { value }
-    } catch (error) {
-      console.error('PWA storage read failed:', error)
-      throw error
-    }
+    const name = databaseFor(key)
+    return { value: name ? await readIndexedDb(name, key) : localStorage.getItem(key) }
   },
 
   async update({ key, update }: { key: string; update: (value: string | null) => string }): Promise<string> {
-    if (!shouldUseIndexedDb(key)) throw new Error('Transactional updates require IndexedDB')
-    return updateIndexedDb(key, update)
+    const name = databaseFor(key)
+    if (!name) throw new Error('Transactional updates require IndexedDB')
+    return updateIndexedDb(name, key, update)
   },
 
   async set({ key, value }: { key: string; value: string }): Promise<void> {
-    try {
-      if (shouldUseIndexedDb(key)) {
-        await writeIndexedDb(key, value)
-        return
-      }
-      localStorage.setItem(key, value)
-    } catch (error) {
-      console.error('PWA storage write failed:', error)
-      throw error
-    }
+    const name = databaseFor(key)
+    if (name) await writeIndexedDb(name, key, value)
+    else localStorage.setItem(key, value)
   },
 
   async remove({ key }: { key: string }): Promise<void> {
-    try {
-      if (shouldUseIndexedDb(key)) {
-        await removeIndexedDb(key)
-        return
-      }
-      localStorage.removeItem(key)
-    } catch (error) {
-      console.error('localStorage.removeItem error:', error)
-      throw error
-    }
+    const name = databaseFor(key)
+    if (name) await writeIndexedDb(name, key, null)
+    else localStorage.removeItem(key)
   },
-
-  async clear(): Promise<void> {
-    try {
-      await clearIndexedDb()
-
-      // 只清除钱包相关的 localStorage 项，而不是全部清除
-      const keysToRemove: string[] = []
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i)
-        if (key && (key.startsWith('local:wallet_') || key.startsWith('session:wallet_') || key.startsWith('local:dapp_') || key.startsWith('authorized_origins') || key.startsWith('node_stake_') || key.startsWith('referrer_'))) {
-          keysToRemove.push(key)
-        }
-      }
-      keysToRemove.forEach(key => localStorage.removeItem(key))
-    } catch (error) {
-      console.error('localStorage.clear error:', error)
-      throw error
-    }
-  }
 }
