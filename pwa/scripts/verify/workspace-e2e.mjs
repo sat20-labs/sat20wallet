@@ -87,6 +87,15 @@ const mainWalletCases = Object.freeze([
   'Funds PWA: public ORDX withdrawal returns confirmed Bitcoin assets',
   'Funds PWA: ordinary SatoshiNet ORDX Send confirms the payout and survives reload',
 ])
+const rgbOrdinarySendStage = 'pwa-rgb-ordinary-send'
+const rgbOrdinarySendTest = 'TestPWARegtestRGBOrdinarySendsBrowser'
+const rgbOrdinarySendCases = Object.freeze([
+  'RGB PWA: ordinary IFA Direct sends 10 and preserves inflation control',
+  'RGB PWA: ordinary IFA manual Witness sends 10 and preserves inflation control',
+  'RGB PWA: first ordinary UDA Direct sends its single allocation',
+  'RGB PWA: first ordinary UDA manual Witness sends its single allocation',
+])
+
 const rgbColdProbeStage = 'pwa-rgb-cold-probe'
 const rgbColdProbeTest = 'TestPWARegtestRGBColdProbe'
 const rgbColdProbeEnv = 'SAT20_REAL_PWA_RGB_COLD_PROBE'
@@ -445,6 +454,16 @@ export function buildGroups(stages, { reuseCore = true, coldMode } = {}) {
       isolation: 'one owned H1 Regtest shared by private ORDX and both public asset lanes',
     }]
   }
+  if (selected.includes(rgbOrdinarySendTest)) {
+    assert.deepEqual(selected, [rgbOrdinarySendTest], 'ordinary RGB sends require their exact Go bundle')
+    return [{ id: rgbOrdinarySendStage, selectedTests: selected, reuseCore: true, regtestPOSV2Height: 1,
+      steps: [readiness, accountPreparation, assetPreparation, rgbOrdinarySendTest].map(test => ({
+        ...goStage(test, 'sat20wallet/sdk', './e2e', [test], '60m'),
+        purpose: test === rgbOrdinarySendTest ? 'case' : 'prerequisite',
+      })),
+      isolation: 'one owned H1 Regtest, four ordinary RGB sends across two funded root pairs',
+    }]
+  }
   if (selected.includes(rgbColdProbeTest)) {
     assert.deepEqual(selected, [rgbColdProbeTest], 'the two RGB cold probes require their exact Go bundle')
     return [{ id: rgbColdProbeStage, selectedTests: selected, reuseCore: true, regtestPOSV2Height: 1,
@@ -584,6 +603,10 @@ export function selectStages(ids, catalog = stageCatalog) {
   if (catalog === stageCatalog && ids.includes(mainWalletStage)) {
     assert.deepEqual(ids, [mainWalletStage], 'main-wallet funds cannot be mixed with another stage')
     return [goStage(mainWalletStage, 'sat20wallet/sdk', './e2e', [mainWalletTest], '60m')]
+  }
+  if (catalog === stageCatalog && ids.includes(rgbOrdinarySendStage)) {
+    assert.deepEqual(ids, [rgbOrdinarySendStage], 'ordinary RGB sends cannot be mixed with another stage')
+    return [goStage(rgbOrdinarySendStage, 'sat20wallet/sdk', './e2e', [rgbOrdinarySendTest], '60m')]
   }
   if (catalog === stageCatalog && ids.includes(rgbColdProbeStage)) {
     assert.deepEqual(ids, [rgbColdProbeStage], 'the two RGB cold probes cannot be mixed with another stage')
@@ -874,6 +897,13 @@ export function parseArguments(argv) {
       !options.freshAccountOnly && !options.iab, 'main-wallet funds needs its original owned run')
     options.mainWalletFunds = true
   }
+  if (options.only?.includes(rgbOrdinarySendStage) || options.tests?.includes(rgbOrdinarySendTest)) {
+    assert.deepEqual(options.only, [rgbOrdinarySendStage], 'ordinary RGB sends require the standalone owned stage')
+    assert.deepEqual(options.tests, [rgbOrdinarySendTest], 'ordinary RGB sends require the exact Go selector')
+    assert.ok((options.mode === 'run' || options.mode === 'plan') && options.reuseCore &&
+      !options.crossExpandProbe && !options.rgbInteropConfig && !options.artifactOnly && !options.readinessOnly &&
+      !options.freshAccountOnly && !options.iab, 'ordinary RGB sends require the original owned Regtest fixture')
+  }
   if (options.only?.includes(rgbColdProbeStage)) {
     assert.deepEqual(options.only, [rgbColdProbeStage], 'the two RGB cold probes cannot be mixed with another stage')
     assert.deepEqual(options.tests, [rgbColdProbeTest], 'cold probe requires the exact Go selector')
@@ -1076,8 +1106,19 @@ function readColdOwnedLog(file, parent) {
   } finally { closeSync(fd) }
 }
 
-function capturePwaBrowserLedger(execution, directory, exactProxy = false, manualCold = false) {
-  const exact = exactProxy || manualCold
+function rgbOrdinarySendProved(row) {
+  const evidence = row?.browserEvidence
+  return row?.test === rgbOrdinarySendTest && row.status === 'pass' && row.exitCode === 0 &&
+    row.processExit?.descendantCleanup === 'confirmed' && row.tests?.passed?.length === 1 &&
+    row.tests.passed[0] === rgbOrdinarySendTest && row.tests.skipped.length === 0 &&
+    evidence?.state === 'recorded' && evidence.logicalBrowserClose === true && evidence.cleanupWarning === false &&
+    evidence.leaves?.length === rgbOrdinarySendCases.length &&
+    evidence.leaves.every((leaf, index) => leaf.name === rgbOrdinarySendCases[index] && leaf.status === 'PASS' &&
+      leaf.metrics?.broadcast_count === 1)
+}
+
+function capturePwaBrowserLedger(execution, directory, exactProxy = false, manualCold = false, ordinarySend = false) {
+  const exact = exactProxy || manualCold || ordinarySend
   // Capture the original private child output before a successful Regtest
   // group discards its runtime. Logs are evidence, never control instructions.
   if (!execution.test.endsWith('Browser') && ![rgbColdProbeTest, officialInvoiceTest, ...officialOutTests].includes(execution.test)) return
@@ -1086,7 +1127,7 @@ function capturePwaBrowserLedger(execution, directory, exactProxy = false, manua
     const raw = readColdOwnedLog(execution.log, directory)
     const browserDir = resolve(directory, 'runtime', 'pwa-browser-evidence')
     const native = parseGoJSON(raw)
-    if (manualCold) {
+    if (manualCold || ordinarySend) {
       const main = native.filter(event => event.Test === execution.test)
       assert.equal(main.filter(event => event.Action === 'run').length, 1)
       const done = main.filter(event => ['pass', 'fail', 'skip'].includes(event.Action)); assert.equal(done.length, 1)
@@ -1106,7 +1147,7 @@ function capturePwaBrowserLedger(execution, directory, exactProxy = false, manua
       return
     }
     assert.ok(exact ? logs.size === 1 : logs.size <= 8, 'unexpected browser log count')
-    if (manualCold) assert.equal(pointers, 1, 'manual cold needs one direct owned browser log pointer')
+    if (manualCold || ordinarySend) assert.equal(pointers, 1, 'exact browser cases need one owned log pointer')
     const leaves = new Map()
     let cleanupWarning = false
     let cleanLogs = 0
@@ -1130,6 +1171,20 @@ function capturePwaBrowserLedger(execution, directory, exactProxy = false, manua
             invalid: 'RGB_MANUAL_COLD_UNVERIFIED' }
           assert.equal(item.error_code, codes[item.status])
           proof.reason = item.error_code
+        }
+        if (ordinarySend && item.status === 'pass') {
+          const { txid, recipient_outpoint, sender_available, recipient_available, broadcast_count, core_electrs_same_block,
+            submit_first_feedback_ms, submit_ui_actionable_ms, chain_confirmation_ms, sender_control, recipient_control } = item.metrics ?? {}
+          const index = rgbOrdinarySendCases.indexOf(item.case)
+          assert.ok(index >= 0 && /^[0-9a-f]{64}$/.test(txid) && /^[0-9a-f]{64}:\d+$/.test(recipient_outpoint) &&
+            recipient_outpoint.startsWith(txid + ':') && broadcast_count === 1 && core_electrs_same_block === true)
+          assert.deepEqual([sender_available, recipient_available, sender_control, recipient_control],
+            index < 2 ? ['90', '10', '20', '0'] : ['0', '1', undefined, undefined])
+          assert.ok([submit_first_feedback_ms, submit_ui_actionable_ms, chain_confirmation_ms].every(
+            millis => Number.isSafeInteger(millis) && millis >= 0) && submit_ui_actionable_ms >= submit_first_feedback_ms)
+          proof.metrics = { txid, recipient_outpoint, sender_available, recipient_available, broadcast_count, core_electrs_same_block,
+            submit_first_feedback_ms, submit_ui_actionable_ms, chain_confirmation_ms,
+            ...(index < 2 ? { sender_control, recipient_control } : {}) }
         }
         const proxyIndex = exactProxy ? rgbAccountProxyLeaves.indexOf(item.case) - 3 : -1
         if (proxyIndex >= 0) {
@@ -2206,6 +2261,9 @@ async function main(argv, ownedRunDir, runNonce, expectedPairRecheck, expectedRu
   const pairRecheck = rgbAccountProxyRecheck(options, env)
   const coldProbe = coldSelection(options)
   const mainWallet = options.mainWalletFunds === true
+  const ordinarySend = options.only?.[0] === rgbOrdinarySendStage
+  if (ordinarySend && options.mode === 'run') assert.ok(ownedRunDir && linuxOwner,
+    'ordinary RGB sends have no execution path outside the original Linux owner')
   const fundedRelease = options.only?.[0] === fundedReleaseStage
   const dappSats = options.only?.[0] === dappSatsStage
   if (dappSats && options.mode === 'run') assert.ok(ownedRunDir && linuxOwner, 'SatoshiNet DApp signing has no non-owned execution path')
@@ -2457,7 +2515,9 @@ async function main(argv, ownedRunDir, runNonce, expectedPairRecheck, expectedRu
             }
             const manualStep = isManualColdRecheck(pairRecheck) && group.id === rgbRecheckReport(pairRecheck).scope &&
               current.id === rgbAccountProxyTest
-            const stepEnv = manualStep ? { ...groupEnv, [rgbRecheckEnv]: pairRecheck === 6 ? 'manual-cold-blind'
+            const ordinaryBrowserStep = ordinarySend && group.id === rgbOrdinarySendStage && current.id === rgbOrdinarySendTest
+            const stepEnv = ordinaryBrowserStep ? { ...groupEnv, SAT20_PWA_ACCEPTANCE_CAPTURE: '1' }
+              : manualStep ? { ...groupEnv, [rgbRecheckEnv]: pairRecheck === 6 ? 'manual-cold-blind'
               : pairRecheck === 5 ? 'manual-cold-official' : pairRecheck === 4 ? 'manual-cold-full' : 'manual-cold',
               SAT20_PWA_ACCEPTANCE_CAPTURE: '1' }
               : roleStep ? { ...groupEnv, [nodeRoleEnv]: '1' }
@@ -2475,6 +2535,11 @@ async function main(argv, ownedRunDir, runNonce, expectedPairRecheck, expectedRu
               // Playwright call-log/debug modes can record filled values.
               delete stepEnv.DEBUG
               delete stepEnv.PWDEBUG
+            }
+            if (ordinaryBrowserStep) {
+              delete stepEnv.DEBUG
+              delete stepEnv.PWDEBUG
+              delete stepEnv.SAT20_PWA_DIAGNOSTIC
             }
             if (expandPage || offlineClose || faucetStep || roleStep || isManualColdRecheck(pairRecheck)) {
               // Never print a filled password for the owned device fixture.
@@ -2497,9 +2562,12 @@ async function main(argv, ownedRunDir, runNonce, expectedPairRecheck, expectedRu
           }
           const exactProxy = group === standardProxy && step.id === rgbAccountProxyTest
           const manualColdStep = isManualColdRecheck(pairRecheck) && step.id === rgbAccountProxyTest
-          if (exactProxy || manualColdStep || process.env.SAT20_PWA_ACCEPTANCE_CAPTURE === '1') {
-            capturePwaBrowserLedger(execution, directory, exactProxy, manualColdStep)
+          const ordinarySendStep = ordinarySend && step.id === rgbOrdinarySendTest
+          if (exactProxy || manualColdStep || ordinarySendStep || process.env.SAT20_PWA_ACCEPTANCE_CAPTURE === '1') {
+            capturePwaBrowserLedger(execution, directory, exactProxy, manualColdStep, ordinarySendStep)
           }
+          const ordinarySendUnproved = ordinarySendStep && execution.status === 'pass' && !rgbOrdinarySendProved(execution)
+          if (ordinarySendUnproved) result.rgbOrdinarySendProof = 'exact-browser-proof-unverified'
           const proxyUnproved = exactProxy && execution.status === 'pass' && !rgbProxyExecutionProved(execution)
           const coldLeaves = pairRecheck === 6 ? [rgbManualColdBlindCase] : pairRecheck === 5 ? [rgbManualOfficialCase]
             : pairRecheck === 4 ? [rgbManualFullColdCase] : rgbManualColdContract.required
@@ -2522,7 +2590,7 @@ async function main(argv, ownedRunDir, runNonce, expectedPairRecheck, expectedRu
           }
           save()
           linuxOwner?.check()
-          if (execution.status !== 'pass' || proxyUnproved || manualUnproved) {
+          if (execution.status !== 'pass' || proxyUnproved || manualUnproved || ordinarySendUnproved) {
             result.status = 'fail'
             const continued = await continueCrossExpand({ group, result, index, execution, token,
               idle: () => !interrupted, checkOwned: () => {
@@ -2719,6 +2787,14 @@ async function entry(argv, onOwnedExit, coop = false, signal, manualCold = false
   assert.equal(report.status, 'awaiting-owner-exit', 'workspace did not report a terminal workload outcome')
   const { workloadStatus } = report
   assert.ok(Array.isArray(report.groups), 'workspace summary has no group ledger')
+  if (options.only?.[0] === rgbOrdinarySendStage && workloadStatus === 'pass') {
+    const [group] = report.groups
+    assert.ok(report.groups.length === 1 && group.id === rgbOrdinarySendStage && group.status === 'pass' &&
+      group.environmentClosed === true && group.executed.length === 4 &&
+      group.executed.slice(0, 3).every((row, i) => row?.test === [readiness, accountPreparation, assetPreparation][i] &&
+        row.status === 'pass' && row.exitCode === 0) && rgbOrdinarySendProved(group.executed[3]),
+    'ordinary RGB sends require the three original prerequisites, four exact browser PASS records and owned close')
+  }
   if (!pairRecheck && options.only?.length === 1 && options.only[0] === rgbAccountProxyStage && workloadStatus === 'pass') {
     const [group] = report.groups
     assert.ok(report.groups.length === 1 && group.id === rgbAccountProxyStage && group.status === 'pass' &&

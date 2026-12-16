@@ -2387,11 +2387,11 @@ export async function runPwaPosCases(t, fixture) {
       const channel = await readyChannelUI()
       assert.equal(channel.capacity, preview.channelCapacity)
       assertSignedAnchor(signed, anchor, channel)
-      if (process.env.SAT20_PWA_CLOSE_AFTER_SPLICE === '1') {
-        // The next step restarts Core. Observe its original opening finish
-        // before this browser leaf returns and the test runner stops Core.
-        assert.ok(network === 'regtest' && fixture.pos_v2_active === true && fixture.activation_height === 1 &&
-          fixture.resumePrivateChannel === false, 'POS v2 opening handoff requires the owned first-opening fixture')
+      const firstV2Opening = network === 'regtest' && fixture.pos_v2_active === true &&
+        fixture.activation_height === 1 && fixture.resumePrivateChannel === false
+      if (process.env.SAT20_PWA_CLOSE_AFTER_SPLICE === '1' || (fixture.realChannel === true && firstV2Opening)) {
+        // Local READY can precede Core READY. Let Core finish opening before the runner restarts it.
+        assert.ok(firstV2Opening, 'POS v2 opening handoff requires the owned first-opening fixture')
         assert.equal(channel.channelId, fixture.privateChannelID, 'opening must use the original B0 channel')
         assert.equal(channel.chanPoint, anchor.funding_outpoint, 'local READY must refer to the confirmed funding outpoint')
         const peers = fixture.config.Peers.filter(peer => peer.startsWith('s@'))

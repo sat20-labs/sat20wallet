@@ -2643,6 +2643,18 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 		return removed[i].GetId() > removed[j].GetId()
 	})
 
+	// 运行高度可能晚于实际结算。修改历史前先核实发放、退款和退回资产的交易。
+	reopen := previousHeight > targetHeight && (p.Status < CONTRACT_STATUS_INIT || p.Status >= CONTRACT_STATUS_CLOSING)
+	if pool, ok := p.runtime.(*LaunchPoolContractRunTime); ok && reopen &&
+		p.Status == CONTRACT_STATUS_CLOSED && len(removed) == 0 {
+		confirmed, err := pool.resultsConfirmedBy(targetHeight)
+		if err != nil {
+			p.mutex.Unlock()
+			return nil, fmt.Errorf("check LaunchPool %s settlement: %w", result.URL, err)
+		}
+		reopen = !confirmed
+	}
+
 	var rollbackPlan contractRollbackPlan
 	if planner, ok := p.runtime.(contractRollbackPlanner); ok &&
 		supportsDeterministicRollbackTemplate(p.runtime.GetTemplateName()) {
@@ -2728,7 +2740,7 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 	p.InvokeCount = maxRetainedID + 1
 	p.lastInvokeCount = p.InvokeCount
 	p.CurrBlock = targetHeight
-	if previousHeight > targetHeight && (p.Status < CONTRACT_STATUS_INIT || p.Status >= CONTRACT_STATUS_CLOSING) {
+	if reopen {
 		p.Status = CONTRACT_STATUS_READY
 		if p.resv != nil {
 			p.resv.SetStatus(RS_DEPLOY_CONTRACT_RUNNING)

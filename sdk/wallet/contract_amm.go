@@ -657,27 +657,6 @@ func (p *AmmContractRuntime) InitFromContent(content []byte, stp ContractManager
 		return err
 	}
 
-	if !p.isInitiator {
-		// 如果是launchpool直接部署的，需要设置下launchpool相关属性
-		launchPoolURL := GenerateContractURl(p.ChannelAddr, p.GetAssetName().String(), TEMPLATE_CONTRACT_LAUNCHPOOL)
-		contract := p.stp.GetContract(launchPoolURL)
-		if contract != nil &&
-			(contract.GetStatus() == CONTRACT_STATUS_CLOSED ||
-				contract.GetStatus() == CONTRACT_STATUS_CLOSING) {
-			launchpool, ok := contract.(*LaunchPoolContractRunTime)
-			if ok {
-				if launchpool.AssetAmtInPool.Cmp(p.originalAmt) == 0 &&
-					launchpool.SatsValueInPool == p.originalValue {
-					launchpool.mutex.Lock()
-					launchpool.AmmResvId = p.ResvId // 这个时候ResvId还是0 TODO
-					launchpool.AmmContractURL = p.URL()
-					launchpool.mutex.Unlock()
-					p.stp.SaveReservationWithLock(launchpool.resv)
-				}
-			}
-		}
-	}
-
 	return nil
 }
 
@@ -844,21 +823,29 @@ func (p *AmmContractRuntime) SetReady() {
 	p.Status = CONTRACT_STATUS_ADJUSTING
 	if p.CurrBlock <= p.EnableBlock {
 		launchPoolURL := GenerateContractURl(p.ChannelAddr, p.GetAssetName().String(), TEMPLATE_CONTRACT_LAUNCHPOOL)
-		contract := p.stp.GetContract(launchPoolURL)
-		if contract != nil && (contract.GetStatus() == CONTRACT_STATUS_CLOSED ||
-			contract.GetStatus() == CONTRACT_STATUS_CLOSING) {
-			launchpool, ok := contract.(*LaunchPoolContractRunTime)
-			if ok {
-				if launchpool.AssetAmtInPool.Cmp(p.originalAmt) == 0 &&
-					launchpool.SatsValueInPool == p.originalValue {
-					//
-					p.Status = CONTRACT_STATUS_READY
-					p.AssetAmtInPool = p.originalAmt.Clone()
-					p.SatsValueInPool = p.originalValue
-					p.k = indexer.DecimalMul(indexer.NewDecimal(p.SatsValueInPool, p.Divisibility+2), p.AssetAmtInPool)
-					p.TotalLptAmt = indexer.DecimalMul(indexer.NewDecimal(p.SatsValueInPool, MAX_ASSET_DIVISIBILITY), p.AssetAmtInPool).Sqrt()
-					p.BaseLptAmt = p.TotalLptAmt.Clone()
+		if pool, ok := p.stp.GetContract(launchPoolURL).(*LaunchPoolContractRunTime); ok {
+			pool.mutex.Lock()
+			matched := (pool.Status == CONTRACT_STATUS_CLOSED || pool.Status == CONTRACT_STATUS_CLOSING) &&
+				pool.AssetAmtInPool.Cmp(p.originalAmt) == 0 && pool.SatsValueInPool == p.originalValue
+			// 响应方在部署交易确认并验证后才有可用的 AMM ID。
+			link := matched && !p.isInitiator && p.ResvId != 0 && pool.AmmResvId == 0
+			if link {
+				pool.AmmResvId = p.ResvId
+				pool.AmmContractURL = p.URL()
+			}
+			pool.mutex.Unlock()
+			if link {
+				if err := p.stp.SaveReservationWithLock(pool.resv); err != nil {
+					Log.Errorf("save LaunchPool %s AMM link failed: %v", launchPoolURL, err)
 				}
+			}
+			if matched {
+				p.Status = CONTRACT_STATUS_READY
+				p.AssetAmtInPool = p.originalAmt.Clone()
+				p.SatsValueInPool = p.originalValue
+				p.k = indexer.DecimalMul(indexer.NewDecimal(p.SatsValueInPool, p.Divisibility+2), p.AssetAmtInPool)
+				p.TotalLptAmt = indexer.DecimalMul(indexer.NewDecimal(p.SatsValueInPool, MAX_ASSET_DIVISIBILITY), p.AssetAmtInPool).Sqrt()
+				p.BaseLptAmt = p.TotalLptAmt.Clone()
 			}
 		}
 	}

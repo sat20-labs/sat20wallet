@@ -1,14 +1,14 @@
 {
-  "version": "0.1.46",
-  "buildId": "20261211T015415Z",
-  "commit": "f458f0bb2d79",
+  "version": "0.2.0",
+  "buildId": "20261216T085815Z",
+  "commit": "ebed6e63037c",
   "releaseNotes": "Show per-asset channel expansion progress and results",
   "forceUpdate": false,
   "minVersion": "0.1.0",
-  "publishedAt": "2026-12-11T01:54:15.764Z",
+  "publishedAt": "2026-12-16T08:58:15.343Z",
   "serviceWorker": {
     "schemaVersion": 1,
-    "releaseId": "0.1.46-20261211T015415Z",
+    "releaseId": "0.2.0-20261216T085815Z",
     "killSwitch": false
   }
 }

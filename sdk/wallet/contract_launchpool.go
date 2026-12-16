@@ -1746,6 +1746,39 @@ func (p *LaunchPoolContractRunTime) canFinishClose() bool {
 	return true
 }
 
+// 调用方持有合约锁。旧记录的单笔调用可能没有 OutTxId，以合约保存的结算交易为准。
+func (p *LaunchPoolContractRunTime) resultsConfirmedBy(height int) (bool, error) {
+	if len(p.mintInfoMap) != 0 && len(p.LaunchTxIDs) == 0 ||
+		len(p.invalidMintMap) != 0 && len(p.RefundTxIDs) == 0 {
+		return false, nil
+	}
+	ids := append([]string(nil), p.LaunchTxIDs...)
+	ids = append(ids, p.RefundTxIDs...)
+	if p.CloseAssetTxID != "" {
+		ids = append(ids, p.CloseAssetTxID)
+	}
+	if len(ids) == 0 {
+		return false, nil
+	}
+	client := p.stp.GetIndexerClient_SatsNet()
+	if client == nil {
+		return false, fmt.Errorf("L2 indexer client is unavailable")
+	}
+	for _, id := range ids {
+		h, err := client.GetTxHeight(id)
+		if err != nil {
+			if rollbackTxNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("get settlement height %s: %w", id, err)
+		}
+		if h <= 0 || h > height {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (p *LaunchPoolContractRunTime) finishClose() {
 	p.IsLaunching = false
 	p.Status = CONTRACT_STATUS_CLOSED
@@ -2225,15 +2258,27 @@ func (p *LaunchPoolContractRunTime) launch() error {
 		p.stp.SaveReservation(p.resv)
 		Log.Infof("contract %s closed", p.URL())
 	} else {
-		if len(p.mintInfoMap) == 0 && len(p.invalidMintMap) == 0 && p.canFinishClose() {
-			// 没有铸造数据且待返还资产已处理完成，才能关闭
-			p.mutex.Lock()
+		// 重启后已结算的记录仍保留在 map 中，对端不会再次推送结算结果。
+		p.mutex.Lock()
+		done := p.canFinishClose()
+		if done && (len(p.mintInfoMap) != 0 || len(p.invalidMintMap) != 0) {
+			var err error
+			done, err = p.resultsConfirmedBy(p.CurrBlock)
+			if err != nil {
+				p.mutex.Unlock()
+				Log.Errorf("check LaunchPool %s settlement failed: %v", p.URL(), err)
+				return err
+			}
+		}
+		if done {
 			p.isSending = false
-			p.IsLaunching = false
-			p.Status = CONTRACT_STATUS_CLOSED
-			p.resv.SetStatus(RS_DEPLOY_CONTRACT_COMPLETED)
-			p.mutex.Unlock()
-			p.stp.SaveReservation(p.resv)
+			p.finishClose()
+		}
+		p.mutex.Unlock()
+		if done {
+			if err := p.stp.SaveReservation(p.resv); err != nil {
+				return err
+			}
 			Log.Infof("contract %s closed", p.URL())
 		} else {
 			// 在 SetPeerActionResult 等待peer的操作
