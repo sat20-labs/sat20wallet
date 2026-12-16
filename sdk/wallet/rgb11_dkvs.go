@@ -1218,8 +1218,10 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 			ctx, &candidate, request.RequestID, raw, witnessTxID, &vout, localTransferID, mined,
 		)
 	} else {
+		// The witness can enter the mempool after validation. Bind this
+		// receipt to the request using the proof checked above.
 		next, accepted, err = p.buildRGB11PreparedReceiveCandidate(
-			ctx, &candidate, request.RequestID, raw, witnessTxID, &vout, localTransferID,
+			ctx, &candidate, request.RequestID, raw, witnessTxID, &vout, localTransferID, prepared,
 		)
 	}
 	if err != nil {
