@@ -253,62 +253,43 @@ func (b *memoryWriteBatch) Flush() error {
 
 func (b *memoryWriteBatch) Close() {}
 
-func TestLoadStatusMigratesLegacySTPStatus(t *testing.T) {
+func TestLoadStatusRequiresWalletSelection(t *testing.T) {
 	kv := newMemoryKVDB()
-	legacyWallet := &WalletInDB{Id: 7, Accounts: 1}
-	if err := saveWallet(kv, legacyWallet); err != nil {
+	if err := saveWallet(kv, &WalletInDB{Id: 7, Accounts: 1}); err != nil {
 		t.Fatal(err)
 	}
-	legacy := &Status{
-		DBver:                   "0.1.2",
-		SyncHeight:              11,
-		SyncHeightL1:            900001,
-		SyncHeightL2:            3404,
-		BlockHashMapL1:          map[int]string{900001: "l1"},
-		BlockHashMapL2:          map[int]string{3404: "l2"},
-		MaxFeeRateL1:            12,
-		HasStaked:               true,
-		ContractSubAccountIndex: 7,
-	}
-	buf, err := encodeStatusToBytes(legacy)
+	legacyKey := []byte(legacySTPStatusDBKey())
+	legacy, err := encodeStatusToBytes(&Status{DBver: "0.1.2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := kv.Write([]byte(legacySTPStatusDBKey()), buf); err != nil {
+	if err := kv.Write(legacyKey, legacy); err != nil {
 		t.Fatal(err)
 	}
 
-	status, loaded, err := loadStatusWithLegacyMigrationResult(kv)
-	if err != nil {
-		t.Fatal(err)
+	manager := &Manager{db: kv}
+	status, err := manager.loadStatus()
+	if status != nil || err == nil || err.Error() != "wallet selection is missing for an existing wallet" {
+		t.Fatalf("load without wallet selection: status=%+v err=%v", status, err)
 	}
-	if !loaded || status == nil {
-		t.Fatal("legacy STP status was not loaded")
+	if _, err := kv.Read([]byte(DB_KEY_STATUS)); !errors.Is(err, db.ErrKeyNotFound) {
+		t.Fatalf("unexpected wallet-status read after rejection: %v", err)
 	}
-	if status.CurrentWallet != legacyWallet.Id || status.CurrentAccount != 0 || status.TotalWallet != 1 {
-		t.Fatal("legacy STP selection did not use its unique wallet and account zero")
-	}
-	assertMigratedSTPStatus(t, status, legacy)
-	if status.DBver != legacy.DBver {
-		t.Fatalf("legacy STP DB version lost: got %q want %q", status.DBver, legacy.DBver)
-	}
-	if _, err := kv.Read([]byte(DB_KEY_STATUS)); err != nil {
-		t.Fatalf("new status key not written: %v", err)
-	}
-	if _, err := kv.Read([]byte(legacySTPStatusDBKey())); err == nil {
-		t.Fatal("legacy status key was not deleted")
+	if saved, err := kv.Read(legacyKey); err != nil || !bytes.Equal(saved, legacy) {
+		t.Fatalf("legacy status changed after rejection: %v", err)
 	}
 }
 
-func TestLoadStatusLegacySTPStatusOverridesWalletStatus(t *testing.T) {
+func TestLoadStatusKeepsCurrentWalletStatus(t *testing.T) {
 	kv := newMemoryKVDB()
-	legacyWallet := &WalletInDB{Id: 9, Accounts: 1}
-	if err := saveWallet(kv, legacyWallet); err != nil {
+	wallet := &WalletInDB{Id: 42, Accounts: 4}
+	if err := saveWallet(kv, wallet); err != nil {
 		t.Fatal(err)
 	}
+
 	current := newDefaultStatus()
-	current.DBver = DB_VERSION
-	current.CurrentWallet = 42
+	current.TotalWallet = 1
+	current.CurrentWallet = wallet.Id
 	current.CurrentAccount = 3
 	current.SyncHeightL1 = 123
 	current.SyncHeightL2 = 456
@@ -319,66 +300,35 @@ func TestLoadStatusLegacySTPStatusOverridesWalletStatus(t *testing.T) {
 	if err := kv.Write([]byte(DB_KEY_STATUS), currentBuf); err != nil {
 		t.Fatal(err)
 	}
-
-	legacy := &Status{
-		SoftwareVer:             "0.2.1",
-		DBver:                   "0.1.3",
-		CurrentWallet:           7,
-		CurrentAccount:          2,
-		SyncHeight:              15,
-		SyncHeightL1:            900123,
-		SyncHeightL2:            3500,
-		BlockHashMapL1:          map[int]string{900123: "legacy-l1"},
-		BlockHashMapL2:          map[int]string{3500: "legacy-l2"},
-		MaxFeeRateL1:            21,
-		HasStaked:               true,
-		ContractSubAccountIndex: 9,
-	}
-	legacyBuf, err := encodeStatusToBytes(legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := kv.Write([]byte(legacySTPStatusDBKey()), legacyBuf); err != nil {
+	legacyKey := []byte(legacySTPStatusDBKey())
+	legacy := []byte("invalid legacy status")
+	if err := kv.Write(legacyKey, legacy); err != nil {
 		t.Fatal(err)
 	}
 
-	status, loaded, err := loadStatusWithLegacyMigrationResult(kv)
+	manager := &Manager{db: kv}
+	status, err := manager.loadStatus()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !loaded || status == nil {
-		t.Fatal("legacy STP status was not loaded")
+	if status == nil || status.DBver != current.DBver || status.CurrentWallet != current.CurrentWallet ||
+		status.CurrentAccount != current.CurrentAccount || status.TotalWallet != current.TotalWallet ||
+		status.SyncHeightL1 != current.SyncHeightL1 || status.SyncHeightL2 != current.SyncHeightL2 {
+		t.Fatalf("load did not preserve the current wallet status: %+v", status)
 	}
-	if status.DBver != legacy.DBver {
-		t.Fatalf("legacy STP DB version lost: got %q want %q", status.DBver, legacy.DBver)
+	if saved, err := kv.Read([]byte(DB_KEY_STATUS)); err != nil || !bytes.Equal(saved, currentBuf) {
+		t.Fatalf("complete wallet-status was rewritten on load: %v", err)
 	}
-	if status.CurrentWallet != legacyWallet.Id || status.CurrentAccount != 0 || status.TotalWallet != 1 {
-		t.Fatalf("legacy STP selection ignored its wallet catalog: got wallet=%d account=%d total=%d want wallet=%d account=0 total=1",
-			status.CurrentWallet, status.CurrentAccount, status.TotalWallet, legacyWallet.Id)
-	}
-	assertMigratedSTPStatus(t, status, legacy)
-
-	persisted, ok, err := readStatusFromDB(kv, DB_KEY_STATUS)
-	if err != nil {
+	if err := manager.SaveStatus(); err != nil {
 		t.Fatal(err)
 	}
-	if !ok || persisted.DBver != legacy.DBver || persisted.SyncHeightL1 != legacy.SyncHeightL1 {
-		t.Fatalf("wallet-status did not persist authoritative legacy STP status: %+v", persisted)
-	}
-	if persisted.CurrentWallet != legacyWallet.Id || persisted.CurrentAccount != 0 || persisted.TotalWallet != 1 {
-		t.Fatal("wallet-status did not persist the unique wallet and account-zero selection")
-	}
-	if _, err := kv.Read([]byte(legacySTPStatusDBKey())); err == nil {
-		t.Fatal("legacy status key was not deleted after successful migration")
+	if saved, err := kv.Read(legacyKey); err != nil || !bytes.Equal(saved, legacy) {
+		t.Fatalf("legacy status changed after saving current status: %v", err)
 	}
 }
 
-func TestLoadStatusMigratesLegacySyncHeightAsL1Height(t *testing.T) {
+func TestLoadStatusRejectsOrphanLegacyStatus(t *testing.T) {
 	kv := newMemoryKVDB()
-	legacyWallet := &WalletInDB{Id: 7, Accounts: 1}
-	if err := saveWallet(kv, legacyWallet); err != nil {
-		t.Fatal(err)
-	}
 	legacy := &Status{
 		SyncHeight:     900321,
 		SyncHeightL2:   3600,
@@ -389,23 +339,26 @@ func TestLoadStatusMigratesLegacySyncHeightAsL1Height(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := kv.Write([]byte(legacySTPStatusDBKey()), buf); err != nil {
+	legacyKey := []byte(legacySTPStatusDBKey())
+	if err := kv.Write(legacyKey, buf); err != nil {
 		t.Fatal(err)
 	}
 
-	status, loaded, err := loadStatusWithLegacyMigrationResult(kv)
-	if err != nil {
-		t.Fatal(err)
+	manager := &Manager{db: kv}
+	status, err := manager.loadStatus()
+	if status != nil || err == nil || err.Error() != "legacy STP status exists without wallet-status" {
+		t.Fatalf("load with orphan legacy status: status=%+v err=%v", status, err)
 	}
-	if !loaded || status == nil {
-		t.Fatal("legacy STP status was not loaded")
-	}
+	status = LoadStatusFromDB(kv)
 	if status.SyncHeightL1 != legacy.SyncHeight {
-		t.Fatalf("legacy SyncHeight not migrated as L1 height: got %d want %d",
+		t.Fatalf("read-only legacy L1 height: got %d want %d",
 			status.SyncHeightL1, legacy.SyncHeight)
 	}
-	if _, err := kv.Read([]byte(legacySTPStatusDBKey())); err == nil {
-		t.Fatal("legacy status key was not deleted")
+	if _, err := kv.Read([]byte(DB_KEY_STATUS)); !errors.Is(err, db.ErrKeyNotFound) {
+		t.Fatalf("unexpected wallet-status read after legacy lookup: %v", err)
+	}
+	if saved, err := kv.Read(legacyKey); err != nil || !bytes.Equal(saved, buf) {
+		t.Fatalf("legacy status changed after lookup: %v", err)
 	}
 }
 
@@ -420,7 +373,10 @@ func TestLoadStatusNormalizesEmptyWalletStatusHeights(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	status := loadStatusWithLegacyMigration(kv)
+	status, loaded, err := readStatusFromDB(kv, DB_KEY_STATUS)
+	if err != nil || !loaded {
+		t.Fatalf("read wallet-status: loaded=%v err=%v", loaded, err)
+	}
 	if status.SyncHeight != -1 || status.SyncHeightL1 != -1 || status.SyncHeightL2 != -1 {
 		t.Fatalf("empty status heights not normalized: got sync=%d l1=%d l2=%d",
 			status.SyncHeight, status.SyncHeightL1, status.SyncHeightL2)
@@ -428,13 +384,15 @@ func TestLoadStatusNormalizesEmptyWalletStatusHeights(t *testing.T) {
 }
 
 func TestLoadStatusReportsMissingPersistentStatus(t *testing.T) {
-	status, loaded, err := loadStatusWithLegacyMigrationResult(newMemoryKVDB())
+	kv := newMemoryKVDB()
+	status, loaded, err := readStatusFromDB(kv, DB_KEY_STATUS)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded {
+	if loaded || status != nil {
 		t.Fatal("empty database reported persistent status")
 	}
+	status = LoadStatusFromDB(kv)
 	if status.SyncHeight != -1 || status.SyncHeightL1 != -1 || status.SyncHeightL2 != -1 {
 		t.Fatalf("default status heights not initialized as missing: got sync=%d l1=%d l2=%d",
 			status.SyncHeight, status.SyncHeightL1, status.SyncHeightL2)
@@ -473,7 +431,7 @@ func TestLoadStatusNeverQueriesIndexerTips(t *testing.T) {
 		t.Fatalf("testing mode initialized status heights: sync=%d l1=%d l2=%d",
 			status.SyncHeight, status.SyncHeightL1, status.SyncHeightL2)
 	}
-	if _, loaded, err := loadStatusWithLegacyMigrationResult(kv); err != nil || !loaded {
+	if _, loaded, err := readStatusFromDB(kv, DB_KEY_STATUS); err != nil || !loaded {
 		t.Fatal("default status was not persisted")
 	}
 }
@@ -591,25 +549,5 @@ func TestBootstrapStatusTipRejectsStaleGeneration(t *testing.T) {
 	manager.bootstrapStatusTip(1, "testnet", true, client)
 	if manager.status.SyncHeightL1 != -1 || manager.status.SyncHeight != -1 {
 		t.Fatalf("stale bootstrap changed status: %+v", manager.status)
-	}
-}
-
-func assertMigratedSTPStatus(t *testing.T, got, want *Status) {
-	t.Helper()
-	if got.SyncHeight != want.SyncHeight ||
-		got.SyncHeightL1 != want.SyncHeightL1 ||
-		got.SyncHeightL2 != want.SyncHeightL2 ||
-		got.MaxFeeRateL1 != want.MaxFeeRateL1 ||
-		got.HasStaked != want.HasStaked ||
-		got.ContractSubAccountIndex != want.ContractSubAccountIndex {
-		t.Fatalf("unexpected migrated status: got %+v want %+v", got, want)
-	}
-	if got.BlockHashMapL1[want.SyncHeightL1] != want.BlockHashMapL1[want.SyncHeightL1] {
-		t.Fatalf("L1 block hash map not migrated: got %+v want %+v",
-			got.BlockHashMapL1, want.BlockHashMapL1)
-	}
-	if got.BlockHashMapL2[want.SyncHeightL2] != want.BlockHashMapL2[want.SyncHeightL2] {
-		t.Fatalf("L2 block hash map not migrated: got %+v want %+v",
-			got.BlockHashMapL2, want.BlockHashMapL2)
 	}
 }

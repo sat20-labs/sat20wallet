@@ -765,6 +765,7 @@
   },
   "networkSelect": {
     "selectNetwork": "选择网络",
+    "currentNetwork": "当前网络：",
     "Mainnet": "Mainnet",
     "Testnet": "Testnet",
     "Regtest": "Regtest"

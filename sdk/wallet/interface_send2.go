@@ -564,34 +564,10 @@ func (p *Manager) AddToSignDataSatsNet(localWallet common.Wallet, tx *swire.MsgT
 func (p *Manager) reqRemoteSignAndBroadcast(localWallet common.Wallet, witness, peerPubKey []byte,
 	reason, channelId string, signData []*RemoteSignData, txsSignInfo []*wwire.TxSignInfo,
 	txs []*wire.MsgTx, txs2 []*swire.MsgTx, md []byte) (*wire.MsgTx, int64, error) {
-	peer, err := p.configuredSigningPeer(peerPubKey)
+	peerSig, err := p.requestPaymentSign(localWallet, peerPubKey, reason, channelId, md)
 	if err != nil {
 		return nil, 0, err
 	}
-
-	localKey := localWallet.GetPaymentPubKey().SerializeCompressed()
-	req := wwire.SignRequest{
-		MsgHeader:    wwire.NewMsgHeader(),
-		ChannelId:    channelId,
-		CommitHeight: -1,
-		Reason:       reason,
-		MoreData:     md,
-		PubKey:       localKey,
-		NodeId:       localWallet.GetNodePubKey().SerializeCompressed(),
-	}
-	msg, err := json.Marshal(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	sig, err := localWallet.SignMessageWithIndex(msg, 0)
-	if err != nil {
-		return nil, 0, err
-	}
-	peerSig, err := peer.client.SendSigReq(&req, sig)
-	if err != nil {
-		return nil, 0, err
-	}
-
 	var mainTx *wire.MsgTx
 	totalFee := int64(0)
 	for i, data := range signData {
@@ -699,4 +675,31 @@ func (p *Manager) closeInscribes(inscribes []*InscribeResv) {
 	for _, insc := range inscribes {
 		insc.Status = RS_CLOSED
 	}
+}
+
+func (p *Manager) requestPaymentSign(localWallet common.Wallet, peerPubKey []byte, reason, channelId string, md []byte) ([][][]byte, error) {
+	peer, err := p.configuredSigningPeer(peerPubKey)
+	if err != nil {
+		return nil, err
+	}
+
+	localKey := localWallet.GetPaymentPubKey().SerializeCompressed()
+	req := wwire.SignRequest{
+		MsgHeader:    wwire.NewMsgHeader(),
+		ChannelId:    channelId,
+		CommitHeight: -1,
+		Reason:       reason,
+		MoreData:     md,
+		PubKey:       localKey,
+		NodeId:       localWallet.GetNodePubKey().SerializeCompressed(),
+	}
+	msg, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := localWallet.SignMessageWithIndex(msg, 0)
+	if err != nil {
+		return nil, err
+	}
+	return peer.client.SendSigReq(&req, sig)
 }

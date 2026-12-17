@@ -110,9 +110,6 @@ func TestRGB11DepositAnchorCannotFallBackThroughPeerAction(t *testing.T) {
 	ordinary.AddTxOut(swire.NewTxOut(0, assets, dest))
 	ordinary.AddTxOut(swire.NewTxOut(0, nil, memo))
 	result, err = send(INVOKE_API_DEPOSIT, ordinary)
-	require.NoError(t, err, "a genuine non-anchor transfer preserves the prior ordinary result path")
-	deal, ok := result.(*DealInfo)
-	require.True(t, ok)
-	require.Equal(t, INVOKE_RESULT_DEPOSIT, deal.Reason)
-	require.Empty(t, deal.assetDepositDispatch)
+	require.ErrorContains(t, err, "expected deposit anchor", "an ordinary transfer cannot confirm an L1 deposit")
+	require.Nil(t, result)
 }

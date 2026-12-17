@@ -497,6 +497,14 @@ func (p *Manager) InvokeContractV2(contractURL string, jsonInvokeParam string,
 	if p.wallet == nil {
 		return "", fmt.Errorf("wallet is not created/unlocked")
 	}
+	// L1 只承载充值。流动性指令必须走聪网，尤其不能让 Runes 缺省成充值。
+	var call InvokeParam
+	if err := json.Unmarshal([]byte(jsonInvokeParam), &call); err != nil {
+		return "", err
+	}
+	if call.Action == INVOKE_API_ADDLIQUIDITY || call.Action == INVOKE_API_REMOVELIQUIDITY {
+		return "", fmt.Errorf("liquidity operations require SatoshiNet")
+	}
 	logID := p.beginContractInvokeOperationLog(contractURL, jsonInvokeParam, "Bitcoin", assetName, amt)
 	defer func() {
 		if err != nil {

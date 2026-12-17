@@ -66,9 +66,9 @@ func (p *Manager) coSendOrdxWithStubWithMaxConfirmedInputHeight(localWallet comm
 		feeRate = p.GetFeeRate()
 	}
 
-	channelID, err := p.GetChannelAddress()
-	if err != nil {
-		return "", 0, err
+	channelID := ExtractChannelId(contractURL)
+	if channelID == "" {
+		return "", 0, fmt.Errorf("invalid contract channel")
 	}
 	witness, peerPubKey, err := p.ChannelWitness(localWallet, channelID)
 	if err != nil {
@@ -120,6 +120,11 @@ func (p *Manager) coSendOrdxWithStubWithMaxConfirmedInputHeight(localWallet comm
 		return "", 0, err
 	}
 
+	if sendDeAnchorTx && reason == "contract" {
+		if err := p.pinWithdrawal(&moredata, md, peerPubKey, tx, txs2, signData); err != nil {
+			return "", 0, err
+		}
+	}
 	tx, totalFee, err := p.ReqRemoteSignAndBroadcast(localWallet, witness, peerPubKey, reason, channelID, signData, txsSignInfo, txs, txs2, md)
 	if err != nil {
 		return "", 0, err
@@ -247,6 +252,11 @@ func (p *Manager) coBatchSendV3WithMaxConfirmedInputHeight(localWallet common.Wa
 
 	if err := protocol.Verify(STPAssetVerification{Operation: STPOpTransfer, Tx: tx, Plan: plan}); err != nil {
 		return "", 0, err
+	}
+	if sendDeAnchorTx && reason == "contract" {
+		if err := p.pinWithdrawal(&moredata, md, peerPubKey, tx, txs2, signData); err != nil {
+			return "", 0, err
+		}
 	}
 	tx, totalFee, err := p.ReqRemoteSignAndBroadcast(localWallet, witness, peerPubKey, reason, channelID, signData, txsSignInfo, txs, txs2, md)
 	if err != nil {

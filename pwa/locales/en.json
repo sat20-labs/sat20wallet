@@ -765,6 +765,7 @@
   },
   "networkSelect": {
     "selectNetwork": "Select Network",
+    "currentNetwork": "Current network:",
     "Mainnet": "Mainnet",
     "Testnet": "Testnet",
     "Regtest": "Regtest"
