@@ -166,7 +166,7 @@ func BitcoinSemiSNRegistration(ctx envelope.Context, signed *wire.MsgTx, carrier
 		return nil, indexapi.ErrRequest
 	}
 	recovery := body.Recovery[selected.Group]
-	_, registration, err := snwire.NewNativeXAPBTCInboundMSlottedBase(snwire.NativeXAPContext{
+	_, registration, err := snwire.NewNativeInboundMBase(snwire.NativeXAPContext{
 		Universe: ctx.Universe, ExecChain: [2]byte{1, byte(envelope.Regtest)},
 	}, snwire.TxVersion, ascend, payment, snwire.NativeXAPBTCInboundMOutput{
 		EntryCount: uint64(selected.EntryCount), Commitment: selected.Commitment, EncryptionKey: selected.EncryptionKey,

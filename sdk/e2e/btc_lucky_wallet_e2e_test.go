@@ -594,8 +594,14 @@ func mineOrdinaryBitcoinBlocks(t *testing.T, f *luckyMgrFixture, count int) []st
 	require.Positive(t, count)
 	var address string
 	require.NoError(t, f.coreWallet.call("getnewaddress", nil, &address))
-	var blocks []string
-	require.NoError(t, f.coreWallet.call("generatetoaddress", []any{count, address}, &blocks))
+	blocks := make([]string, 0, count)
+	for len(blocks) < count {
+		n := min(100, count-len(blocks))
+		var batch []string
+		require.NoError(t, f.coreWallet.call("generatetoaddress", []any{n, address}, &batch))
+		require.Len(t, batch, n)
+		blocks = append(blocks, batch...)
+	}
 	require.Len(t, blocks, count)
 	waitLuckyIndexer(t, f.primary, f.core)
 	return blocks
