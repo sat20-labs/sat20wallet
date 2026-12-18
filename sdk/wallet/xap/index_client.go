@@ -10,6 +10,7 @@ import (
 // IndexClient shares the bounded indexer transport and read validators with
 // the node; wallet-specific state and signing remain in the SDK.
 type IndexClient struct {
+	nativePlanProfile
 	client   *indexapi.Client
 	instance string
 }
@@ -19,7 +20,7 @@ func NewIndexClient(endpoint, instance string, transport http.RoundTripper) (*In
 	if err != nil {
 		return nil, err
 	}
-	return &IndexClient{client: client, instance: instance}, nil
+	return &IndexClient{nativePlanProfile: newPlanProfile(), client: client, instance: instance}, nil
 }
 func (c *IndexClient) call(ctx context.Context, path string, request, response any) error {
 	if c == nil {

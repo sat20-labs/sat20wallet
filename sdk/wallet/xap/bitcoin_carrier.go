@@ -185,6 +185,10 @@ type btcFeeSet struct {
 // readBTCFees checks the exact previous tx bytes, value and signer script.
 // This does not show that a funding output is unspent or free of assets.
 func readBTCFees(inputs []BitcoinFeeInput, expected []byte) (btcFeeSet, error) {
+	return readBTCFeeSet(inputs, func(script []byte) bool { return bytes.Equal(script, expected) })
+}
+
+func readBTCFeeSet(inputs []BitcoinFeeInput, accepts func([]byte) bool) (btcFeeSet, error) {
 	set := btcFeeSet{points: make([]wire.OutPoint, len(inputs)),
 		txs: make([]*wire.MsgTx, len(inputs)), outs: make([]*wire.TxOut, len(inputs))}
 	seen := make(map[wire.OutPoint]bool, len(inputs))
@@ -205,7 +209,7 @@ func readBTCFees(inputs []BitcoinFeeInput, expected []byte) (btcFeeSet, error) {
 			return btcFeeSet{}, fmt.Errorf("fee input %d: missing output", i)
 		}
 		out := prev.TxOut[in.OutputIndex]
-		if out == nil || out.Value <= 0 || out.Value > btcutil.MaxSatoshi || set.total > btcutil.MaxSatoshi-out.Value || !bytes.Equal(out.PkScript, expected) {
+		if out == nil || out.Value <= 0 || out.Value > btcutil.MaxSatoshi || set.total > btcutil.MaxSatoshi-out.Value || !accepts(out.PkScript) {
 			return btcFeeSet{}, fmt.Errorf("fee input %d: wrong amount or owner", i)
 		}
 		point := wire.OutPoint{Hash: prev.TxHash(), Index: in.OutputIndex}

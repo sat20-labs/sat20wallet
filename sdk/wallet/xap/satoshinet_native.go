@@ -95,12 +95,17 @@ func PrepareNativeTransfer(ctx wire.NativeXAPContext, height uint64,
 
 // PrepareNativeDeAnchor routes the entire transparent asset basket of a
 // zero-sat SatoshiNet output to its external recipient. route is the XAP D3
-// payload, containing the BTC outpoint or the ETH EOA lock.
-// The caller selects the mature prevout and validates any BTC target.
+// payload. The active profile validates the destination condition.
+// The caller selects the mature prevout.
 func PrepareNativeDeAnchor(ctx wire.NativeXAPContext, id wire.OutPoint, prev *wire.TxOut,
 	route []byte, maxBytes int) (*wire.NativeXAPFrame, error) {
+	return prepareDeAnchor(ctx, []*wire.TxIn{wire.NewTxIn(&id, nil, nil)}, prev, route, nil, maxBytes)
+}
+
+func prepareDeAnchor(ctx wire.NativeXAPContext, inputs []*wire.TxIn, prev *wire.TxOut,
+	route []byte, change *wire.TxOut, maxBytes int) (*wire.NativeXAPFrame, error) {
 	if maxBytes <= 0 || maxBytes > indexapi.MaxSignedTransactionBytes || prev == nil ||
-		prev.Value != 0 || prev.SAssets != nil || len(prev.Assets) == 0 || len(prev.PkScript) == 0 {
+		prev.Value != 0 || prev.SAssets != nil || len(prev.Assets) == 0 || planSingleExit && len(prev.Assets) != 1 || len(prev.PkScript) == 0 {
 		return nil, indexapi.ErrRequest
 	}
 	dest, pay, err := xwire.ParseXAPDescendD3(route)
@@ -114,7 +119,7 @@ func PrepareNativeDeAnchor(ctx wire.NativeXAPContext, id wire.OutPoint, prev *wi
 	out := wire.NewTxOut(0, prev.Assets, script)
 	switch byte(dest >> 8) {
 	case xwire.Bitcoin:
-		if _, ok := txscript.NativeBTCExportTarget(ctx.ExecChain[1], out); !ok {
+		if chain, _, err := xwire.ParsePaymentD3Script(script); err != nil || chain != dest {
 			return nil, indexapi.ErrRequest
 		}
 	case xwire.Ethereum:
@@ -129,8 +134,12 @@ func PrepareNativeDeAnchor(ctx wire.NativeXAPContext, id wire.OutPoint, prev *wi
 	if err != nil {
 		return nil, err
 	}
+	outputs := []*wire.TxOut{out}
+	if change != nil {
+		outputs = append(outputs, change)
+	}
 	return wire.NewNativeXAPTransparentSpendBase(ctx, wire.TxVersion,
-		[]*wire.TxIn{wire.NewTxIn(&id, nil, nil)}, []*wire.TxOut{out}, data, 0, maxBytes)
+		inputs, outputs, data, 0, maxBytes)
 }
 
 // SignNativeXAPTransparent authorizes the exact reviewed native Base with
@@ -141,6 +150,14 @@ func PrepareNativeDeAnchor(ctx wire.NativeXAPContext, id wire.OutPoint, prev *wi
 func (w *HostWallet) SignNativeXAPTransparent(base *wire.NativeXAPFrame,
 	ctx wire.NativeXAPContext, previous map[wire.OutPoint]txscript.NativeXAPPrevout,
 	hashType txscript.SigHashType, maxBytes int) (*wire.NativeXAPFrame, error) {
+	return w.signNativeTBase(base, ctx, previous, hashType, maxBytes, false)
+}
+
+// Burning requires a dedicated review. An ordinary payment or D3 caller
+// cannot give a destruction marker to the ordinary signing entry point.
+func (w *HostWallet) signNativeTBase(base *wire.NativeXAPFrame,
+	ctx wire.NativeXAPContext, previous map[wire.OutPoint]txscript.NativeXAPPrevout,
+	hashType txscript.SigHashType, maxBytes int, burn bool) (*wire.NativeXAPFrame, error) {
 
 	if w == nil || nilWallet(w.backend) {
 		return nil, errors.New("uninitialized host wallet")
@@ -157,6 +174,29 @@ func (w *HostWallet) SignNativeXAPTransparent(base *wire.NativeXAPFrame,
 		return nil, errors.New("native XAP signing account changed")
 	}
 	raw := base.BaseBytes()
+	if planSingleExit || burn {
+		tx, _, err := wire.ParseNativeXAPTransparentBase(raw, ctx, wire.TxVersion, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+		if txscript.NativeTBurn(tx) != burn {
+			return nil, indexapi.ErrRequest
+		}
+		for i, out := range tx.TxOut {
+			if i == 0 && burn || len(out.Assets) == 0 || !txscript.IsUnspendable(out.PkScript) {
+				continue
+			}
+			if !txscript.NativeTransparentD3(tx) || len(tx.TxOut) != 1 && !txscript.NativeTChange(tx) || len(tx.TxOut[0].Assets) != 1 {
+				return nil, indexapi.ErrRequest
+			}
+			// An exit is fee free. Require exact conservation, including GAS,
+			// against all original inputs, before requesting a wallet signature.
+			if _, _, err := txscript.CheckNativeXAPTransparentTransferBalance(tx, previous, nil, 0); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
 	approved := base.TxID()
 	fullBytes, err := signer.SignNativeXAPTransparent(common.NativeXAPTransparentSignRequest{
 		Wallet: w.id, PublicKey: bytes.Clone(w.publicKey), Context: ctx,

@@ -17,18 +17,44 @@ import (
 func (w *HostWallet) BuildNativeFundedF(v txcore.View, slots map[byte]uint32, proof *txcore.NativeFConversion,
 	source txcore.NativeFSource, previous map[snwire.OutPoint]snscript.NativeXAPPrevout, plan txcore.TieredTransfer,
 	opening txcore.FullNativeOpening, owner *PersonalKeys, pay txcore.DevNativeFRecipient) (*snwire.NativeXAPSemiSpendFull, error) {
+	return w.buildNativeFundedF(v, slots, proof, source, previous, plan, opening, owner, pay, nil)
+}
+
+func (w *HostWallet) buildNativeFundedF(v txcore.View, slots map[byte]uint32, proof *txcore.NativeFConversion,
+	source txcore.NativeFSource, previous map[snwire.OutPoint]snscript.NativeXAPPrevout, plan txcore.TieredTransfer,
+	opening txcore.FullNativeOpening, owner *PersonalKeys, pay txcore.DevNativeFRecipient, back *txcore.DevNativeFRecipient) (*snwire.NativeXAPSemiSpendFull, error) {
 	defer clear(pay.Seed[:])
-	if w == nil || nilWallet(w.backend) || w.backend.GetWalletId() != w.id || w.backend.GetSubAccount() != w.id.SubAccountId ||
-		proof == nil || owner == nil || owner.Universe != v.Context.Universe || len(previous) != 2 || pay.SpendChain != v.Context.Chain {
+	if proof == nil || owner == nil || owner.Universe != v.Context.Universe || pay.SpendChain != v.Context.Chain || len(previous) != 2 {
 		return nil, indexapi.ErrRequest
 	}
 	budget := proof.Budget()
 	limit := min(budget.Bytes, indexapi.MaxSignedTransactionBytes)
-	body, err := txcore.EncodeFullNativeOutput(v, plan, limit, pay.Recipient, pay.Seed, owner.SenderRecovery, pay.Assets)
+	recipients := []txcore.Recipient{pay.Recipient}
+	var body []byte
+	var err error
+	if back != nil {
+		defer clear(back.Seed[:])
+		recipients = append(recipients, back.Recipient)
+		body, err = txcore.EncodeFundedSplit(v, plan, limit, owner.SenderRecovery, pay, *back)
+	} else {
+		body, err = txcore.EncodeFullNativeOutput(v, plan, limit, pay.Recipient, pay.Seed, owner.SenderRecovery, pay.Assets)
+	}
 	if err != nil {
 		return nil, err
 	}
-	raw, err := txcore.NativeFundedFBase(v, body, slots, budget)
+	return w.authorizeFundedF(v, slots, proof, source, previous, plan, body, opening, owner, recipients, nil)
+}
+
+func (w *HostWallet) authorizeFundedF(v txcore.View, slots map[byte]uint32, proof *txcore.NativeFConversion,
+	source txcore.NativeFSource, previous map[snwire.OutPoint]snscript.NativeXAPPrevout, plan txcore.TieredTransfer,
+	body []byte, opening txcore.FullNativeOpening, owner *PersonalKeys, recipients []txcore.Recipient, lock []byte) (*snwire.NativeXAPSemiSpendFull, error) {
+	if w == nil || nilWallet(w.backend) || w.backend.GetWalletId() != w.id || w.backend.GetSubAccount() != w.id.SubAccountId ||
+		proof == nil || owner == nil || owner.Universe != v.Context.Universe || len(previous) != len(plan.Inputs) {
+		return nil, indexapi.ErrRequest
+	}
+	budget := proof.Budget()
+	limit := min(budget.Bytes, indexapi.MaxSignedTransactionBytes)
+	raw, err := txcore.NativeFPaymentBase(v, body, slots, budget, lock)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +75,7 @@ func (w *HostWallet) BuildNativeFundedF(v txcore.View, slots map[byte]uint32, pr
 	if err != nil {
 		return nil, err
 	}
-	witness, err := proof.ProveFundedF(v, in, body, opening, owner.SpendSecret, pay.Recipient, owner.SenderRecovery)
+	witness, err := proof.ProveFundedRows(v, in, body, opening, owner.SpendSecret, recipients, owner.SenderRecovery)
 	if err != nil {
 		return nil, err
 	}

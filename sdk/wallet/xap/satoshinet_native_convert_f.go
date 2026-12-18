@@ -16,7 +16,7 @@ import (
 	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
-// BuildNativeFConversion sweeps the actual F basket to one local T or M
+// BuildNativeFConversion sweeps the actual F basket to one local T, M or C
 // recipient, deducting the tariff in GAS. The wallet supplies the paid F
 // opening. The recipient uses a normal P2TR lock and an independent M view key.
 func BuildNativeFConversion(v txcore.View, slots map[byte]uint32, prover *txcore.NativeFConversion,
@@ -37,7 +37,13 @@ func BuildNativeFConversion(v txcore.View, slots map[byte]uint32, prover *txcore
 		return nil, nil, err
 	}
 	tier := txcore.TierTransparent
-	if toView != ([32]byte{}) {
+	var ticker string
+	if opt, ok := txcore.NativeFToC.NativeFOption(source.Entries); ok && prover.Relation() == opt.Relation {
+		if toView == ([32]byte{}) || opening.Assets[0].Name.Ticker != "gas" {
+			return nil, nil, indexapi.ErrRequest
+		}
+		tier, ticker = txcore.TierAmountHidden, "gas"
+	} else if toView != ([32]byte{}) {
 		tier = txcore.TierAssetHidden
 	}
 	fee, err := v.Policy.QuoteTiered(envelope.Transfer, v.Context.Chain, v.Height, []envelope.OutPoint{source.ID},
@@ -68,14 +74,14 @@ func BuildNativeFConversion(v txcore.View, slots map[byte]uint32, prover *txcore
 	out := snwire.NewTxOut(0, assets, lock)
 	var assigned *txcore.SemiOpening
 	budget := prover.Budget()
-	if tier == txcore.TierAssetHidden {
+	if tier != txcore.TierTransparent {
 		pay, err := txcore.BTCSemiPayment(lock)
 		if err != nil {
 			return nil, nil, err
 		}
 		body := txcore.TieredTransfer{Context: v.Context, Fee: fee, ExtraFee: new(big.Int),
 			Inputs: []envelope.TxIn{{PreviousOutPoint: source.ID, Sequence: in.Sequence}},
-			Outputs: []txcore.TieredTransferOutput{{Tier: tier, SpendChain: v.Context.Chain,
+			Outputs: []txcore.TieredTransferOutput{{Tier: txcore.TierAssetHidden, NativeTicker: ticker, SpendChain: v.Context.Chain,
 				PaymentCommitment: pay, EncryptionKey: toView}},
 		}
 		shape := txcore.Shape{Inputs: []int{source.Entries}, Outputs: []int{len(assets)}}
@@ -113,10 +119,14 @@ func sealNativeFConvertM(v txcore.View, body txcore.TieredTransfer, shape txcore
 		return nil, err
 	}
 	d, r := sealed.Outputs[receipt.Index], sealed.Recovery[0]
-	return xwire.NewNativeXAPSemiOutput(lock, uint32(slot), xwire.NativeXAPSemiOutputData{
+	data := xwire.NativeXAPSemiOutputData{
 		EntryCount: uint64(d.EntryCount), EncryptionKey: d.EncryptionKey, Commitment: d.Commitment,
 		Ephemeral: sealed.Ephemeral, Ciphertext: r.Ciphertext, Tag: r.Tag,
-	}, budget.Bytes)
+	}
+	if d.NativeTicker != "" {
+		return xwire.NewNativeCOutput(lock, slot, d.NativeTicker, data, budget.Bytes)
+	}
+	return xwire.NewNativeXAPSemiOutput(lock, uint32(slot), data, budget.Bytes)
 }
 
 func proveNativeFConvert(wallet *HostWallet, v txcore.View, slots map[byte]uint32, prover *txcore.NativeFConversion,
@@ -206,11 +216,11 @@ func (w *HostWallet) BuildNativeMToT(v txcore.View, slots map[byte]uint32, prove
 	budget := prover.Budget()
 	limit := min(budget.Bytes, indexapi.MaxSignedTransactionBytes)
 	p, err := txcore.NativeSemiPrevious(source.ID, source.Context, source.Num, v.Context.Chain, slots, previous, limit)
-	if err != nil || p.Output.Commitment != source.Output.Commitment {
+	if err != nil || p.Output.Commitment != source.Output.Commitment || p.Output.FeeTier() != source.Output.FeeTier() {
 		return nil, nil, indexapi.ErrChanged
 	}
 	fee, err := v.Policy.QuoteTiered(envelope.Transfer, v.Context.Chain, v.Height, []envelope.OutPoint{source.ID},
-		nativeSemiFeeInputs{source.ID: {Tier: source.Output.Tier, SpendChain: v.Context.Chain, Entries: source.Output.EntryCount}},
+		nativeSemiFeeInputs{source.ID: {Tier: p.Output.FeeTier(), SpendChain: v.Context.Chain, Entries: source.Output.EntryCount}},
 		[]txcore.TieredFeeRecord{{Tier: txcore.TierTransparent, SpendChain: v.Context.Chain, Entries: len(opening.Assets)}}, new(big.Int))
 	if err != nil {
 		return nil, nil, err
@@ -254,7 +264,7 @@ func (w *HostWallet) BuildNativeMToT(v txcore.View, slots map[byte]uint32, prove
 	return full, fee, nil
 }
 
-// BuildNativeFMixed constructs one local M payment and an independent T
+// BuildNativeFMixed constructs one local M or C payment and optional T
 // change output, with one F opening and one ordinary T payment signature.
 // The wallet provides both authenticated prevouts in the requested vin order.
 func (w *HostWallet) BuildNativeFMixed(v txcore.View, slots map[byte]uint32, prover *txcore.NativeFConversion,
@@ -265,7 +275,8 @@ func (w *HostWallet) BuildNativeFMixed(v txcore.View, slots map[byte]uint32, pro
 	if w == nil || nilWallet(w.backend) || w.backend.GetWalletId() != w.id || w.backend.GetSubAccount() != w.id.SubAccountId ||
 		prover == nil || owner == nil || owner.Universe != v.Context.Universe || len(previous) != 2 ||
 		pay.Opening.Index > 1 || !snscript.IsPayToTaproot(pay.PkScript) ||
-		change == nil || change.Value != 0 || change.SAssets != nil || !snscript.IsPayToTaproot(change.PkScript) {
+		change == nil && (!xwire.NativeFEnabled || pay.Opening.Index != 0) ||
+		change != nil && (change.Value != 0 || change.SAssets != nil || !snscript.IsPayToTaproot(change.PkScript)) {
 		return nil, nil, indexapi.ErrRequest
 	}
 	tag, err := envelope.EncodeChainTag(v.Context.Chain)
@@ -304,9 +315,23 @@ func (w *HostWallet) BuildNativeFMixed(v txcore.View, slots map[byte]uint32, pro
 		body.Inputs = append(body.Inputs, envelope.TxIn{PreviousOutPoint: id, Sequence: inputs[i].Sequence})
 		shape.Inputs[i] = count
 	}
-	fees := []txcore.TieredFeeRecord{
-		{Tier: txcore.TierAssetHidden, SpendChain: v.Context.Chain, Entries: len(pay.Opening.Assets)},
-		{Tier: txcore.TierTransparent, SpendChain: v.Context.Chain, Entries: len(change.Assets)},
+	var ticker string
+	tier := txcore.TierAssetHidden
+	if pay.PublicTicker {
+		if !xwire.NativeFEnabled || source.Entries != 1 || pay.Opening.Index != 0 || len(pay.Opening.Assets) != 1 || !xwire.NativeXAPTickerValid(pay.Opening.Assets[0].Name.Ticker) {
+			return nil, nil, indexapi.ErrRequest
+		}
+		ticker, tier = pay.Opening.Assets[0].Name.Ticker, txcore.TierAmountHidden
+	}
+	fees := []txcore.TieredFeeRecord{{Tier: tier, SpendChain: v.Context.Chain, Entries: len(pay.Opening.Assets)}}
+	if change != nil {
+		fees = append(fees, txcore.TieredFeeRecord{Tier: txcore.TierTransparent, SpendChain: v.Context.Chain, Entries: len(change.Assets)})
+		if pay.Opening.Index == 1 {
+			fees[0], fees[1] = fees[1], fees[0]
+		}
+	} else {
+		body.Outputs = body.Outputs[:1]
+		shape.Outputs = shape.Outputs[:1]
 	}
 	fee, err := v.Policy.QuoteTiered(envelope.Transfer, v.Context.Chain, v.Height, sourceRows, feeInputs, fees, new(big.Int))
 	if err != nil {
@@ -314,25 +339,39 @@ func (w *HostWallet) BuildNativeFMixed(v txcore.View, slots map[byte]uint32, pro
 	}
 	body.Fee = fee
 	m := pay.Opening.Index
-	body.Outputs[m] = txcore.TieredTransferOutput{Tier: txcore.TierAssetHidden, SpendChain: v.Context.Chain,
+	body.Outputs[m] = txcore.TieredTransferOutput{NativeTicker: ticker, Tier: txcore.TierAssetHidden, SpendChain: v.Context.Chain,
 		PaymentCommitment: payment, EncryptionKey: pay.View}
-	public := txcore.TieredTransferOutput{Tier: txcore.TierTransparent, SpendChain: v.Context.Chain, PublicCondition: change.PkScript}
-	for _, a := range change.Assets {
-		if a.Amount.Precision < 0 || a.Amount.Precision > 38 {
+	shape.Outputs[m] = len(pay.Opening.Assets)
+	if change != nil {
+		public := txcore.TieredTransferOutput{Tier: txcore.TierTransparent, SpendChain: v.Context.Chain, PublicCondition: change.PkScript}
+		for _, a := range change.Assets {
+			if a.Amount.Precision < 0 || a.Amount.Precision > 38 {
+				return nil, nil, indexapi.ErrRequest
+			}
+			public.PublicAssets = append(public.PublicAssets, txcore.TieredPublicAsset{
+				Ticker: a.Name.Ticker, Precision: uint8(a.Amount.Precision), Amount: a.Amount.Value,
+			})
+		}
+		body.Outputs[1-m] = public
+		shape.Outputs[1-m] = len(change.Assets)
+
+	} else {
+		// The independent input must be the exact fee. No recipient
+		// amount can be reduced to make up a short payment.
+		payer := previous[ordered[1]].Output
+		if payer.SAssets != nil || len(payer.Assets) != 1 || payer.Assets[0].Name.Ticker != "gas" || payer.Assets[0].Amount.Value == nil || payer.Assets[0].Amount.Value.Cmp(fee) != 0 {
 			return nil, nil, indexapi.ErrRequest
 		}
-		public.PublicAssets = append(public.PublicAssets, txcore.TieredPublicAsset{
-			Ticker: a.Name.Ticker, Precision: uint8(a.Amount.Precision), Amount: a.Amount.Value,
-		})
 	}
-	body.Outputs[1-m] = public
-	shape.Outputs[m], shape.Outputs[1-m] = len(pay.Opening.Assets), len(change.Assets)
 	sealed, err := sealNativeFConvertM(v, body, shape, budget, owner.SenderRecovery, pay.Opening, pay.PkScript, slot)
 	if err != nil {
 		return nil, nil, err
 	}
-	outputs := make([]*snwire.TxOut, 2)
-	outputs[m], outputs[1-m] = sealed, change
+	outputs := make([]*snwire.TxOut, len(body.Outputs))
+	outputs[m] = sealed
+	if change != nil {
+		outputs[1-m] = change
+	}
 	data, err := txcore.EncodeNativeMToTTxData(fee)
 	if err != nil {
 		return nil, nil, err

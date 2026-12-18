@@ -1,8 +1,8 @@
 # SatoshiNet 原生 sUTXO：扩展现有输入输出，不建立交易分区
 
-更新：2026-11-12。已确认XAP直接采用聪网的双SHA256非见证TxID，enUTXO/sUTXO共用TxID:n。本次更新模型与实施路线，不修改聪网主网wire/共识或宣称新身份已经通过。详细规则以[统一交易模型](../../xaplib/docs/xap-transaction-model.md)为准。
+更新：2026-11-12。已确认XAP直接采用聪网的双SHA256非见证TxID，enUTXO/sUTXO共用TxID:n。本次更新模型与实施路线，不修改聪网主网wire/共识或宣称新身份已经通过。现行交易模型见 [XAP 技术实现文档第 2 节](../../xaplib/docs/xap-implementation-latest.md)。
 
-配套：[白皮书](../../xaplib/docs/xap-whitepaper-latest.md) · [技术实现](../../xaplib/docs/xap-implementation-latest.md) · [sUTXO规范](../../xaplib/docs/xap-sutxo-v1.md) · [PSXT](../../xaplib/docs/psxt-v1-design.md)。旧NF、隐藏输入、来源根成员证明和“普通/XAP分区”方案不再是实施依据。
+配套：[白皮书](../../xaplib/docs/xap-whitepaper-latest.md) · [技术实现](../../xaplib/docs/xap-implementation-latest.md) · [sUTXO规范](https://github.com/sat20-labs/xaplib/blob/1cbd7ef0fbf7139593fe009664544ac318236a47/docs/xap-sutxo-v1.md) · [PSXT](https://github.com/sat20-labs/xaplib/blob/1cbd7ef0fbf7139593fe009664544ac318236a47/docs/psxt-v1-design.md)。旧NF、隐藏输入、来源根成员证明和“普通/XAP分区”方案不再是实施依据。
 
 ## 1. 两种输出类型，一套交易模型
 
@@ -93,7 +93,7 @@ Gas为实例首资产，合法初始DEPLOY/固定总量MINT豁免内层费用，
 
 ## 8. 实施与验收边界
 
-XAP原库、Indexer和SDK已迁移到共同非见证TxID与OutPoint，专项验证已通过，实际三链证据见[迁移记录](../../xaplib/docs/xap-txid-migration-20261112.md)。本仓库仅更新原生实施路线，wire、脚本/证明分派、主网共识和PSBT接入仍未实施。原notetx和旧NF协议不复活，不保留双XAP运行栈。
+XAP原库、Indexer和SDK已迁移到共同非见证TxID与OutPoint，专项验证已通过，实际三链证据见[迁移记录](https://github.com/sat20-labs/xaplib/blob/1cbd7ef0fbf7139593fe009664544ac318236a47/docs/xap-txid-migration-20261112.md)。本仓库仅更新原生实施路线，wire、脚本/证明分派、主网共识和PSBT接入仍未实施。原notetx和旧NF协议不复活，不保留双XAP运行栈。
 
 原生实施以现有MsgTx扩展为唯一目标：共同SerializeNoWitness、OutPoint、资产表示、sighash/脚本与证明分发；再同步mempool、见证/区块承诺、连接/断开、undo、RPC/P2P、钱包扫描、PSBT及激活。具体版本号和激活高度另定，不直接修改现有历史交易解释。纯sUTXO或合法无输入发行不能用伪造输入凑旧格式。
 

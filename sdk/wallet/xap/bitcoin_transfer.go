@@ -185,9 +185,14 @@ func BuildRegtestBitcoinTransfer(base *wire.MsgTx, ctx envelope.Context, body []
 // No input arguments may be mutated during this call.
 func BuildRegtestBitcoinMixedTransparentTransfer(base *wire.MsgTx, ctx envelope.Context, t txcore.TieredTransfer,
 	routes []uint64, enabled map[uint32]bool, w *HostWallet, nativeInputs []BitcoinFeeInput, hostFeeSat int64, maxBytes int) (*wire.MsgTx, error) {
+	return buildMixedT(base, ctx, t, routes, enabled, w, nativeInputs, hostFeeSat, maxBytes, nil)
+}
+
+func buildMixedT(base *wire.MsgTx, ctx envelope.Context, t txcore.TieredTransfer, routes []uint64, enabled map[uint32]bool,
+	w *HostWallet, nativeInputs []BitcoinFeeInput, hostFeeSat int64, maxBytes int, pack func(*wire.MsgTx, *txcore.BTCMixedLayout, int) ([]byte, error)) (*wire.MsgTx, error) {
 	const regtest = uint32(envelope.Bitcoin)<<8 | uint32(envelope.Regtest)
 	if base == nil || w == nil || ctx.Chain != regtest || maxBytes <= 0 || maxBytes > indexapi.MaxBytes ||
-		len(nativeInputs) == 0 || len(nativeInputs) > indexapi.MaxItems || len(nativeInputs) != len(base.TxIn) ||
+		len(nativeInputs) == 0 || len(nativeInputs) != len(base.TxIn) ||
 		hostFeeSat <= 0 || hostFeeSat > btcutil.MaxSatoshi || t.Fee == nil || t.Fee.Sign() <= 0 {
 		return nil, indexapi.ErrRequest
 	}
@@ -195,13 +200,26 @@ func BuildRegtestBitcoinMixedTransparentTransfer(base *wire.MsgTx, ctx envelope.
 	if err != nil {
 		return nil, err
 	}
-	tx, carrier, e, err := appendBitcoinTransferCarrier(base, raw, maxBytes)
+	e, err := envelope.Decode(raw, maxBytes)
 	if err != nil {
 		return nil, err
 	}
 	layout, err := txcore.ParseBTCMixedTransfer(e, maxBytes)
 	if err != nil {
 		return nil, err
+	}
+	if pack != nil {
+		raw, err = pack(base, layout, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tx, carrier, _, err := appendBitcoinTransferCarrier(base, raw, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if btcSignedTBytes(tx) > indexapi.MaxSignedTransactionBytes {
+		return nil, indexapi.ErrTooLarge
 	}
 	allocations := layout.Routes()
 	if layout.Body.Context != ctx || len(e.Authorization) != 0 || len(e.Proofs) != 0 ||

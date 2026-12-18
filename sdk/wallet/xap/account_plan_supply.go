@@ -1,0 +1,99 @@
+//go:build xap_plan_chain && xap_account_regtest
+
+package xap
+
+import (
+	"context"
+	"reflect"
+
+	"github.com/sat20-labs/xaplib/accounteth"
+	"github.com/sat20-labs/xaplib/indexapi"
+)
+
+// AccountSupply checks public issuance and supply on the account-only
+// development chain. It is independent of address recovery and M signing.
+func (c *IndexClient) AccountSupply(ctx context.Context, ticker string) (indexapi.AccountSupply, accounteth.Heads, error) {
+	var z indexapi.AccountSupply
+	var h accounteth.Heads
+	s, q, err := c.planRead(ctx)
+	if err != nil {
+		return z, h, err
+	}
+	return c.accountSupply(ctx, s, q, ticker)
+}
+
+// NativeSupply breaks down the confirmed native total by creation path.
+// A registration awaiting maturity already belongs to the UTXO set.
+// Reward outputs contribute once, independently of their future use.
+type NativeSupply struct {
+	Heads     accounteth.Heads
+	Supply    indexapi.AccountSupply
+	Inventory indexapi.NativeInventory
+}
+
+func (c *IndexClient) NativeTSupply(ctx context.Context, ticker string) (NativeSupply, error) {
+	var z NativeSupply
+	s, q, err := c.planRead(ctx)
+	if err != nil {
+		return z, err
+	}
+	q.Supply, q.Inventory = ticker, true
+	p, err := c.supplyPage(ctx, s, q)
+	if err != nil {
+		return z, err
+	}
+	if err := p.Inventory.Validate(p.Supply); err != nil {
+		return z, err
+	}
+	if err := ctx.Err(); err != nil {
+		return z, err
+	}
+	return NativeSupply{Heads: p.Heads, Supply: *p.Supply, Inventory: *p.Inventory}, nil
+}
+
+func (c *IndexClient) accountSupply(ctx context.Context, s indexapi.AccountStatus, q indexapi.PlanViewRequest, ticker string) (indexapi.AccountSupply, accounteth.Heads, error) {
+	var z indexapi.AccountSupply
+	var h accounteth.Heads
+	q.Supply = ticker
+	p, err := c.supplyPage(ctx, s, q)
+	if err != nil {
+		return z, h, err
+	}
+	return *p.Supply, p.Heads, ctx.Err()
+}
+
+func (c *IndexClient) supplyPage(ctx context.Context, s indexapi.AccountStatus, q indexapi.PlanViewRequest) (indexapi.PlanViewPage, error) {
+	var z indexapi.PlanViewPage
+	ticker := q.Supply
+	if err := q.Validate(); err != nil {
+		return z, err
+	}
+	a, err := c.AccountRead(ctx, indexapi.AccountAssetPath, indexapi.AccountQuery{
+		HostQuery: s.HostQuery, Head: s.Head, Ticker: ticker,
+	})
+	if err != nil {
+		return z, err
+	}
+	p, err := c.readPlanView(ctx, q, nil)
+	if err != nil {
+		return z, err
+	}
+	b := *p.Supply
+	if err := b.Validate(ticker, s.Rules); err != nil {
+		return z, err
+	}
+	d := a.Asset
+	chain, err := d.Terms.MintChainFor(s.Chain)
+	if err != nil || !s.Rules.Enabled[chain] || b.Asset.TxID != d.TxID || b.Asset.Height != d.Height ||
+		b.Asset.Issuer != d.Issuer || !reflect.DeepEqual(b.Asset.Terms, d.Terms) ||
+		chain == s.Chain && d.Issued.Cmp(b.Asset.Issued) != 0 || chain == accounteth.Chain && d.Issued.Sign() != 0 {
+		return z, indexapi.ErrChanged
+	}
+	if err := c.checkBTCDeployment(ctx, s, p.Heads, d); err != nil {
+		return z, err
+	}
+	if ticker == "gas" && b.Bitcoin.CollectedFees().Cmp(s.Fees) != 0 {
+		return z, indexapi.ErrChanged
+	}
+	return p, ctx.Err()
+}

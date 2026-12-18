@@ -43,24 +43,15 @@ func (w *HostWallet) BuildNativeMToF(v txcore.View, slots map[byte]uint32, prove
 func (w *HostWallet) buildNativeCreate(v txcore.View, slots map[byte]uint32, prover *txcore.FullNativeCreationProof,
 	id snwire.OutPoint, prev snscript.NativeXAPPrevout, semi *txcore.SemiPrevious, opening *txcore.SemiOpening,
 	recipient txcore.Recipient, seed, sender [32]byte, limit int) (*snwire.NativeXAPFrame, error) {
-	if w == nil || nilWallet(w.backend) || prover == nil || limit <= 0 ||
-		limit > indexapi.MaxSignedTransactionBytes || w.backend.GetWalletId() != w.id ||
-		w.backend.GetSubAccount() != w.id.SubAccountId {
-		return nil, indexapi.ErrRequest
-	}
-	signer, ok := w.backend.(common.NativeToFWallet)
-	if !ok {
-		return nil, indexapi.ErrUnsupported
+	defer clear(seed[:])
+	defer clear(sender[:])
+	if _, err := w.nativeCreateSigner(prover, limit); err != nil {
+		return nil, err
 	}
 	slot, err := xwire.ResolveChainSlot(slots, v.Context.Chain)
 	if err != nil {
 		return nil, err
 	}
-	tag, err := envelope.EncodeChainTag(v.Context.Chain)
-	if err != nil {
-		return nil, err
-	}
-	ctx := snwire.NativeXAPContext{Universe: v.Context.Universe, ExecChain: tag}
 	var out *snwire.TxOut
 	var data, proof []byte
 	if semi == nil {
@@ -75,8 +66,45 @@ func (w *HostWallet) buildNativeCreate(v txcore.View, slots map[byte]uint32, pro
 	if err != nil {
 		return nil, err
 	}
+	return w.signNativeCreate(v, slots, prover, id, prev, semi, out, nil, data, proof, limit)
+}
+
+func (w *HostWallet) nativeCreateSigner(prover *txcore.FullNativeCreationProof, limit int) (common.NativeToFWallet, error) {
+	if w == nil || nilWallet(w.backend) || prover == nil || limit <= 0 ||
+		limit > indexapi.MaxSignedTransactionBytes || w.backend.GetWalletId() != w.id ||
+		w.backend.GetSubAccount() != w.id.SubAccountId {
+		return nil, indexapi.ErrRequest
+	}
+	signer, ok := w.backend.(common.NativeToFWallet)
+	if !ok {
+		return nil, indexapi.ErrUnsupported
+	}
+	return signer, nil
+}
+
+// Use the same reviewed Base and P2TR signature for a local F creation
+// and a direct foreign F receipt. The verified input selects the key.
+func (w *HostWallet) signNativeCreate(v txcore.View, slots map[byte]uint32, prover *txcore.FullNativeCreationProof,
+	id snwire.OutPoint, prev snscript.NativeXAPPrevout, semi *txcore.SemiPrevious, out, back *snwire.TxOut, data, proof []byte, limit int) (*snwire.NativeXAPFrame, error) {
+	signer, err := w.nativeCreateSigner(prover, limit)
+	if err != nil {
+		return nil, err
+	}
+	slot, err := xwire.ResolveChainSlot(slots, v.Context.Chain)
+	if err != nil {
+		return nil, err
+	}
+	tag, err := envelope.EncodeChainTag(v.Context.Chain)
+	if err != nil {
+		return nil, err
+	}
+	ctx := snwire.NativeXAPContext{Universe: v.Context.Universe, ExecChain: tag}
+	outputs := []*snwire.TxOut{out}
+	if back != nil {
+		outputs = append(outputs, back)
+	}
 	base, err := snwire.NewNativeXAPSpendBase(ctx, snwire.TxVersion,
-		[]*snwire.TxIn{snwire.NewTxIn(&id, nil, nil)}, []*snwire.TxOut{out}, data, 0, limit)
+		[]*snwire.TxIn{snwire.NewTxIn(&id, nil, nil)}, outputs, data, 0, limit)
 	if err != nil {
 		return nil, err
 	}

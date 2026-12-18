@@ -43,7 +43,25 @@ func (c *IndexClient) QueryFeeFacts(ctx context.Context, q indexapi.FeeRequest) 
 	if !found {
 		return fail(indexapi.ErrUnsupported)
 	}
-	if e = q.Validate(); e != nil {
+	r, e := c.readHostFees(ctx, q)
+	if e != nil {
+		return fail(e)
+	}
+	after, e := c.Status(ctx)
+	if e != nil {
+		return fail(e)
+	}
+	if !after.Ready {
+		return fail(indexapi.ErrNotReady)
+	}
+	return r, nil
+}
+
+// readHostFees uses an already checked host identity. The caller pins the
+// relevant ledger view before and after reading live host facts.
+func (c *IndexClient) readHostFees(ctx context.Context, q indexapi.FeeRequest) (indexapi.FeeResponse, error) {
+	fail := func(e error) (indexapi.FeeResponse, error) { return indexapi.FeeResponse{}, e }
+	if e := q.Validate(); e != nil {
 		return fail(e)
 	}
 	q.Payload = bytes.Clone(q.Payload)
@@ -53,10 +71,10 @@ func (c *IndexClient) QueryFeeFacts(ctx context.Context, q indexapi.FeeRequest) 
 	}
 	q.Inputs = owned
 	var r indexapi.FeeResponse
-	if e = c.call(ctx, "/v1/xap/host/fees", q, &r); e != nil {
+	if e := c.call(ctx, "/v1/xap/host/fees", q, &r); e != nil {
 		return fail(e)
 	}
-	if e = r.Validate(q); e != nil {
+	if e := r.Validate(q); e != nil {
 		return fail(e)
 	}
 	// Recompute native prevout identities/value/scripts locally. A server may
@@ -92,13 +110,6 @@ func (c *IndexClient) QueryFeeFacts(ctx context.Context, q indexapi.FeeRequest) 
 				return fail(indexapi.ErrRequest)
 			}
 		}
-	}
-	after, e := c.Status(ctx)
-	if e != nil {
-		return fail(e)
-	}
-	if !after.Ready {
-		return fail(indexapi.ErrNotReady)
 	}
 	return r, nil
 }
