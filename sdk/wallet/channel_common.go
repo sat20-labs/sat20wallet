@@ -170,11 +170,16 @@ func (p *Manager) SendFundingBroadcastedReq(resv *FundingReservation) {
 		Log.Warnf("SendFundingBroadcastedReq skipped: server node client does not support reservation helper")
 		return
 	}
+	_ = sendFundingBroadcasted(client, resv)
+}
+
+func sendFundingBroadcasted(client NodeRPCClient, resv *FundingReservation) error {
 	if err := client.SendFundingBroadcastedReq(resv); err != nil {
-		Log.Warnf("SendFundingBroadcastedReq %d failed after funding tx was broadcasted. Keep reservation pending for retry. %v", resv.Id, err)
-		return
+		Log.Warnf("SendFundingBroadcastedReq %d failed. %v", resv.Id, err)
+		return err
 	}
 	resv.FundingBroadcasted = nil
+	return nil
 }
 
 func (p *Manager) SendClosingBroadcastedReq(resv *ClosingReservation) {

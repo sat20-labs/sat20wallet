@@ -25,6 +25,7 @@ import (
 	btcwire "github.com/btcsuite/btcd/wire"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sat20-labs/satoshinet/anchortx"
 	"github.com/sat20-labs/satoshinet/blockchain"
 	"github.com/sat20-labs/satoshinet/btcec/ecdsa"
@@ -131,7 +132,7 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 				Contract string `json:"contract"`
 			}
 			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&request); err != nil ||
-				!localRGBPool.MatchString(request.Contract) || nodes[0].Core == nil || nodes[0].Bootstrap == nil {
+				!isLocalRGBPool(request.Contract) || nodes[0].Core == nil || nodes[0].Bootstrap == nil {
 				http.Error(w, "invalid regtest RGB contract readiness request", http.StatusBadRequest)
 				return
 			}
@@ -327,7 +328,7 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 			paced := request.RGBContract != "" || request.Funding != ""
 			if paced && (os.Getenv("SAT20_E2E_LOCAL_REAL") != "1" || os.Getenv("SAT20_REAL_SATOSHINET_ATTACH") != "" ||
 				!waitAnchors || emptyBlocks != 1 || len(anchorTargets) != 1 || anchorTargets[0] != request.Funding ||
-				!localRGBPool.MatchString(request.RGBContract) || nodes[0].Core == nil || nodes[0].Bootstrap == nil) {
+				!isLocalRGBPool(request.RGBContract) || nodes[0].Core == nil || nodes[0].Bootstrap == nil) {
 				http.Error(w, "expected one pending public RGB deposit on the isolated regtest", http.StatusBadRequest)
 				return
 			}
@@ -751,7 +752,16 @@ func (p *rgbPeerReadyLog) read() (ready, valid bool) {
 	}
 }
 
-var localRGBPool = regexp.MustCompile(`^bcrt1[0-9a-z]+_rgb11:f:[a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4}_transcend\.tc$`)
+var localPoolChannel = regexp.MustCompile(`^bcrt1[0-9a-z]+$`)
+
+func isLocalRGBPool(url string) bool {
+	channel, asset, kind, err := wallet.ParseContractURL(url)
+	if err != nil || kind != wallet.TEMPLATE_CONTRACT_TRANSCEND || !localPoolChannel.MatchString(channel) {
+		return false
+	}
+	name := wallet.ParseAssetString(asset)
+	return name != nil && name.String() == asset && name.Type == "f" && rgb11wallet.IsCanonicalAssetName(*name)
+}
 
 func readSpliceCloseReadiness(w http.ResponseWriter, r *http.Request, core *testHarness) {
 	var req struct {

@@ -1,16 +1,12 @@
 package wallet
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	indexer "github.com/sat20-labs/indexer/common"
-	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 )
 
 var errClosedOpenWrite = errors.New("ordinary test: owner write unavailable")
@@ -65,7 +61,11 @@ func closedOpenDispatchFixture(t *testing.T) (*Manager, *Channel, *closedOpenDis
 	database := &closedOpenFaultDB{memoryKVDB: manager.db.(*memoryKVDB)}
 	manager.db = database
 	manager.refreshTimeL1, manager.feeRateL1 = time.Now().Unix(), 1
-	client := &closedOpenDispatchClient{NodeRPCClient: peer}
+	manager.bInited, manager.actionMonitorRunning = true, true
+	l1 := &singleUTXOExecutionRPC{outputs: map[string]*TxOutput{old.ChanPoint.OutPointStr: old.ChanPoint}}
+	manager.l1IndexerClient.SetMaster(l1)
+	manager.l2IndexerClient = &IndexerRPCClientMgr{active: &singleUTXOLegacyLedgerFailure{IndexerRPCClient: l1}}
+	client := &closedOpenDispatchClient{NodeRPCClient: &singleUTXOLegacyReopenClient{}}
 	manager.serverNode.SetRPCClient(client)
 	return manager, old, client, database
 }
@@ -73,81 +73,29 @@ func callClosedOpenDispatch(manager *Manager, old *Channel) error {
 	_, err := manager.FunderInitReOpenProcess(old.ChanPoint.Value(), old.ChanPoint, "reopen", false, true, nil, "")
 	return err
 }
-func onlyClosedOpenOwner(t *testing.T, manager *Manager) (*LocalActionPerformData, *closedChannelIntent) {
-	t.Helper()
-	for _, item := range manager.GetLocalActionReservations() {
-		owner, ok := item.(*LocalActionPerformData)
-		if ok && owner.Action == localActionClosedChannelRecovery {
-			owner.RLock()
-			intent, err := loadClosedChannelIntent(owner)
-			owner.RUnlock()
-			if err != nil {
-				t.Fatal(err)
-			}
-			return owner, intent
+func TestClosedOpenFailureDiscardsRequest(t *testing.T) {
+	manager, old, client, database := closedOpenDispatchFixture(t)
+	database.failBatch.Store(true)
+	client.send = func(r *FundingReservation, call int) error {
+		if len(r.ReqSig) == 0 || len(manager.GetFundingReservations()) != 0 {
+			t.Fatal("Open must be signed without a pending reservation")
+		}
+		return errClosedOpenReply
+	}
+	for i := 0; i < 2; i++ {
+		if err := callClosedOpenDispatch(manager, old); !errors.Is(err, errClosedOpenReply) {
+			t.Fatal(err)
+		}
+		if len(manager.GetFundingReservations()) != 0 || len(manager.GetLocalActionReservations()) != 0 {
+			t.Fatal("failed Open left a pending operation")
 		}
 	}
-	t.Fatal("missing retained closed owner")
-	return nil, nil
-}
-
-func TestClosedOpenReturnedWriteFailureKeepsExactRetryLive(t *testing.T) {
-	for _, accepted := range []bool{false, true} {
-		t.Run(fmt.Sprintf("accepted=%t", accepted), func(t *testing.T) {
-			manager, old, client, database := closedOpenDispatchFixture(t)
-			var firstRequest, firstSignature []byte
-			client.send = func(f *FundingReservation, call int) error {
-				raw, _ := json.Marshal(f.Req)
-				if call == 1 {
-					firstRequest, firstSignature = raw, append([]byte(nil), f.ReqSig...)
-					if accepted {
-						// Receipt boundary only: failed atomic save must stop
-						// before any commitment/signature processing occurs.
-						f.Id = 7001
-						f.Accept = &wwire.AcceptChannel{Id: f.Id}
-						database.failBatch.Store(true)
-						return nil
-					}
-					database.failWrite.Store(true)
-				} else if !bytes.Equal(raw, firstRequest) || !bytes.Equal(f.ReqSig, firstSignature) {
-					return errors.New("DB retry rebuilt the original Open")
-				}
-				return errClosedOpenReply
-			}
-			err := callClosedOpenDispatch(manager, old)
-			if !errors.Is(err, errClosedOpenWrite) {
-				t.Fatalf("write error was hidden: %v", err)
-			}
-			owner, intent := onlyClosedOpenOwner(t, manager)
-			if intent.Step != "open_inflight" || intent.Accept != nil || len(owner.ActionResvs) != 0 || len(manager.GetFundingReservations()) != 0 {
-				t.Fatalf("returned RPC remains live or published unpersisted child: step=%s", intent.Step)
-			}
-			raw, err := database.Read([]byte(GetResvKey(RESV_TYPE_LOCALACTION, owner.Id)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var durable LocalActionPerformData
-			if err := DecodeFromBytes(raw, &durable); err != nil {
-				t.Fatal(err)
-			}
-			disk, err := loadClosedChannelIntent(&durable)
-			if err != nil || disk.Step != "open_dispatching" || disk.Accept != nil {
-				t.Fatalf("failed write changed durable pre-send record: %v", err)
-			}
-			database.failWrite.Store(false)
-			database.failBatch.Store(false)
-			if err := callClosedOpenDispatch(manager, old); !errors.Is(err, errClosedOpenReply) {
-				t.Fatalf("same-process exact retry stayed blocked: %v", err)
-			}
-			next, _ := onlyClosedOpenOwner(t, manager)
-			if client.calls.Load() != 2 || next.Id != owner.Id {
-				t.Fatal("retry changed owner or failed to send exact request")
-			}
-		})
+	if client.calls.Load() != 2 {
+		t.Fatal("retry did not dispatch a fresh Open")
 	}
 }
 
-func TestClosedOpenConcurrentCallsDoNotReleaseLiveReplay(t *testing.T) {
+func TestClosedOpenConcurrentCallsStaySerialized(t *testing.T) {
 	manager, old, client, database := closedOpenDispatchFixture(t)
 	started := make(chan int, 2)
 	release := make(chan struct{}, 2)
@@ -170,25 +118,21 @@ func TestClosedOpenConcurrentCallsDoNotReleaseLiveReplay(t *testing.T) {
 		t.Fatal("concurrent call dispatched a second Open")
 	}
 	release <- struct{}{}
-	if err := <-done; !errors.Is(err, errClosedOpenWrite) {
-		t.Fatalf("missing returned write error: %v", err)
+	if err := <-done; !errors.Is(err, errClosedOpenReply) {
+		t.Fatalf("missing transport error: %v", err)
 	}
 	database.failWrite.Store(false)
 	go func() { done <- callClosedOpenDispatch(manager, old) }()
 	select {
 	case call := <-started:
 		if call != 2 {
-			t.Fatal("wrong replay")
+			t.Fatal("wrong attempt")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("returned failed write left replay blocked")
-	}
-	_, intent := onlyClosedOpenOwner(t, manager)
-	if intent.Step != "open_dispatching" {
-		t.Fatal("old returned dispatcher cleared the current live replay")
+		t.Fatal("failed Open left retry blocked")
 	}
 	if err := callClosedOpenDispatch(manager, old); err == nil || client.calls.Load() != 2 {
-		t.Fatal("live replay was released by another call")
+		t.Fatal("live retry was released by another call")
 	}
 	release <- struct{}{}
 	if err := <-done; !errors.Is(err, errClosedOpenReply) {

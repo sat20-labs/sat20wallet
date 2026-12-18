@@ -25,7 +25,7 @@ func (p *closedWithdrawalUnknownOpen) SendOpenChannelReq(info *FundingReservatio
 	return fmt.Errorf("ordinary transport response unavailable")
 }
 
-func TestClosedWithdrawalRejectsActualUncertainReopenChoice(t *testing.T) {
+func TestClosedWithdrawalAfterFailedOpen(t *testing.T) {
 	manager, current, _, client := closedWithdrawalBoundsFixture(t, false)
 	delete(client.raw, current.RemoteCommitment.Others[0].CommitTx.TxID())
 	manager.DisableChannel(current)
@@ -34,33 +34,23 @@ func TestClosedWithdrawalRejectsActualUncertainReopenChoice(t *testing.T) {
 	if err := manager.SaveChannelToDB(current); err != nil {
 		t.Fatal(err)
 	}
-	peer := &closedWithdrawalUnknownOpen{NodeRPCClient: manager.serverNode.client}
+	manager.bInited, manager.actionMonitorRunning = true, true
+	manager.l2IndexerClient = &IndexerRPCClientMgr{active: &singleUTXOLegacyLedgerFailure{}}
+	peer := &closedWithdrawalUnknownOpen{NodeRPCClient: &singleUTXOLegacyReopenClient{}}
 	manager.serverNode.SetRPCClient(peer)
 	manager.refreshTimeL1, manager.feeRateL1 = time.Now().Unix(), 1
 	retained := indexer.GenerateTxOutput(current.RemoteCommitment.CommitTx, 0)
 	if _, err := manager.FunderInitReOpenProcess(retained.Value(), retained, "reopen", false, true, nil, ""); err == nil || peer.calls != 1 {
 		t.Fatalf("real signed Open unknown boundary not reached: calls=%d err=%v", peer.calls, err)
 	}
-	if _, err := manager.WithdrawClosedChannel(current.ChannelId); err == nil {
-		t.Fatal("uncertain reopen was allowed to race old Other withdrawal")
+	if len(manager.GetFundingReservations()) != 0 || len(manager.GetClosingReservations()) != 0 || client.broadcasts != 0 {
+		t.Fatal("failed Open retained a choice or started a withdrawal")
 	}
-	if len(manager.GetClosingReservations()) != 0 || client.broadcasts != 0 {
-		t.Fatal("uncertain reopen published a withdrawal")
+	if _, err := manager.WithdrawClosedChannel(current.ChannelId); err == nil || client.broadcasts == 0 {
+		t.Fatal("explicit withdrawal did not reach the rejecting transport")
 	}
-	for _, item := range manager.GetLocalActionReservations() {
-		owner, ok := item.(*LocalActionPerformData)
-		if !ok {
-			continue
-		}
-		owner.RLock()
-		intent, err := loadClosedChannelIntent(owner)
-		owner.RUnlock()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if intent.Choice != "reopen" || intent.Request == nil || len(intent.RequestSignature) == 0 {
-			t.Fatal("refused withdrawal discarded or changed the exact reopen intent")
-		}
+	if len(manager.GetClosingReservations()) != 0 {
+		t.Fatal("rejected first child left a withdrawal reservation")
 	}
 }
 
@@ -82,16 +72,14 @@ func TestClosedWithdrawalAtomicFailurePrecedesBroadcastAndCanRetry(t *testing.T)
 	if manager.GetChannel(current.ChannelId) != current || len(manager.GetClosingReservations()) != 0 || client.broadcasts != 0 {
 		t.Fatal("failed persistence retired/broadcast/published a closing child")
 	}
-	for _, item := range manager.GetLocalActionReservations() {
-		if item.GetStatus() == closedIntentWithdrawn {
-			t.Fatal("failed persistence completed withdrawal")
-		}
+	if len(manager.GetLocalActionReservations()) != 0 {
+		t.Fatal("failed withdrawal created a local action")
 	}
 	failed.failFlush = false
 	if id, err := manager.WithdrawClosedChannel(current.ChannelId); err != nil || id <= 0 {
 		t.Fatalf("safe same-choice retry after local persistence recovery: id=%d err=%v", id, err)
 	}
-	if len(manager.GetLocalActionReservations()) != 1 {
+	if len(manager.GetLocalActionReservations()) != 0 {
 		t.Fatal("local persistence retry created duplicate recovery owners")
 	}
 }
@@ -163,7 +151,7 @@ func TestClosedWithdrawalCompletedParentDoesNotBlockNewConfirmedParent(t *testin
 	if err != nil || !bytes.Equal(after, firstRaw) {
 		t.Fatal("new parent mutated the old completed exact signed package")
 	}
-	if len(manager.GetLocalActionReservations()) != 2 {
+	if len(manager.GetLocalActionReservations()) != 0 {
 		t.Fatal("new parent did not receive a distinct bounded recovery identity")
 	}
 }

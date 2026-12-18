@@ -22,6 +22,13 @@ import (
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
+const (
+	rgbActionConfirm  = "confirm"
+	rgbActionReceipts = "provide_receipts"
+	rgbActionResume   = "resume_same_transfer"
+	rgbActionNone     = "none"
+)
+
 // UI business methods deliberately have RGB names. The RGB11 protocol methods
 // remain available to native SDK callers; they are not exported to the PWA.
 func rgbAssetInfo(state *RGB11State, key string) (*RGB11TickerInfo, error) {
@@ -147,13 +154,19 @@ func (p *Manager) rgbTransferView(state *RGB11State, id string) (*RGBTransferVie
 
 func (p *Manager) rgbTransferMembersView(members []*rgb.TransferState) (*RGBTransferView, error) {
 	first := members[0]
-	view := &RGBTransferView{ID: first.TransferID, Status: first.Status, TxID: first.WitnessTxID, ErrorCode: first.RejectReason}
+	view := &RGBTransferView{ID: first.TransferID, Status: first.Status, TxID: first.WitnessTxID, ErrorCode: first.RejectReason,
+		NextAction: rgbActionNone, BroadcastResultUnknown: first.WitnessTxID != "" && first.Status == rgb11StatusBroadcastAttempted}
 	for _, m := range members {
 		destination := m.Invoice
 		if m.AddressMode {
 			destination = m.ReceiverAddress
 		}
 		view.Recipients = append(view.Recipients, RGBRecipientView{Destination: destination, Amount: rgbDisplayAmount(m.Asset)})
+		// Another durable member can already prove the same witness.
+		if view.BroadcastResultUnknown && m.WitnessTxID == first.WitnessTxID &&
+			(rgb11BroadcastCompleteStatus(m.Status) || m.Status == "broadcasted" || m.Status == "confirmed") {
+			view.BroadcastResultUnknown = false
+		}
 	}
 	switch first.Status {
 	case "prepared", "delivered", "relayed", rgb11StatusBroadcastAttempted:
@@ -193,6 +206,16 @@ func (p *Manager) rgbTransferMembersView(members []*rgb.TransferState) (*RGBTran
 		}
 	}
 	view.CanExport = !first.AddressMode && (view.CanConfirm || view.Status == "completed")
+	if view.CanConfirm {
+		switch {
+		case view.NeedsReceipts:
+			view.NextAction = rgbActionReceipts
+		case first.Status == "prepared":
+			view.NextAction = rgbActionConfirm
+		default:
+			view.NextAction = rgbActionResume
+		}
+	}
 	scoped, err := p.synchronizedRGB11Manager()
 	if err != nil {
 		return nil, err
@@ -218,7 +241,7 @@ func (p *Manager) rgbTransferMembersView(members []*rgb.TransferState) (*RGBTran
 	return view, nil
 }
 func (p *Manager) GetRGBView() (*RGBView, error) {
-	state, lockScope, locks, err := p.captureRGBLockState()
+	state, lockScope, locks, complete, err := p.captureRGBViewState()
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +251,10 @@ func (p *Manager) GetRGBView() (*RGBView, error) {
 		canWrite = rgb.CanWrite
 	}
 	view := &RGBView{LockScope: lockScope, Locks: locks, Assets: []RGBAssetView{}, Transfers: []RGBTransferView{}, Receives: []RGBReceiveView{}, Syncing: state.SyncStatus == "syncing", CanWrite: canWrite}
+	view.AssetListState = "unknown"
+	if complete {
+		view.AssetListState = "complete"
+	}
 	for _, t := range state.TickerInfos {
 		view.Assets = append(view.Assets, p.rgbAssetView(t, state))
 	}

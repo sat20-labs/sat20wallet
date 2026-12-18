@@ -230,16 +230,16 @@ func (p *Manager) VerifyRGB11PublicContract(contractID, contentBase64 string) (*
 		return nil, ErrRGB11PublicIdentityMismatch
 	}
 	if registration.AssetType == "f" {
-		ticker, err := dkvs.RGB11NameTicker(registration.BaseTicker, contractHex)
+		name, err := rgb11wallet.NewContractAssetKey(contractHex, registration.AssetType, registration.BaseTicker)
 		if err != nil {
 			return nil, err
 		}
-		name, err := p.verifyRGB11ChainAsset(ticker, contractHex)
+		binding, err := p.verifyRGB11ChainAssetBinding(name, contractHex)
 		if errors.Is(err, dkvs.ErrWriteConflict) {
 			return nil, err
 		}
 		if err == nil {
-			registration.AssetName = name.String()
+			registration.AssetName = binding.name.String()
 		}
 	}
 	return registration, nil

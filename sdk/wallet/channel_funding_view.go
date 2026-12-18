@@ -9,15 +9,12 @@ import (
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 )
 
-// Review actions only choose an entry point. PreviewChannelFunding alone
-// distinguishes existing anchors, control by a contract, and unanchored funds.
+// Address balances cannot distinguish a first open from a closed channel.
 type ChannelFundingAction string
 
 const (
-	channelFundingReviewOpen    ChannelFundingAction = "review_open"
-	channelFundingReviewRebuild ChannelFundingAction = "review_rebuild"
-	channelFundingOpen          ChannelFundingAction = "open"
-	channelFundingRebuild       ChannelFundingAction = "rebuild"
+	channelFundingReviewOpen ChannelFundingAction = "review_open"
+	channelFundingOpen       ChannelFundingAction = "open"
 )
 
 type channelStakeDisplayResult struct {
@@ -69,11 +66,7 @@ func (p *Manager) populateChannelFundingDisplay(w common.Wallet, view *ChannelFu
 	}
 	view.AddressAssets = rows
 	if view.State == "unchecked" {
-		if len(rows) == 0 {
-			view.FundingAction = channelFundingReviewOpen
-		} else {
-			view.FundingAction = channelFundingReviewRebuild
-		}
+		view.FundingAction = channelFundingReviewOpen
 	}
 }
 

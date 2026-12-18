@@ -203,7 +203,7 @@ func TestPeerClosePendingRecovery(t *testing.T) {
 			if !bytes.Equal(before, after) || len(f.rpc.broadcasts) != 0 || f.channel.Status != CS_CLOSE_FORCELY_SWEEP_BROADCASTED {
 				t.Fatal("old uncertain recovery was rebroadcast, rewritten or prematurely terminal")
 			}
-			if _, _, err := f.manager.closedReopenIntentForWallet(f.manager.wallet, f.channel.ChannelId); err == nil {
+			if _, err := f.manager.LoadClosedChannelForReopen(f.channel.ChannelId); err == nil {
 				t.Fatal("unresolved old recovery allowed a competing C1 rebuild")
 			}
 			if len(f.manager.GetLocalActionReservations()) != 0 {
@@ -280,9 +280,6 @@ func TestPeerCloseWithdrawalOwner(t *testing.T) {
 		manager.AddResv(r)
 	}
 	manager.rehydratePendingClosingRuntime()
-	if err := manager.rehydrateClosedChannelIntents(); err != nil {
-		t.Fatal(err)
-	}
 	resv, ok := manager.GetClosingReservation(id)
 	if !ok || resv.Channel == nil {
 		t.Fatal("explicit child was not reconstructed")

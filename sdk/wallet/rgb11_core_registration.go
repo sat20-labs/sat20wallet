@@ -86,7 +86,7 @@ func (p *Manager) RegisterRGB11CoreName(owner common.Wallet, public []byte) (*rg
 	if registration.AssetType != indexer.ASSET_TYPE_FT {
 		return nil, "", ErrRGB11PublicIdentityMismatch
 	}
-	ticker, err := dkvsindexer.RGB11NameTicker(registration.BaseTicker, registration.ContractID)
+	name, err := rgb11wallet.NewContractAssetKey(registration.ContractID, registration.AssetType, registration.BaseTicker)
 	if err != nil {
 		return nil, "", err
 	}
@@ -94,9 +94,8 @@ func (p *Manager) RegisterRGB11CoreName(owner common.Wallet, public []byte) (*rg
 	if height < 0 || !p.stpDeploymentOwnerCurrent(owner) {
 		return nil, "", ErrRGB11PublicDataUnavailable
 	}
-	if err := p.CommitRGB11Name(owner, ticker, registration.ContractID, uint64(height)); err != nil {
+	if err := p.CommitRGB11Name(owner, name.Ticker, registration.ContractID, uint64(height)); err != nil {
 		return nil, "", err
 	}
-	name := indexer.AssetName{Protocol: rgb11wallet.Protocol, Type: indexer.ASSET_TYPE_FT, Ticker: ticker}
 	return registration, name.String(), nil
 }

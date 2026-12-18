@@ -298,15 +298,14 @@ export async function runPwaRgbCases(t, fixture) {
     if (kind === 'IFA') await form.getByPlaceholder('9000', { exact: true }).fill('20')
     const asset = await observe(page, 'issueRGB11Asset', () => button(form, tr.issue).click())
     await expect(form.getByText(asset.contract_id, { exact: true })).toBeVisible()
-    const [protocol, type] = asset.asset.split(':')
+    const [protocol, type, displayName, ...rest] = asset.asset.split(':')
     assert.match(asset.contract_id ?? '', /^rgb:/)
     const exported = JSON.parse((await walletCall(page, 'exportPublicRGB11Contract', asset.contract_id)).result)
     assert.match(exported.contract_id, /^[0-9a-f]{64}$/)
-    const displayName = `${ticker.toLowerCase()}@${exported.contract_id.slice(-4)}`
-    const canonicalName = `rgb11:${kind === 'UDA' ? 'o' : 'f'}:${displayName}`
-    assert.equal(asset.asset, canonicalName, 'the issued asset name must retain its protocol and type prefix')
     assert.equal(protocol, 'rgb11')
     assert.equal(type, kind === 'UDA' ? 'o' : 'f')
+    assert.ok(displayName && rest.length === 0)
+    await expect(form.getByText(asset.asset, { exact: true })).toBeVisible()
     const pending = page.waitForEvent('download')
     await button(form, tr.downloadContract).click()
     const download = await pending

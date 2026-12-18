@@ -3,12 +3,16 @@ package rgb11wallet
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerdb "github.com/sat20-labs/indexer/indexer/db"
+	"github.com/sat20-labs/rgb11/baid64"
+	"github.com/sat20-labs/rgb11/consensus"
 	"github.com/sat20-labs/rgb11/issuance"
 	"github.com/sat20-labs/rgb11/schemas"
 	"github.com/sat20-labs/rgb11/seals"
@@ -76,14 +80,22 @@ func TestFindValidatedContractByCanonicalAssetName(t *testing.T) {
 }
 
 func TestProjectionSnapshotRejectsCollidingShortAssetNames(t *testing.T) {
-	const left = "rgb:Ar4ouaLv-b7f7Dc_-z5EMvtu-FA5KNh1-nlae~jk-8xMBo7E"
-	const right = "rgb:Br4ouaLv-b7f7Dc_-z5EMvtu-FA5KNh1-nlae~jk-8xMBo7E"
+	codec := base64.NewEncoding(baid64.Alphabet).WithPadding(base64.NoPadding)
+	contract := func(tail string) string {
+		t.Helper()
+		raw, err := codec.Strict().DecodeString(strings.Repeat("Z", 43-len(tail)) + tail)
+		if err != nil || len(raw) != 32 {
+			t.Fatalf("invalid test Contract ID: %v", err)
+		}
+		return consensus.ContractID(raw).String()
+	}
+	left, right := contract("A1_~bE"), contract("WZA1bE")
 	leftName, err := NewContractAssetKey(left, indexer.ASSET_TYPE_FT, "TWIN")
 	if err != nil {
 		t.Fatal(err)
 	}
 	rightName, err := NewContractAssetKey(right, indexer.ASSET_TYPE_FT, "TWIN")
-	if err != nil || rightName != leftName {
+	if err != nil || rightName != leftName || leftName.Ticker != "twin@A1bE" || left == right {
 		t.Fatalf("invalid collision fixture: %s %s %v", leftName, rightName, err)
 	}
 	var records []SnapshotRecord

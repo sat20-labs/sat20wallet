@@ -169,9 +169,6 @@ func TestClosedWithdrawalClosingMonitorResumesExactBytesAfterDatabaseReopen(t *t
 		manager.AddResv(resv)
 	}
 	manager.rehydratePendingClosingRuntime()
-	if err := manager.rehydrateClosedChannelIntents(); err != nil {
-		t.Fatal(err)
-	}
 	pending, ok := manager.GetClosingReservation(id)
 	if !ok || pending == nil || pending.Channel == nil || !equalSTPBitcoinChain(pending.PreTxs, original.PreTxs) {
 		t.Fatal("restart lost the exact durable signed package or closing runtime")

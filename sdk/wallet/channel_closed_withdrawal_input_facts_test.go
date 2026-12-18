@@ -1,7 +1,6 @@
 package wallet
 
 import (
-	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -53,31 +52,17 @@ func TestARC20WithdrawalInputFacts(t *testing.T) {
 	}
 }
 
-func TestClosedWithdrawalInputFactsRemainOptionalOwnerJSON(t *testing.T) {
-	legacy := &closedChannelIntent{Version: 1, ChannelID: "channel", OldParentID: "parent", Choice: "withdraw", Step: "prepared"}
-	raw, err := json.Marshal(legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := decoded["InputFacts"]; exists {
-		t.Fatal("old legacy owners acquired ARC20 verification metadata")
-	}
+func TestClosedWithdrawalInputFactsPersistWithClose(t *testing.T) {
+	legacy := &ClosingDataInDB{ChannelId: "channel", Withdrawal: true}
 	legacy.InputFacts = &closedWithdrawalInputFacts{Version: 1, Protocol: indexer.PROTOCOL_NAME_ATOM,
 		Inputs: []closedWithdrawalInputFact{{Outpoint: "point", Protocol: indexer.PROTOCOL_NAME_ATOM, Identity: "ARC20-id", Value: 900, PkScript: []byte{1}}}}
-	raw, err = json.Marshal(legacy)
+	raw, err := EncodeToBytes(legacy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored closedChannelIntent
-	if err := json.Unmarshal(raw, &restored); err != nil || !reflect.DeepEqual(restored.InputFacts, legacy.InputFacts) {
-		t.Fatalf("optional owner JSON lost its exact verified metadata: %v", err)
-	}
-	if _, err := NewLocalActionPerformData(1, localActionClosedChannelRecovery, string(raw), 1, nil); err == nil {
-		t.Fatal("public local-action construction accepted caller-injected recovery facts")
+	var restored ClosingDataInDB
+	if err := DecodeFromBytes(raw, &restored); err != nil || !reflect.DeepEqual(restored.InputFacts, legacy.InputFacts) {
+		t.Fatalf("close reservation lost its exact verified metadata: %v", err)
 	}
 }
 

@@ -1155,7 +1155,7 @@
     "supplyInvalid": "请输入符合所选小数精度和 RGB 数量上限的正数。",
     "rejectUrlInvalid": "拒绝列表 URL 最多使用 8,000 个可打印 ASCII 字符。",
     "issueFailed": "RGB 资产发行失败",
-    "issued": "发行成功。合约 Consignment 已显示，可供其他钱包导入。",
+    "issued": "发行成功。 | 发行成功。合约 Consignment 已显示，可供其他钱包导入。",
     "issuedTicker": "资产简称",
     "issuedDisplayName": "显示名称",
     "issuedContractId": "RGB 合约 ID",

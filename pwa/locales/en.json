@@ -1155,7 +1155,7 @@
     "supplyInvalid": "Enter a positive amount within the selected precision and the RGB amount limit.",
     "rejectUrlInvalid": "Use up to 8,000 printable ASCII characters for the reject-list URL.",
     "issueFailed": "Failed to issue RGB asset",
-    "issued": "Asset issued. The contract consignment is shown for other wallets to import.",
+    "issued": "Asset issued. | Asset issued. The contract consignment is shown for other wallets to import.",
     "issuedTicker": "Asset symbol",
     "issuedDisplayName": "Display name",
     "issuedContractId": "RGB Contract ID",

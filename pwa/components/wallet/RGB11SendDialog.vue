@@ -7,7 +7,7 @@
         <DialogDescription v-if="!transfer && asset?.label" class="break-words">{{ asset.label }}</DialogDescription>
       </DialogHeader>
       <div class="min-w-0 space-y-4">
-        <template v-if="!transfer">
+        <template v-if="!transfer && !props.resumeTransferId">
           <RGB11InvoiceGuide v-if="!inflation" />
           <div class="space-y-2">
             <Label :for="fieldId + '-destination'">{{ t('rgb11Transfer.invoice') }}</Label>
@@ -17,14 +17,13 @@
             <p v-if="!inflation" class="text-xs text-muted-foreground">{{ t('rgb11Transfer.batchHint') }}</p>
           </div>
         </template>
-        <template v-else>
+        <template v-else-if="transfer">
           <p class="text-sm text-muted-foreground">{{ t('tools.txConfirm.network') }} <span class="ml-1 text-foreground">Bitcoin / {{ wallet.network }}</span></p>
           <div class="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900 p-3">
             <p role="status" class="min-w-0 flex-1 basis-48 text-sm font-medium">
               {{ uncertain
                 ? t('rgb11Transfer.confirmUnverified')
-                : props.resumeTransferId && transfer.id === props.resumeTransferId &&
-                    transfer.status === 'awaiting_receipts' && transfer.needs_receipts === false
+                : transfer.broadcast_result_unknown === true
                   ? t('rgb11Transfer.broadcastUnknown')
                   : displayStatus(transfer.status) }}
             </p>
@@ -33,8 +32,8 @@
             </p>
           </div>
           <p v-for="warning in transfer.warning_codes" :key="warning" class="text-xs text-amber-400">{{ displayWarning(warning) }}</p>
-          <RGB11InvoiceGuide v-if="transfer.needs_receipts && !inflation" />
-          <p v-if="transfer.needs_receipts" class="text-xs leading-relaxed text-muted-foreground">
+          <RGB11InvoiceGuide v-if="needsReceipts && !inflation" />
+          <p v-if="needsReceipts" class="text-xs leading-relaxed text-muted-foreground">
             {{ t('rgb11Invoice.sendFilesHelp') }}
           </p>
           <p v-else-if="transfer.status === 'pending_chain'" class="text-xs leading-relaxed text-muted-foreground">
@@ -75,7 +74,7 @@
                   </div>
                 </div>
               </dl>
-              <div v-if="transfer.needs_receipts" class="space-y-2">
+              <div v-if="needsReceipts" class="space-y-2">
                 <Label :for="fieldId + '-receipt-' + index" class="text-xs">
                   {{ t('rgb11Transfer.recipientSummary', { number: index + 1 }) }}
                 </Label>
@@ -105,9 +104,9 @@
           </dl>
         </details>
         <p v-if="!transfer && message" role="alert" class="break-words text-sm text-red-400">{{ message }}</p>
-        <Button v-if="!transfer" :disabled="loading || !destination.trim() || !account.rgb11WriteAllowed"
+        <Button v-if="!transfer && !props.resumeTransferId" :disabled="loading || !destination.trim() || !account.rgb11WriteAllowed"
           class="w-full" @click="prepare">{{ t('rgb11Transfer.prepare') }}</Button>
-        <div v-else
+        <div v-else-if="transfer"
           class="sticky bottom-0 space-y-2 border-t border-border bg-background py-3">
           <p v-if="message" role="alert" class="break-words text-sm text-red-400">{{ message }}</p>
           <p v-if="cancelReview" role="status" class="text-sm">{{ t('rgb11Transfer.taskCancelConfirm') }}</p>
@@ -120,8 +119,8 @@
             </template>
             <template v-else>
               <Button v-if="canCancelTransfer" variant="outline" :disabled="loading" class="h-11" @click="requestCancel">{{ t('rgb11Transfer.cancelTransfer') }}</Button>
-              <Button v-if="transfer.can_confirm" :disabled="loading || receiptsMissing" class="h-11 flex-1 sm:flex-none" @click="confirm">
-                {{ t(transfer.needs_receipts ? 'rgb11Invoice.confirmAndBroadcast' : 'common.confirm') }}
+              <Button v-if="canConfirmTransfer" :disabled="loading || receiptsMissing" class="h-11 flex-1 sm:flex-none" @click="confirm">
+                {{ t(needsReceipts ? 'rgb11Invoice.confirmAndBroadcast' : 'common.confirm') }}
               </Button>
             </template>
           </div>
@@ -130,6 +129,10 @@
     </DialogContent>
   </Dialog>
 </template>
+<script lang="ts">
+// A keyed dialog can be remounted while its user-initiated action is still running.
+const pendingTransferWrites = new Map<string, Promise<unknown>>()
+</script>
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -141,7 +144,7 @@ import { assetApprovalLabel } from '@/utils/walletViews'
 import { useWalletStore } from '@/store/wallet'
 import { useRGB11Store } from '@/store/rgb11'
 import { useAccountManagementStore } from '@/store/accountManagement'
-import { subscribeWalletIdentity } from '@/lib/identity-boundary'
+import { getWalletIdentityState, subscribeWalletIdentity } from '@/lib/identity-boundary'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
@@ -159,10 +162,17 @@ const fieldId = useId()
 const destination = ref('')
 const transfer = ref<RGBTransferView | null>(null)
 const receipts = ref<string[]>([])
-const receiptsMissing = computed(() => !!transfer.value?.needs_receipts &&
-  transfer.value.recipients.some((_, index) => !receipts.value[index]?.trim()))
+const nextAction = computed(() => transfer.value?.next_action)
+const needsReceipts = computed(() => nextAction.value === 'provide_receipts')
+const canConfirmTransfer = computed(() => !!transfer.value?.can_confirm && (
+  nextAction.value === 'confirm' || needsReceipts.value || nextAction.value === 'resume_same_transfer'
+))
+const receiptsMissing = computed(() => needsReceipts.value &&
+  !!transfer.value?.recipients.some((_, index) => !receipts.value[index]?.trim()))
 const files = ref<RGBTransferFile[]>([])
-const loading = ref(false)
+const actionBusy = ref(false)
+const resumeBusy = ref(false)
+const loading = computed(() => actionBusy.value || resumeBusy.value)
 const preparing = ref(false)
 const message = ref('')
 const saveNotice = ref('')
@@ -184,14 +194,49 @@ const displayStatus = (value: string) => {
 }
 const displayWarning = (value: string) => value === 'rgb_address_carrier' ? t('rgb11Transfer.carrierWarning') : value
 let generation = 0
+const transferScopeKey = (id: string) => JSON.stringify([
+  getWalletIdentityState().generation, wallet.network, wallet.walletId, wallet.accountIndex, id,
+])
+const trackTransferWrite = async <T>(id: string, write: () => Promise<T>): Promise<T> => {
+  const key = transferScopeKey(id)
+  const pending = write()
+  pendingTransferWrites.set(key, pending)
+  try {
+    return await pending
+  } finally {
+    if (pendingTransferWrites.get(key) === pending) pendingTransferWrites.delete(key)
+  }
+}
 const run = async (action: () => void | Promise<void>) => {
   if (loading.value) return
   const actionGeneration = generation
-  loading.value = true; message.value = ''
+  actionBusy.value = true; message.value = ''
   try { await action() } catch (error) {
     if (actionGeneration === generation && isOpen.value) message.value = error instanceof Error ? error.message : String(error)
   }
-  finally { loading.value = false }
+  finally { actionBusy.value = false }
+}
+const readResume = async (id: string, readGeneration: number) => {
+  const key = transferScopeKey(id)
+  const isCurrent = () => readGeneration === generation && isOpen.value &&
+    props.resumeTransferId === id && transferScopeKey(id) === key
+  resumeBusy.value = true
+  try {
+    const pending = pendingTransferWrites.get(key)
+    if (pending) await pending.catch(() => undefined)
+    if (!isCurrent()) return
+    const [error, value] = await walletManager.getRGB11View()
+    if (!isCurrent()) return
+    if (error) throw error
+    const saved = value?.transfers.find(item => item.id === id)
+    if (!saved) throw new Error(t('rgb11Transfer.taskResumeFailed'))
+    transfer.value = saved
+    receipts.value = saved.recipients.map(() => '')
+  } catch (error) {
+    if (isCurrent()) message.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    if (isCurrent()) resumeBusy.value = false
+  }
 }
 // A preview belongs only to this open dialog. Once confirmation starts, the SDK
 // owns the transfer lifecycle; closing must never cancel a possibly saved send.
@@ -202,6 +247,7 @@ const discardPreview = (value: RGBTransferView | null) => {
   }
 }
 const prepare = () => run(async () => {
+  if (props.resumeTransferId) return
   const preparedGeneration = generation
   preparing.value = true
   try {
@@ -222,12 +268,12 @@ const prepare = () => run(async () => {
   }
 })
 const confirm = () => run(async () => {
-  if (!transfer.value || receiptsMissing.value) return
+  if (!transfer.value || !canConfirmTransfer.value || receiptsMissing.value) return
   const confirmedGeneration = generation
   const id = transfer.value.id
   const preview = transfer.value.status === 'preview'
   if (preview) confirming.add(id)
-  const [error, value] = await walletManager.confirmRGB11Transfer(id, receipts.value)
+  const [error, value] = await trackTransferWrite(id, () => walletManager.confirmRGB11Transfer(id, receipts.value))
   if (error || !value) {
     if (confirmedGeneration !== generation || !isOpen.value || transfer.value?.id !== id) return
     if (preview) {
@@ -262,7 +308,7 @@ const cancel = () => run(async () => {
   if (!transfer.value || !canCancelTransfer.value) return
   const { id } = transfer.value
   const cancelGeneration = generation
-  const [error, value] = await walletManager.cancelRGB11Transfer(id)
+  const [error, value] = await trackTransferWrite(id, () => walletManager.cancelRGB11Transfer(id))
   if (error || !value) throw error || new Error(t('rgb11Transfer.taskCancelFailed'))
   if (cancelGeneration === generation && isOpen.value && transfer.value?.id === id) {
     transfer.value = null
@@ -291,8 +337,9 @@ onBeforeUnmount(() => {
   generation++
   discardPreview(transfer.value)
 })
-watch([isOpen, assetKey], ([open]) => {
+watch([isOpen, assetKey, () => props.resumeTransferId], ([open]) => {
   generation++
+  resumeBusy.value = false
   cancelReview.value = false
   if (!open) {
     discardPreview(transfer.value)
@@ -302,12 +349,7 @@ watch([isOpen, assetKey], ([open]) => {
   discardPreview(transfer.value)
   message.value = ''; saveNotice.value = ''; files.value = []; receipts.value = []; transfer.value = null; uncertain.value = false
   destination.value = ''
-  if (props.resumeTransferId) void run(async () => {
-    const [error, value] = await walletManager.getRGB11View()
-    if (error) throw error
-    transfer.value = value?.transfers.find(item => item.id === props.resumeTransferId) || null
-    if (!transfer.value) throw new Error(t('rgb11Transfer.taskResumeFailed'))
-    receipts.value = transfer.value.recipients.map(() => '')
-  })
+  const id = props.resumeTransferId
+  if (id) void readResume(id, generation)
 }, {immediate: true, flush: 'sync'})
 </script>

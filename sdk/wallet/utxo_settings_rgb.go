@@ -18,6 +18,18 @@ type settingsRGBDetach struct {
 	identity [32]byte
 }
 
+// The caller has verified the generic lock guards and copied the row under the Locker's lock.
+func checkSettingsRGBRelease(chain string, row *LockedUtxo, scopeMatches, independent bool) (bool, error) {
+	if chain != "btc" || !rgb11CarrierLockReason(row.Reason) {
+		return false, nil
+	}
+	if independent || row.ManualL1Scope != "" || row.ModuleActionID != "" ||
+		(row.ModuleScope != "" && !scopeMatches) || len(row.RGB11AddedAssignments) != 0 {
+		return false, ErrUtxoLockOwner
+	}
+	return true, nil
+}
+
 // Caller holds the reservation gate.
 func (p *Manager) settingsRGBProjection(intent *settingsUTXOReleaseIntent) (*settingsRGBDetach, error) {
 	point := intent.view.Outpoint

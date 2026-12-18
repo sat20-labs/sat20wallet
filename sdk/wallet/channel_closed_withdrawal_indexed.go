@@ -15,10 +15,8 @@ import (
 	swire "github.com/sat20-labs/satoshinet/wire"
 )
 
-// These are internally observed current facts, not a ARC20 proof supplied by
-// a caller. They live only in the existing owner's JSON and are committed with
-// the exact approved closing package, before its first broadcast. Old legacy
-// owners have nil InputFacts and never consume this envelope.
+// The wallet verifies these inputs locally and saves them with the exact
+// signed withdrawal in ClosingDataInDB after the first child is dispatched.
 type closedWithdrawalInputFacts struct {
 	Version  int
 	Protocol string
@@ -221,11 +219,11 @@ func addIndexedWithdrawalAmounts(totals map[indexer.AssetName]int64, output *TxO
 	return nil
 }
 
-func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.MsgTx, intent *closedChannelIntent, complete bool) (*ClosingDataInDB, error) {
+func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.MsgTx, closing *ClosingDataInDB, complete bool) (*ClosingDataInDB, error) {
 	if err := validateIndexedClosedWithdrawalChannel(channel); err != nil {
 		return nil, err
 	}
-	if intent == nil || parent == nil || channel.RemoteCommitment.CommitTx == nil || parent.TxID() != channel.RemoteCommitment.CommitTx.TxID() {
+	if closing == nil || parent == nil || channel.RemoteCommitment.CommitTx == nil || parent.TxID() != channel.RemoteCommitment.CommitTx.TxID() {
 		return nil, fmt.Errorf("indexed withdrawal changed its exact server main")
 	}
 	txs, err := closedWithdrawalPackage(parent, channel.RemoteCommitment)
@@ -264,14 +262,14 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 		return nil, err
 	}
 	captured := channel.LocalWallet().Clone()
-	first := intent.InputFacts == nil
-	if first && (intent.Step == "withdraw_pending" || complete) {
+	first := closing.InputFacts == nil
+	if first && (closing.Withdrawal || complete) {
 		return nil, fmt.Errorf("pending indexed withdrawal has no verified current-frontier snapshot")
 	}
-	if !first && (intent.Step != "withdraw_pending" || intent.Choice != "withdraw" || intent.ChannelID != channel.ChannelId || intent.OldParentID != parent.TxID()) {
+	if !first && (!closing.Withdrawal || closing.ChannelId != channel.ChannelId || closing.CloseTx == nil || closing.CloseTx.TxID() != parent.TxID()) {
 		return nil, fmt.Errorf("indexed input facts have no matching durable withdrawal owner")
 	}
-	snapshot := intent.InputFacts
+	snapshot := closing.InputFacts
 	if first {
 		snapshot = &closedWithdrawalInputFacts{Version: 1, Protocol: indexer.PROTOCOL_NAME_ATOM}
 	} else if snapshot.Version != 1 || snapshot.Protocol != indexer.PROTOCOL_NAME_ATOM || len(snapshot.Inputs) != len(points) {
@@ -480,7 +478,7 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 		return nil, err
 	}
 	if first {
-		intent.InputFacts = snapshot // Publish only fully verified facts.
+		closing.InputFacts = snapshot // Publish only fully verified facts.
 	}
 	return &ClosingDataInDB{CloseTx: parent.Copy(), PreTxs: cloneSTPBitcoinChain(txs), DeAnchorTx: deanchor.Copy()}, nil
 }

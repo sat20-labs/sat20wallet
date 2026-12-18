@@ -1208,11 +1208,7 @@ func (p *Manager) BatchSendAssetsWithWallet(localWallet common.Wallet, destAddr 
 		return nil, 0, fmt.Errorf("invalid asset name %s", assetName)
 	}
 	if name.Protocol == "rgb11" {
-		local, err := p.rgb11WalletAsset(name)
-		if err != nil {
-			return nil, 0, err
-		}
-		name = local
+		return p.sendRGB11Split(localWallet, destAddr, name, assetName, amt, n, feeRate, memo)
 	}
 	tickerInfo := p.GetTickerInfo(name)
 	if tickerInfo == nil {
@@ -1238,17 +1234,6 @@ func (p *Manager) BatchSendAssetsWithWallet(localWallet common.Wallet, destAddr 
 	var tx *wire.MsgTx
 	var prevFetcher *txscript.MultiPrevOutFetcher
 	var fee int64
-
-	if name.Protocol == "rgb11" {
-		if n <= 0 || n > 32 {
-			return nil, 0, fmt.Errorf("RGB11 send requires 1 to 32 outputs")
-		}
-		dest := make([]*SendAssetInfo, n)
-		for i := range dest {
-			dest[i] = &SendAssetInfo{Address: destAddr, AssetName: name, AssetAmt: dAmt.Clone()}
-		}
-		return p.sendRGB11Assets(localWallet, dest, name, feeRate, memo)
-	}
 
 	release, restoreErr := p.beginL1Send(localWallet)
 	if restoreErr != nil {
@@ -2113,11 +2098,7 @@ func (p *Manager) SendAssetsV3(destAddr string, assetName string,
 		return "", fmt.Errorf("SendAssetsV3 only supports ORDX or RGB11 assets")
 	}
 	if name.Protocol == "rgb11" {
-		local, err := p.rgb11WalletAsset(name)
-		if err != nil {
-			return "", err
-		}
-		name, assetName = local, local.String()
+		return p.sendRGB11Single(destAddr, name, amt, feeRate, memo)
 	}
 	tickerInfo := p.GetTickerInfo(name)
 	if tickerInfo == nil {
@@ -3756,11 +3737,7 @@ func (p *Manager) BatchSendAssetsV3(dest []*SendAssetInfo,
 	}
 
 	if name.Protocol == "rgb11" {
-		tx, fee, err := p.sendRGB11Assets(p.wallet, dest, name, feeRate, memo)
-		if tx == nil {
-			return "", fee, err
-		}
-		return tx.TxID(), fee, err
+		return p.sendRGB11BatchTxID(p.wallet, dest, name, feeRate, memo)
 	}
 	tickerInfo := p.getTickerInfo(name)
 	if tickerInfo == nil {

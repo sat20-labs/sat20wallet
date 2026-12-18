@@ -317,13 +317,11 @@ func (p *Manager) currentSettingsUTXORelease(chain, point string) (*SettingsUTXO
 	}
 	row = cloneLockedUtxo(row)
 	locker.mutex.Unlock()
-	rgb := chain == "btc" && rgb11CarrierLockReason(row.Reason)
-	if rgb {
-		if independent || row.ManualL1Scope != "" || row.ModuleActionID != "" ||
-			(row.ModuleScope != "" && !scopeMatches) || len(row.RGB11AddedAssignments) != 0 {
-			return nil, nil, nil, ErrUtxoLockOwner
-		}
-	} else if !scopeMatches {
+	rgb, err := checkSettingsRGBRelease(chain, row, scopeMatches, independent)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !rgb && !scopeMatches {
 		return nil, nil, nil, fmt.Errorf("this module lock has no verified owner for the current account: %w", ErrUtxoLockOwner)
 	}
 	identity, current := settingsUTXORowIdentity(row, false), settingsUTXORowIdentity(row, true)

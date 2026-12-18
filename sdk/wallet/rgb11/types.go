@@ -81,11 +81,7 @@ func NewContractAssetKey(contractID, assetType, genesisTicker string) (indexer.A
 	if !rgb11AssetType(assetType) {
 		return indexer.AssetName{}, ErrInvalidRGB11Asset
 	}
-	ticker, err := dkvsindexer.RGB11NameTicker(genesisTicker, id)
-	if err != nil {
-		return indexer.AssetName{}, err
-	}
-	return indexer.AssetName{Protocol: Protocol, Type: assetType, Ticker: ticker}, nil
+	return dkvsindexer.RGB11NameAsset(genesisTicker, id, assetType)
 }
 
 func rgb11AssetType(assetType string) bool {

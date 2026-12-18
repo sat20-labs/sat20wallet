@@ -22,9 +22,9 @@
         <section v-if="actionTransfers.length" class="space-y-2">
           <h3 class="font-medium">{{ $t('rgb11Transfer.actionTransfers') }}</h3>
           <div v-for="task in actionTransfers" :key="task.id" class="space-y-2 rounded border border-zinc-700 p-2">
-            <p class="font-medium">{{ $t(task.needs_receipts ? 'walletComponents.states_awaiting_receipts' : 'walletComponents.states_prepared') }}</p>
+            <p class="font-medium">{{ $t(task.next_action === 'provide_receipts' ? 'walletComponents.states_awaiting_receipts' : 'walletComponents.states_prepared') }}</p>
             <p class="leading-relaxed text-amber-300">
-              {{ $t(task.needs_receipts ? 'rgb11Transfer.taskReceiptHint' : 'rgb11Transfer.taskResumeHint') }}
+              {{ $t(task.next_action === 'provide_receipts' ? 'rgb11Transfer.taskReceiptHint' : 'rgb11Transfer.taskResumeHint') }}
             </p>
             <p class="break-all font-mono text-muted-foreground">{{ task.id }}</p>
             <p v-for="(recipient, index) in task.recipients" :key="index" class="break-all">{{ recipient.amount.amount }} · {{ assetNameLabel(recipient.amount.asset, rgb11Store.state.assets) }}</p>
@@ -101,7 +101,7 @@
           </Button>
         </template>
       </BitcoinAssetCard>
-      <div v-if="selectedType === 'RGB11' && !filteredAssets.length"
+      <div v-if="selectedType === 'RGB11' && rgbAbsenceKnown && !filteredAssets.length"
         class="rounded-lg border border-dashed border-zinc-700 px-3 py-8 text-center text-xs text-zinc-500">
         {{ $t('rgb11Transfer.noAssets') }}
       </div>
@@ -191,11 +191,10 @@ const rgbScopeMatches = computed(() => {
     String(scope.wallet_id) === String(walletId.value) && scope.account_index === Number(accountIndex.value)
 })
 const rgbAbsenceKnown = computed(() => localStatus.value === 'known' && rgbScopeMatches.value &&
-  !rgb11Error.value && !rgb11State.value.error_code && !rgb11State.value.syncing &&
-  !rgb11State.value.locks.some(lock => lock.scope === 'current' && (lock.damaged || lock.verification_pending)))
+  !rgb11Error.value && !rgb11State.value.error_code && rgb11State.value.asset_list_state === 'complete')
 const { t } = useI18n()
 const actionTransfers = computed(() => rgbScopeMatches.value ? rgb11State.value.transfers.filter(task =>
-  task.can_confirm && (task.needs_receipts || task.status === 'prepared')
+  task.can_confirm && (task.next_action === 'provide_receipts' || task.next_action === 'confirm')
 ) : [])
 const exportableTransfers = computed(() => rgbScopeMatches.value ? rgb11State.value.transfers.filter(task =>
   task.status === 'completed' && task.can_export

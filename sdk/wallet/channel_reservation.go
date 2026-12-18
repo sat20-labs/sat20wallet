@@ -6,6 +6,7 @@ import (
 )
 
 type FundingDataInDB struct {
+	Reopen *reopenFunding `json:"-"`
 	ReservationBase
 	ChannelId           string
 	NeedSendFundingTx   bool
@@ -25,6 +26,8 @@ func (p *FundingDataInDB) GetStructInDB() interface{} {
 }
 
 type ClosingDataInDB struct {
+	Withdrawal bool                        `json:"-"`
+	InputFacts *closedWithdrawalInputFacts `json:"-"`
 	ReservationBase
 	ChannelId   string
 	CloseHeight int

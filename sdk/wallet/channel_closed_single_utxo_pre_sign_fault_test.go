@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"testing"
 
@@ -37,23 +36,16 @@ type singleUTXOFirstRawWriteFailure struct {
 }
 
 func (d *singleUTXOFirstRawWriteFailure) Write(key, value []byte) error {
-	if d.failures > 0 && bytes.HasPrefix(key, []byte(GetDBKeyPrefix()+DB_KEY_RESV+RESV_TYPE_LOCALACTION+"-")) {
-		var owner LocalActionPerformData
-		if DecodeFromBytes(value, &owner) == nil && owner.Action == localActionClosedChannelRecovery {
-			if intent, err := loadClosedChannelIntent(&owner); err == nil {
-				var record struct{ Phase, SignedRaw, Quote string }
-				if json.Unmarshal([]byte(intent.TopupJSON), &record) == nil && record.Phase == "signed" && record.SignedRaw != "" {
-					d.failures--
-					d.failedRaw = record.SignedRaw
-					d.approvedQuote = record.Quote
-					return errSingleUTXOFirstRawWrite
-				}
-			}
+	if d.failures > 0 && bytes.HasPrefix(key, []byte(GetDBKeyPrefix()+DB_KEY_RESV+RESV_TYPE_OPEN+"-")) {
+		var saved FundingDataInDB
+		if DecodeFromBytes(value, &saved) == nil && saved.Reopen != nil && saved.Reopen.Topup != nil {
+			d.failures--
+			d.failedRaw, d.approvedQuote = saved.Reopen.Topup.SignedRaw, saved.Reopen.Topup.Quote
+			return errSingleUTXOFirstRawWrite
 		}
 	}
 	return d.KVDB.Write(key, value)
 }
-
 func TestSTPSingleUTXOTopupTransientSignFailureCanResumeSameApproval(t *testing.T) {
 	f := newSingleUTXOExecutionFixture(t)
 	failures := 1
@@ -63,8 +55,8 @@ func TestSTPSingleUTXOTopupTransientSignFailureCanResumeSameApproval(t *testing.
 	if _, err := api.ConfirmClosedChannelSingleUTXOTopup(quote); !errors.Is(err, errSingleUTXOTransientSignature) {
 		t.Fatalf("ordinary signing fault not reached: %v", err)
 	}
-	if failures != 0 || *f.signatures != 0 || len(f.rpc.broadcasts) != 0 || len(f.manager.GetLocalActionReservations()) != 1 || len(f.manager.utxoLockerL1.GetLockedUtxoList()) != 0 {
-		t.Fatal("sign failure unexpectedly used funds or lost its one owner")
+	if failures != 0 || *f.signatures != 0 || len(f.rpc.broadcasts) != 0 || len(f.manager.GetFundingReservations()) != 0 || len(f.manager.utxoLockerL1.GetLockedUtxoList()) != 0 {
+		t.Fatal("sign failure retained funds or an open reservation")
 	}
 	resumed, err := api.QuoteClosedChannelSingleUTXOTopup(5)
 	if err != nil {
@@ -76,7 +68,7 @@ func TestSTPSingleUTXOTopupTransientSignFailureCanResumeSameApproval(t *testing.
 	if _, err = api.ConfirmClosedChannelSingleUTXOTopup(quote); err != nil {
 		t.Fatal(err)
 	}
-	if *f.signatures != 1 || len(f.rpc.broadcasts) != 1 || len(f.manager.GetLocalActionReservations()) != 1 || f.rpc.durableError != nil {
+	if *f.signatures != 1 || len(f.rpc.broadcasts) != 1 || len(f.manager.GetFundingReservations()) != 1 || f.rpc.durableError != nil {
 		t.Fatalf("same approval did not resume one durable payment: signs=%d sends=%d durable=%v", *f.signatures, len(f.rpc.broadcasts), f.rpc.durableError)
 	}
 }
@@ -90,24 +82,14 @@ func TestSTPSingleUTXOTopupFirstRawWriteFailureCanResumeSameApproval(t *testing.
 	if _, err := api.ConfirmClosedChannelSingleUTXOTopup(quote); !errors.Is(err, errSingleUTXOFirstRawWrite) {
 		t.Fatalf("ordinary signed-raw persistence fault not reached: %v", err)
 	}
-	if probe.failures != 0 || probe.failedRaw == "" || probe.approvedQuote != quote || *f.signatures != 1 || len(f.rpc.broadcasts) != 0 || len(f.manager.GetLocalActionReservations()) != 1 || len(f.manager.utxoLockerL1.GetLockedUtxoList()) != 0 {
-		t.Fatal("raw-write failure sent, locked or lost exact approved material")
+	if probe.failures != 0 || probe.failedRaw == "" || probe.approvedQuote != quote || *f.signatures != 1 || len(f.rpc.broadcasts) != 1 || len(f.manager.GetFundingReservations()) != 1 {
+		t.Fatal("dispatched payment was lost after a local write failure")
 	}
-	resumed, err := api.QuoteClosedChannelSingleUTXOTopup(5)
-	if err != nil {
-		t.Fatalf("first raw-write failure became permanently busy: %v", err)
-	}
-	if resumed != quote {
-		t.Fatal("failed persistence retried with another quote/input plan")
-	}
-	if _, err = api.ConfirmClosedChannelSingleUTXOTopup(quote); err != nil {
+	if _, err := api.ConfirmClosedChannelSingleUTXOTopup(quote); err != nil {
 		t.Fatal(err)
 	}
-	failed, err := DecodeMsgTx(probe.failedRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(f.rpc.broadcasts) != 1 || len(f.manager.GetLocalActionReservations()) != 1 || f.rpc.durableError != nil || failed.TxID() != f.rpc.broadcasts[0].TxID() {
-		t.Fatalf("raw-write retry changed payment or sent before durable raw: sends=%d durable=%v", len(f.rpc.broadcasts), f.rpc.durableError)
+	exact, _ := EncodeMsgTx(f.rpc.broadcasts[0])
+	if len(f.rpc.broadcasts) != 1 || *f.signatures != 1 || exact != probe.failedRaw || f.rpc.durableError != nil {
+		t.Fatal("repeated confirmation replaced or duplicated the original payment")
 	}
 }

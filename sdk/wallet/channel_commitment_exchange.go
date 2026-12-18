@@ -6,7 +6,6 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
-	"github.com/sat20-labs/sat20wallet/sdk/common"
 	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 )
 
@@ -125,10 +124,6 @@ func (p *Manager) SignNextCommitment(info *RevocationInfo) error {
 }
 
 func (p *Manager) ReceiveNewCommitment(info *RevocationInfo, commitSig *wwire.CommitSigInfo, prevSignedTx []*wire.MsgTx) error {
-	return p.receiveNewCommitmentForWallet(info, commitSig, prevSignedTx, nil)
-}
-
-func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig *wwire.CommitSigInfo, prevSignedTx []*wire.MsgTx, captured common.Wallet) error {
 	if info != nil {
 		info.verifiedSweeps = [32]byte{}
 	}
@@ -146,15 +141,9 @@ func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig 
 	if err := acceptSTPSignedParents(channel, prevSignedTx); err != nil {
 		return err
 	}
-	localWallet := captured
-	if localWallet == nil {
-		localWallet = p.GetWallet()
-	}
+	localWallet := p.GetWallet()
 	if view != nil {
 		localWallet = channel.LocalWallet()
-	}
-	if captured != nil && !closedChannelAssetWalletMatches(channel, captured) {
-		return fmt.Errorf("closed-channel asset commitment wallet mismatch")
 	}
 
 	// 对端发来的是本地视角的下一版 commitment tx 签名。本地用下一版
@@ -265,10 +254,6 @@ func (p *Manager) receiveNewCommitmentForWallet(info *RevocationInfo, commitSig 
 }
 
 func (p *Manager) RevokeCurrentCommitment(info *RevocationInfo) (*wwire.RevokeAndAck, error) {
-	return p.revokeCurrentCommitmentForWallet(info, nil)
-}
-
-func (p *Manager) revokeCurrentCommitmentForWallet(info *RevocationInfo, captured common.Wallet) (*wwire.RevokeAndAck, error) {
 	if err := p.checkPaymentNewState(info); err != nil {
 		return nil, err
 	}
@@ -290,15 +275,9 @@ func (p *Manager) revokeCurrentCommitmentForWallet(info *RevocationInfo, capture
 	if err := p.markSTPRevocationReady(channel); err != nil {
 		return nil, err
 	}
-	localWallet := captured
-	if localWallet == nil {
-		localWallet = p.GetWallet()
-	}
+	localWallet := p.GetWallet()
 	if view != nil {
 		localWallet = channel.LocalWallet()
-	}
-	if captured != nil && !closedChannelAssetWalletMatches(channel, captured) {
-		return nil, fmt.Errorf("closed-channel asset revocation wallet mismatch")
 	}
 
 	// 只有在对端的新 commitment 已经验证通过后，才释放当前 commitment secret。

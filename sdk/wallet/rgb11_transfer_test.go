@@ -867,11 +867,7 @@ func TestRGB11IssueFirstReleaseSchemas(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			id, idErr := rgb11wallet.RGB11ContractIDHex(issued.ContractID)
-			if idErr != nil {
-				t.Fatal(idErr)
-			}
-			canonical := "rgb11:" + issued.AssetName.Type + ":" + strings.ToLower(test.request.Ticker) + "@" + id[len(id)-4:]
+			canonical := expectedName.String()
 			if len(state.TickerInfos) != 1 || state.TickerInfos[0].AssetKey != issued.AssetName.String() ||
 				state.TickerInfos[0].ContractID != issued.ContractID || state.TickerInfos[0].DisplayTicker != expectedLabel ||
 				state.TickerInfos[0].CanonicalName != canonical || state.TickerInfos[0].Verified {

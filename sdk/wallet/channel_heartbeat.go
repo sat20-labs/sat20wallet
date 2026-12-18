@@ -16,8 +16,6 @@ import (
 
 const channelHeartbeatInterval = 30 * time.Second
 
-const channelHeartbeatRebuildReadyEvent = "channelrebuildready"
-
 type closedReopenFundingPolicy uint8
 
 const (
@@ -75,25 +73,11 @@ func (p *Manager) validateClosedReopenExistingFunding(channelID string, selected
 	return actual, nil
 }
 
-func (p *Manager) notifyClosedChannelFundingApproval(w common.Wallet, channelID string, err error) {
-	if w == nil || !errors.Is(err, errClosedChannelFundingApprovalRequired) {
-		return
-	}
-	identity := w.GetWalletId()
-	notice := fmt.Sprintf("wallet %d account %d channel %s: automatic recovery paused; %v",
-		identity.Id, identity.SubAccountId, channelID, err)
-	p.channelHeartbeatMu.Lock()
-	if p.channelRebuildNotices == nil {
-		p.channelRebuildNotices = make(map[string]string)
-	}
-	if p.channelRebuildNotices[channelID] == notice {
-		p.channelHeartbeatMu.Unlock()
-		return
-	}
-	p.channelRebuildNotices[channelID] = notice
-	p.channelHeartbeatMu.Unlock()
-	// Runtime-only deduplication, not a funding approval, quote or new owner.
-	p.SendMessageToUpper(MSG_OPERATION_FAILED, notice)
+func (p *Manager) notifyPeerReopen(w common.Wallet, id string) {
+	p.sendReopenNotice(w.GetWalletId(), id, "The peer has a closed channel. Review reopening with this account.")
+}
+
+func (p *Manager) sendReopenNotice(identity common.WalletId, channelID, notice string) {
 	payload, marshalErr := json.Marshal(struct {
 		WalletID     int64  `json:"walletId"`
 		AccountIndex uint32 `json:"accountIndex"`
@@ -103,12 +87,6 @@ func (p *Manager) notifyClosedChannelFundingApproval(w common.Wallet, channelID 
 	if marshalErr == nil {
 		p.SendMessageToUpper("channelrebuildfundingrequired", string(payload))
 	}
-}
-
-func (p *Manager) clearClosedChannelFundingNotice(channelID string) {
-	p.channelHeartbeatMu.Lock()
-	delete(p.channelRebuildNotices, channelID)
-	p.channelHeartbeatMu.Unlock()
 }
 
 func (p *Manager) startChannelHeartbeat() {
@@ -280,54 +258,21 @@ func (p *Manager) runChannelHeartbeatTick(contexts ...context.Context) {
 		}
 		return
 	}
-	if result.NextAction != "rebuild" {
-		owner, intent, ownerErr := p.closedChannelAssetRestoreOwnerForWallet(localWallet, channelID)
-		if ownerErr != nil {
-			Log.Warningf("channel asset owner unavailable for %s: %v", channelID, ownerErr)
+	if result.NextAction == wwire.STP_ACTION_REOPEN || (result.NextAction == "pong" && channel == nil) {
+		if result.NextAction == wwire.STP_ACTION_REOPEN && result.ActionParam != channelID {
 			return
 		}
-		if owner != nil && !intent.AssetsComplete {
-			p.runClosedChannelAssetRestoreTick(ctx, localWallet, client, channelID)
+		// Only continue a user-authorized BTC top-up after dispatch. A close by itself
+		// never starts a new handshake or expands any assets.
+		saved := p.pendingReopen(localWallet, channelID)
+		if saved == nil || ctx.Err() != nil {
 			return
 		}
-	}
-	if result.NextAction == "rebuild" {
-		if result.ActionParam != channelID {
-			Log.Errorf("channel heartbeat refused rebuild for a different payment account")
-			return
+		if _, err := p.reopenFunding(localWallet, client, channelID, saved.Reopen.ParentID, nil, nil, saved); err != nil {
+			Log.Warningf("channel heartbeat reopening %s: %v", channelID, err)
 		}
-		if ctx.Err() != nil {
-			return
-		}
-		// A peer may report the closure, but only the wallet's existing reopen
-		// intent authorizes a fresh handshake. Leave an unchosen recovery alone.
-		parentID := p.pendingReopenParent(localWallet, channelID)
-		if parentID == "" {
-			return
-		}
-		if _, err := p.reopenClosedChannelForWalletWithFundingPolicy(ctx, localWallet, client, false, closedReopenExistingFundingOnly, channelID, parentID); err != nil {
-			Log.Warningf("channel heartbeat rebuild paused for %s: %v", channelID, err)
-			p.notifyClosedChannelFundingApproval(localWallet, channelID, err)
-			return
-		}
-		channel := p.GetActiveChannelWithId(channelID)
-		if channel == nil {
-			return
-		}
-		channel.Mutex.RLock()
-		ready := channel.Status == CS_READY
-		channel.Mutex.RUnlock()
-		if !ready {
-			return
-		}
-		p.clearClosedChannelFundingNotice(channelID)
-		identity := localWallet.GetWalletId()
-		p.SendMessageToUpper(channelHeartbeatRebuildReadyEvent, fmt.Sprintf("wallet %d account %d channel %s: channel READY; asset restoration pending",
-			identity.Id, identity.SubAccountId, channelID))
-		p.runClosedChannelAssetRestoreTick(ctx, localWallet, client, channelID)
 		return
 	}
-	p.clearClosedChannelFundingNotice(channelID)
 	if result.NextAction != wwire.STP_ACTION_SYNC {
 		return
 	}
@@ -359,35 +304,4 @@ func (p *Manager) runChannelHeartbeatTick(contexts ...context.Context) {
 		return
 	}
 	p.SendMessageToUpper(MSG_CHANNEL_RESTORED, channelID)
-}
-
-func (p *Manager) pendingReopenParent(w common.Wallet, channelID string) string {
-	for _, item := range p.GetLocalActionReservations() {
-		owner, ok := item.(*LocalActionPerformData)
-		if !ok || owner.Action != localActionClosedChannelRecovery || !closedIntentWalletMatches(owner, w) {
-			continue
-		}
-		owner.RLock()
-		intent, err := loadClosedChannelIntent(owner)
-		status := owner.Status
-		owner.RUnlock()
-		if err == nil && intent.Choice == "reopen" && intent.ChannelID == channelID &&
-			status != closedIntentReopened && status != closedIntentWithdrawn {
-			return intent.OldParentID
-		}
-	}
-	return ""
-}
-
-func (p *Manager) runClosedChannelAssetRestoreTick(ctx context.Context, w common.Wallet, client NodeRPCClient, channelID string) {
-	done, err := p.driveClosedChannelAssetRestoreForWallet(ctx, w, client, channelID)
-	if err != nil {
-		Log.Warningf("closed-channel asset restoration paused for %s: %v", channelID, err)
-		p.notifyClosedChannelFundingApproval(w, channelID, err)
-		return
-	}
-	if done {
-		p.clearClosedChannelFundingNotice(channelID)
-		p.SendMessageToUpper(MSG_CHANNEL_RESTORED, channelID)
-	}
 }
