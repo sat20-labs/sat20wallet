@@ -132,6 +132,8 @@ export async function runRgbManualCold(name, t, fixture, ui) {
     if (usesOfficial) {
       const { openOfficialColdRecipient } = await import('./rgb-official-invoice-out-e2e.mjs')
       const official = await openOfficialColdRecipient(fixture, issued)
+      proof.cliBaseline = official.cliIdentity.cliBaseline
+      proof.cliSHA256 = official.cliIdentity.cliSHA256
       proof.officialInvoiceHasNoExpiry = true
       return { role, issued, asset, primary, request: { invoice: official.invoice }, amount, transport,
         target: { script: official.script }, sendsAll: false, official }

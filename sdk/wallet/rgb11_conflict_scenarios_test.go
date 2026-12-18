@@ -90,17 +90,11 @@ func TestRGB11ConflictCandidatePreparedChange(t *testing.T) {
 	f.assertImmutable(t)
 }
 func TestRGB11ConflictCandidateOriginalWitnessReturns(t *testing.T) {
-	f := newRGB11ConflictFixture(t, false)
-	f.publish(t, true)
-	if _, err := f.sender.RefreshRGB11State(context.Background()); !errors.Is(err, ErrRGB11Inconsistent) {
-		t.Fatal("conflict setup")
-	}
-	f.restoreInputs(t)
-	f.exposeSignedWitness(t, f.pending.SignedTx, 6)
-	if _, err := f.sender.RefreshRGB11State(context.Background()); err != nil {
+	f := newRGB11ChainConflict(t, false)
+	if _, err := f.reorg(); err != nil {
 		t.Fatalf("original witness after rival reorg: %v", err)
 	}
-	if p := f.journal(t); p.State.Status != "settled" || p.State.AckStatus == "accepted" {
+	if p := f.journal(t); p.State.Status != "settled" || p.State.AckStatus != "invalidated" {
 		t.Fatal("original witness not rederived or ACK fabricated")
 	}
 	if f.sender.GetRGB11ConsistencyStatus() != "ok" {
@@ -112,16 +106,13 @@ func TestRGB11ConflictCandidateFlushAtomic(t *testing.T) {
 	f.publish(t, true)
 	ctx := context.Background()
 	current := localConflictSnap(t, f)
-	candidate, _, err := f.sender.rgbManager.buildRGB11RefreshCandidate(ctx, current, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f.assertProtected(t)
 	fail := &rgb11ProjectionFailOnceDB{KVDB: f.sender.db}
 	f.sender.db = fail
 	defer func() { f.sender.db = fail.KVDB }()
-	_, err = f.sender.rgbManager.applyRGB11CandidateSnapshot(ctx, current, candidate)
+	_, err := f.sender.RefreshRGB11State(ctx)
 	if !errors.Is(err, errRGB11ProjectionInjectedFlushFailure) || fail.flushCount() != 1 {
-		t.Fatalf("atomic failure not exercised: %v", err)
+		t.Fatalf("atomic failure not exercised exactly once: flushes=%d err=%v", fail.flushCount(), err)
 	}
 	if !reflect.DeepEqual(current.ProjectionRecords, localConflictSnap(t, f).ProjectionRecords) {
 		t.Fatal("failed commit changed projection")
@@ -129,6 +120,7 @@ func TestRGB11ConflictCandidateFlushAtomic(t *testing.T) {
 	f.assertProtected(t)
 	touches := fail.failedBatchTouches()
 	if touches.projection == 0 || touches.carrierLock == 0 {
-		t.Fatal("fault did not cover common projection/lock batch")
+		t.Fatalf("fault did not cover common projection/lock batch: projection=%d carrier_locks=%d",
+			touches.projection, touches.carrierLock)
 	}
 }

@@ -101,7 +101,7 @@ func spRealFreePort(t *testing.T) string {
 	return strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 }
 
-func spRealBitcoind(t *testing.T) (*spRealCoreRPC, *spRealCoreRPC, func()) {
+func spRealBitcoind(t *testing.T, coreArgs ...string) (*spRealCoreRPC, *spRealCoreRPC, func()) {
 	t.Helper()
 	binary, err := exec.LookPath("bitcoind")
 	if err != nil {
@@ -132,7 +132,7 @@ func spRealBitcoind(t *testing.T) (*spRealCoreRPC, *spRealCoreRPC, func()) {
 		"-rpcuser=sp-e2e", "-rpcpassword=sp-e2e-only",
 		"-printtoconsole=1",
 	}
-	cmd := exec.Command(binary, args...)
+	cmd := exec.Command(binary, append(args, coreArgs...)...)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

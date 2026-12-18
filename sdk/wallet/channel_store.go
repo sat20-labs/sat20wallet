@@ -27,6 +27,24 @@ func SaveChannelInDB(kv db.KVDB, c *ChannelInDB) error {
 	return saveChannelInDB(kv, nil, c)
 }
 
+// Both peer sync and backup restore have already checked replacement
+// authority. Publish a durable frame and its claims before replacing any
+// live fields. Preserve the pointer held by operations waiting on its mutex.
+func (p *Manager) installStoredFrame(next, current *Channel) (*Channel, error) {
+	if err := p.saveRuntimeChannel(next, canStoreRGBChan(&next.ChannelInDB)); err != nil {
+		return nil, err
+	}
+	if next.Status == CS_READY {
+		next.stripOwnedRGBLive()
+	}
+	if current == nil {
+		return next, nil
+	}
+	current.ChannelInDB, current.PeerRPC, current.localWallet = next.ChannelInDB, next.PeerRPC, next.localWallet
+	current.rgbOwnerRef.Store(next.rgbOwnerRef.Load())
+	return current, nil
+}
+
 func saveChannelInDB(kv db.KVDB, locker *UtxoLocker, c *ChannelInDB, rgbOwned ...bool) error {
 	return saveChannelSnapshot(kv, locker, c, len(rgbOwned) != 0 && rgbOwned[0], nil)
 }
@@ -329,4 +347,126 @@ func (p *Manager) DeleteChannelInDB(channelId string) error {
 	sources := make(protectedInputSources)
 	(stpChannelInputClaims{}).addOwner(sources, key)
 	return p.utxoLockerL1.deleteWithProtectedInputSources([]byte(key), sources)
+}
+
+// SaveCoopCloseSnapshot is the common signed-state boundary. Private proofs
+// must commit with their reservation, signed channel and input claims.
+func (p *Manager) SaveCoopCloseSnapshot(resv *ClosingReservation) error {
+	if err := resv.matchClosePlan(); err != nil {
+		return err
+	}
+	c := resv.Channel
+	if len(c.ClosingAssetProofs) != 0 {
+		stored, err := p.storeCloseProofs(resv)
+		if err != nil {
+			return err
+		}
+		if stored {
+			c.closePlan = nil
+			return nil
+		}
+	}
+	if err := SaveReservation(p.db, &resv.ClosingDataInDB); err != nil {
+		return err
+	}
+	if err := p.saveChannelToDB(c); err != nil {
+		return err
+	}
+	c.closePlan = nil
+	return nil
+}
+
+func (p *Manager) SavePaymentChannel(resv *PaymentReservation) error {
+	if resv == nil || resv.Channel == nil {
+		return fmt.Errorf("payment channel is missing")
+	}
+	if err := p.saveAcceptedPayment(resv); err != nil {
+		return err
+	}
+	p.backupChannel(resv.Channel)
+	return nil
+}
+
+func (p *Manager) SavePaymentBackup(resv *PaymentReservation) error {
+	if resv == nil || resv.OldChannel == nil {
+		return fmt.Errorf("previous payment channel is missing")
+	}
+	return savePayChannelBackup(p.db, &resv.OldChannel.ChannelInDB, resv.hasPaymentMaterial())
+}
+
+// SaveSpliceInSnapshot persists the final channel with its proof owner when
+// needed. Backups still use the ordinary channel snapshot.
+func (p *Manager) SaveSpliceInSnapshot(resv *SplicingReservation) error {
+	if resv == nil || resv.Channel == nil {
+		return fmt.Errorf("splicing channel is missing")
+	}
+	c := resv.Channel
+	if resv.InReq == nil || resv.InReq.Reason == SPLICING_REASON_REMOTE ||
+		len(resv.InReq.PreTxInputs) != 0 || resv.AssetName == nil {
+		return p.SaveChannelToDB(c)
+	}
+	if err := p.saveSpliceInSnapshot(resv); err != nil {
+		return err
+	}
+	p.backupChannel(c)
+	return nil
+}
+
+// A reservation's legacy DataInDB does not contain its complete transient
+// RevocationInfo. channel assets therefore retain the complete signed candidate
+// and private funding context in one independent durable value before a
+// signature leaves this node or an older commitment secret is disclosed.
+type stpCommitmentRecord struct {
+	Version           uint32
+	ChannelID         string
+	Height            uint64
+	Role              string
+	AssetFunding      map[string][]byte
+	AssetEntropy      [32]byte
+	Commitment        *ChannelCommitment
+	Channel           *ChannelInDB
+	RevokedPrevious   bool
+	RGBRecovery       bool
+	RGBRecoveryHash   [32]byte
+	rgbRecoveryRaw    []byte
+	rgbRecoveryKey    []byte
+	rgbRecoveryLeaves rgbSTPProofLeaves
+}
+
+func (record *stpCommitmentRecord) reuseCommitProof(stored *stpCommitmentRecord) {
+	record.RGBRecovery = stored.RGBRecovery && stored.Commitment != nil && stored.Commitment.CommitTx != nil &&
+		stored.Commitment.CommitTx.TxID() == record.Commitment.CommitTx.TxID()
+}
+
+func (record *stpCommitmentRecord) prepareStorage(options []stpCommitWriteOption) error {
+	if len(options) != 0 && options[0].payment {
+		record.RGBRecovery = record.RGBRecovery || canStoreRGBChan(record.Channel)
+	}
+	if record.RGBRecovery {
+		if len(options) == 0 || options[0].record == nil {
+			return fmt.Errorf("RGB commitment requires atomic proof storage")
+		}
+		if err := freezeRGBSTPRecovery(record); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Manager) storeCommitRecord(channel *Channel, record *stpCommitmentRecord, key, value []byte) error {
+	if !record.RGBRecovery {
+		return putSTPChannelOwnedRecord(p.db, p.utxoLockerL1, key, value, collectSTPChannelInputClaims(&channel.ChannelInDB))
+	}
+	batch, err := NewAtomicWriteBatch(p.db)
+	if err != nil {
+		return err
+	}
+	defer batch.Close()
+	if err := batch.Put(key, value); err != nil {
+		return err
+	}
+	if err := stageRGBSTPRecovery(p.db, batch, record); err != nil {
+		return err
+	}
+	return p.flushChannelInputClaims(batch, string(key), &channel.ChannelInDB)
 }

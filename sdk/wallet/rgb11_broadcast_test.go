@@ -576,7 +576,7 @@ func TestRGB11PairedBroadcastRetriesExactL2BeforeBitcoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg.SenderSignature, err = runtime.wallet.(*InternalWallet).SignSchnorrMessage(digest[:])
+	msg.SenderSignature, err = runtime.scopeAccount().Wallet.(*InternalWallet).SignSchnorrMessage(digest[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -585,11 +585,11 @@ func TestRGB11PairedBroadcastRetriesExactL2BeforeBitcoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	proof := &RGB11SigningProof{Consignment: pending.LocalConsignment, RecipientMail: [][]byte{mail}}
-	proof.RecipientMailSignature, err = signRGB11WithdrawalMail(runtime.wallet, contract, btc.TxID(), proof.RecipientMail)
+	proof.RecipientMailSignature, err = signRGB11WithdrawalMail(runtime.scopeAccount().Wallet, contract, btc.TxID(), proof.RecipientMail)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.manager.RecordRGB11ContractBroadcast(contract, []*wire.MsgTx{btc}, []*swire.MsgTx{l2}, proof, runtime.wallet.GetPaymentPubKey()); err != nil {
+	if err := f.manager.RecordRGB11ContractBroadcast(contract, []*wire.MsgTx{btc}, []*swire.MsgTx{l2}, proof, runtime.scopeAccount().Wallet.GetPaymentPubKey()); err != nil {
 		t.Fatal(err)
 	}
 	rpc := &rgb11PairedBroadcastRPC{t: t, bitcoin: hex.EncodeToString(pending.SignedTx), l2ID: l2.TxID()}
@@ -696,18 +696,18 @@ func TestRGB11RuntimeDisputedReservationNeverDispatches(t *testing.T) {
 	if len(private) == 0 {
 		t.Fatal("fixture did not construct the contradictory private pending record")
 	}
-	if err := runtime.db.Write(privateKey, private); err != nil {
+	if err := runtime.Manager.db.Write(privateKey, private); err != nil {
 		t.Fatal(err)
 	}
 	if conflicts := runtime.rgb11ScopeState().ReservationConflicts; len(conflicts) != 0 {
 		t.Fatal("fixture must discover the conflict in the actual fresh dispatch, not through cold RAM")
 	}
 	commonKey := []byte(GetResvKey(RESV_TYPE_RGB11, rgb11TransferResvID(scope, "send:"+id)))
-	common, err := runtime.db.Read(commonKey)
+	common, err := runtime.Manager.db.Read(commonKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	locks := runtime.utxoLockerL1.GetLockedUtxoList()
+	locks := runtime.Manager.utxoLockerL1.GetLockedUtxoList()
 	probe := &controlledRGB11BroadcastEvidence{BitcoinEvidenceProvider: fixture.evidence, txID: fixture.witnessTxID}
 	runtime.evidence = probe
 	if _, visible := runtime.expectedRGB11TransactionStatus(pending); visible {
@@ -721,13 +721,13 @@ func TestRGB11RuntimeDisputedReservationNeverDispatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotCommon, err := runtime.db.Read(commonKey)
+	gotCommon, err := runtime.Manager.db.Read(commonKey)
 	if err != nil || !bytes.Equal(common, gotCommon) {
 		t.Fatalf("dispatch changed the common witness: %v", err)
 	}
-	gotPrivate, err := runtime.db.Read(privateKey)
+	gotPrivate, err := runtime.Manager.db.Read(privateKey)
 	if err != nil || !bytes.Equal(private, gotPrivate) ||
-		!reflect.DeepEqual(locks, runtime.utxoLockerL1.GetLockedUtxoList()) {
+		!reflect.DeepEqual(locks, runtime.Manager.utxoLockerL1.GetLockedUtxoList()) {
 		t.Fatalf("dispatch changed the private witness or its exact locks: %v (%d rows)", err, len(candidate))
 	}
 }

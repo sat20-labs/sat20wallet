@@ -473,7 +473,6 @@ type SwapContractRuntime struct {
 	traderInfoMap      map[string]*TraderStatus              // user address -> utxo list 还没有成交的记录
 	swapMap            map[string]map[int64]*SwapHistoryItem // 还在交易中的账户, address -> refund invoke item list,
 	refundMap          map[string]map[int64]*SwapHistoryItem // 准备退款的账户, address -> refund invoke item list, 无效的item也放进来，一起退款
-	depositMap         map[string]map[int64]*SwapHistoryItem // 准备deposit的账户, address -> deposit invoke item list
 	withdrawMap        map[string]map[int64]*SwapHistoryItem // 准备withdraw的账户, address -> withdraw invoke item list
 	addLiquidityMap    map[string]map[int64]*SwapHistoryItem // 准备添加流动性的账户, address -> addliq invoke item list
 	removeLiquidityMap map[string]map[int64]*SwapHistoryItem // 准备移除流动性的账户, address -> removeliq invoke item list
@@ -511,7 +510,6 @@ func (p *SwapContractRuntime) init() {
 	p.traderInfoMap = make(map[string]*TraderStatus)
 	p.swapMap = make(map[string]map[int64]*SwapHistoryItem)
 	p.refundMap = make(map[string]map[int64]*SwapHistoryItem)
-	p.depositMap = make(map[string]map[int64]*SwapHistoryItem)
 	p.withdrawMap = make(map[string]map[int64]*SwapHistoryItem)
 	p.addLiquidityMap = make(map[string]map[int64]*SwapHistoryItem)
 	p.removeLiquidityMap = make(map[string]map[int64]*SwapHistoryItem)
@@ -584,7 +582,7 @@ func (p *SwapContractRuntime) InitFromDB(stp ContractManager, resv ContractDeplo
 func (p *SwapContractRuntime) IsIdle() bool {
 	return len(p.buyPool) == 0 && len(p.sellPool) == 0 &&
 		len(p.swapMap) == 0 && len(p.refundMap) == 0 &&
-		len(p.depositMap) == 0 && len(p.withdrawMap) == 0 &&
+		len(p.PendingDeposits) == 0 && len(p.withdrawMap) == 0 &&
 		len(p.addLiquidityMap) == 0 && len(p.removeLiquidityMap) == 0 &&
 		len(p.stakeMap) == 0 && len(p.unstakeMap) == 0 &&
 		len(p.profitMap) == 0
@@ -1345,9 +1343,12 @@ func (p *SwapContractRuntime) StatusByAddress(address string) (string, error) {
 		for _, v := range refundmap {
 			result.OnRefund = append(result.OnRefund, v.InUtxo)
 		}
-		for _, v := range p.depositMap[address] {
-			result.Deposit = append(result.Deposit, v.InUtxo)
+		for _, v := range p.PendingDeposits {
+			if v.Address == address && v.UtxoId != REORG_UTXOID {
+				result.Deposit = append(result.Deposit, v.InUtxo)
+			}
 		}
+		sort.Strings(result.Deposit)
 		for _, v := range p.withdrawMap[address] {
 			result.Withdraw = append(result.Withdraw, v.InUtxo)
 		}
@@ -1667,10 +1668,16 @@ func (p *SwapContractRuntime) InvokeWithBlock_SatsNet(data *InvokeDataInBlock_Sa
 	p.PreprocessInvokeData_SatsNet(data)
 	p.swap()
 	p.ContractRuntimeBase.InvokeCompleted_SatsNet(data)
+	err = p.flushOrders()
 	p.mutex.Unlock()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrDepositRetry, err)
+	}
 
 	// 发送
-	p.sendInvokeResultTx_SatsNet()
+	if !data.Replaying {
+		p.sendInvokeResultTx_SatsNet()
+	}
 	return nil
 }
 
@@ -1685,12 +1692,17 @@ func (p *SwapContractRuntime) InvokeWithBlock(data *InvokeDataInBlock) error {
 
 	if p.IsActive() {
 		p.mutex.Lock()
-		p.PreprocessInvokeData(data)
+		if err := p.PreprocessInvokeData(data); err != nil {
+			p.mutex.Unlock()
+			return err
+		}
 		p.swap()
 		p.ContractRuntimeBase.InvokeCompleted(data)
 		p.mutex.Unlock()
 
-		p.sendInvokeResultTx_SatsNet(data)
+		if !data.Replaying {
+			p.sendInvokeResultTx_SatsNet(data)
+		}
 	} else {
 		p.mutex.Lock()
 		p.ContractRuntimeBase.InvokeCompleted(data)
@@ -1984,7 +1996,7 @@ func (p *SwapContractRuntime) VerifyAndAcceptInvokeItem_SatsNet(invokeTx *Invoke
 		// 更新合约状态
 		invokeTx.Handled = true
 		return p.updateContract_liquidity(address, output, invokeParam.OrderType,
-			assetAmt, satsValue, bValid, false, false), nil
+			assetAmt, satsValue, bValid), nil
 
 	case INVOKE_API_REMOVELIQUIDITY:
 		paramBytes, err := base64.StdEncoding.DecodeString(param.Param)
@@ -2047,7 +2059,7 @@ func (p *SwapContractRuntime) VerifyAndAcceptInvokeItem_SatsNet(invokeTx *Invoke
 		// 更新合约状态
 		invokeTx.Handled = true
 		return p.updateContract_liquidity(address, output, invokeParam.OrderType,
-			assetAmt, 0, bValid, false, false), nil
+			assetAmt, 0, bValid), nil
 
 	case INVOKE_API_PROFIT:
 		paramBytes, err := base64.StdEncoding.DecodeString(param.Param)
@@ -2152,6 +2164,23 @@ func (p *SwapContractRuntime) VerifyAndAcceptInvokeItem(invokeTx *InvokeTx, heig
 		return nil, fmt.Errorf("not support action %s", param.Action)
 
 	case INVOKE_API_DEPOSIT: // 主网没有调用参数时的默认动作
+		if !p.usesL2Deposits() {
+			return nil, fmt.Errorf("deposit not supported for %s", p.GetTemplateName())
+		}
+		if pending := p.PendingDeposits[utxo]; pending != nil {
+			pending.UtxoId = utxoId
+			invokeTx.Handled = true
+			return pending, nil
+		}
+		// 已完成订单会退出内存历史。重扫 L1 时按来源查持久索引。
+		if p.db != nil {
+			if _, err := p.db.Read([]byte(GetContractInvokeHistoryKey2(p.URL(), utxo))); err == nil {
+				invokeTx.Handled = true
+				return nil, nil
+			} else if !errors.Is(err, indexer.ErrKeyNotFound) {
+				return nil, fmt.Errorf("%w: read deposit %s: %v", ErrL1InvokeRetry, utxo, err)
+			}
+		}
 		// 检查交换资产的数据
 		output := invokeTx.TxOutput
 		assetAmt, _ := output.GetAssetV2(p.GetAssetName())
@@ -2186,142 +2215,13 @@ func (p *SwapContractRuntime) VerifyAndAcceptInvokeItem(invokeTx *InvokeTx, heig
 			}
 		}
 
-		// 临时锁定该UTXO TODO 需要一个更好的方案，这里不一定能锁住
-		if bValid {
-			p.stp.GetWalletMgr().lockLocalModuleL1Output(utxo, sdkcommon.UtxoLockContractDeposit, output.OutValue.PkScript)
+		if err := p.stp.GetWalletMgr().lockLocalModuleL1Output(utxo, sdkcommon.UtxoLockContractDeposit, output.OutValue.PkScript); err != nil {
+			return nil, fmt.Errorf("%w: lock deposit %s: %v", ErrL1InvokeRetry, utxo, err)
 		}
 
 		// 更新合约状态
 		invokeTx.Handled = true
 		return p.updateContract_deposit(address, OutputToSatsNet(output), nil, bValid, true), nil
-
-	case INVOKE_API_ADDLIQUIDITY: // 必须有 invokeTx.InvokeParam
-		paramBytes, err := base64.StdEncoding.DecodeString(param.Param)
-		if err != nil {
-			return nil, err
-		}
-		var invokeParam AddLiqInvokeParam
-		err = invokeParam.Decode(paramBytes)
-		if err != nil {
-			return nil, err
-		}
-		if invokeParam.AssetName != p.GetAssetName().String() &&
-			invokeParam.AssetName != indexer.ASSET_PLAIN_SAT.String() {
-			return nil, fmt.Errorf("invalid asset name %s", invokeParam.AssetName)
-		}
-
-		// 到这里，客观条件都满足了，如果还不能符合铸造条件，那就需要退款
-
-		satsValue := int64(0)
-		assetAmt := indexer.NewDecimal(0, p.Divisibility)
-		bValid := true
-		for {
-			amt, err := indexer.NewDecimalFromString(invokeParam.Amt, p.Divisibility)
-			if err != nil {
-				Log.Errorf("NewDecimalFromString %s failed, %v", invokeParam.Amt, err)
-				bValid = false
-				break
-			}
-			satsValue = invokeParam.Value
-
-			switch invokeParam.OrderType {
-			case ORDERTYPE_ADDLIQUIDITY:
-				plainSats := output.GetPlainSat()
-				plainSats -= satsValue
-				if plainSats < INVOKE_FEE {
-					Log.Errorf("utxo %s no enough sats to pay stake fee %d", utxo, INVOKE_FEE)
-					bValid = false
-					break
-				}
-
-				assetAmt = output.GetAsset(p.GetAssetName())
-				if assetAmt.IsZero() {
-					Log.Errorf("utxo %s no asset %s", utxo, p.GetAssetName().String())
-					bValid = false
-					break
-				}
-
-				if assetAmt.Cmp(amt) < 0 {
-					Log.Errorf("asset amt %s is less than required amt %s", assetAmt.String(), amt.String())
-					bValid = false
-					break
-				}
-
-			default:
-				Log.Errorf("invalid order type %d", invokeParam.OrderType)
-				bValid = false
-			}
-			break
-		}
-		// 更新合约状态
-		invokeTx.Handled = true
-		return p.updateContract_liquidity(address, OutputToSatsNet(output),
-			invokeParam.OrderType, assetAmt, satsValue,
-			bValid, false, false), nil
-
-	case INVOKE_API_REMOVELIQUIDITY: // 必须有 invokeTx.InvokeParam
-		paramBytes, err := base64.StdEncoding.DecodeString(param.Param)
-		if err != nil {
-			return nil, err
-		}
-		var invokeParam RemoveLiqInvokeParam
-		err = invokeParam.Decode(paramBytes)
-		if err != nil {
-			return nil, err
-		}
-		if invokeParam.AssetName != p.GetAssetName().String() &&
-			invokeParam.AssetName != indexer.ASSET_PLAIN_SAT.String() {
-			return nil, fmt.Errorf("invalid asset name %s", invokeParam.AssetName)
-		}
-
-		// 到这里，客观条件都满足了，如果还不能符合铸造条件，那就需要退款
-
-		assetAmt := indexer.NewDecimal(0, p.Divisibility)
-		bValid := true
-		for {
-			amt, err := indexer.NewDecimalFromString(invokeParam.LptAmt, MAX_ASSET_DIVISIBILITY)
-			if err != nil {
-				Log.Errorf("NewDecimalFromString %s failed, %v", invokeParam.LptAmt, err)
-				bValid = false
-				break
-			}
-
-			switch invokeParam.OrderType {
-			case ORDERTYPE_REMOVELIQUIDITY:
-				plainSats := output.GetPlainSat()
-				if plainSats < INVOKE_FEE {
-					Log.Errorf("utxo %s no enough sats to pay stake fee %d", utxo, INVOKE_FEE)
-					bValid = false
-					break
-				}
-
-				assetAmt = amt
-				if assetAmt.Sign() <= 0 {
-					Log.Errorf("invalid expected amt %s", assetAmt.String())
-					bValid = false
-					break
-				}
-
-				// 检查个人是否已经质押了足够的资产
-				trader := p.loadTraderInfo(invokeTx.Invoker)
-				if amt.Cmp(trader.LptAmt) > 0 {
-					Log.Errorf("no enough liquidity asset, require %s but only %s",
-						amt.String(), trader.LptAmt.String())
-					bValid = false
-					break
-				}
-
-			default:
-				Log.Errorf("invalid order type %d", invokeParam.OrderType)
-				bValid = false
-			}
-			break
-		}
-		// 更新合约状态
-		invokeTx.Handled = true
-		return p.updateContract_liquidity(address, OutputToSatsNet(output),
-			invokeParam.OrderType, assetAmt, 0,
-			bValid, false, false), nil
 
 	default:
 		Log.Errorf("contract %s does not support action %s", p.URL(), param.Action)
@@ -2447,11 +2347,11 @@ func (p *SwapContractRuntime) updateContract_swap(
 
 	p.updateContractStatus(item)
 	p.addItem(item)
-	SaveContractInvokeHistoryItem(p.stp.GetDB(), p.URL(), item)
+	p.writeOrder(item)
 	return item
 }
 
-// 包括withdraw
+// 记录待锚定的 L1 来源，正式入账由 acceptDeposit 处理。
 func (p *SwapContractRuntime) updateContract_deposit(
 	address string, output *sindexer.TxOutput,
 	param *DepositInvokeParam,
@@ -2492,7 +2392,7 @@ func (p *SwapContractRuntime) updateContract_deposit(
 	}
 	item := &SwapHistoryItem{
 		InvokeHistoryItemBase: InvokeHistoryItemBase{
-			Id:     p.InvokeCount,
+			Id:     -1, // 仅在 L2 锚定交易确认时分配
 			Reason: reason,
 			Done:   ITEM_STATUS_INIT,
 		},
@@ -2515,9 +2415,10 @@ func (p *SwapContractRuntime) updateContract_deposit(
 		OutAmt:         indexer.NewDecimal(0, p.Divisibility),
 		OutValue:       0,
 	}
-	p.updateContractStatus(item)
-	p.addItem(item)
-	SaveContractInvokeHistoryItem(p.stp.GetDB(), p.URL(), item)
+	if p.PendingDeposits == nil {
+		p.PendingDeposits = make(map[string]*InvokeItem)
+	}
+	p.PendingDeposits[item.InUtxo] = item
 	return item
 }
 
@@ -2587,14 +2488,14 @@ func (p *SwapContractRuntime) updateContract_withdraw(
 	}
 	p.updateContractStatus(item)
 	p.addItem(item)
-	SaveContractInvokeHistoryItem(p.stp.GetDB(), p.URL(), item)
+	p.writeOrder(item)
 	return item
 }
 
 func (p *SwapContractRuntime) updateContract_liquidity(
 	address string, output *sindexer.TxOutput,
 	orderType int, assetAmt *Decimal, satsValue int64,
-	bValid, fromL1, toL1 bool) *SwapHistoryItem {
+	bValid bool) *SwapHistoryItem {
 
 	expectedAmt := assetAmt.Clone()
 	assetName := p.GetAssetName()
@@ -2631,13 +2532,11 @@ func (p *SwapContractRuntime) updateContract_liquidity(
 		UnitPrice:      nil,
 		ExpectedAmt:    expectedAmt, // removeLiq 时，这里是 lptToken的数量
 		Address:        address,
-		FromL1:         fromL1,
 		InUtxo:         output.OutPointStr,
 		InValue:        inValue,
 		InAmt:          inAmt,
 		RemainingAmt:   remainingAmt,
 		RemainingValue: remainingValue,
-		ToL1:           toL1,
 		OutAmt:         indexer.NewDecimal(0, p.Divisibility),
 		OutValue:       0,
 	}
@@ -2648,7 +2547,7 @@ func (p *SwapContractRuntime) updateContract_liquidity(
 	} else {
 		p.addItem(item)
 	}
-	SaveContractInvokeHistoryItem(p.stp.GetDB(), p.URL(), item)
+	p.writeOrder(item)
 	return item
 }
 
@@ -2702,7 +2601,7 @@ func (p *SwapContractRuntime) updateContract(
 	} else {
 		p.addItem(item)
 	}
-	SaveContractInvokeHistoryItem(p.stp.GetDB(), p.URL(), item)
+	p.writeOrder(item)
 	return item
 }
 
@@ -2736,7 +2635,7 @@ func (p *SwapContractRuntime) updateContract_refund(
 	}
 	p.updateContractStatus(item)
 	p.addItem(item)
-	SaveContractInvokeHistoryItem(p.stp.GetDB(), p.URL(), item)
+	p.writeOrder(item)
 	return item
 }
 
@@ -2793,7 +2692,7 @@ func (p *SwapContractRuntime) updateContractStatus(item *SwapHistoryItem) {
 		}
 	} // else 只可能是 INVOKE_REASON_INVALID 不用更新任何数据
 
-	saveContractInvokerStatus(p.stp.GetDB(), p.URL(), trader)
+	p.writeTrader(trader)
 	// 整体状态在外部保存
 }
 
@@ -2815,6 +2714,18 @@ func (p *SwapContractRuntime) DisableItem(input InvokeHistoryItem) {
 	}
 	if item.Reason == INVOKE_REASON_NORMAL {
 		switch item.OrderType {
+		case ORDERTYPE_DEPOSIT:
+			if item.AnchorPos != 0 {
+				trader.DepositAmt = subtractDecimalNonNegative(trader.DepositAmt, item.OutAmt)
+				trader.DepositValue = subtractInt64NonNegative(trader.DepositValue, item.OutValue)
+				p.TotalDepositAssets = subtractDecimalNonNegative(p.TotalDepositAssets, item.OutAmt)
+				p.TotalDepositSats = subtractInt64NonNegative(p.TotalDepositSats, item.OutValue)
+				p.TotalOutputAssets = subtractDecimalNonNegative(p.TotalOutputAssets, item.OutAmt)
+				p.TotalOutputSats = subtractInt64NonNegative(p.TotalOutputSats, item.OutValue)
+				if p.TotalDepositTx > 0 {
+					p.TotalDepositTx--
+				}
+			}
 		case ORDERTYPE_BUY:
 			trader.OnBuyValue = subtractInt64NonNegative(trader.OnBuyValue, item.RemainingValue)
 			p.SatsValueInPool = subtractInt64NonNegative(p.SatsValueInPool, item.RemainingValue)
@@ -2824,7 +2735,7 @@ func (p *SwapContractRuntime) DisableItem(input InvokeHistoryItem) {
 		}
 	}
 	trader.UpdateTime = time.Now().Unix()
-	saveContractInvokerStatus(p.stp.GetDB(), p.URL(), trader)
+	p.writeTrader(trader)
 }
 
 type swapRollbackResultEvent struct {
@@ -2855,7 +2766,6 @@ func (p *swapRollbackPlan) Apply() error {
 	runtime.traderInfoMap = work.traderInfoMap
 	runtime.swapMap = work.swapMap
 	runtime.refundMap = work.refundMap
-	runtime.depositMap = work.depositMap
 	runtime.withdrawMap = work.withdrawMap
 	runtime.addLiquidityMap = work.addLiquidityMap
 	runtime.removeLiquidityMap = work.removeLiquidityMap
@@ -3417,9 +3327,6 @@ func (p *SwapContractRuntime) addItem(item *SwapHistoryItem) {
 		case ORDERTYPE_REFUND:
 			addItemToMap(item, p.refundMap)
 
-		case ORDERTYPE_DEPOSIT:
-			addItemToMap(item, p.depositMap)
-
 		case ORDERTYPE_WITHDRAW:
 			addItemToMap(item, p.withdrawMap)
 
@@ -3438,7 +3345,6 @@ func (p *SwapContractRuntime) addItem(item *SwapHistoryItem) {
 }
 
 func (p *SwapContractRuntime) removeL1Item(item *InvokeItem) {
-	removeItemFromMap(item, p.depositMap)
 	removeItemFromMap(item, p.addLiquidityMap)
 	removeItemFromMap(item, p.removeLiquidityMap)
 	removeItemFromMap(item, p.refundMap)
@@ -3955,6 +3861,12 @@ func (p *SwapContractRuntime) matchOrders(persist bool) error {
 
 // 涉及发送各种tx，运行在线程中
 func (p *SwapContractRuntime) sendInvokeResultTx_SatsNet(l1 ...*InvokeDataInBlock) error {
+	if p.usesL2Deposits() && proofBackedPublicSettlement(p.runtime) == nil {
+		if err := p.resumePayment(); err != nil {
+			Log.Errorf("recover withdrawal %s: %v", p.URL(), err)
+			return err
+		}
+	}
 	if p.resv.LocalIsInitiator() {
 		if p.isSending {
 			return nil
@@ -4326,251 +4238,30 @@ func (p *SwapContractRuntime) refund() error {
 }
 
 // 注意这是L1的数据
-func (p *SwapContractRuntime) genDepositInfo(height int) *DealInfo {
-
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-
-	assetName := p.GetAssetName()
-	policy := publicDepositPolicy(p.runtime)
-	maxHeight := 0
-	var totalValue int64
-	var totalAmt *Decimal                          // 资产数量
-	sendInfoMap := make(map[string]*SendAssetInfo) // key: address
-	itemIDs := make([]int64, 0)
-	for _, depositMap := range p.depositMap {
-		for _, item := range depositMap {
-			// 处理deposit异常： 配合发送交易的代码，用来单独处理某个utxo没有正确asend的导致deposit失败的问题
-			// Log.Infof("genDepositInfo utxo: %s", utxo)
-			// if utxo == "649c3db46f8da14e46a9f1dd89a46d0554f2f8db1b70a1870ccec48a5d652119:0" {
-			// 	Log.Infof("genDepositInfo skip this utxo")
-			// 	continue
-			// }
-
-			h, _, _ := indexer.FromUtxoId(item.UtxoId)
-			if h > height {
-				continue
-			}
-			if item.Finished() || item.Reason != INVOKE_REASON_NORMAL {
-				continue
-			}
-			maxHeight = max(maxHeight, h)
-			itemIDs = appendDealItemID(itemIDs, item.Id)
-
-			value := item.RemainingValue
-			if policy != nil {
-				value = policy.l1DepositPlannedValue(value)
-			}
-			sendInfoMap[item.InUtxo] = &SendAssetInfo{
-				Address:   item.Address,
-				Value:     value,
-				AssetName: assetName,
-				AssetAmt:  item.RemainingAmt.Clone(),
-			}
-
-			totalAmt = totalAmt.Add(item.RemainingAmt)
-			totalValue += value
-		}
+func (item *InvokeItem) withdrawDest() string {
+	if len(item.Padded) != 0 {
+		return string(item.Padded)
 	}
-
-	// 处理deposit异常
-	// if len(sendInfoMap) == 0 && p.URL() == "bc1qmgactfmdfympq5tqld7rc53y4dphvdyqnmtuuv9jwgpn7hqwr2kss26dls_::_transcend.tc" {
-	// 	addr := "bc1ptcv33dapwpw93nnmn24tjce4fm79f7edvz9a82hxvy4yqcd3n65s0efvk5"
-	// 	utxo := "649c3db46f8da14e46a9f1dd89a46d0554f2f8db1b70a1870ccec48a5d652119:0"
-	// 	trader := p.traderInfoMap[addr]
-	// 	if trader != nil {
-	// 		_, ok := trader.DepositUtxoMap[utxo]
-	// 		if ok {
-	// 			item, ok := p.history[utxo]
-	// 			if ok {
-	// 				if item.Done == DONE_NOTYET {
-	// 					Log.Infof("genDepositInfo add utxo: %s", utxo)
-	// 					sendInfoMap[item.InUtxo] = &SendAssetInfo{
-	// 						Address:   item.Address,
-	// 						Value:     item.RemainingValue,
-	// 						AssetName: assetName,
-	// 						AssetAmt:  item.RemainingAmt.Clone(),
-	// 					}
-
-	// 					totalAmt = totalAmt.Add(item.RemainingAmt)
-	// 					totalValue += item.RemainingValue
-	// 				}
-	// 			}
-	// 		}
-	// 	}
-	// }
-
-	return &DealInfo{
-		SendInfo:          sendInfoMap,
-		ItemIDs:           itemIDs,
-		AssetName:         assetName,
-		TotalAmt:          totalAmt,
-		TotalValue:        totalValue,
-		Reason:            INVOKE_RESULT_DEPOSIT,
-		Height:            maxHeight,
-		InvokeCount:       p.InvokeCount,
-		StaticMerkleRoot:  p.StaticMerkleRoot,
-		RuntimeMerkleRoot: p.CurrAssetMerkleRoot,
-	}
+	return item.Address
 }
 
-func (p *SwapContractRuntime) updateWithDealInfo_deposit(dealInfo *DealInfo) {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-
-	p.TotalDepositAssets = p.TotalDepositAssets.Add(dealInfo.TotalAmt)
-	p.TotalDepositSats += dealInfo.TotalValue
-	p.TotalDepositTx++
-	p.TotalDepositTxFee += dealInfo.Fee
-	p.TotalOutputAssets = p.TotalOutputAssets.Add(dealInfo.TotalAmt)
-	p.TotalOutputSats += dealInfo.TotalValue + dealInfo.Fee
-
-	url := p.URL()
-	for inUtxo, send := range dealInfo.SendInfo {
-		item, ok := p.history[inUtxo]
-		if ok {
-			txId := dealInfo.SendTxIdMap[inUtxo]
-			if txId == "" {
-				// 异常处理
-				// item.Reason = INVOKE_REASON_UTXO_NOT_FOUND
-				// item.Done = DONE_CLOSED_DIRECTLY
-				continue
-			}
-
-			// deposit utxo 解锁
-			p.stp.GetWalletMgr().utxoLockerL1.UnlockUtxo(item.InUtxo)
-			Log.Infof("deposit utxo %s unlocked", item.InUtxo)
-
-			// 更新对应数据
-			item.OutTxId = txId
-			item.OutAmt = item.RemainingAmt
-			item.OutValue = send.Value
-			item.RemainingAmt = nil
-			item.RemainingValue = 0
-			item.Done = ITEM_STATUS_DEALT
-
-			SaveContractInvokeHistoryItem(p.stp.GetDB(), url, item)
-			//delete(p.history, item.InUtxo) 主网调用，暂时不删除，可能reorg
-
-			trader := p.traderInfoMap[item.Address]
-			if trader != nil {
-				trader.DepositAmt = trader.DepositAmt.Add(item.OutAmt)
-				trader.DepositValue += item.OutValue
-				saveContractInvokerStatus(p.stp.GetDB(), url, trader)
-			}
-
-			items, ok := p.depositMap[item.Address]
-			if ok {
-				delete(items, item.Id)
-			}
-
-			if len(items) == 0 {
-				delete(p.depositMap, item.Address)
-			}
-		}
-	}
-
-	p.CheckPoint = dealInfo.InvokeCount
-	p.AssetMerkleRoot = dealInfo.RuntimeMerkleRoot
-	//p.CheckPointBlock = dealInfo.Height
-	p.CheckPointBlockL1 = dealInfo.Height
-
-	p.refreshTime = 0
+func (item *InvokeItem) readyToWithdraw(height int, asset string) bool {
+	return item.OrderType == ORDERTYPE_WITHDRAW && item.AssetName == asset &&
+		!item.Finished() && item.Reason == INVOKE_REASON_NORMAL && item.GetHeight() <= height &&
+		(item.RemainingValue != 0 || !item.RemainingAmt.IsZero())
 }
 
-// 收到deposit的交易，执行二层分发
-func (p *SwapContractRuntime) deposit(l1 ...*InvokeDataInBlock) error {
-
-	// 发送
-	if p.resv.LocalIsInitiator() {
-		if len(p.depositMap) == 0 {
-			return nil
-		}
-
-		Log.Debugf("%s start contract %s with action deposit", p.stp.GetMode(), p.URL())
-
-		url := p.URL()
-		p.mutex.RLock()
-		height := p.CurrBlockL1
-		p.mutex.RUnlock()
-		dealInfo := p.genDepositInfo(height)
-
-		if len(dealInfo.SendInfo) != 0 {
-			dealInfo.SendTxIdMap = make(map[string]string)
-			var anchorTxs []*swire.MsgTx
-			for inUtxo, v := range dealInfo.SendInfo {
-				item, ok := p.history[inUtxo]
-				if !ok {
-					continue
-				}
-				h, _, _ := indexer.FromUtxoId(item.UtxoId)
-				output := p.GetInvokeOutput(item)
-				if output == nil {
-					return fmt.Errorf("contract deposit source %s is unavailable", inUtxo)
-				}
-				anchorTx, err := p.buildDepositAnchorTx(item.Id, output, v.Address, h, INVOKE_RESULT_DEPOSIT, takeDepositAnchor(p.URL(), inUtxo, l1))
-				if err != nil {
-					Log.Errorf("contract %s buildAndBroadcastAnchorTx %s failed, %v", url, output.OutPointStr, err)
-					return err
-				}
-				anchorTxs = append(anchorTxs, anchorTx)
-				dealInfo.SendTxIdMap[inUtxo] = anchorTx.TxID()
-			}
-
-			if len(anchorTxs) > 0 {
-				var err error
-				for i := 0; i < 3; i++ {
-					err = p.notifyAndSendDepositAnchorTxs(anchorTxs)
-					if err != nil {
-						if strings.Contains(err.Error(), ERR_MERKLE_ROOT_INCONSISTENT) {
-							// recalc
-							Log.Infof("contract %s notifyAndSendDepositAnchorTxs failed %v, recalculate merkle root and try again", url, err)
-							p.calcAssetMerkleRoot()
-						} else {
-							Log.Errorf("contract %s notifyAndSendDepositAnchorTxs failed %v, wait a second and try again", url, err)
-							// 服务端可能还没有同步到数据，需要多尝试几次，但不要卡太久
-							// time.Sleep(2 * time.Second)
-							continue
-						}
-					}
-					Log.Infof("contract %s notifyPeerDepositAnchorTxs completed", url)
-					break
-				}
-				if err != nil {
-					// 处理deposit异常
-					// 处理某些情况下，该utxo已经被花费了，只能在二层直接转
-					// targetUtxo := "649c3db46f8da14e46a9f1dd89a46d0554f2f8db1b70a1870ccec48a5d652119:0"
-					// info := dealInfo.SendInfo[targetUtxo]
-					// if len(dealInfo.SendInfo) == 1 && info != nil {
-					// 	Log.Infof("deposit try sendTx_SatsNet...")
-					// 	txId, err := p.sendTx_SatsNet(dealInfo, INVOKE_RESULT_DEPOSIT)
-					// 	if err != nil {
-					// 		Log.Errorf("contract %s sendTx_SatsNet %s failed %v", p.URL(), INVOKE_RESULT_DEPOSIT, err)
-					// 		// 下个区块再试
-					// 		return err
-					// 	}
-					// 	Log.Infof("deposit sendTx_SatsNet succeed: %s", txId)
-					// 	dealInfo.SendTxIdMap[targetUtxo] = txId
-					// 	dealInfo.TxId = txId
-					// 	dealInfo.Fee = DEFAULT_FEE_SATSNET
-					// } else {
-					Log.Errorf("contract %s deposit failed %v", url, err)
-					// 下个区块再试
-					return err
-					//}
-				}
-
-				p.updateWithDealInfo_deposit(dealInfo)
-				p.stp.SaveReservationWithLock(p.resv)
+func (p *SwapContractRuntime) withdrawRateLocked(height int) int64 {
+	asset := p.GetAssetName().String()
+	var rate int64
+	for _, items := range p.withdrawMap {
+		for _, item := range items {
+			if item.readyToWithdraw(height, asset) {
+				rate = max(rate, item.UnitPrice.Int64())
 			}
 		}
-
-		Log.Debugf("contract %s deposit completed", url)
-	} else {
-		Log.Debugf("server: waiting the deposit Tx of contract %s ", p.URL())
 	}
-
-	return nil
+	return rate
 }
 
 func (p *SwapContractRuntime) genWithdrawInfo(height int) *DealInfo {
@@ -4585,133 +4276,74 @@ func (p *SwapContractRuntime) genWithdrawInfo(height int) *DealInfo {
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
 
-	isRune := false
-	assetName := p.GetAssetName()
-	isRune = assetName.Protocol == indexer.PROTOCOL_NAME_RUNES
-	maxRecipients := 0
-	if isRune {
-		maxRecipients = 8
-	}
-
-	// 如果费率不同，优先处理高费率的交易
-	var highestFeeRate int64
-	for _, withdrawMap := range p.withdrawMap {
-		for _, item := range withdrawMap {
-			h, _, _ := indexer.FromUtxoId(item.UtxoId)
-			if h > height {
-				continue
-			}
-			if item.Finished() || item.Reason != INVOKE_REASON_NORMAL {
-				continue
-			}
-			highestFeeRate = max(highestFeeRate, item.UnitPrice.Int64())
-		}
-	}
-
-	maxHeight := 0
-	var totalValue int64
-	var totalAmt *Decimal                          // 资产数量
-	sendInfoMap := make(map[string]*SendAssetInfo) // key: address
-	itemIDs := make([]int64, 0)
-	for _, withdrawMap := range p.withdrawMap {
-		for _, item := range withdrawMap {
-			h, _, _ := indexer.FromUtxoId(item.UtxoId)
-			if h > height {
-				continue
-			}
-			if item.Finished() || item.Reason != INVOKE_REASON_NORMAL {
-				continue
-			}
-			if item.UnitPrice.Int64() < highestFeeRate {
-				continue
-			}
-			maxHeight = max(maxHeight, h)
-			itemIDs = appendDealItemID(itemIDs, item.Id)
-
-			destAddr := item.Address
-			if len(item.Padded) != 0 {
-				destAddr = string(item.Padded)
-			}
-
-			info, ok := sendInfoMap[destAddr]
-			if !ok {
-				info = &SendAssetInfo{
-					Address:   destAddr,
-					Value:     0,
-					AssetName: assetName,
-					AssetAmt:  nil,
-				}
-				sendInfoMap[destAddr] = info
-			}
-
-			info.AssetAmt = info.AssetAmt.Add(item.RemainingAmt)
-			info.Value += item.RemainingValue
-			totalAmt = totalAmt.Add(item.RemainingAmt)
-			totalValue += item.RemainingValue
-
-			if maxRecipients > 0 && len(sendInfoMap) == maxRecipients {
-				break // 其他后面再处理
+	asset := p.GetAssetName().String()
+	rate := p.withdrawRateLocked(height)
+	var items []*InvokeItem
+	for _, group := range p.withdrawMap {
+		for _, item := range group {
+			if item.readyToWithdraw(height, asset) && item.UnitPrice.Int64() == rate {
+				items = append(items, item)
 			}
 		}
 	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Id < items[j].Id })
+	return p.withdrawalDealLocked(items)
+}
 
-	if !isRune && len(sendInfoMap) > 0 {
-		n := int(STPAssetBindingSat(p.GetAssetNameV2()))
-		isPlainAsset := indexer.IsPlainAsset(assetName)
-		// 看看某个地址是否需要stub，
-		var not int
-		var need []string
-		for k, v := range sendInfoMap {
-			if isPlainAsset {
-				not++
-			} else {
-				if n != 0 && indexer.GetBindingSatNum(v.AssetAmt, uint32(n)) < 330 {
-					need = append(need, k)
-				} else {
-					not++
-				}
-			}
-		}
-		if not != 0 {
-			if len(need) > 0 {
-				// 先处理不需要stub的withdraw，所以把所有需要stub的删除
-				for _, addr := range need {
-					info, ok := sendInfoMap[addr]
-					if ok {
-						totalAmt = totalAmt.Sub(info.AssetAmt)
-						delete(sendInfoMap, addr) // 下次再处理
-					}
-				}
-			}
-		} else {
-			// 现在都是需要stub的
-			// 为了记录对应的输出，每次只处理一条
-			if len(need) > 0 {
-				for i := 1; i < len(need); i++ {
-					addr := need[i]
-					info, ok := sendInfoMap[addr]
-					if ok {
-						totalAmt = totalAmt.Sub(info.AssetAmt)
-						delete(sendInfoMap, addr) // 下次再处理
-					}
-				}
-			}
-		}
-	}
-
-	return &DealInfo{
-		SendInfo:          sendInfoMap,
-		ItemIDs:           itemIDs,
-		AssetName:         assetName,
-		TotalAmt:          totalAmt,
-		TotalValue:        totalValue,
+// 先按收款地址合并，再分批。只有实际进入本批输出的订单才能写入交易。
+func (p *SwapContractRuntime) withdrawalDealLocked(items []*InvokeItem) *DealInfo {
+	asset := p.GetAssetName()
+	deal := &DealInfo{
+		SendInfo:          make(map[string]*SendAssetInfo),
+		AssetName:         asset,
 		Reason:            INVOKE_RESULT_WITHDRAW,
-		Height:            maxHeight,
 		InvokeCount:       p.InvokeCount,
 		StaticMerkleRoot:  p.StaticMerkleRoot,
 		RuntimeMerkleRoot: p.CurrAssetMerkleRoot,
-		FeeRate:           highestFeeRate,
 	}
+	if len(items) == 0 {
+		return deal
+	}
+	deal.FeeRate = items[0].UnitPrice.Int64()
+	isRune := asset.Protocol == indexer.PROTOCOL_NAME_RUNES
+	for _, item := range items {
+		dest := item.withdrawDest()
+		out := deal.SendInfo[dest]
+		if out == nil {
+			if isRune && len(deal.SendInfo) >= 8 {
+				continue
+			}
+			out = &SendAssetInfo{Address: dest, AssetName: asset}
+			deal.SendInfo[dest] = out
+		}
+		out.Value += item.RemainingValue
+		out.AssetAmt = out.AssetAmt.Add(item.RemainingAmt)
+	}
+
+	// 先发送无需 stub 的输出；若全部需要 stub，每批只发一个地址。
+	if n := STPAssetBindingSat(p.GetAssetNameV2()); !isRune && !indexer.IsPlainAsset(asset) && n != 0 {
+		first := items[0].withdrawDest()
+		stub := deal.SendInfo[first]
+		for addr, out := range deal.SendInfo {
+			if indexer.GetBindingSatNum(out.AssetAmt, n) < 330 {
+				delete(deal.SendInfo, addr)
+			}
+		}
+		if len(deal.SendInfo) == 0 {
+			deal.SendInfo[first] = stub
+		}
+	}
+
+	for _, item := range items {
+		if deal.SendInfo[item.withdrawDest()] == nil {
+			continue
+		}
+		deal.Height = max(deal.Height, item.GetHeight())
+		deal.ItemIDs = append(deal.ItemIDs, item.Id)
+		deal.TotalAmt = deal.TotalAmt.Add(item.RemainingAmt)
+		deal.TotalValue += item.RemainingValue
+	}
+	return deal
 }
 
 func (p *SwapContractRuntime) updateItem(item *SwapHistoryItem, txId string, trader *TraderStatus) {
@@ -4722,7 +4354,7 @@ func (p *SwapContractRuntime) updateItem(item *SwapHistoryItem, txId string, tra
 	item.RemainingAmt = nil
 	item.RemainingValue = 0
 	item.Done = ITEM_STATUS_DEALT
-	SaveContractInvokeHistoryItem(p.stp.GetDB(), p.URL(), item)
+	p.writeOrder(item)
 	delete(p.history, item.InUtxo)
 
 	if trader != nil {
@@ -4731,10 +4363,75 @@ func (p *SwapContractRuntime) updateItem(item *SwapHistoryItem, txId string, tra
 	}
 }
 
-func (p *SwapContractRuntime) updateWithDealInfo_withdraw(dealInfo *DealInfo) {
+// 签名与结算只解析本次交易的 ID，不按当前收款地址或费率重新选单。
+// getItemFromBuck 可能加载缓存，调用方持有写锁。
+func (p *SwapContractRuntime) withdrawalByIDsLocked(deal *DealInfo) (*DealInfo, []*InvokeItem, error) {
+	if len(deal.ItemIDs) == 0 {
+		return nil, nil, fmt.Errorf("missing withdrawal item IDs")
+	}
+	asset := p.GetAssetName().String()
+	seen := make(map[int64]bool, len(deal.ItemIDs))
+	items := make([]*InvokeItem, 0, len(deal.ItemIDs))
+	for _, id := range deal.ItemIDs {
+		if id < 0 || id >= deal.InvokeCount || id >= p.InvokeCount || seen[id] {
+			return nil, nil, fmt.Errorf("invalid or duplicate withdrawal item %d", id)
+		}
+		seen[id] = true
+		history := p.getItemFromBuck(id)
+		if history == nil || history.Id != id || !history.readyToWithdraw(deal.Height, asset) {
+			return nil, nil, fmt.Errorf("invalid withdrawal item %d at height %d", id, deal.Height)
+		}
+		// 历史缓存可重新加载，按原始输入核对待处理订单，不能依赖指针相同。
+		item := p.withdrawMap[history.Address][id]
+		if item == nil || item.Id != id || item.Address != history.Address ||
+			item.InUtxo != history.InUtxo || item.FromL1 != history.FromL1 || !item.readyToWithdraw(deal.Height, asset) {
+			return nil, nil, fmt.Errorf("item %d is not a pending withdrawal at height %d", id, deal.Height)
+		}
+		if dest := item.withdrawDest(); dest == "" || dest == ADDR_OPRETURN || dest == p.ChannelAddr {
+			return nil, nil, fmt.Errorf("invalid withdrawal destination for item %d", id)
+		}
+		if len(items) != 0 && item.UnitPrice.Int64() != items[0].UnitPrice.Int64() {
+			return nil, nil, fmt.Errorf("mixed withdrawal fee rates")
+		}
+		items = append(items, item)
+	}
+	expected := p.withdrawalDealLocked(items)
+	if len(expected.ItemIDs) != len(items) || expected.Height != deal.Height {
+		return nil, nil, fmt.Errorf("withdrawal items do not form one batch at height %d", deal.Height)
+	}
+	return expected, items, nil
+}
+
+func (p *SwapContractRuntime) checkWithdrawal(deal *DealInfo) (*DealInfo, error) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
+	expected, _, err := p.withdrawalByIDsLocked(deal)
+	if err != nil {
+		return nil, err
+	}
+	if expected.FeeRate != p.withdrawRateLocked(deal.Height) {
+		return nil, fmt.Errorf("withdrawal does not use the highest pending fee rate")
+	}
+	return expected, nil
+}
+
+func (p *SwapContractRuntime) updateWithDealInfo_withdraw(dealInfo *DealInfo) error {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	expected, matched, err := p.withdrawalByIDsLocked(dealInfo)
+	if err != nil {
+		return err
+	}
+	if err := p.checkDealOutputs(dealInfo, expected.SendInfo); err != nil {
+		return err
+	}
+	p.applyWithdrawal(dealInfo, matched)
+	return nil
+}
+
+func (p *SwapContractRuntime) applyWithdrawal(dealInfo *DealInfo, matched []*InvokeItem) {
 	p.TotalWithdrawAssets = p.TotalWithdrawAssets.Add(dealInfo.TotalAmt)
 	p.TotalWithdrawSats += dealInfo.TotalValue
 	p.TotalWithdrawTx++
@@ -4742,89 +4439,13 @@ func (p *SwapContractRuntime) updateWithDealInfo_withdraw(dealInfo *DealInfo) {
 	p.TotalOutputAssets = p.TotalOutputAssets.Add(dealInfo.TotalAmt)
 	p.TotalOutputSats += dealInfo.TotalValue + dealInfo.Fee
 
-	height := dealInfo.Height
-	txId := dealInfo.TxId
-	url := p.URL()
-	// 通过height确定哪些item是需要处理的，然后更新对应的数据
-	sendToDest := make(map[string]bool)
-	for addr := range dealInfo.SendInfo {
-		if addr == ADDR_OPRETURN || addr == p.ChannelAddr {
-			continue
-		}
-		items, ok := p.withdrawMap[addr]
-		if !ok {
-			sendToDest[addr] = true // 可能是设置了destAddr的提取，另外处理
-			// 数据丢失？不应该出现这种情况
-			//Log.Errorf("updateWithDealInfo_withdraw can't find %s for txId %s", addr, dealInfo.TxId)
-			continue
-		}
-		trader := p.traderInfoMap[addr]
-
-		deletedItems := make([]int64, 0)
-		for id, item := range items {
-			h, _, _ := indexer.FromUtxoId(item.UtxoId)
-			if h > height {
-				continue
-			}
-			if item.AssetName != dealInfo.AssetName.String() {
-				continue
-			}
-			deletedItems = append(deletedItems, id)
-
-			// 更新对应数据
-			p.updateItem(item, txId, trader)
-		}
+	for _, item := range matched {
+		trader := p.traderInfoMap[item.Address]
+		p.updateItem(item, dealInfo.TxId, trader)
+		p.insertBuck(item)
+		removeItemFromMap(item, p.withdrawMap)
 		if trader != nil {
-			saveContractInvokerStatus(p.stp.GetDB(), url, trader)
-		}
-
-		for _, id := range deletedItems {
-			delete(items, id)
-		}
-		if len(items) == 0 {
-			delete(p.withdrawMap, addr)
-		}
-	}
-
-	// 处理设置了destAddr的提取
-	if len(sendToDest) != 0 {
-		deleteAddr := make([]string, 0)
-		for addr, items := range p.withdrawMap {
-			trader := p.traderInfoMap[addr]
-			deletedItems := make([]int64, 0)
-			for id, item := range items {
-				if item.Done >= ITEM_STATUS_DEALT {
-					continue
-				}
-				_, ok := sendToDest[string(item.Padded)]
-				if !ok {
-					continue
-				}
-
-				h, _, _ := indexer.FromUtxoId(item.UtxoId)
-				if h > height {
-					continue
-				}
-				if item.AssetName != dealInfo.AssetName.String() {
-					continue
-				}
-				deletedItems = append(deletedItems, id)
-				// 更新对应数据
-				p.updateItem(item, txId, trader)
-			}
-			if trader != nil {
-				saveContractInvokerStatus(p.stp.GetDB(), url, trader)
-			}
-
-			for _, id := range deletedItems {
-				delete(items, id)
-			}
-			if len(items) == 0 {
-				deleteAddr = append(deleteAddr, addr)
-			}
-		}
-		for _, addr := range deleteAddr {
-			delete(p.withdrawMap, addr)
+			p.writeTrader(trader)
 		}
 	}
 
@@ -4844,9 +4465,6 @@ func (p *SwapContractRuntime) withdraw() error {
 
 	// 发送
 	if p.resv.LocalIsInitiator() {
-		if len(p.withdrawMap) == 0 {
-			return nil
-		}
 		url := p.URL()
 
 		Log.Debugf("%s start contract %s with action withdraw", p.stp.GetMode(), url)
@@ -4860,7 +4478,7 @@ func (p *SwapContractRuntime) withdraw() error {
 			if len(dealInfo.SendInfo) != 0 {
 				// 发送费用已经从所有参与者扣除，但如果该交易的聪资产太少，就暂时不发送，等下次
 				//if dealInfo.TotalValue >= _valueLimit || len(dealInfo.SendInfo) >= _addressLimit {
-				txId, fee, stubFee, err := p.sendTx(dealInfo, INVOKE_RESULT_WITHDRAW, true, true, 0)
+				txId, _, stubFee, err := p.sendTx(dealInfo, INVOKE_RESULT_WITHDRAW, true, true, 0)
 				if err != nil {
 					if stubFee != 0 {
 						p.mutex.Lock()
@@ -4872,13 +4490,9 @@ func (p *SwapContractRuntime) withdraw() error {
 					// 下个区块再试
 					return err
 				}
-				// 调整fee
-				dealInfo.Fee = fee + stubFee
-				dealInfo.TxId = txId
-				// record
-				p.updateWithDealInfo_withdraw(dealInfo)
-				// 成功一步记录一步
-				p.stp.SaveReservationWithLock(p.resv)
+				if err := p.finishPayment(txId, stubFee); err != nil {
+					return err
+				}
 				Log.Infof("contract %s withdraw completed, %s", url, txId)
 				//}
 			} else {
@@ -5371,6 +4985,42 @@ func ParseInscribeInfo(txSignInfo []*wwire.TxSignInfo) ([]*InscribeInfo, map[str
 	return inscribes, preOutputs, nil
 }
 
+func (p *SwapContractRuntime) checkDealOutputs(dealInfo *DealInfo, expectedSendInfo map[string]*SendAssetInfo) error {
+	if dealInfo.Reason == INVOKE_RESULT_WITHDRAW && len(dealInfo.SendInfo) != len(expectedSendInfo) {
+		return fmt.Errorf("withdrawal must include every selected recipient")
+	}
+	for addr, infoInTx := range dealInfo.SendInfo {
+		if dealInfo.Reason != INVOKE_RESULT_WITHDRAW && (addr == ADDR_OPRETURN || addr == p.ChannelAddr) {
+			continue
+		}
+		infoExpected := expectedSendInfo[addr]
+		if infoExpected == nil || infoInTx == nil {
+			return fmt.Errorf("%s not allow send %v (expected %v) to %s", p.URL(), infoInTx, infoExpected, addr)
+		}
+
+		if infoInTx.AssetName.String() != infoExpected.AssetName.String() {
+			return fmt.Errorf("%s not allow send %s (expected %s) %s to %s", p.URL(),
+				infoInTx.AssetAmt.String(), infoExpected.AssetAmt.String(), infoInTx.AssetName.String(), addr)
+		}
+
+		if infoInTx.Value != infoExpected.Value {
+			return fmt.Errorf("%s not allow send sats value %d (expected %d) to %s",
+				p.URL(), infoInTx.Value, infoExpected.Value, addr)
+		}
+
+		if infoInTx.AssetAmt.Cmp(infoExpected.AssetAmt) != 0 {
+			return fmt.Errorf("%s not allow send asset amt %s (expected %s) to %s",
+				p.URL(), infoInTx.AssetAmt.String(), infoExpected.AssetAmt.String(), addr)
+		}
+	}
+	if dealInfo.Reason == INVOKE_RESULT_REFUND && len(dealInfo.SendInfo) != len(expectedSendInfo) {
+		return fmt.Errorf("%s refund output count differs: got %d, expected %d",
+			p.URL(), len(dealInfo.SendInfo), len(expectedSendInfo))
+	}
+
+	return nil
+}
+
 func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, error) {
 
 	// 内部自己锁
@@ -5390,7 +5040,7 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 		if !ok {
 			return nil, fmt.Errorf("not RemoteSignMoreData_Contract")
 		}
-		settlement := proofBackedPublicSettlement(p.runtime)
+		settlement := signingSettlement(p.runtime)
 		proofAnchor := settlement != nil && settlement.hasContractDepositAnchor(req)
 		if proofAnchor {
 			if req.Action != INVOKE_API_DEPOSIT {
@@ -5410,16 +5060,11 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 
 		// 1. 读取交易信息
 		if req.Action == INVOKE_API_DEPOSIT {
-			// deposit 特殊处理
-			dealInfo, err := p.genDepositInfoFromAnchorTxs(req)
-			if err == nil {
-				return dealInfo, nil
-			}
-			Log.Errorf("genDepositInfoFromAnchorTxs %s failed, %v", req.ContractURL, err)
-			if proofAnchor {
+			deal, err := p.genDepositInfoFromAnchorTxs(req)
+			if err != nil {
 				return nil, err
 			}
-			// 如果失败，可能走普通转账的deposit，尝试走下面的流程
+			return deal, nil
 		}
 
 		var dealInfo *DealInfo
@@ -5500,42 +5145,19 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 			expectedSendInfo = refundInfo.SendInfo
 
 		case INVOKE_RESULT_DEPOSIT:
-			dealInfo.Fee = 0 // anchorTx
-			info := p.genDepositInfo(dealInfo.Height)
-			if info != nil {
-				// deposit的key是InUtxo，需要修改为addr
-				expectedSendInfo = make(map[string]*SendAssetInfo)
-				for _, v := range dealInfo.SendInfo {
-					sendInfo, ok := expectedSendInfo[v.Address]
-					if !ok {
-						sendInfo = &SendAssetInfo{
-							Address:   v.Address,
-							AssetName: v.AssetName,
-						}
-						expectedSendInfo[v.Address] = sendInfo
-					}
-					sendInfo.Value += v.Value
-					sendInfo.AssetAmt = sendInfo.AssetAmt.Add(v.AssetAmt)
-				}
-			}
+			return nil, fmt.Errorf("deposit requires an anchor transaction")
 
 		case INVOKE_RESULT_WITHDRAW:
 			var info *DealInfo
 			if settlement != nil {
-				var err error
 				info, err = settlement.planContractWithdrawal(p, dealInfo.Height, dealInfo.ItemIDs)
-				if err != nil {
-					return nil, err
-				}
-				if len(info.SendInfo) != len(dealInfo.SendInfo) {
-					return nil, fmt.Errorf("withdrawal must include every selected recipient")
-				}
 			} else {
-				info = p.genWithdrawInfo(dealInfo.Height)
+				info, err = p.checkWithdrawal(dealInfo)
 			}
-			if info != nil {
-				expectedSendInfo = info.SendInfo
+			if err != nil {
+				return nil, err
 			}
+			expectedSendInfo = info.SendInfo
 			// 调整fee
 			n := int(STPAssetBindingSat(p.GetAssetNameV2()))
 			if n == 0 {
@@ -5567,40 +5189,8 @@ func (p *SwapContractRuntime) AllowPeerAction(action string, param any) (any, er
 			return nil, fmt.Errorf("not expected contract invoke reason %s", dealInfo.Reason)
 		}
 
-		// if len(sendInfo) != len(expectedSendInfo) {
-		// 	return fmt.Errorf("count of address is different %d %d", len(sendInfo), len(expectedSendInfo))
-		// }
-
-		for addr, infoInTx := range dealInfo.SendInfo {
-			if addr == ADDR_OPRETURN {
-				continue
-			}
-			if addr == p.ChannelAddr {
-				continue
-			}
-			infoExpected, ok := expectedSendInfo[addr]
-			if !ok {
-				return nil, fmt.Errorf("%s not allow send %v (expected %v) to %s", p.URL(), infoInTx, infoExpected, addr)
-			}
-
-			if infoInTx.AssetName.String() != infoExpected.AssetName.String() {
-				return nil, fmt.Errorf("%s not allow send %s (expected %s) %s to %s", p.URL(),
-					infoInTx.AssetAmt.String(), infoExpected.AssetAmt.String(), infoInTx.AssetName.String(), addr)
-			}
-
-			if infoInTx.Value != infoExpected.Value {
-				return nil, fmt.Errorf("%s not allow send sats value %d (expected %d) to %s",
-					p.URL(), infoInTx.Value, infoExpected.Value, addr)
-			}
-
-			if infoInTx.AssetAmt.Cmp(infoExpected.AssetAmt) != 0 {
-				return nil, fmt.Errorf("%s not allow send asset amt %s (expected %s) to %s",
-					p.URL(), infoInTx.AssetAmt.String(), infoExpected.AssetAmt.String(), addr)
-			}
-		}
-		if dealInfo.Reason == INVOKE_RESULT_REFUND && len(dealInfo.SendInfo) != len(expectedSendInfo) {
-			return nil, fmt.Errorf("%s refund output count differs: got %d, expected %d",
-				p.URL(), len(dealInfo.SendInfo), len(expectedSendInfo))
+		if err := p.checkDealOutputs(dealInfo, expectedSendInfo); err != nil {
+			return nil, err
 		}
 
 		// 3. 检查其他相关交易的有效性
@@ -5826,7 +5416,9 @@ func (p *SwapContractRuntime) SetPeerActionResult(action string, param any) {
 			p.updateWithDealInfo_refund(dealInfo)
 
 		case INVOKE_RESULT_DEPOSIT:
-			p.updateWithDealInfo_deposit(dealInfo)
+			p.noteDepositBroadcast(dealInfo.SendTxIdMap)
+			p.stp.SaveReservationWithLock(p.resv)
+			return
 
 		case INVOKE_RESULT_WITHDRAW:
 			fee, ok := p.stubFeeMap[dealInfo.InvokeCount]
@@ -5834,7 +5426,10 @@ func (p *SwapContractRuntime) SetPeerActionResult(action string, param any) {
 				dealInfo.Fee += fee
 				delete(p.stubFeeMap, dealInfo.InvokeCount)
 			}
-			p.updateWithDealInfo_withdraw(dealInfo)
+			if err := p.updateWithDealInfo_withdraw(dealInfo); err != nil {
+				Log.Errorf("withdrawal %s: %v", dealInfo.TxId, err)
+				return
+			}
 
 		case INVOKE_RESULT_REMOVELIQUIDITY:
 			p.updateWithDealInfo_removeLiquidity(dealInfo)
@@ -5870,247 +5465,6 @@ func (p *SwapContractRuntime) SetPeerActionResult(action string, param any) {
 	}
 }
 
-func (p *SwapContractRuntime) genDepositInfoFromResultTx(tx *swire.MsgTx, details *InvokeResultMore) (*DealInfo, error) {
-	bindOutputs := GetChainParam_SatsNet().POSV2Active(int32(p.CurrBlock))
-	data, _, err := CheckAnchorTxSig(tx, bindOutputs)
-	if err != nil {
-		return nil, err
-	}
-
-	destAddr, err := AddrFromPkScript_SatsNet(tx.TxOut[0].PkScript)
-	if err != nil {
-		return nil, err
-	}
-
-	items, ok := p.depositMap[destAddr]
-	if !ok {
-		return nil, fmt.Errorf("invalid destination address %s", destAddr)
-	}
-
-	itemIDs := details.ItemIDs
-	sendInfoMap := make(map[string]*SendAssetInfo)
-	sendTxIdMap := make(map[string]string)
-	var totalAmt *Decimal
-	var totalValue int64
-	maxHeight := details.Height
-	found := false
-	policy := publicDepositPolicy(p.runtime)
-	for _, item := range items {
-		if item.InUtxo != data.Utxo {
-			continue
-		}
-		if item.Finished() || item.Reason != INVOKE_REASON_NORMAL {
-			continue
-		}
-		h, _, _ := indexer.FromUtxoId(item.UtxoId)
-		if maxHeight != 0 && h > maxHeight {
-			continue
-		}
-		maxHeight = max(maxHeight, h)
-		value := item.RemainingValue
-		if policy != nil {
-			value = policy.l1DepositAnchoredValue(value, data.Value)
-		}
-		sendInfoMap[item.InUtxo] = &SendAssetInfo{
-			Address:   item.Address,
-			Value:     value,
-			AssetName: p.GetAssetName(),
-			AssetAmt:  item.RemainingAmt.Clone(),
-		}
-		sendTxIdMap[item.InUtxo] = tx.TxID()
-		itemIDs = appendDealItemID(itemIDs, item.Id)
-		totalAmt = totalAmt.Add(item.RemainingAmt)
-		totalValue += value
-		found = true
-		break
-	}
-	if !found {
-		return nil, fmt.Errorf("can't find deposit item %s", data.Utxo)
-	}
-
-	return &DealInfo{
-		SendInfo:    sendInfoMap,
-		SendTxIdMap: sendTxIdMap,
-		ItemIDs:     itemIDs,
-		AssetName:   p.GetAssetName(),
-		TotalAmt:    totalAmt,
-		TotalValue:  totalValue,
-		Reason:      INVOKE_RESULT_DEPOSIT,
-		Height:      maxHeight,
-		TxId:        tx.TxID(),
-		Fee:         DEFAULT_FEE_SATSNET,
-	}, nil
-}
-
-// 获取deposit数据，同时做检查
-func (p *SwapContractRuntime) genDepositInfoFromAnchorTxs(req *wwire.RemoteSignMoreData_Contract) (*DealInfo, error) {
-	// anchorTxs
-
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-
-	assetName := p.GetAssetName()
-	policy := publicDepositPolicy(p.runtime)
-	maxHeight := 0
-	var totalValue int64
-	var totalAmt *Decimal                          // 资产数量
-	sendInfoMap := make(map[string]*SendAssetInfo) // key: inUtxo
-	sendTxIdMap := make(map[string]string)
-	itemIDs := make([]int64, 0)
-	var dispatchChecks []func([]*swire.MsgTx) error
-	for _, tx := range req.Tx {
-		if tx.L1Tx {
-			return nil, fmt.Errorf("not anchor TX")
-		}
-		tx, err := DecodeMsgTx_SatsNet(tx.Tx)
-		if err != nil {
-			return nil, err
-		}
-		bindOutputs, err := p.stp.GetWalletMgr().AnchorOutputsActive()
-		if err != nil {
-			return nil, err
-		}
-		anchorData, _, err := CheckAnchorTxSig(tx, bindOutputs)
-		if err != nil {
-			Log.Errorf("CheckAnchorPkScript %s failed", tx.TxID())
-			return nil, err
-		}
-		var dispatch stpDepositDispatch
-		if adapter := proofBackedPublicSettlement(p.runtime); adapter != nil {
-			dispatch, err = adapter.prepareContractDepositDispatch(&p.ContractRuntimeBase, tx)
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		// 进一步检查输出的invoice
-		targetHeight := 0
-		for _, txOut := range tx.TxOut {
-			if sindexer.IsOpReturn(txOut.PkScript) {
-				ctype, data, err := sindexer.ReadDataFromNullDataScript(txOut.PkScript)
-				if err == nil {
-					switch ctype {
-					case sindexer.CONTENT_TYPE_INVOKERESULT:
-						url, r, h, err := ParseContractResultInvoice(data)
-						if err != nil {
-							Log.Errorf("ParseContractResultInvoice failed, %v", err)
-							return nil, err
-						}
-						if url != p.URL() {
-							if url != p.RelativePath() {
-								return nil, fmt.Errorf("%s not expected contract invoke result tx %s", url, tx.TxID())
-							}
-						}
-						more, err := ParseInvokeResultMore(h)
-						if err != nil {
-							return nil, err
-						}
-						if r != INVOKE_RESULT_DEPOSIT {
-							return nil, fmt.Errorf("%s is not a deposit anchor tx", tx.TxID())
-						}
-
-						targetHeight = more.Height
-					}
-				}
-			}
-		}
-
-		// 到这里可以确定是一个anchorTx，第一个输出是目标地址
-		destAddr, err := AddrFromPkScript_SatsNet(tx.TxOut[0].PkScript)
-		if err != nil {
-			Log.Errorf("AddressFromPkScript %s failed, %v", tx.TxID(), err)
-			return nil, err
-		}
-		items, ok := p.depositMap[destAddr]
-		if !ok {
-			return nil, fmt.Errorf("invalid destination address %s", destAddr)
-		}
-
-		bFound := false
-		for _, item := range items {
-			if item.InUtxo == anchorData.Utxo {
-				if item.Finished() || item.Reason != INVOKE_REASON_NORMAL {
-					continue
-				}
-				h, _, _ := indexer.FromUtxoId(item.UtxoId)
-				if h > targetHeight {
-					continue
-				}
-				if dispatch != nil {
-					if h <= 0 {
-						return nil, errL1BranchRecoveryInProgress
-					}
-					if err := dispatch(h, []*swire.MsgTx{tx}); err != nil {
-						return nil, err
-					}
-					dispatchChecks = append(dispatchChecks, func(signed []*swire.MsgTx) error {
-						return dispatch(h, signed)
-					})
-				}
-				maxHeight = max(maxHeight, h)
-
-				if item.AssetName == indexer.ASSET_PLAIN_SAT.String() {
-					if len(anchorData.Assets) != 0 {
-						return nil, fmt.Errorf("%s assets should be empty", tx.TxID())
-					}
-					if item.RemainingValue != anchorData.Value {
-						return nil, fmt.Errorf("%s invalid value %d, expected %d", tx.TxID(), anchorData.Value, item.RemainingValue)
-					}
-				} else {
-					if len(anchorData.Assets) != 1 {
-						return nil, fmt.Errorf("%s should be only one asset", tx.TxID())
-					}
-					value := indexer.GetBindingSatNum(item.RemainingAmt, STPAssetBindingSat(p.GetAssetNameV2()))
-					if value != anchorData.Value {
-						return nil, fmt.Errorf("%s invalid value %d, expected %d", tx.TxID(), anchorData.Value, value)
-					}
-					assetInfo := anchorData.Assets[0]
-					if assetInfo.Name.String() != item.AssetName {
-						return nil, fmt.Errorf("%s invalid asset name %s, expected %s", tx.TxID(), assetInfo.Name.String(), item.AssetName)
-					}
-					if assetInfo.Amount.Cmp(item.RemainingAmt) != 0 {
-						return nil, fmt.Errorf("%s invalid asset amt %s, expected %s", tx.TxID(), assetInfo.Amount.String(), item.RemainingAmt.String())
-					}
-				}
-
-				value := item.RemainingValue
-				if policy != nil {
-					value = policy.l1DepositAnchoredValue(value, anchorData.Value)
-				}
-				sendInfoMap[item.InUtxo] = &SendAssetInfo{
-					Address:   item.Address,
-					Value:     value,
-					AssetName: assetName,
-					AssetAmt:  item.RemainingAmt.Clone(),
-				}
-				sendTxIdMap[item.InUtxo] = tx.TxID()
-				itemIDs = appendDealItemID(itemIDs, item.Id)
-				totalAmt = totalAmt.Add(item.RemainingAmt)
-				totalValue += value
-				bFound = true
-			}
-		}
-		if !bFound {
-			return nil, fmt.Errorf("can't find deposit itme %s", anchorData.Utxo)
-		}
-	}
-
-	return &DealInfo{
-		SendInfo:             sendInfoMap,
-		SendTxIdMap:          sendTxIdMap,
-		ItemIDs:              itemIDs,
-		AssetName:            assetName,
-		TotalAmt:             totalAmt,
-		TotalValue:           totalValue,
-		Reason:               INVOKE_RESULT_DEPOSIT,
-		Height:               maxHeight,
-		InvokeCount:          req.InvokeCount,
-		StaticMerkleRoot:     req.StaticMerkleRoot,
-		RuntimeMerkleRoot:    req.RuntimeMerkleRoot,
-		assetDepositDispatch: dispatchChecks,
-	}, nil
-}
-
 func (p *SwapContractRuntime) HandleInvokeResult_SatsNet(tx *swire.MsgTx, vout int, result string, more string) {
 	if settlement := proofBackedPublicSettlement(p.runtime); settlement != nil && settlement.deferPublicInvokeResult(result) {
 		return
@@ -6119,7 +5473,7 @@ func (p *SwapContractRuntime) HandleInvokeResult_SatsNet(tx *swire.MsgTx, vout i
 		return
 	}
 
-	details, err := ParseInvokeResultMore(more)
+	_, err := ParseInvokeResultMore(more)
 	if err != nil {
 		Log.Errorf("HandleInvokeResult_SatsNet %s ParseInvokeResultMore failed, %v", tx.TxID(), err)
 		return
@@ -6130,8 +5484,6 @@ func (p *SwapContractRuntime) HandleInvokeResult_SatsNet(tx *swire.MsgTx, vout i
 	case INVOKE_RESULT_DEAL, INVOKE_RESULT_REFUND, INVOKE_RESULT_WITHDRAW,
 		INVOKE_RESULT_REMOVELIQUIDITY, INVOKE_RESULT_PROFIT:
 		dealInfo, err = p.genSendInfoFromTx_SatsNet(tx, false)
-	case INVOKE_RESULT_DEPOSIT:
-		dealInfo, err = p.genDepositInfoFromResultTx(tx, details)
 	default:
 		return
 	}
@@ -6149,10 +5501,11 @@ func (p *SwapContractRuntime) HandleInvokeResult_SatsNet(tx *swire.MsgTx, vout i
 		p.updateWithDealInfo_swap(dealInfo)
 	case INVOKE_RESULT_REFUND:
 		p.updateWithDealInfo_refund(dealInfo)
-	case INVOKE_RESULT_DEPOSIT:
-		p.updateWithDealInfo_deposit(dealInfo)
 	case INVOKE_RESULT_WITHDRAW:
-		p.updateWithDealInfo_withdraw(dealInfo)
+		if err := p.updateWithDealInfo_withdraw(dealInfo); err != nil {
+			Log.Errorf("withdrawal %s: %v", dealInfo.TxId, err)
+			return
+		}
 	case INVOKE_RESULT_REMOVELIQUIDITY:
 		p.updateWithDealInfo_removeLiquidity(dealInfo)
 	case INVOKE_RESULT_PROFIT:

@@ -338,6 +338,8 @@ type RGB11AddressSendRequest struct {
 const WalletSnapshotVersion uint32 = 1
 
 type RGB11WalletSnapshot struct {
+	// Non-serialized read set. Only present on an in-process local edit.
+	window            *localWindow
 	Version           uint32           `json:"version"`
 	WalletID          string           `json:"wallet_id"`
 	AccountIndex      uint32           `json:"account_index"`

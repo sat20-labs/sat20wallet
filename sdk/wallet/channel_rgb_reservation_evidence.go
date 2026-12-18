@@ -88,20 +88,86 @@ type stpRGBReservationEvidence struct {
 	ownSplice          *ownSpliceMaterial
 }
 
-var _ stpChannelReservationState = (*stpRGBReservationEvidence)(nil)
-
-func (f *stpRGBReservationEvidence) reservationView() stpAssetEvidenceView {
-	if f == nil {
-		return nil
-	}
-	return f.useView()
+// ChannelReservationEvidence is opaque, request-scoped runtime state. The
+// handle keeps verified peer funding for the lifetime of the request. It is
+// intentionally absent from persisted reservations and wire requests.
+type ChannelReservationEvidence struct {
+	protocol    string
+	ordinary    bool
+	state       *stpRGBReservationEvidence
+	peerFunding *stpPeerSpliceFunding
 }
 
-func (f *stpRGBReservationEvidence) cloneReservationState() stpChannelReservationState {
-	if f == nil {
+func wrapChannelReservationEvidence(protocol string, state *stpRGBReservationEvidence, err error) (*ChannelReservationEvidence, error) {
+	if err != nil || state == nil {
+		return nil, err
+	}
+	return &ChannelReservationEvidence{protocol: protocol, state: state}, nil
+}
+
+func (e *ChannelReservationEvidence) stateForProtocol(protocol string) (*stpRGBReservationEvidence, error) {
+	if e == nil {
+		return nil, nil
+	}
+	if protocol != rgb11wallet.Protocol || e.protocol != protocol || e.state == nil {
+		return nil, fmt.Errorf("channel evidence belongs to a different protocol or has no captured state")
+	}
+	return e.state, nil
+}
+
+// ValidateForChannel runs under the original business lock, before mutation.
+// No handle is required for an ordinary, entirely indexer-backed channel.
+func (e *ChannelReservationEvidence) ValidateForChannel(channel *Channel, request []byte) error {
+	if e == nil {
 		return nil
 	}
-	return f.Clone()
+	state, err := e.stateForProtocol(e.protocol)
+	if err != nil {
+		return err
+	}
+	if channel != nil {
+		if err := e.validateProtocolContext(channel, channel.LocalCommitment, channel.RemoteCommitment); err != nil {
+			return err
+		}
+	}
+	return state.ValidateForChannel(channel, request)
+}
+
+// Clone lets a detached commitment calculation own its mutable state without
+// repeating preparation or clearing an existing validation failure.
+func (e *ChannelReservationEvidence) Clone() *ChannelReservationEvidence {
+	if e == nil {
+		return nil
+	}
+	copy := &ChannelReservationEvidence{protocol: e.protocol, peerFunding: e.peerFunding}
+	if e.state != nil {
+		copy.state = e.state.Clone()
+	}
+	return copy
+}
+
+func (e *ChannelReservationEvidence) useView() stpAssetEvidenceView {
+	if e == nil || e.protocol == "" || e.state == nil {
+		return nil
+	}
+	return e.state.useView()
+}
+
+func (e *ChannelReservationEvidence) retainsClosedFunding() bool {
+	view := e.useView()
+	return view != nil && view.retainsClosedFunding()
+}
+
+func (e *ChannelReservationEvidence) oldObligationView(channel *Channel) (stpAssetEvidenceView, error) {
+	if e == nil || e.protocol == "" || e.state == nil {
+		return nil, fmt.Errorf("missing previous channel evidence")
+	}
+	if channel != nil {
+		if err := e.validateProtocolContext(channel, channel.RemoteCommitment); err != nil {
+			return nil, err
+		}
+	}
+	return e.state.oldObligationView(channel)
 }
 
 type stpRGBFundingName struct {

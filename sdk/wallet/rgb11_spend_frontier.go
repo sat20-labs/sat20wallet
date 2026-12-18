@@ -20,7 +20,7 @@ func (p *rgb11Manager) pinRGB11RecoverySpends(ctx context.Context, current *RGB1
 	if len(resolved.spendBlocks) == 0 && len(resolved.spliceReanchors) == 0 && !resolved.pinSpliceBranch && settlement == nil && recipient == nil {
 		return ctx, nil
 	}
-	if p.utxoLockerL1 == nil {
+	if p.Manager.utxoLockerL1 == nil {
 		return ctx, ErrRGB11Inconsistent
 	}
 	owner := p.accountManagementOwner()
@@ -41,12 +41,12 @@ func (p *rgb11Manager) pinRGB11RecoverySpends(ctx context.Context, current *RGB1
 	}
 
 	// Do not hold the frontier across Locker, or either across RPC.
-	p.utxoLockerL1.mutex.RLock()
+	p.Manager.utxoLockerL1.mutex.RLock()
 	existing := make(map[string]int64, len(resolved.spendBlocks))
 	for point := range resolved.spendBlocks {
-		existing[point] = p.utxoLockerL1.confirmedCarrierSpends[point]
+		existing[point] = p.Manager.utxoLockerL1.confirmedCarrierSpends[point]
 	}
-	p.utxoLockerL1.mutex.RUnlock()
+	p.Manager.utxoLockerL1.mutex.RUnlock()
 
 	owner.l1CarrierFrontierMu.Lock()
 	window, err := p.checkRGB11SpendFrontierLocked(guard)
@@ -86,10 +86,7 @@ func (p *rgb11Manager) pinRGB11RecoverySpends(ctx context.Context, current *RGB1
 		if err != nil {
 			return ctx, err
 		}
-		proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(local.Records)
-		if err != nil {
-			return ctx, err
-		}
+		proofs := local.Proofs
 		history, live := make(map[string]bool), make(map[string]bool)
 		for _, proof := range proofs {
 			if !plan.UnverifiedSpends[proof.OutPoint] {

@@ -268,23 +268,18 @@ func (p *Manager) replaceChannelFromPeer(channel *Channel, localWallet common.Wa
 				return err
 			}
 		}
-		// The peer snapshot is validated as detached input above; persist the
-		// ordinary local channel and its input claims atomically, with its RGB
-		// material owned by the local RGB store rather than the channel row.
-		if err := p.saveRuntimeChannel(channel, canStoreRGBChan(&channel.ChannelInDB)); err != nil {
+		// Non-ready peer snapshots are durable only. Keep the current
+		// channel installed until the new commitment is ready.
+		var replace *Channel
+		if channel.Status == CS_READY {
+			replace = current
+		}
+		stored, err := p.installStoredFrame(channel, replace)
+		if err != nil {
 			return err
 		}
+		channel = stored
 		if channel.Status == CS_READY {
-			channel.stripOwnedRGBLive()
-			if current != nil {
-				// Preserve the runtime pointer for operations already waiting on
-				// its mutex; they must see the new state when they acquire it.
-				current.ChannelInDB = channel.ChannelInDB
-				current.rgbOwnerRef.Store(channel.rgbOwnerRef.Load())
-				current.PeerRPC = channel.PeerRPC
-				current.localWallet = channel.localWallet
-				channel = current
-			}
 			p.installChannelLocked(channel)
 		}
 		return nil

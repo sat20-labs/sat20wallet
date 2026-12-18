@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/wire"
@@ -28,7 +29,7 @@ func (p *rgb11Manager) importObservedRGB11PoolTransfer(ctx context.Context, sour
 
 func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *RGB11ChannelSource,
 	reconcile bool) (*RGB11ImportResult, error) {
-	if p == nil || p.projectionStore == nil || p.evidence == nil || p.wallet == nil || source == nil || source.Output == nil {
+	if p == nil || p.projectionStore == nil || p.evidence == nil || p.scopeAccount().Wallet == nil || source == nil || source.Output == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	evidence := p.evidence
@@ -87,14 +88,17 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 	if err != nil {
 		return nil, err
 	}
-	var current *RGB11WalletSnapshot
-	if reconcile {
-		// Complete already-persisted material is revalidated together with
-		// the recorded settlement below. A cached old-proof fault must not
-		// prevent its exact, authenticated consumer from entering the candidate.
-		current, err = p.readRGB11Local(walletID)
-	} else {
-		current, _, err = p.readRGB11StrictSnapshot(walletID, true)
+	seed := rgbSelection{txs: []string{tx.TxID()}, points: []string{source.Output.OutPointStr}}
+	for _, input := range tx.TxIn {
+		seed.points = append(seed.points, input.PreviousOutPoint.String())
+	}
+	seed.addReceipt(history.MaterialReceipt)
+	current, err := p.readRGBWindow(walletID, seed)
+	if err == nil && !reconcile {
+		if faults := p.rgb11ScopeState().ProofFaults; len(faults) > 0 {
+			return nil, rgb11BackupFaults(faults)
+		}
+		err = rgb11wallet.ValidateWalletSnapshot(current)
 	}
 	if err != nil {
 		return nil, err
@@ -110,10 +114,7 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 	if err != nil {
 		return nil, err
 	}
-	previousProofs, err := rgb11wallet.ProofsFromProjectionSnapshot(local.Records)
-	if err != nil {
-		return nil, err
-	}
+	previousProofs := local.Proofs
 	previousOutputs := local.Outputs
 	for _, input := range tx.TxIn {
 		if local.Points[input.PreviousOutPoint.String()] {
@@ -358,6 +359,12 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 		}
 	} else if changed {
 		if _, err := p.applyRGB11CandidateSnapshot(ctx, current, &candidate); err != nil {
+			// A lagging Bootstrap needs a block notification. Leave the
+			// withdrawal pending and let the next callback verify it afresh.
+			if errors.Is(err, errRGB11CoreBehind) && p.accountManagementOwner().IsBootstrapMode() &&
+				isRGB11WithdrawChange(ctx, source) {
+				return nil, err
+			}
 			return nil, rgb11ProjectionPublicationError(err)
 		}
 		p.accountManagementOwner().NotifyAccountChanged()

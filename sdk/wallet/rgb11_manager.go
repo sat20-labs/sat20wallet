@@ -76,21 +76,21 @@ func (e *RGB11BroadcastPersistenceError) Is(target error) bool {
 	return target == ErrRGB11BroadcastPersistence
 }
 
-// rgb11Manager owns the wallet-local RGB11 runtime and synchronization state.
-// It embeds the outer wallet Manager only as an infrastructure host; all RGB11
-// behavior is implemented on this dedicated manager and exposed by thin API
-// forwarding methods in rgb11_api.go.
+// The selected manager and fixed operation scopes share one wallet host,
+// one reservation gate and one registry. A fixed scope never follows UI
+// changes, including while a network request is in flight.
 type rgb11Manager struct {
-	*Manager
+	Manager           *Manager
+	account           *localRGB11Account
 	projectionStore   *rgb11wallet.ProjectionStore
 	engineStore       *rgb11wallet.EngineStore
 	engine            *corewallet.Engine
 	evidence          rgb11wallet.BitcoinEvidenceProvider
 	rejectLists       RGB11RejectListProvider
 	consistencyStatus string
-	accountOwner      *Manager
 	scopeStates       *rgb11ScopeStateRegistry
 	channelSend       *rgb11ChannelSendContext
+	payout            *rgb11PayoutCheck
 	rgb11DepositMemo  []byte
 	launchInputClaim  *rgb11LaunchInputClaim
 	preview           *rgb11DirectPreview
@@ -98,6 +98,41 @@ type rgb11Manager struct {
 
 func newRGB11Manager(owner *Manager, database indexer.KVDB, locker *UtxoLocker,
 	evidence rgb11wallet.BitcoinEvidenceProvider) (*rgb11Manager, error) {
+	return openRGB11Scope(owner, database, locker, evidence, newRGB11ScopeStateRegistry(), nil)
+}
+
+func (p *Manager) newScopedRGB11Manager(account localRGB11Account) (*rgb11Manager, error) {
+	if account.Wallet == nil || account.Wallet.GetAddress() == "" {
+		return nil, ErrRGB11WalletLocked
+	}
+	root := p.rgbManager
+	if root == nil {
+		return nil, ErrRGB11Inconsistent
+	}
+	scope, err := openRGB11Scope(p, p.db, p.utxoLockerL1, root.evidence, root.scopeStates, &account)
+	if err != nil {
+		return nil, err
+	}
+	scope.rejectLists = root.rejectLists
+	return scope, nil
+}
+
+func (p *rgb11Manager) scopeAccount() localRGB11Account {
+	if p.account != nil {
+		return *p.account
+	}
+	if p.Manager == nil {
+		return localRGB11Account{}
+	}
+	a := localRGB11Account{Wallet: p.Manager.wallet}
+	if s := p.Manager.status; s != nil {
+		a.WalletID, a.AccountIndex = s.CurrentWallet, s.CurrentAccount
+	}
+	return a
+}
+
+func openRGB11Scope(owner *Manager, database indexer.KVDB, locker *UtxoLocker,
+	evidence rgb11wallet.BitcoinEvidenceProvider, registry *rgb11ScopeStateRegistry, account *localRGB11Account) (*rgb11Manager, error) {
 	projectionStore := rgb11wallet.NewProjectionStore(database, locker)
 	engineStore := rgb11wallet.NewEngineStore(database)
 	engine, err := corewallet.NewEngine(engineStore)
@@ -110,12 +145,16 @@ func newRGB11Manager(owner *Manager, database indexer.KVDB, locker *UtxoLocker,
 		engineStore:     engineStore,
 		engine:          engine,
 		evidence:        evidence,
-		accountOwner:    owner,
-		scopeStates:     newRGB11ScopeStateRegistry(),
+		scopeStates:     registry,
+		account:         account,
 	}
 	projectionStore.SetReservationPersistence(manager)
-	projectionStore.SetAssetChangeHook(manager.invalidateL1AssetScope)
 	engineStore.SetReservationPersistence(manager)
+	if account != nil {
+		if err := manager.selectRGB11Scope(); err != nil {
+			return nil, err
+		}
+	}
 	return manager, nil
 }
 
@@ -127,33 +166,37 @@ func rejectRGB11STPAsset(asset *indexer.AssetName) error {
 }
 
 func (p *rgb11Manager) selectRGB11Scope() error {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil ||
-		p.rgbManager.engineStore == nil {
+	if p == nil || p.projectionStore == nil ||
+		p.engineStore == nil {
 		return rgb11wallet.ErrWalletScope
 	}
 	// Clear the previous scope first.  If the new identity is incomplete or
 	// inconsistent, RGB11 operations must fail instead of continuing to write
 	// into the previously selected wallet's local namespace.
-	p.rgbManager.projectionStore.ClearScope()
-	p.rgbManager.engineStore.ClearScope()
-	if p.status == nil || p.wallet == nil || p.status.CurrentWallet == 0 ||
-		p.wallet.GetSubAccount() != p.status.CurrentAccount {
+	p.projectionStore.ClearScope()
+	p.engineStore.ClearScope()
+	a := p.scopeAccount()
+	if a.Wallet == nil || a.WalletID == 0 || a.Wallet.GetSubAccount() != a.AccountIndex {
 		return rgb11wallet.ErrWalletScope
 	}
-	info := p.walletInfoMap[p.status.CurrentWallet]
-	if info == nil || info.Id != p.status.CurrentWallet || info.Wallet == nil ||
-		walletFingerprint(info.Wallet) != walletFingerprint(p.wallet) {
+	if p.account == nil {
+		info := p.Manager.walletInfoMap[a.WalletID]
+		if info == nil || info.Id != a.WalletID || info.Wallet == nil ||
+			walletFingerprint(info.Wallet) != walletFingerprint(a.Wallet) {
+			return rgb11wallet.ErrWalletScope
+		}
+	} else if a.Address != "" && a.Wallet.GetAddress() != a.Address {
 		return rgb11wallet.ErrWalletScope
 	}
-	scope := rgb11StorageScope(p.status.CurrentWallet, p.status.CurrentAccount)
-	if err := p.rgbManager.projectionStore.SetScope(scope); err != nil {
+	scope := rgb11StorageScope(a.WalletID, a.AccountIndex)
+	if err := p.projectionStore.SetScope(scope); err != nil {
 		return err
 	}
-	if err := p.rgbManager.engineStore.SetScope(scope); err != nil {
-		p.rgbManager.projectionStore.ClearScope()
+	if err := p.engineStore.SetScope(scope); err != nil {
+		p.projectionStore.ClearScope()
 		return err
 	}
-	p.rgbManager.publishSelectedAssetScope(scope)
+	p.publishSelectedAssetScope(scope)
 
 	return nil
 }
@@ -217,36 +260,8 @@ func checkRGB11PendingTxInputs(pending *rgb11wallet.PendingTransfer, exactInputs
 	return nil
 }
 
-func (p *rgb11Manager) rgb11ExpectedInputs() (map[string]string, error) {
-	transfers, err := p.rgbManager.projectionStore.ListTransfers()
-	if err != nil {
-		return nil, err
-	}
-	expected := make(map[string]string)
-	for _, state := range transfers {
-		if !rgb11TransferHasExpectedSpend(state) {
-			continue
-		}
-		pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(state.TransferID)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateRGB11PendingTransaction(pending); err != nil {
-			return nil, err
-		}
-		for _, outpoint := range state.InputOutPoints {
-			if txid := expected[outpoint]; txid != "" && txid != state.WitnessTxID {
-				return nil, fmt.Errorf("%w: RGB11 input %s is reserved by multiple transactions",
-					ErrRGB11Inconsistent, outpoint)
-			}
-			expected[outpoint] = state.WitnessTxID
-		}
-	}
-	return expected, nil
-}
-
 func (p *rgb11Manager) rgb11ExpectedChangeOutpoints() (map[string]string, error) {
-	transfers, err := p.rgbManager.projectionStore.ListTransfers()
+	transfers, err := p.rgbIndexedTransfers("active", "")
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +270,7 @@ func (p *rgb11Manager) rgb11ExpectedChangeOutpoints() (map[string]string, error)
 		if !rgb11TransferKeepsInputsLocked(state) {
 			continue
 		}
-		pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(state.TransferID)
+		pending, err := p.projectionStore.LoadPendingTransfer(state.TransferID)
 		if err != nil {
 			return nil, err
 		}
@@ -305,13 +320,8 @@ func rgb11ReservedInputOutpoints(transfers []*rgb11wallet.TransferState) map[str
 	return inputs
 }
 
-func rgb11ProofIsCurrent(proof *rgb11wallet.AllocationProof) bool {
-	return proof != nil && proof.Status != "spending" && proof.Status != "inconsistent" &&
-		proof.Status != "orphaned"
-}
-
 func rgb11ProofIsAvailable(proof *rgb11wallet.AllocationProof, requirements map[string]int64) bool {
-	if !rgb11ProofIsCurrent(proof) {
+	if !rgb11wallet.ProofCurrent(proof) {
 		return false
 	}
 	required := requirements[proof.OutPoint]
@@ -381,68 +391,7 @@ func (p *rgb11Manager) releaseRGB11PendingReservation(pendingList []*rgb11wallet
 	if reservationID == "" {
 		return fmt.Errorf("%w: pending RGB11 reservation has no owner", ErrRGB11Inconsistent)
 	}
-	return p.utxoLockerL1.ReleaseReservation(outpoints, reservationID)
-}
-
-func (p *rgb11Manager) finalizeRGB11PendingChangeReservation(pending *rgb11wallet.PendingTransfer) error {
-	return p.finalizeRGB11PendingChangeReservationExcept(pending, nil)
-}
-
-func (p *rgb11Manager) finalizeRGB11PendingChangeReservationExcept(pending *rgb11wallet.PendingTransfer, historicalSpent map[string]bool) error {
-	activeOwners, err := p.rgb11ActiveInputOwners(pending.State.TransferID)
-	if err != nil {
-		return err
-	}
-	locks := p.utxoLockerL1.GetLockedUtxoList()
-	changes := make([]string, 0)
-	for _, outpoint := range rgb11PendingChangeOutpoints(pending) {
-		if historicalSpent[outpoint] {
-			continue
-		}
-		if lock := locks[outpoint]; lock != nil && lock.ReservationID != "" &&
-			lock.ReservationID != pending.ReservationID && activeOwners[outpoint] == lock.ReservationID {
-			continue
-		}
-		changes = append(changes, outpoint)
-	}
-	if len(changes) == 0 {
-		return nil
-	}
-	if pending.ReservationID == "" {
-		return fmt.Errorf("%w: pending RGB11 reservation has no owner", ErrRGB11Inconsistent)
-	}
-	return p.utxoLockerL1.FinalizeReservation(changes, pending.ReservationID, sdkcommon.UtxoLockRGB)
-}
-
-func (p *rgb11Manager) rgb11ActiveInputOwners(exclude string) (map[string]string, error) {
-	transfers, err := p.rgbManager.projectionStore.ListTransfers()
-	if err != nil {
-		return nil, err
-	}
-	owners := make(map[string]string)
-	for _, state := range transfers {
-		if state == nil || state.TransferID == exclude || !rgb11TransferKeepsInputsLocked(state) {
-			continue
-		}
-		pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(state.TransferID)
-		if err != nil {
-			return nil, err
-		}
-		if pending.ReservationID == "" {
-			continue
-		}
-		if err := validateRGB11PendingTransaction(pending); err != nil {
-			return nil, err
-		}
-		for _, outpoint := range state.InputOutPoints {
-			if owner := owners[outpoint]; owner != "" && owner != pending.ReservationID {
-				return nil, fmt.Errorf("%w: RGB11 input has multiple reservation owners: %s",
-					ErrRGB11Inconsistent, outpoint)
-			}
-			owners[outpoint] = pending.ReservationID
-		}
-	}
-	return owners, nil
+	return p.Manager.utxoLockerL1.ReleaseReservation(outpoints, reservationID)
 }
 
 // reconcileRGB11Reservations reconstructs operation ownership from persisted
@@ -481,10 +430,7 @@ func (p *rgb11Manager) reconcileRGB11StartupReserves() (*rgb11StartupRepair, err
 	if err != nil {
 		return nil, err
 	}
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
-	if err != nil {
-		return nil, err
-	}
+	proofs := view.Proofs
 	blocked := view.Points
 	proofOutpoints := make(map[string]struct{}, len(proofs))
 	for _, proof := range proofs {
@@ -500,7 +446,7 @@ func (p *rgb11Manager) reconcileRGB11StartupReserves() (*rgb11StartupRepair, err
 	witnessOwners := make(map[string]string)
 	inputOwners := make(map[string]string)
 	inputWitnesses := make(map[string]string)
-	locked := p.utxoLockerL1.GetLockedUtxoList()
+	locked := p.Manager.utxoLockerL1.GetLockedUtxoList()
 	startup, err := p.rgb11StartupSendReservations(records, locked, proofOutpoints)
 	if err != nil {
 		return nil, err
@@ -526,7 +472,7 @@ func (p *rgb11Manager) reconcileRGB11StartupReserves() (*rgb11StartupRepair, err
 			}
 			if _, hasProof := proofOutpoints[point]; state.Status == "settled" && hasProof &&
 				isRGB11CarrierLock(row) && row.ReservationID == pending.ReservationID {
-				if spent, _ := p.utxoLockerL1.l1InputState(point); !spent {
+				if spent, _ := p.Manager.utxoLockerL1.l1InputState(point); !spent {
 					// A backup can record a settled lifecycle before this wallet
 					// has a trusted inclusion for the physical spend. Match the
 					// existing lease, not cached journal status, after restart.
@@ -626,7 +572,7 @@ func (p *rgb11Manager) reconcileRGB11StartupReserves() (*rgb11StartupRepair, err
 			}
 		}
 	}
-	receiveReservations, err := p.rgbManager.projectionStore.ListReceiveReservations()
+	receiveReservations, err := p.projectionStore.ListReceiveReservations()
 	if err != nil {
 		return nil, err
 	}
@@ -700,11 +646,11 @@ func (p *rgb11Manager) reconcileRGB11StartupReserves() (*rgb11StartupRepair, err
 			outpoints = append(outpoints, outpoint)
 		}
 		if group.allSettled {
-			if err := p.utxoLockerL1.ConsumeReservation(outpoints, reservationID); err != nil {
+			if err := p.Manager.utxoLockerL1.ConsumeReservation(outpoints, reservationID); err != nil {
 				return nil, err
 			}
 		} else {
-			if err := p.utxoLockerL1.EnsureReservation(outpoints, sdkcommon.UtxoLockRGBPending,
+			if err := p.Manager.utxoLockerL1.EnsureReservation(outpoints, sdkcommon.UtxoLockRGBPending,
 				reservationID, group.previousReasons); err != nil {
 				return nil, err
 			}
@@ -718,14 +664,14 @@ func (p *rgb11Manager) reconcileRGB11StartupReserves() (*rgb11StartupRepair, err
 			for outpoint := range group.changeOutpoints {
 				changes = append(changes, outpoint)
 			}
-			if err := p.utxoLockerL1.FinalizeReservation(changes, reservationID, sdkcommon.UtxoLockRGB); err != nil {
+			if err := p.Manager.utxoLockerL1.FinalizeReservation(changes, reservationID, sdkcommon.UtxoLockRGB); err != nil {
 				return nil, err
 			}
 		}
 	}
 	for _, reservation := range activeReceiveReservations {
 		previous := map[string]string{}
-		if err := p.utxoLockerL1.EnsureReservation([]string{reservation.OutPoint},
+		if err := p.Manager.utxoLockerL1.EnsureReservation([]string{reservation.OutPoint},
 			sdkcommon.UtxoLockRGBPending, reservation.ReservationID, previous); err != nil {
 			return nil, err
 		}
@@ -734,7 +680,7 @@ func (p *rgb11Manager) reconcileRGB11StartupReserves() (*rgb11StartupRepair, err
 	// Only paired, scoped records authorize releasing their exact outpoints.
 	// Neither a bare common token nor absence from the active set is enough.
 	stale := make(map[string][]string)
-	for outpoint, lock := range p.utxoLockerL1.GetLockedUtxoList() {
+	for outpoint, lock := range p.Manager.utxoLockerL1.GetLockedUtxoList() {
 		if lock == nil || lock.ReservationID == "" || blocked[outpoint] || frozenOwners[lock.ReservationID] {
 			continue
 		}
@@ -749,7 +695,7 @@ func (p *rgb11Manager) reconcileRGB11StartupReserves() (*rgb11StartupRepair, err
 		stale[lock.ReservationID] = append(stale[lock.ReservationID], outpoint)
 	}
 	for reservationID, outpoints := range stale {
-		if err := p.utxoLockerL1.ReleaseReservation(outpoints, reservationID); err != nil {
+		if err := p.Manager.utxoLockerL1.ReleaseReservation(outpoints, reservationID); err != nil {
 			return nil, err
 		}
 	}
@@ -758,16 +704,16 @@ func (p *rgb11Manager) reconcileRGB11StartupReserves() (*rgb11StartupRepair, err
 }
 
 func (p *rgb11Manager) rebuildRGB11Locks() error {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return ErrRGB11Inconsistent
 	}
-	if p.utxoLockerL1 == nil {
-		outputs, outputErr := p.rgbManager.projectionStore.ListOutputs()
-		proofs, proofErr := p.rgbManager.projectionStore.ListProofs()
-		transfers, transferErr := p.rgbManager.projectionStore.ListTransfers()
-		reservations, reservationErr := p.rgbManager.projectionStore.ListReceiveReservations()
+	if p.Manager.utxoLockerL1 == nil {
+		outputs, outputErr := p.projectionStore.ListOutputs()
+		proofs, proofErr := p.projectionStore.ListProofs()
+		transfers, transferErr := p.projectionStore.ListTransfers()
+		reservations, reservationErr := p.projectionStore.ListReceiveReservations()
 		if outputErr != nil || proofErr != nil || transferErr != nil || reservationErr != nil {
-			p.rgbManager.consistencyStatus = "broken"
+			p.consistencyStatus = "broken"
 			return ErrRGB11Inconsistent
 		}
 		requiresLocker := len(outputs) != 0 || len(proofs) != 0 || len(reservations) != 0
@@ -778,15 +724,15 @@ func (p *rgb11Manager) rebuildRGB11Locks() error {
 			}
 		}
 		if requiresLocker {
-			p.rgbManager.consistencyStatus = "broken"
+			p.consistencyStatus = "broken"
 			return fmt.Errorf("%w: RGB11 UTXO locker is unavailable", ErrRGB11Inconsistent)
 		}
-		p.rgbManager.consistencyStatus = "ok"
+		p.consistencyStatus = "ok"
 		return nil
 	}
 	repair, err := p.reconcileRGB11StartupReserves()
 	if err != nil {
-		p.rgbManager.consistencyStatus = "broken"
+		p.consistencyStatus = "broken"
 		return err
 	}
 	view, proofs := repair.view, repair.proofs
@@ -803,8 +749,8 @@ func (p *rgb11Manager) rebuildRGB11Locks() error {
 			continue
 		}
 		if view.Points[output.OutPointStr] {
-			if err := p.utxoLockerL1.SetLockReason(output.OutPointStr, sdkcommon.UtxoLockRGBPending); err != nil {
-				p.rgbManager.consistencyStatus = "broken"
+			if err := p.Manager.utxoLockerL1.SetLockReason(output.OutPointStr, sdkcommon.UtxoLockRGBPending); err != nil {
+				p.consistencyStatus = "broken"
 				return err
 			}
 			continue
@@ -815,14 +761,14 @@ func (p *rgb11Manager) rebuildRGB11Locks() error {
 			}
 			proof := proofIndex[output.OutPointStr+"|"+asset.Name.String()]
 			if proof == nil {
-				_ = p.utxoLockerL1.SetLockReason(output.OutPointStr, sdkcommon.UtxoLockRGB)
-				p.rgbManager.consistencyStatus = "broken"
+				_ = p.Manager.utxoLockerL1.SetLockReason(output.OutPointStr, sdkcommon.UtxoLockRGB)
+				p.consistencyStatus = "broken"
 				return fmt.Errorf("%w: proof missing for %s %s",
 					ErrRGB11Inconsistent, output.OutPointStr, asset.Name.String())
 			}
 			if proof.Status == "inconsistent" {
-				_ = p.utxoLockerL1.SetLockReason(output.OutPointStr, sdkcommon.UtxoLockRGB)
-				p.rgbManager.consistencyStatus = "broken"
+				_ = p.Manager.utxoLockerL1.SetLockReason(output.OutPointStr, sdkcommon.UtxoLockRGB)
+				p.consistencyStatus = "broken"
 				return fmt.Errorf("%w: RGB11 carrier %s is inconsistent",
 					ErrRGB11Inconsistent, output.OutPointStr)
 			}
@@ -834,31 +780,31 @@ func (p *rgb11Manager) rebuildRGB11Locks() error {
 				rgb11ProofIsAvailable(proof, requirements) {
 				reason = sdkcommon.UtxoLockRGB
 			}
-			if err := p.utxoLockerL1.SetLockReason(output.OutPointStr, reason); err != nil {
-				p.rgbManager.consistencyStatus = "broken"
+			if err := p.Manager.utxoLockerL1.SetLockReason(output.OutPointStr, reason); err != nil {
+				p.consistencyStatus = "broken"
 				return err
 			}
 		}
 	}
-	p.rgbManager.consistencyStatus = "ok"
+	p.consistencyStatus = "ok"
 	if len(view.Faults) != 0 {
-		p.rgbManager.consistencyStatus = "broken"
+		p.consistencyStatus = "broken"
 	}
 	return nil
 }
 
 func (p *rgb11Manager) RebuildRGB11Locks() error {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return ErrRGB11Inconsistent
 	}
 	return p.rebuildRGB11Locks()
 }
 
 func (p *rgb11Manager) GetRGB11ConsistencyStatus() string {
-	if p == nil || p.rgbManager == nil || p.rgbManager.consistencyStatus == "" {
+	if p == nil || p.consistencyStatus == "" {
 		return "warning"
 	}
-	return p.rgbManager.consistencyStatus
+	return p.consistencyStatus
 }
 
 func (p *rgb11Manager) ProjectRGB11Allocation(outpoint string, asset *indexer.AssetInfo, proof *rgb11wallet.AllocationProof) error {
@@ -871,11 +817,11 @@ func (p *rgb11Manager) ProjectRGB11Allocation(outpoint string, asset *indexer.As
 }
 
 func (p *rgb11Manager) projectRGB11Allocation(outpoint string, asset *indexer.AssetInfo, proof *rgb11wallet.AllocationProof) error {
-	if p == nil || p.wallet == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil ||
+	if p == nil || p.scopeAccount().Wallet == nil || p.projectionStore == nil ||
 		asset == nil || proof == nil || outpoint == "" {
 		return rgb11wallet.ErrProjectionMismatch
 	}
-	if p.rgbManager.evidence == nil || proof.OutPoint != outpoint || proof.AssetName != asset.Name ||
+	if p.evidence == nil || proof.OutPoint != outpoint || proof.AssetName != asset.Name ||
 		asset.Name.Protocol != rgb11wallet.Protocol || asset.BindingSat != 0 ||
 		(proof.Status != "valid" && proof.Status != "settled") {
 		return rgb11wallet.ErrInvalidProof
@@ -885,7 +831,7 @@ func (p *rgb11Manager) projectRGB11Allocation(outpoint string, asset *indexer.As
 	if err != nil {
 		return err
 	}
-	current, err := p.readRGB11Local(walletID)
+	current, err := p.readRGBWindow(walletID, rgbSelection{points: []string{outpoint}, hashes: []string{proof.ConsignmentHash}})
 	if err != nil {
 		return err
 	}
@@ -901,14 +847,14 @@ func (p *rgb11Manager) projectRGB11Allocation(outpoint string, asset *indexer.As
 		return fmt.Errorf("decode RGB11 allocation seal: %w", err)
 	}
 	validator := rgb11wallet.NewRGB11ValidatorWithReveals(seal)
-	fresh, err := rgb11wallet.ValidateWith(ctx, validator, raw, p.rgbManager.evidence)
+	fresh, err := rgb11wallet.ValidateWith(ctx, validator, raw, p.evidence)
 	if err != nil {
 		return err
 	}
 	if fresh.ConsignmentHash != proof.ConsignmentHash {
 		return rgb11wallet.ErrValidationReceipt
 	}
-	history, err := validator.ValidateHistoricalConsignmentReport(ctx, raw, p.rgbManager.evidence)
+	history, err := validator.ValidateHistoricalConsignmentReport(ctx, raw, p.evidence)
 	if err != nil || history == nil || history.MaterialReceipt == nil {
 		return fmt.Errorf("validate RGB11 allocation history: %w", errRGB11ProjectionEvidence(err))
 	}
@@ -951,17 +897,17 @@ func (p *rgb11Manager) projectRGB11Allocation(outpoint string, asset *indexer.As
 	if proof.WitnessTxID != producerTxID {
 		return rgb11wallet.ErrInvalidProof
 	}
-	utxo, err := p.rgbManager.evidence.GetUTXO(outpoint)
+	utxo, err := p.evidence.GetUTXO(outpoint)
 	if err != nil || utxo == nil || utxo.OutPoint != outpoint {
 		return fmt.Errorf("resolve current RGB11 carrier %s: %w", outpoint,
 			errRGB11ProjectionEvidence(err))
 	}
-	outspend, err := p.rgbManager.evidence.GetOutspend(outpoint)
+	outspend, err := p.evidence.GetOutspend(outpoint)
 	if err != nil || outspend == nil || outspend.Spent || outspend.SpendingTx != "" {
 		return fmt.Errorf("RGB11 carrier %s is not positively unspent: %w", outpoint,
 			errRGB11ProjectionEvidence(err))
 	}
-	status, err := p.rgbManager.evidence.GetTxStatus(producerTxID)
+	status, err := p.evidence.GetTxStatus(producerTxID)
 	if err != nil || !validRGB11ObservedTxStatus(status, producerTxID) ||
 		(!status.Confirmed && !status.InMempool) {
 		return fmt.Errorf("read RGB11 carrier producer %s: %w", producerTxID,
@@ -971,7 +917,7 @@ func (p *rgb11Manager) projectRGB11Allocation(outpoint string, asset *indexer.As
 	if err != nil {
 		return err
 	}
-	walletScript, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	walletScript, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		return err
 	}
@@ -1042,7 +988,7 @@ func (p *rgb11Manager) projectRGB11Allocation(outpoint string, asset *indexer.As
 }
 
 func (p *rgb11Manager) ListRGB11Outputs() ([]*TxOutput, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	_, view, err := p.localRGB11LockProjection()
@@ -1057,14 +1003,14 @@ func (p *rgb11Manager) ListRGB11Outputs() ([]*TxOutput, error) {
 }
 
 func (p *rgb11Manager) GetRGB11AssetBalance(name *indexer.AssetName) (*Decimal, error) {
-	if name == nil || name.Protocol != rgb11wallet.Protocol || p.rgbManager.projectionStore == nil {
+	if name == nil || name.Protocol != rgb11wallet.Protocol || p.projectionStore == nil {
 		return nil, rgb11wallet.ErrInvalidRGB11Asset
 	}
-	view, err := p.localL1AssetView()
+	view, err := p.publishedView()
 	if err != nil {
 		return nil, err
 	}
-	available, locked := view.amount(name, nil, nil)
+	available, locked := view.forScript(nil).Balance(*name, nil)
 	return available.AddAlignPrecision(locked), nil
 }
 
@@ -1086,12 +1032,12 @@ func (p *rgb11Manager) RegisterRGB11TickerInfo(info *indexer.TickerInfo) error {
 	if err != nil {
 		return err
 	}
-	if err := saveTickerInfo(p.db, info); err != nil {
+	if err := saveTickerInfo(p.Manager.db, info); err != nil {
 		return err
 	}
-	p.mutex.Lock()
-	p.tickerInfoMap[info.AssetName.String()] = info
-	p.mutex.Unlock()
+	p.Manager.mutex.Lock()
+	p.Manager.tickerInfoMap[info.AssetName.String()] = info
+	p.Manager.mutex.Unlock()
 	return nil
 }
 
@@ -1117,24 +1063,17 @@ func validateRGB11TickerInfoName(info *indexer.TickerInfo) error {
 	return rgb11wallet.ErrInvalidRGB11Asset
 }
 
-// RGB11Output is the serializable projection view exposed to UI clients.
-// Internal TxOutput offset maps use structured keys and are intentionally not
-// part of this API.
-
-// RGB11State exposes existing SAT20 assets plus RGB-only proof sidecars.
-// Assets is rebuilt from Outputs and is never a second writable balance ledger.
-
 func (p *rgb11Manager) GetRGB11State() (*RGB11State, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || p.utxoLockerL1 == nil {
+	if p == nil || p.projectionStore == nil || p.Manager.utxoLockerL1 == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	releaseRGB11Snapshot := p.rgbManager.beginRGB11ReservationRead()
+	releaseRGB11Snapshot := p.beginRGB11ReservationRead()
 	defer releaseRGB11Snapshot()
 	rows, err := p.loadRGB11Reservations()
 	if err != nil {
 		return nil, err
 	}
-	return p.rgb11StateSnapshot(rows, p.utxoLockerL1.GetLockedUtxoList())
+	return p.rgb11StateSnapshot(rows, p.Manager.utxoLockerL1.GetLockedUtxoList())
 }
 
 // rgb11StateSnapshot requires the reservation read gate. The detailed UI
@@ -1149,75 +1088,39 @@ func (p *rgb11Manager) rgb11StateSnapshot(rows []*RGB11TransferReservation, carr
 		return nil, err
 	}
 	p.noteRGB11ProofFaults(view)
-	outputs, blocked := view.Outputs, view.Points
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
-	if err != nil {
-		return nil, err
-	}
 	transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(records)
 	if err != nil {
 		return nil, err
 	}
-	proofIndex := make(map[string]*rgb11wallet.AllocationProof, len(proofs))
-	for _, proof := range proofs {
-		proofIndex[fmt.Sprintf("%s|%s", proof.OutPoint, proof.AssetName.String())] = proof
+	// Detailed history can be requested during startup. Use the same
+	// projector on the captured records if publication is still pending.
+	var assetsIndex *rgb11wallet.AssetIndex
+	if live, err := p.publishedView(); err == nil {
+		assetsIndex = live.index
+	} else {
+		assetsIndex, err = p.indexRGB11Projection(view, transfers, rgb11ProofConfirmationRequirements(transfers), make(map[string]error))
+		if err != nil {
+			return nil, err
+		}
 	}
-	requirements := rgb11ProofConfirmationRequirements(transfers)
-	reservedInputs := rgb11ReservedInputOutpoints(transfers)
-	retired := p.retiredRGB11ProjectionPoints(view, reservedInputs)
 	scopeState := p.rgb11ScopeState()
-
-	var assets indexer.TxAssets
-	var availableAssets indexer.TxAssets
-	var pendingAssets indexer.TxAssets
-	stateOutputs := make([]*RGB11Output, 0, len(outputs))
-	for _, output := range outputs {
-		if retired[output.OutPointStr] || p.ownsRGB11ChannelScript(output.OutValue.PkScript) {
-			continue
-		}
-		var knownAssets indexer.TxAssets
-		for index := range output.Assets {
-			asset := &output.Assets[index]
-			if asset.Name.Protocol != rgb11wallet.Protocol {
-				continue
-			}
-			proof := proofIndex[fmt.Sprintf("%s|%s", output.OutPointStr, asset.Name.String())]
-			if proof == nil {
-				if !blocked[output.OutPointStr] {
-					return nil, fmt.Errorf("%w: proof missing for %s %s", ErrRGB11Inconsistent, output.OutPointStr, asset.Name.String())
-				}
-				if !p.knownFrozenRGB11Amount(view, output.OutPointStr, asset.Name) {
-					continue
-				}
-				knownAssets = append(knownAssets, *asset.Clone())
-				if err := assets.Add(asset); err != nil {
-					return nil, err
-				}
-				if err := pendingAssets.Add(asset); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if !rgb11ProofIsCurrent(proof) {
-				continue
-			}
-			knownAssets = append(knownAssets, *asset.Clone())
-			if err := assets.Add(asset); err != nil {
-				return nil, err
-			}
-			target := &pendingAssets
-			if !rgb11ColdCarrierScopeUnverified(scopeState.ColdCarrierCheck) && !blocked[proof.OutPoint] && !reservedInputs[proof.OutPoint] &&
-				!scopeState.ReservationConflicts[proof.OutPoint] &&
-				rgb11CarrierLockAllowsSpend(carrierLocks[proof.OutPoint]) &&
-				rgb11ProofIsAvailable(proof, requirements) {
-				target = &availableAssets
-			}
-			if err := target.Add(asset); err != nil {
+	var assets, availableAssets, pendingAssets indexer.TxAssets
+	holdings := assetsIndex.Holdings(nil)
+	blocked := assetLockFilter(nil, carrierLocks)
+	for _, name := range holdings.Names() {
+		available, pending := holdings.Balance(name, blocked)
+		if available != nil && available.Sign() > 0 {
+			if err := availableAssets.Add(&indexer.AssetInfo{Name: name, Amount: *available}); err != nil {
 				return nil, err
 			}
 		}
-		if len(knownAssets) != 0 {
-			stateOutputs = append(stateOutputs, &RGB11Output{OutPointStr: output.OutPointStr, Assets: knownAssets})
+		if pending != nil && pending.Sign() > 0 {
+			if err := pendingAssets.Add(&indexer.AssetInfo{Name: name, Amount: *pending}); err != nil {
+				return nil, err
+			}
+		}
+		if err := assets.Add(&indexer.AssetInfo{Name: name, Amount: *available.AddAlignPrecision(pending)}); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1230,7 +1133,7 @@ func (p *rgb11Manager) rgb11StateSnapshot(rows []*RGB11TransferReservation, carr
 	knownTickers := make(map[string]*indexer.TickerInfo, len(refs))
 	for _, ref := range refs {
 		name := indexer.NewAssetNameFromString(ref.AssetName)
-		info := p.getTickerInfo(name)
+		info := p.Manager.getTickerInfo(name)
 		if info == nil {
 			raw, receipt, err := rgb11wallet.ContractObjectForTickerRef(view.Records, ref)
 			if err != nil {
@@ -1271,10 +1174,10 @@ func (p *rgb11Manager) rgb11StateSnapshot(rows []*RGB11TransferReservation, carr
 	}
 
 	consistency := p.GetRGB11ConsistencyStatus()
-	if len(blocked) != 0 {
+	if len(view.Points) != 0 {
 		consistency = "broken"
 	}
-	localizedDamage := len(blocked) != 0 && len(scopeState.ProofFaults) != 0
+	localizedDamage := len(view.Points) != 0 && len(scopeState.ProofFaults) != 0
 	for _, fault := range scopeState.ProofFaults {
 		if !errors.Is(fault.Cause, rgb11wallet.ErrInvalidProof) {
 			localizedDamage = false
@@ -1294,8 +1197,8 @@ func (p *rgb11Manager) rgb11StateSnapshot(rows []*RGB11TransferReservation, carr
 		Assets:                 assets,
 		AvailableAssets:        availableAssets,
 		PendingAssets:          pendingAssets,
-		Outputs:                stateOutputs,
-		Proofs:                 proofs,
+		Outputs:                assetsIndex.WalletOutputs(),
+		Proofs:                 view.Proofs,
 		Transfers:              transfers,
 		Reservations:           reservations,
 	}, nil
@@ -1311,7 +1214,7 @@ func (p *rgb11Manager) rgb11CarrierBindingForRequest(allocation rgb11wallet.Vali
 	if request == nil || len(request.WitnessScript) == 0 {
 		return p.rgb11CarrierBinding(allocation, utxo)
 	}
-	walletScript, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	walletScript, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		return nil, err
 	}
@@ -1321,7 +1224,7 @@ func (p *rgb11Manager) rgb11CarrierBindingForRequest(allocation rgb11wallet.Vali
 	if bytes.Equal(request.WitnessScript, walletScript) {
 		return p.rgb11CarrierBinding(allocation, utxo)
 	}
-	key, err := p.rgbManager.projectionStore.LoadReceiveKey(request.WitnessScript)
+	key, err := p.projectionStore.LoadReceiveKey(request.WitnessScript)
 	if err != nil {
 		return nil, err
 	}
@@ -1333,25 +1236,25 @@ func (p *rgb11Manager) rgb11CarrierBindingForRequest(allocation rgb11wallet.Vali
 
 func (p *rgb11Manager) rgb11CarrierBindingWithReceiveKey(allocation rgb11wallet.ValidatedAllocation,
 	utxo *rgb11wallet.BitcoinUTXO, receiveKey *rgb11wallet.ReceiveKey) (*rgb11wallet.CarrierBinding, error) {
-	if p == nil || p.wallet == nil || utxo == nil || allocation.OutPoint != utxo.OutPoint {
+	if p == nil || p.scopeAccount().Wallet == nil || utxo == nil || allocation.OutPoint != utxo.OutPoint {
 		return nil, rgb11wallet.ErrInvalidProof
 	}
 	method := allocation.CommitmentMethod
 	if method == "" {
 		method = "genesis"
 	}
-	derivationIndex := p.wallet.GetSubAccount()
-	logicalAddress := p.wallet.GetAddress()
+	derivationIndex := p.scopeAccount().Wallet.GetSubAccount()
+	logicalAddress := p.scopeAccount().Wallet.GetAddress()
 	internalPubKey := append([]byte(nil), allocation.CarrierInternalKey...)
 	if receiveKey != nil {
-		if receiveKey.ScopeIndex != p.wallet.GetSubAccount() ||
+		if receiveKey.ScopeIndex != p.scopeAccount().Wallet.GetSubAccount() ||
 			receiveKey.LogicalAddress != logicalAddress ||
 			!bytes.Equal(receiveKey.WitnessScript, utxo.PkScript) {
 			return nil, ErrRGB11InvoiceMismatch
 		}
 		switch receiveKey.Change {
 		case 0:
-			if receiveKey.Index != p.wallet.GetSubAccount() {
+			if receiveKey.Index != p.scopeAccount().Wallet.GetSubAccount() {
 				return nil, ErrRGB11InvoiceMismatch
 			}
 			derivationIndex = receiveKey.Index
@@ -1396,25 +1299,25 @@ func (p *rgb11Manager) rgb11CarrierBindingWithReceiveKey(allocation rgb11wallet.
 }
 
 func (p *rgb11Manager) ownsRGB11Carrier(binding *rgb11wallet.CarrierBinding, walletScript []byte) bool {
-	if p == nil || p.wallet == nil || binding == nil {
+	if p == nil || p.scopeAccount().Wallet == nil || binding == nil {
 		return false
 	}
-	if binding.LogicalAddress == "" || binding.LogicalAddress != p.wallet.GetAddress() {
+	if binding.LogicalAddress == "" || binding.LogicalAddress != p.scopeAccount().Wallet.GetAddress() {
 		return false
 	}
-	if binding.CommitmentMethod != "tapret1st" && binding.DerivationIndex == p.wallet.GetSubAccount() && p.ownsRGB11ChannelScript(binding.ActualPkScript) {
+	if binding.CommitmentMethod != "tapret1st" && binding.DerivationIndex == p.scopeAccount().Wallet.GetSubAccount() && p.ownsRGB11ChannelScript(binding.ActualPkScript) {
 		return true
 	}
 	change, index := rgb11CarrierPath(binding.DerivationIndex)
 	var pubkey *secp256k1.PublicKey
 	if change == 0 {
-		if index != p.wallet.GetSubAccount() ||
-			binding.LogicalAddress != p.wallet.GetAddressByIndex(index) {
+		if index != p.scopeAccount().Wallet.GetSubAccount() ||
+			binding.LogicalAddress != p.scopeAccount().Wallet.GetAddressByIndex(index) {
 			return false
 		}
-		pubkey = p.wallet.GetPubKeyByIndex(index)
+		pubkey = p.scopeAccount().Wallet.GetPubKeyByIndex(index)
 	} else {
-		pathWallet, ok := p.wallet.(rgb11PathWallet)
+		pathWallet, ok := p.scopeAccount().Wallet.(rgb11PathWallet)
 		if !ok {
 			return false
 		}
@@ -1709,7 +1612,7 @@ func (p *rgb11Manager) IssueRGB11Asset(ctx context.Context, request RGB11IssueRe
 	defer func() {
 		Log.Infof("RGB11 issue finished in %v", time.Since(started))
 	}()
-	if p == nil || p.wallet == nil || p.l1IndexerClient == nil || p.utxoLockerL1 == nil {
+	if p == nil || p.scopeAccount().Wallet == nil || p.Manager.l1IndexerClient == nil || p.Manager.utxoLockerL1 == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	kind, err := parseRGB11IssueSchema(request.Schema)
@@ -1806,18 +1709,18 @@ func (p *rgb11Manager) selectRGB11IssueOutpoints(count int, minConfirmations int
 	if count <= 0 {
 		return nil, coreissuance.ErrInvalidSpec
 	}
-	address := p.wallet.GetAddress()
+	address := p.scopeAccount().Wallet.GetAddress()
 	walletScript, err := AddrToPkScript(address, GetChainParam())
 	if err != nil {
 		return nil, err
 	}
-	candidates := p.l1IndexerClient.GetUtxoListWithTicker(address, &indexer.ASSET_PLAIN_SAT)
+	candidates := p.Manager.l1IndexerClient.GetUtxoListWithTicker(address, &indexer.ASSET_PLAIN_SAT)
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].OutPoint < candidates[j].OutPoint })
 	reservedChanges, err := p.rgb11ExpectedChangeOutpoints()
 	if err != nil {
 		return nil, err
 	}
-	p.utxoLockerL1.Reload(address)
+	p.Manager.utxoLockerL1.Reload(address)
 	selected := make([]string, 0, count)
 	for _, candidate := range candidates {
 		if candidate == nil || candidate.OutPoint == "" {
@@ -1830,7 +1733,7 @@ func (p *rgb11Manager) selectRGB11IssueOutpoints(count int, minConfirmations int
 		if !free {
 			continue
 		}
-		evidence, err := p.rgbManager.evidence.GetUTXO(candidate.OutPoint)
+		evidence, err := p.evidence.GetUTXO(candidate.OutPoint)
 		if err != nil || evidence == nil {
 			continue
 		}
@@ -1850,10 +1753,10 @@ func (p *rgb11Manager) selectRGB11IssueOutpoints(count int, minConfirmations int
 
 // rgb11IssuePointFree checks local reservations without calling the indexer.
 func (p *rgb11Manager) rgb11IssuePointFree(point string, changes map[string]string) (bool, error) {
-	if p.utxoLockerL1.IsLocked(point) || changes[point] != "" {
+	if p.Manager.utxoLockerL1.IsLocked(point) || changes[point] != "" {
 		return false, nil
 	}
-	_, err := p.rgbManager.projectionStore.LoadOutput(point)
+	_, err := p.projectionStore.LoadOutput(point)
 	if errors.Is(err, indexer.ErrKeyNotFound) {
 		return true, nil
 	}
@@ -1904,10 +1807,10 @@ func rgb11IssuanceNetwork(params *chaincfg.Params) coreissuance.ChainNet {
 // wallet. The Indexer contributes UTXO facts only; it never contributes RGB
 // balances or allocation state.
 func (p *rgb11Manager) ImportRGB11Contract(ctx context.Context, raw []byte) (*RGB11ImportResult, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || p.wallet == nil {
+	if p == nil || p.projectionStore == nil || p.scopeAccount().Wallet == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	if _, issuing := ctx.(rgb11IssueContext); !issuing && p.rgbManager.evidence == nil {
+	if _, issuing := ctx.(rgb11IssueContext); !issuing && p.evidence == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	container, err := coreconsignment.Decode(raw)
@@ -1923,7 +1826,7 @@ func (p *rgb11Manager) ImportRGB11Contract(ctx context.Context, raw []byte) (*RG
 }
 
 func (p *rgb11Manager) ImportRGB11ContractFile(ctx context.Context, raw []byte) (*RGB11ImportResult, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || p.rgbManager.evidence == nil || p.wallet == nil {
+	if p == nil || p.projectionStore == nil || p.evidence == nil || p.scopeAccount().Wallet == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	container, err := coreconsignment.DecodeFile(raw)
@@ -2007,17 +1910,17 @@ func rgb11ContractFromValidatedHistory(raw []byte, contractID string) ([]byte, *
 
 func (p *rgb11Manager) ExportRGB11Contract(contractID string) (*RGB11ContractExportResult, error) {
 	contractID = strings.TrimSpace(contractID)
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || contractID == "" {
+	if p == nil || p.projectionStore == nil || contractID == "" {
 		return nil, ErrRGB11Inconsistent
 	}
 	var derivedFile []byte
 	var derivedContainer *coreconsignment.Container
-	objectHash, err := p.rgbManager.projectionStore.LoadContractObjectReference(contractID)
+	objectHash, err := p.projectionStore.LoadContractObjectReference(contractID)
 	if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 		return nil, err
 	}
 	if objectHash == "" {
-		proofs, listErr := p.rgbManager.projectionStore.ListProofs()
+		proofs, listErr := p.projectionStore.ListProofs()
 		if listErr != nil {
 			return nil, listErr
 		}
@@ -2025,14 +1928,14 @@ func (p *rgb11Manager) ExportRGB11Contract(contractID string) (*RGB11ContractExp
 			if proof == nil || proof.ConsignmentHash == "" {
 				continue
 			}
-			receipt, receiptErr := p.rgbManager.projectionStore.LoadValidationReceipt(proof.ConsignmentHash)
+			receipt, receiptErr := p.projectionStore.LoadValidationReceipt(proof.ConsignmentHash)
 			if receiptErr != nil {
 				return nil, receiptErr
 			}
 			if receipt.ContractID != contractID {
 				continue
 			}
-			raw, loadErr := p.rgbManager.projectionStore.LoadObject(proof.ConsignmentHash)
+			raw, loadErr := p.projectionStore.LoadObject(proof.ConsignmentHash)
 			if loadErr != nil {
 				return nil, loadErr
 			}
@@ -2050,7 +1953,7 @@ func (p *rgb11Manager) ExportRGB11Contract(contractID string) (*RGB11ContractExp
 	}
 	container := derivedContainer
 	if container == nil {
-		raw, loadErr := p.rgbManager.projectionStore.LoadObject(objectHash)
+		raw, loadErr := p.projectionStore.LoadObject(objectHash)
 		if loadErr != nil {
 			return nil, loadErr
 		}
@@ -2089,7 +1992,7 @@ func (p *rgb11Manager) importRGB11Contract(ctx context.Context, raw []byte,
 	}
 	raw = canonicalRaw
 	issue, issuing := ctx.(rgb11IssueContext)
-	evidence := p.rgbManager.evidence
+	evidence := p.evidence
 	if issuing {
 		evidence = issue.evidence
 	}
@@ -2116,7 +2019,7 @@ func (p *rgb11Manager) importRGB11Contract(ctx context.Context, raw []byte,
 	if err != nil || history == nil || history.MaterialReceipt == nil {
 		return nil, fmt.Errorf("validate imported RGB11 contract history: %w", errRGB11ProjectionEvidence(err))
 	}
-	walletScript, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	walletScript, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		return nil, err
 	}
@@ -2124,7 +2027,9 @@ func (p *rgb11Manager) importRGB11Contract(ctx context.Context, raw []byte,
 	if err != nil {
 		return nil, err
 	}
-	current, err := p.readRGB11Local(walletID)
+	var seed rgbSelection
+	seed.addReceipt(receipt)
+	current, err := p.readRGBWindow(walletID, seed)
 	if err != nil {
 		return nil, err
 	}
@@ -2542,29 +2447,6 @@ func (p *rgb11Manager) rgb11ContractIDForAssetName(name indexer.AssetName) (stri
 	return id, err
 }
 
-// A spend must use the full identity bound by the allocation's validation
-// receipt, not a ticker-cache hit (which is only metadata).
-func (p *rgb11Manager) rgb11ProofContractID(proof *rgb11wallet.AllocationProof) (string, error) {
-	if proof == nil || !rgb11wallet.IsCanonicalAssetName(proof.AssetName) {
-		return "", rgb11wallet.ErrInvalidProof
-	}
-	receipt, err := p.projectionStore.LoadValidationReceipt(proof.ConsignmentHash)
-	if err != nil {
-		return "", err
-	}
-	h, err := receipt.Hash()
-	if err != nil || h != proof.ValidationHash {
-		return "", rgb11wallet.ErrInvalidProof
-	}
-	for _, allocation := range receipt.Allocations {
-		if allocation.AssetName == proof.AssetName && allocation.OperationID == proof.OperationID &&
-			allocation.AssignmentType == proof.AssignmentType && allocation.AssignmentIndex == proof.AssignmentIndex {
-			return receipt.ContractID, nil
-		}
-	}
-	return "", rgb11wallet.ErrInvalidProof
-}
-
 func allocationOutpointTxID(outpoint string) string {
 	for index := len(outpoint) - 1; index >= 0; index-- {
 		if outpoint[index] == ':' {
@@ -2596,8 +2478,8 @@ var (
 // while the wallet is configured for regtest.
 
 func (p *rgb11Manager) rgb11RejectListProvider() RGB11RejectListProvider {
-	if p != nil && p.rgbManager != nil && p.rgbManager.rejectLists != nil {
-		return p.rgbManager.rejectLists
+	if p != nil && p.rejectLists != nil {
+		return p.rejectLists
 	}
 	params := GetChainParam()
 	allowLoopback := params != nil && params.Net == chaincfg.RegressionNetParams.Net
@@ -2671,11 +2553,11 @@ func rgb11CarrierPath(locator uint32) (change, index uint32) {
 }
 
 func (p *rgb11Manager) newRGB11ReceiveKey() (*rgb11wallet.ReceiveKey, error) {
-	pathWallet, ok := p.wallet.(rgb11PathWallet)
+	pathWallet, ok := p.scopeAccount().Wallet.(rgb11PathWallet)
 	if !ok {
 		return nil, errors.New("wallet does not support independent RGB11 receive keys")
 	}
-	logicalAddress := p.wallet.GetAddress()
+	logicalAddress := p.scopeAccount().Wallet.GetAddress()
 	if logicalAddress == "" {
 		return nil, ErrRGB11WalletLocked
 	}
@@ -2694,14 +2576,14 @@ func (p *rgb11Manager) newRGB11ReceiveKey() (*rgb11wallet.ReceiveKey, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := p.rgbManager.projectionStore.LoadReceiveKey(script); err == nil {
+		if _, err := p.projectionStore.LoadReceiveKey(script); err == nil {
 			continue
 		} else if !errors.Is(err, indexer.ErrKeyNotFound) {
 			return nil, err
 		}
 		compressed := pubkey.SerializeCompressed()
 		return &rgb11wallet.ReceiveKey{
-			Version: 1, ScopeIndex: p.wallet.GetSubAccount(), Change: 1, Index: index,
+			Version: 1, ScopeIndex: p.scopeAccount().Wallet.GetSubAccount(), Change: 1, Index: index,
 			LogicalAddress: logicalAddress, WitnessScript: script,
 			InternalPubKey: append([]byte(nil), compressed[1:]...),
 		}, nil
@@ -2747,23 +2629,23 @@ func releaseRGB11ReceiveReservationValue(locker *UtxoLocker,
 }
 
 func (p *rgb11Manager) releaseRGB11ReceiveReservation(requestID string) error {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return ErrRGB11Inconsistent
 	}
-	reservation, err := p.rgbManager.projectionStore.LoadReceiveReservation(requestID)
+	reservation, err := p.projectionStore.LoadReceiveReservation(requestID)
 	if errors.Is(err, indexer.ErrKeyNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return releaseRGB11ReceiveReservationValue(p.utxoLockerL1, reservation, func() error {
-		return p.rgbManager.projectionStore.DeleteReceiveReservation(requestID)
+	return releaseRGB11ReceiveReservationValue(p.Manager.utxoLockerL1, reservation, func() error {
+		return p.projectionStore.DeleteReceiveReservation(requestID)
 	})
 }
 
 func (p *rgb11Manager) releaseExpiredRGB11ReceiveReservations(now int64) error {
-	reservations, err := p.rgbManager.projectionStore.ListReceiveReservations()
+	reservations, err := p.projectionStore.ListReceiveReservations()
 	if err != nil {
 		return err
 	}
@@ -2798,24 +2680,22 @@ func (p *rgb11Manager) releaseExpiredRGB11ReceiveReservations(now int64) error {
 		if used {
 			continue
 		}
-		r.Status = RS_CLOSED
-		if err := SaveReservation(p.db, r); err != nil {
+		if err := p.closeExpiredInvoice(r); err != nil {
 			return err
 		}
-		p.rgb11ReservationOwner().AddResv(r)
 	}
 	return nil
 }
 
 func (p *rgb11Manager) CreateRGB11Invoice(request RGB11InvoiceRequest) (*corewallet.ReceiveRequest, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.engine == nil || p.wallet == nil {
+	if p == nil || p.engine == nil || p.scopeAccount().Wallet == nil {
 		return nil, ErrRGB11WalletLocked
 	}
 	if request.Expiry == 0 {
 		request.Expiry = time.Now().Add(24 * time.Hour).Unix()
 	}
 	network := rgb11InvoiceNetwork(GetChainParam())
-	pubkey := p.wallet.GetPubKey()
+	pubkey := p.scopeAccount().Wallet.GetPubKey()
 	if pubkey == nil {
 		return nil, ErrRGB11WalletLocked
 	}
@@ -2851,7 +2731,7 @@ func (p *rgb11Manager) CreateRGB11Invoice(request RGB11InvoiceRequest) (*corewal
 			copy(xonly[:], receiveKey.InternalPubKey)
 			internalXOnly = &xonly
 		} else {
-			logicalAddress := p.wallet.GetAddress()
+			logicalAddress := p.scopeAccount().Wallet.GetAddress()
 			if logicalAddress == "" {
 				return nil, ErrRGB11WalletLocked
 			}
@@ -2899,7 +2779,7 @@ func (p *rgb11Manager) CreateRGB11Invoice(request RGB11InvoiceRequest) (*corewal
 	if err != nil {
 		return nil, err
 	}
-	current, err := p.readRGB11Local(walletID)
+	current, err := p.readRGBWindow(walletID, rgbSelection{requests: []string{receive.RequestID}, points: []string{reservedOutpoint}})
 	if err != nil {
 		return nil, err
 	}
@@ -2959,10 +2839,10 @@ func rgb11InvoiceNetwork(params *chaincfg.Params) invoicing.ChainNet {
 }
 
 func (p *rgb11Manager) GetRGB11ReceiveRequest(requestID string) (*corewallet.ReceiveRequest, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.engine == nil {
+	if p == nil || p.engine == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	return p.rgbManager.engine.LoadReceive(requestID)
+	return p.engine.LoadReceive(requestID)
 }
 
 var (
@@ -2973,10 +2853,10 @@ var (
 // ValidateRGB11Consignment validates and stores an immutable receipt without
 // projecting any balance. It is useful for contract import and diagnostics.
 func (p *rgb11Manager) ValidateRGB11Consignment(ctx context.Context, raw []byte) (*rgb11wallet.ValidationReceipt, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || p.rgbManager.evidence == nil {
+	if p == nil || p.projectionStore == nil || p.evidence == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	return p.rgbManager.projectionStore.ValidateAndStoreConsignment(ctx, rgb11wallet.NewRGB11ConsensusValidator(), p.rgbManager.evidence, raw)
+	return p.projectionStore.ValidateAndStoreConsignment(ctx, rgb11wallet.NewRGB11ConsensusValidator(), p.evidence, raw)
 }
 
 // AcceptRGB11Consignment validates the complete client-side history and then
@@ -2993,10 +2873,10 @@ func (p *rgb11Manager) AcceptRGB11Consignment(ctx context.Context, requestID str
 func (p *rgb11Manager) PrepareRGB11Consignment(ctx context.Context, requestID string,
 	raw []byte) (*rgb11wallet.ValidationReceipt, error) {
 
-	if p == nil || p.rgbManager == nil || p.rgbManager.engine == nil {
+	if p == nil || p.engine == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	request, err := p.rgbManager.engine.LoadReceive(requestID)
+	request, err := p.engine.LoadReceive(requestID)
 	if err != nil {
 		return nil, err
 	}
@@ -3018,10 +2898,10 @@ func (p *rgb11Manager) acceptRGB11Consignment(ctx context.Context, requestID str
 
 func (p *rgb11Manager) acceptRGB11ConsignmentWithID(ctx context.Context, requestID string, raw []byte,
 	autoBackup bool, expectedTxID string, expectedVout *uint32, localTransferID string) (*rgb11wallet.ValidationReceipt, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.engine == nil {
+	if p == nil || p.engine == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	Log.Debugf("RGB snapshot operation: manager=%d source=accept phase=begin", p.rgb11ReservationOwner().debugID)
+	Log.Debugf("RGB snapshot operation: manager=%d source=accept phase=begin", p.accountManagementOwner().debugID)
 	result, err := p.runRGB11Candidate(ctx, rgb11CandidateOp{
 		kind: rgb11AcceptCandidate, requestID: requestID, raw: raw,
 		expectedTxID: expectedTxID, expectedVout: expectedVout, localTransferID: localTransferID,
@@ -3029,7 +2909,7 @@ func (p *rgb11Manager) acceptRGB11ConsignmentWithID(ctx context.Context, request
 	if err != nil {
 		return nil, err
 	}
-	Log.Debugf("RGB snapshot operation: manager=%d source=accept phase=committed", p.rgb11ReservationOwner().debugID)
+	Log.Debugf("RGB snapshot operation: manager=%d source=accept phase=committed", p.accountManagementOwner().debugID)
 	if autoBackup {
 		p.accountManagementOwner().NotifyAccountChanged()
 	}
@@ -3043,7 +2923,7 @@ func (p *rgb11Manager) prepareRGB11Consignment(ctx context.Context, requestID st
 
 func (p *rgb11Manager) prepareRGB11ConsignmentWithID(ctx context.Context, requestID string, raw []byte,
 	expectedTxID string, expectedVout *uint32, autoBackup bool, localTransferID string) (*rgb11wallet.ValidationReceipt, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.engine == nil {
+	if p == nil || p.engine == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	result, err := p.runRGB11Candidate(ctx, rgb11CandidateOp{
@@ -3071,18 +2951,18 @@ func (p *rgb11Manager) matchRGB11ReceiveAllocation(receipt *rgb11wallet.Validati
 	request *corewallet.ReceiveRequest, invoice *invoicing.Invoice,
 	preparedOutputs map[string]*rgb11wallet.BitcoinUTXO, expectedTxID string,
 	expectedVout *uint32, scoped ...rgb11wallet.BitcoinEvidenceProvider) (*rgb11ReceiveAllocationMatch, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.evidence == nil ||
+	if p == nil || p.evidence == nil ||
 		receipt == nil || request == nil || invoice == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	evidence := p.rgbManager.evidence
+	evidence := p.evidence
 	if len(scoped) != 0 {
 		evidence = scoped[0]
 	}
 	if expectedTxID != "" && !validRGB11TxID(expectedTxID) {
 		return nil, ErrRGB11InvoiceMismatch
 	}
-	walletScript, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	walletScript, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		return nil, err
 	}
@@ -3302,7 +3182,7 @@ func (p *rgb11Manager) rgb11SpendInputClaim(point, payoutContract string) (strin
 	} else if payoutContract != "" {
 		source = string(rgb11DepositKey("receive", point))
 	}
-	protected, available, err := p.utxoLockerL1.inputClaimAvailability(point, source)
+	protected, available, err := p.Manager.utxoLockerL1.inputClaimAvailability(point, source)
 	if err != nil || !available {
 		return "", false, err
 	}
@@ -3411,7 +3291,7 @@ func (p *rgb11Manager) prepareRGB11TransferMode(ctx context.Context, request RGB
 		return nil, fmt.Errorf("RGB carriers have not passed startup verification")
 	}
 
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || p.rgbManager.evidence == nil || p.wallet == nil {
+	if p == nil || p.projectionStore == nil || p.evidence == nil || p.scopeAccount().Wallet == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	if err := ctx.Err(); err != nil {
@@ -3451,8 +3331,8 @@ func (p *rgb11Manager) prepareRGB11TransferMode(ctx context.Context, request RGB
 		}
 		fallbackAmount = &amount
 	}
-	// Only the ordinary manual send entry can accept a missing expiry.
-	allowNoExpiry = allowNoExpiry && len(invoiceTexts) == 1 && p.channelSend == nil &&
+	// Ordinary manual sends have no separate relay or session deadline.
+	allowNoExpiry = allowNoExpiry && p.channelSend == nil &&
 		p.preview == nil && p.launchInputClaim == nil && len(p.rgb11DepositMemo) == 0
 	recipients := make([]rgb11SendRecipient, 0, len(invoiceTexts))
 	seenRecipient := make(map[string]struct{}, len(invoiceTexts))
@@ -3526,8 +3406,12 @@ func (p *rgb11Manager) prepareRGB11TransferMode(ctx context.Context, request RGB
 	}
 
 	targetAssignment := uint32(4000)
-	reads := newRGB11PrepareReads(p.rgbManager.evidence, request.MinConfirmations, inflation)
-	if len(endpoints) != 0 && !inflation && p.channelSend == nil {
+	reads := newRGB11PrepareReads(p.evidence, request.MinConfirmations, inflation)
+	// Ordinary deposits have no address endpoints. Reuse only the winning
+	// selection in this preparation, excluding the launch installation.
+	deposit := len(p.rgb11DepositMemo) != 0 && p.launchInputClaim == nil && p.channelSend == nil
+	addressSend := len(endpoints) != 0 && (p.channelSend == nil || p.channelSend.preserveChannelValue)
+	if !inflation && (deposit || addressSend) {
 		reads.histories = make(map[consensus.ContractID]rgb11SpendHistory)
 	}
 	if inflation {
@@ -3551,6 +3435,9 @@ func (p *rgb11Manager) prepareRGB11TransferMode(ctx context.Context, request RGB
 	base, parentStateHash, err := p.preparedSpendHistory(reads, contractID, spendGroups[contractID])
 	if err != nil {
 		return nil, err
+	}
+	if p.channelSend != nil && p.channelSend.preserveChannelValue {
+		p.channelSend.payout = reads.histories[contractID].payout
 	}
 	if inflation && (base == nil || base.GenesisReport.Kind != schemas.IFA) {
 		return nil, fmt.Errorf("RGB11 inflation requires an IFA contract")
@@ -3646,7 +3533,7 @@ func (p *rgb11Manager) prepareRGB11TransferMode(ctx context.Context, request RGB
 			recipientScripts = append(recipientScripts, recipient.script)
 		}
 	}
-	changeScript, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	changeScript, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		return nil, err
 	}
@@ -3688,7 +3575,7 @@ func (p *rgb11Manager) prepareRGB11TransferMode(ctx context.Context, request RGB
 	reservationCommitted := false
 	defer func() {
 		if p.preview == nil && !reservationCommitted {
-			_ = p.utxoLockerL1.ReleaseReservation(reserved, reservationID)
+			_ = p.Manager.utxoLockerL1.ReleaseReservation(reserved, reservationID)
 		}
 	}()
 	// Prepare never signs a Bitcoin spend. The unsigned witness fixes the RGB
@@ -3810,7 +3697,7 @@ func (p *rgb11Manager) prepareRGB11TransferMode(ctx context.Context, request RGB
 	}
 	changeOutpoints := rgb11PendingChangeOutpoints(pendingList[0])
 	if p.preview == nil && len(changeOutpoints) != 0 {
-		if err := p.utxoLockerL1.TryReserve(changeOutpoints, sdkcommon.UtxoLockRGBPending, reservationID); err != nil {
+		if err := p.Manager.utxoLockerL1.TryReserve(changeOutpoints, sdkcommon.UtxoLockRGBPending, reservationID); err != nil {
 			return nil, err
 		}
 		reserved = append(reserved, changeOutpoints...)
@@ -3832,7 +3719,11 @@ func (p *rgb11Manager) prepareRGB11TransferMode(ctx context.Context, request RGB
 	if err != nil {
 		return nil, err
 	}
-	current, err := p.readRGB11Local(walletID)
+	var seed rgbSelection
+	for _, pending := range pendingList {
+		seed.addState(&pending.State)
+	}
+	current, err := p.readRGBWindow(walletID, seed)
 	if err != nil {
 		return nil, err
 	}
@@ -3877,8 +3768,7 @@ func validateRGB11SendInvoice(invoice *invoicing.Invoice, fallbackContract *cons
 func validateRGB11InvoiceMode(invoice *invoicing.Invoice, fallbackContract *consensus.ContractID,
 	fallbackAmount *uint64, allowNoExpiry bool) (consensus.ContractID, uint64, string, string, string, string, error) {
 	if invoice == nil ||
-		(invoice.Expiry == nil && (!allowNoExpiry || invoice.Beneficiary.Kind != invoicing.BeneficiaryWitnessVout ||
-			len(invoice.Transports) != 0)) ||
+		(invoice.Expiry == nil && (!allowNoExpiry || len(invoice.Transports) != 0)) ||
 		(invoice.Beneficiary.Kind != invoicing.BeneficiaryBlindedSeal && invoice.Beneficiary.Kind != invoicing.BeneficiaryWitnessVout) ||
 		(invoice.Assignment != nil && invoice.Assignment.Kind != invoicing.StateAmount) {
 		return consensus.ContractID{}, 0, "", "", "", "", invoicing.ErrInvalidInvoice
@@ -4002,7 +3892,14 @@ func (p *rgb11Manager) selectRGB11AllocationsForAssignment(contractID string, am
 // Every allocation on a selected Bitcoin input is consumed, including those
 // returned as change. Check each against its own contract's policy and DAG.
 func (p *rgb11Manager) rejectedRGB11Carrier(group []rgb11SpendAllocation) (string, rgb11SpendHistory, error) {
-	base, parentHash, err := p.mergeRGB11SpendHistories(group)
+	var history rgb11SpendHistory
+	var err error
+	var payout rgb11PayoutCheck
+	if p.channelSend != nil && p.channelSend.preserveChannelValue {
+		history.base, history.parentHash, err = p.mergeRGB11PublicSpendHistories(group, &payout)
+	} else {
+		history.base, history.parentHash, err = p.mergeRGB11SpendHistories(group)
+	}
 	if err != nil {
 		return "", rgb11SpendHistory{}, err
 	}
@@ -4016,17 +3913,14 @@ func (p *rgb11Manager) rejectedRGB11Carrier(group []rgb11SpendAllocation) (strin
 		checked = append(checked, opout)
 		byOpout[opout] = allocation.proof
 	}
-	err = p.checkRGB11RejectPolicy(base, checked)
+	err = p.checkRGB11RejectPolicy(history.base, checked)
 	var violation *RGB11RejectListViolation
 	if errors.As(err, &violation) {
 		proof := byOpout[violation.Checked]
 		if proof == nil {
 			return "", rgb11SpendHistory{}, err
 		}
-		proof.PolicyStatus, proof.PolicyReason = "rejected", violation.Rejected.String()
-		if p.preview == nil {
-			_ = p.rgbManager.projectionStore.SaveProofState(proof)
-		}
+		p.recordProofPolicy(proof, "rejected", violation.Rejected.String())
 		return proof.OutPoint, rgb11SpendHistory{}, nil
 	}
 	status, reason := "allowed", ""
@@ -4034,12 +3928,28 @@ func (p *rgb11Manager) rejectedRGB11Carrier(group []rgb11SpendAllocation) (strin
 		status, reason = "unknown", err.Error()
 	}
 	for _, proof := range byOpout {
-		proof.PolicyStatus, proof.PolicyReason = status, reason
-		if p.preview == nil {
-			_ = p.rgbManager.projectionStore.SaveProofState(proof)
+		p.recordProofPolicy(proof, status, reason)
+	}
+	if err == nil && p.channelSend != nil && p.channelSend.preserveChannelValue {
+		err = p.checkPayoutBranch(&payout)
+		if err == nil && len(payout.inputs) != 0 {
+			history.payout = &payout
 		}
 	}
-	return "", rgb11SpendHistory{base: base, parentHash: parentHash}, err
+	return "", history, err
+}
+
+// Policy is diagnostic. Never edit an allocation borrowed from the index,
+// or rewrite an unchanged result on every selection.
+func (p *rgb11Manager) recordProofPolicy(proof *rgb11wallet.AllocationProof, status, reason string) {
+	if p.preview != nil || proof.PolicyStatus == status && proof.PolicyReason == reason {
+		return
+	}
+	update := *proof
+	update.PolicyStatus, update.PolicyReason = status, reason
+	if err := p.projectionStore.SaveProofState(&update); err != nil {
+		Log.Warnf("record RGB proof policy: %v", err)
+	}
 }
 
 func (p *rgb11Manager) selectRGB11AllocationsOnce(contractID string, amount uint64, minConfirmations uint8,
@@ -4053,43 +3963,40 @@ func (p *rgb11Manager) selectRGB11AllocationsOnceForAssignment(contractID string
 	excluded map[string]struct{}, assignmentType uint32, reads *rgb11PrepareReads) (
 	[]rgb11SpendAllocation, string, indexer.AssetName, string, uint32, uint64, error,
 ) {
-	proofs, blocked, err := p.readRGB11ProofView()
+	view, err := p.localL1AssetView()
 	if err != nil {
 		return nil, "", indexer.AssetName{}, "", 0, 0, err
 	}
-	byOutpoint := make(map[string][]*rgb11wallet.AllocationProof)
-	var targets []*rgb11wallet.AllocationProof
-	for _, proof := range proofs {
-		// Every allocation sharing an input must be preserved, including an
-		// allocation whose current proof status prevents selecting it to send.
-		byOutpoint[proof.OutPoint] = append(byOutpoint[proof.OutPoint], proof)
-		if (proof.Status != "valid" && proof.Status != "settled") || proof.Confirmations < 1 {
-			continue
-		}
-		official, err := p.rgb11ProofContractID(proof)
-		if err == nil && official == contractID && proof.AssignmentType == assignmentType &&
-			((assignmentType == 4000 && proof.AssetName.Type != "control") ||
-				(assignmentType == 4010 && proof.AssetName.Type == "control")) {
-			targets = append(targets, proof)
-		}
-	}
-	sort.Slice(targets, func(i, j int) bool { return targets[i].OutPoint < targets[j].OutPoint })
+	// The projection validator already matched each allocation, assignment
+	// and validation hash against the full ID in its receipt.
+	targets := view.index.ForContract(contractID)
 	selectedOutpoints := make(map[string]bool)
 	selected := make([]rgb11SpendAllocation, 0)
 	var baseHash, targetClass string
 	var targetAsset indexer.AssetName
 	var targetType uint32
 	var total uint64
-	locked := p.utxoLockerL1.GetLockedUtxoList()
+	points := make([]string, 0, len(targets))
+	for _, target := range targets {
+		points = append(points, target.OutPoint)
+	}
+	locked, err := p.Manager.utxoLockerL1.rgbLockRows(points, "")
+	if err != nil {
+		return nil, "", indexer.AssetName{}, "", 0, 0, err
+	}
 	var payoutContract string
 	if p.channelSend != nil && p.channelSend.preserveChannelValue {
 		payoutContract = rgb11PublicPayoutContract(&p.channelSend.data)
 	}
 	for _, target := range targets {
+		if (target.Status != "valid" && target.Status != "settled") || target.Confirmations < 1 || target.AssignmentType != assignmentType ||
+			!(assignmentType == 4000 && target.AssetName.Type != "control" || assignmentType == 4010 && target.AssetName.Type == "control") {
+			continue
+		}
 		if _, skip := excluded[target.OutPoint]; skip {
 			continue
 		}
-		if blocked[target.OutPoint] || !rgb11CarrierLockAllowsSpend(locked[target.OutPoint]) {
+		if view.faults[target.OutPoint] != nil || !rgb11CarrierLockAllowsSpend(locked[target.OutPoint]) {
 			continue
 		}
 		if selectedOutpoints[target.OutPoint] {
@@ -4113,14 +4020,14 @@ func (p *rgb11Manager) selectRGB11AllocationsOnceForAssignment(contractID string
 		} else if p.ownsRGB11ChannelScript(utxo.PkScript) {
 			continue
 		}
-		group := byOutpoint[target.OutPoint]
+		group := view.index.Allocations(target.OutPoint)
 		for _, proof := range group {
 			if proof.Status != "valid" && proof.Status != "settled" {
 				return nil, "", indexer.AssetName{}, "", 0, 0, fmt.Errorf("%w: %s has %s proof status for %s",
 					ErrRGB11AssetPreservation, target.OutPoint, proof.Status, proof.AssetName.String())
 			}
-			official, err := p.rgb11ProofContractID(proof)
-			if err != nil || (official != contractID && (p.channelSend != nil || assignmentType != 4000)) {
+			official := view.index.ContractID(proof)
+			if official == "" || !rgb11wallet.IsCanonicalAssetName(proof.AssetName) || (official != contractID && (p.channelSend != nil || assignmentType != 4000)) {
 				return nil, "", indexer.AssetName{}, "", 0, 0, ErrRGB11HistoryMerge
 			}
 			id, err := consensus.ParseContractID(official)
@@ -4130,9 +4037,9 @@ func (p *rgb11Manager) selectRGB11AllocationsOnceForAssignment(contractID string
 			if baseHash == "" {
 				baseHash = proof.ConsignmentHash
 			}
-			output, err := p.rgbManager.projectionStore.LoadOutput(proof.OutPoint)
-			if err != nil {
-				return nil, "", indexer.AssetName{}, "", 0, 0, err
+			output := view.index.Output(proof.OutPoint)
+			if output == nil {
+				return nil, "", indexer.AssetName{}, "", 0, 0, rgb11wallet.ErrInvalidProof
 			}
 			amount := output.GetAsset(&proof.AssetName)
 			if amount == nil {
@@ -4169,7 +4076,8 @@ func (p *rgb11Manager) selectRGB11AllocationsOnceForAssignment(contractID string
 
 func (p *rgb11Manager) mergeRGB11SpendHistories(selected []rgb11SpendAllocation) (*coreconsignment.Container, string, error) {
 	if p.channelSend != nil && p.channelSend.preserveChannelValue {
-		return p.mergeRGB11PublicSpendHistories(selected)
+		// A payout must have the validated history of the winning selection.
+		return nil, "", ErrRGB11Inconsistent
 	}
 	hashes := make(map[string]struct{})
 	for _, allocation := range selected {
@@ -4186,7 +4094,7 @@ func (p *rgb11Manager) mergeRGB11SpendHistories(selected []rgb11SpendAllocation)
 	containers := make([]*coreconsignment.Container, 0, len(ordered))
 	stateHasher := sha256.New()
 	for _, hash := range ordered {
-		raw, err := p.rgbManager.projectionStore.LoadObject(hash)
+		raw, err := p.projectionStore.LoadObject(hash)
 		if err != nil {
 			return nil, "", err
 		}
@@ -4194,7 +4102,7 @@ func (p *rgb11Manager) mergeRGB11SpendHistories(selected []rgb11SpendAllocation)
 		if err != nil {
 			return nil, "", err
 		}
-		receipt, err := p.rgbManager.projectionStore.LoadValidationReceipt(hash)
+		receipt, err := p.projectionStore.LoadValidationReceipt(hash)
 		if err != nil {
 			return nil, "", err
 		}
@@ -4275,7 +4183,7 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 		}
 		return index, nil
 	}
-	walletScript, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	walletScript, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		return nil, nil, nil, nil, 0, err
 	}
@@ -4311,7 +4219,7 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 			!bytes.Equal(utxo.PkScript, view.OutValue.PkScript) {
 			return nil, nil, nil, nil, 0, fmt.Errorf("inconsistent RGB11 carrier %s: %w", allocation.proof.OutPoint, ErrRGB11Inconsistent)
 		}
-		signingKey := RGB11InputSigningKey{Change: 0, Index: p.wallet.GetSubAccount()}
+		signingKey := RGB11InputSigningKey{Change: 0, Index: p.scopeAccount().Wallet.GetSubAccount()}
 		if p.channelSend != nil && bytes.Equal(utxo.PkScript, p.channelSend.pkScript) {
 			// The peer signature is deliberately deferred until all RGB ACKs.
 		} else if binding := allocation.proof.CarrierBinding; binding != nil && binding.CommitmentMethod == "tapret1st" {
@@ -4363,7 +4271,7 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 	}
 	recipientValue := int64(len(recipientScripts)) * rgb11CarrierValue
 
-	feeAddress := p.wallet.GetAddress()
+	feeAddress := p.scopeAccount().Wallet.GetAddress()
 	feeScript := walletScript
 	if p.channelSend != nil && !p.channelSend.data.PayFeeByLocal {
 		feeAddress, feeScript = p.channelSend.data.ChannelID, p.channelSend.pkScript
@@ -4372,10 +4280,10 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 	var plainIndex int
 	plainLoaded := false
 	// Keep the lock view refreshed, even when the chosen RGB inputs cover the fee.
-	p.utxoLockerL1.Reload(feeAddress)
+	p.Manager.utxoLockerL1.Reload(feeAddress)
 	loadPlain := func() {
-		plain = p.l1IndexerClient.GetUtxoListWithTicker(feeAddress, &indexer.ASSET_PLAIN_SAT)
-		p.utxoLockerL1.Reload(feeAddress)
+		plain = p.Manager.l1IndexerClient.GetUtxoListWithTicker(feeAddress, &indexer.ASSET_PLAIN_SAT)
+		p.Manager.utxoLockerL1.Reload(feeAddress)
 		plainIndex, plainLoaded = len(plain)-1, true
 	}
 	for {
@@ -4407,7 +4315,7 @@ func (p *rgb11Manager) buildRGB11WitnessTx(selected []rgb11SpendAllocation, reci
 		for plainIndex >= 0 {
 			candidate := plain[plainIndex]
 			plainIndex--
-			if _, used := unique[candidate.OutPoint]; used || p.isL1SendInputProtected(candidate.OutPoint) ||
+			if _, used := unique[candidate.OutPoint]; used || p.Manager.isL1SendInputProtected(candidate.OutPoint) ||
 				!bytes.Equal(candidate.PkScript, feeScript) {
 				continue
 			}
@@ -4469,7 +4377,7 @@ func parseOutpointVout(outpoint string) (uint32, error) {
 
 func (p *rgb11Manager) expectedRGB11TransactionStatus(
 	pending *rgb11wallet.PendingTransfer) (*rgb11wallet.BitcoinTxStatus, bool) {
-	evidence := p.rgbManager.evidence
+	evidence := p.evidence
 	txid := pending.State.WitnessTxID
 	status, _ := evidence.GetTxStatus(txid)
 	if status != nil && status.TxID == txid && status.Confirmations >= 0 && (status.InMempool || status.Confirmed) {
@@ -4531,7 +4439,7 @@ func rgb11StatusFromVisibleOutput(txid string, utxo *rgb11wallet.BitcoinUTXO) *r
 }
 
 func (p *rgb11Manager) rgb11RecoveryStateHash() ([32]byte, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || p.rgbManager.engineStore == nil {
+	if p == nil || p.projectionStore == nil || p.engineStore == nil {
 		return [32]byte{}, ErrRGB11Inconsistent
 	}
 	walletID, err := p.RGB11WalletID()
@@ -4560,7 +4468,7 @@ func (p *rgb11Manager) rgb11RecoveryStateHash() ([32]byte, error) {
 // signed transaction and Bitcoin facts. It never requires the Indexer to name
 // the spending transaction: unknown spends remain fail-closed and unresolved.
 func (p *rgb11Manager) RefreshRGB11State(ctx context.Context) (result *RGB11RefreshResult, err error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || p.rgbManager.evidence == nil {
+	if p == nil || p.projectionStore == nil || p.evidence == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	manager, err := p.fixedRGB11NetworkScope()
@@ -4573,13 +4481,16 @@ func (p *rgb11Manager) RefreshRGB11State(ctx context.Context) (result *RGB11Refr
 
 // refreshRGB11State uses a fixed scope. Bitcoin calls run without a shared
 // lock; applyRGB11CandidateSnapshot checks the captured local baseline.
-func (p *rgb11Manager) refreshRGB11State(ctx context.Context) (result *RGB11RefreshResult, err error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil ||
-		p.rgbManager.engineStore == nil || p.rgbManager.evidence == nil {
+func (p *rgb11Manager) refreshRGB11State(ctx context.Context, points ...string) (result *RGB11RefreshResult, err error) {
+	if p == nil || p.projectionStore == nil ||
+		p.engineStore == nil || p.evidence == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	Log.Debugf("RGB snapshot operation: manager=%d source=refresh phase=begin", p.rgb11ReservationOwner().debugID)
-	opResult, err := p.runRGB11Candidate(ctx, rgb11CandidateOp{kind: rgb11RefreshCandidate})
+	if len(points) == 0 && p.rgb11RefreshIdle(ctx) {
+		return &RGB11RefreshResult{}, nil
+	}
+	Log.Debugf("RGB snapshot operation: manager=%d source=refresh phase=begin", p.accountManagementOwner().debugID)
+	opResult, err := p.runRGB11Candidate(ctx, rgb11CandidateOp{kind: rgb11RefreshCandidate, points: points})
 	if err != nil {
 		var advance *rgb11TxAdvance
 		if errors.As(err, &advance) || errors.Is(err, errRGB11StaleLocal) || errors.Is(err, context.Canceled) ||
@@ -4587,9 +4498,9 @@ func (p *rgb11Manager) refreshRGB11State(ctx context.Context) (result *RGB11Refr
 			return nil, err
 		}
 		if errors.Is(err, ErrRGB11Inconsistent) {
-			p.rgbManager.consistencyStatus = "broken"
+			p.consistencyStatus = "broken"
 		} else {
-			p.rgbManager.consistencyStatus = "warning"
+			p.consistencyStatus = "warning"
 		}
 		if opResult != nil {
 			return opResult.refresh, err
@@ -4598,7 +4509,7 @@ func (p *rgb11Manager) refreshRGB11State(ctx context.Context) (result *RGB11Refr
 	}
 	current, candidate, resolved := opResult.current, opResult.candidate, opResult.resolved
 	result = opResult.refresh
-	Log.Debugf("RGB snapshot operation: manager=%d source=refresh phase=committed", p.rgb11ReservationOwner().debugID)
+	Log.Debugf("RGB snapshot operation: manager=%d source=refresh phase=committed", p.accountManagementOwner().debugID)
 	inconsistent, err := rgb11SnapshotInconsistentOutpoints(resolved)
 	if err != nil {
 		return result, err
@@ -4655,7 +4566,7 @@ func (p *rgb11Manager) refreshRGB11State(ctx context.Context) (result *RGB11Refr
 		p.accountManagementOwner().NotifyAccountChanged()
 	}
 	if len(inconsistent) != 0 {
-		p.rgbManager.consistencyStatus = "broken"
+		p.consistencyStatus = "broken"
 		faults := p.rgb11ScopeState().ProofFaults
 		causes := []error{ErrRGB11Inconsistent}
 		onlyDamage := len(faults) != 0
@@ -4678,9 +4589,9 @@ func (p *rgb11Manager) refreshRGB11State(ctx context.Context) (result *RGB11Refr
 		return result, cause
 	}
 	if result.Unresolved > 0 {
-		p.rgbManager.consistencyStatus = "warning"
+		p.consistencyStatus = "warning"
 	} else {
-		p.rgbManager.consistencyStatus = "ok"
+		p.consistencyStatus = "ok"
 	}
 	return result, nil
 }
@@ -4695,7 +4606,7 @@ func (p *rgb11Manager) applyRGB11LocalChange(ctx context.Context, pending *rgb11
 		status.Confirmations >= max(int64(pending.State.MinConfirmations), 1) {
 		for _, seal := range pending.ChangeSeals {
 			outpoint := fmt.Sprintf("%s:%d", pending.State.WitnessTxID, seal.Vout)
-			spent, err := p.rgbManager.evidence.GetOutspend(outpoint)
+			spent, err := p.evidence.GetOutspend(outpoint)
 			if err != nil {
 				return err
 			}
@@ -4711,7 +4622,7 @@ func (p *rgb11Manager) applyRGB11LocalChange(ctx context.Context, pending *rgb11
 	if receipt == nil {
 		validator := rgb11wallet.NewRGB11ValidatorWithReveals(pending.ChangeSeals...)
 		var err error
-		receipt, err = p.rgbManager.projectionStore.ValidateAndStoreConsignment(ctx, validator, p.rgbManager.evidence, pending.LocalConsignment)
+		receipt, err = p.projectionStore.ValidateAndStoreConsignment(ctx, validator, p.evidence, pending.LocalConsignment)
 		if err != nil {
 			return err
 		}
@@ -4743,7 +4654,7 @@ func (p *rgb11Manager) applyRGB11LocalChange(ctx context.Context, pending *rgb11
 		// records require the explicit offline repair tool, never this path.
 		if pending.State.Status == "settled" && status != nil && status.Confirmed &&
 			status.Confirmations >= max(int64(pending.State.MinConfirmations), 1) {
-			spent, err := p.rgbManager.evidence.GetOutspend(allocation.OutPoint)
+			spent, err := p.evidence.GetOutspend(allocation.OutPoint)
 			if err != nil {
 				return err
 			}
@@ -4760,7 +4671,7 @@ func (p *rgb11Manager) applyRGB11LocalChange(ctx context.Context, pending *rgb11
 				continue
 			}
 		}
-		utxo, err := p.rgbManager.evidence.GetUTXO(allocation.OutPoint)
+		utxo, err := p.evidence.GetUTXO(allocation.OutPoint)
 		if err != nil || utxo == nil {
 			return fmt.Errorf("resolve RGB11 change %s: %w", allocation.OutPoint, err)
 		}
@@ -4795,7 +4706,7 @@ func (p *rgb11Manager) applyRGB11LocalChange(ctx context.Context, pending *rgb11
 		replacements = append(replacements, rgb11wallet.ProjectionReplacement{Output: output, Asset: asset, Proof: proof})
 	}
 	if len(replacements) > 0 {
-		if err := p.rgbManager.projectionStore.StageProjections(replacements); err != nil {
+		if err := p.projectionStore.StageProjections(replacements); err != nil {
 			return err
 		}
 		for _, replacement := range replacements {
@@ -4803,7 +4714,7 @@ func (p *rgb11Manager) applyRGB11LocalChange(ctx context.Context, pending *rgb11
 			if replacement.Proof.Status == "settled" {
 				reason = sdkcommon.UtxoLockRGB
 			}
-			if err := p.utxoLockerL1.SetLockReason(replacement.Proof.OutPoint, reason); err != nil {
+			if err := p.Manager.utxoLockerL1.SetLockReason(replacement.Proof.OutPoint, reason); err != nil {
 				return err
 			}
 		}
@@ -4812,7 +4723,7 @@ func (p *rgb11Manager) applyRGB11LocalChange(ctx context.Context, pending *rgb11
 	for _, outpoint := range pending.State.InputOutPoints {
 		inputs[outpoint] = true
 	}
-	proofs, err := p.rgbManager.projectionStore.ListProofs()
+	proofs, err := p.projectionStore.ListProofs()
 	if err != nil {
 		return err
 	}
@@ -4821,10 +4732,10 @@ func (p *rgb11Manager) applyRGB11LocalChange(ctx context.Context, pending *rgb11
 			continue
 		}
 		proof.Status = "spending"
-		if err := p.rgbManager.projectionStore.SaveProofState(proof); err != nil {
+		if err := p.projectionStore.SaveProofState(proof); err != nil {
 			return err
 		}
-		if err := p.utxoLockerL1.SetLockReason(proof.OutPoint, sdkcommon.UtxoLockRGBPending); err != nil {
+		if err := p.Manager.utxoLockerL1.SetLockReason(proof.OutPoint, sdkcommon.UtxoLockRGBPending); err != nil {
 			return err
 		}
 	}

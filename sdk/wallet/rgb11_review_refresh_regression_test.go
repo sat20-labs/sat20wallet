@@ -17,7 +17,7 @@ import (
 	swire "github.com/sat20-labs/satoshinet/wire"
 )
 
-func TestRGBRefreshReadFailure(t *testing.T) {
+func TestRGBReplayReadFailure(t *testing.T) {
 	sender, manager, imported, evidence, rpc := newRGB11GenericSendFixture(t)
 	sender.rgbManager.scopeStates.stopReconciliations()
 	manager.rgbManager.scopeStates.stopReconciliations()
@@ -52,7 +52,7 @@ func TestRGBRefreshReadFailure(t *testing.T) {
 	}
 	manager.rgbManager.evidence = fault
 	before := snapshotRGB11ProjectionDB(t, manager.db)
-	_, err = manager.rgbManager.refreshRGB11State(context.Background())
+	_, err = manager.rgbManager.refreshRGB11State(context.WithValue(ctx, rgb11ReplayKey{}, true))
 	if !errors.Is(err, failure) || !strings.Contains(err.Error(), "build RGB11 refresh candidate") || fault.hits != 1 {
 		t.Fatalf("did not exercise receive build failure: hits=%d err=%v", fault.hits, err)
 	}
@@ -242,20 +242,13 @@ func TestRGB11UnchangedRefreshDoesNotRewriteSnapshot(t *testing.T) {
 	database.snapshotWrites = 0
 	reads := &reviewRGB11EvidenceReads{BitcoinEvidenceProvider: sender.rgbManager.evidence}
 	sender.rgbManager.evidence = reads
-	const iterations = 3
-	started := time.Now()
-	for i := 0; i < iterations; i++ {
-		iterationStarted := time.Now()
-		if _, err := sender.rgbManager.RefreshRGB11State(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		t.Logf("unchanged RGB refresh sample=%d elapsed=%s", i+1, time.Since(iterationStarted))
+	// A healthy, settled scope has no work. A branch replay below still
+	// exercises both independent publication barriers.
+	if _, err := sender.rgbManager.RefreshRGB11State(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("unchanged RGB refresh iterations=%d elapsed=%s tips=%d utxos=%d statuses=%d outspends=%d raw=%d snapshot_writes=%d",
-		iterations, time.Since(started), reads.tips, reads.utxos, reads.statuses, reads.outspends, reads.raw, database.snapshotWrites)
-	if reads.tips != 3*iterations || reads.utxos != 2*iterations || reads.statuses != 2*iterations ||
-		reads.outspends != 2*iterations || reads.raw != iterations {
-		t.Fatalf("unchanged refresh must resolve once and recheck mutable evidence before publication: %+v", reads)
+	if reads.tips+reads.utxos+reads.statuses+reads.outspends+reads.raw != 0 {
+		t.Fatalf("idle refresh read Bitcoin evidence: %+v", reads)
 	}
 	if database.snapshotWrites != 0 {
 		t.Fatalf("unchanged refresh wrote %d engine/projection records", database.snapshotWrites)
@@ -283,7 +276,7 @@ func TestRGB11UnchangedRefreshDoesNotRewriteSnapshot(t *testing.T) {
 		fault := &rgb11ProjectionFinalTipChangeEvidence{BitcoinEvidenceProvider: evidence}
 		sender.rgbManager.evidence = fault
 		defer func() { sender.rgbManager.evidence = evidence }()
-		_, err := sender.rgbManager.RefreshRGB11State(context.Background())
+		_, err := sender.rgbManager.RefreshRGB11State(context.WithValue(context.Background(), rgb11ReplayKey{}, true))
 		assertRejected(t, err, "chain tip changed before projection commit")
 		if fault.callCount() != 3 {
 			t.Fatalf("tip reads=%d, want first resolution plus publication recheck", fault.callCount())
@@ -299,7 +292,7 @@ func TestRGB11UnchangedRefreshDoesNotRewriteSnapshot(t *testing.T) {
 		}
 		sender.rgbManager.evidence = fault
 		defer func() { sender.rgbManager.evidence = evidence }()
-		_, err := sender.rgbManager.RefreshRGB11State(context.Background())
+		_, err := sender.rgbManager.RefreshRGB11State(context.WithValue(context.Background(), rgb11ReplayKey{}, true))
 		assertRejected(t, err, "Bitcoin evidence changed while building RGB11 projection")
 		if fault.callCount() != 2 {
 			t.Fatalf("outspend reads=%d, want initial resolution and publication recheck", fault.callCount())

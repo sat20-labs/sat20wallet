@@ -932,17 +932,17 @@ func TestRGB11AddressTransferSchemeA(t *testing.T) {
 		require.Equal(t, directReplayWaiting, checked)
 
 		receiptKey := []byte("rgb11-" + scope + "-validation-" + received.ConsignmentHash)
-		receipt, err := view.db.Read(receiptKey)
+		receipt, err := view.Manager.db.Read(receiptKey)
 		require.NoError(t, err)
-		require.NoError(t, view.db.Delete(receiptKey))
-		t.Cleanup(func() { require.NoError(t, view.db.Write(receiptKey, receipt)) })
+		require.NoError(t, view.Manager.db.Delete(receiptKey))
+		t.Cleanup(func() { require.NoError(t, view.Manager.db.Write(receiptKey, receipt)) })
 		checked, err = view.settledDirectMailboxReplay(context.Background(), settledMessage)
 		require.NoError(t, err)
 		require.Equal(t, directReplayWaiting, checked)
-		require.NoError(t, view.db.Write(receiptKey, receipt))
+		require.NoError(t, view.Manager.db.Write(receiptKey, receipt))
 
 		marker := append([]byte("rgb11-local-"+scope+"-"), rgb11AddressProcessedMetadata("consignment", settledMessage.ID)...)
-		require.NoError(t, view.db.Delete(marker))
+		require.NoError(t, view.Manager.db.Delete(marker))
 		result, err := view.syncRGBMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{}, true, mailboxForceReceive)
 		require.NoError(t, err)
 		require.True(t, view.rgb11AddressMessageProcessed("consignment", settledMessage.ID))
@@ -1028,35 +1028,11 @@ func TestRGB11AddressTransferSchemeA(t *testing.T) {
 	recipient.rgbManager.evidence = &rgb11ReadFault{
 		BitcoinEvidenceProvider: evidence, txid: witnessTxID, outpoint: recipientOutpoint, err: readErr,
 	}
-	result, refreshErr := recipient.RefreshRGB11State(context.Background())
+	// Settled holdings are checked on a branch replay. An idle refresh
+	// intentionally does not ask the network about them.
+	replay := context.WithValue(context.Background(), rgb11ReplayKey{}, true)
+	result, refreshErr := recipient.RefreshRGB11State(replay)
 	recipient.rgbManager.evidence = evidence
-	// Observe the rejected read boundary before the original fatal assertion.
-	// These reads do not retry evidence, refresh, or mutate the projection.
-	diagState, stateErr := recipient.rgbManager.projectionStore.LoadTransferState(prepared.State.TransferID)
-	diagProof, proofErr := recipient.rgbManager.projectionStore.LoadProof(recipientOutpoint, imported.AssetName)
-	diagLock := recipient.utxoLockerL1.GetLockedUtxoList()[recipientOutpoint]
-	t.Logf("rgb-read-fault-diag state_read_ok=%t state_present=%t state_equal=%t proof_read_ok=%t proof_present=%t proof_equal=%t lock_present=%t lock_equal=%t",
-		stateErr == nil, diagState != nil, stateErr == nil && reflect.DeepEqual(beforeState, diagState),
-		proofErr == nil, diagProof != nil, proofErr == nil && reflect.DeepEqual(beforeProof, diagProof),
-		diagLock != nil, reflect.DeepEqual(beforeLock, diagLock))
-	t.Logf("rgb-read-fault-diag result_nil=%t raw_error=%t inconsistent_error=%t consistency=%s",
-		result == nil, errors.Is(refreshErr, readErr), errors.Is(refreshErr, ErrRGB11Inconsistent),
-		recipient.rgbManager.consistencyStatus)
-	if beforeLock != nil && diagLock != nil {
-		diagExpected := *beforeLock
-		diagExpected.Reason = diagLock.Reason
-		t.Logf("rgb-read-fault-diag reason_before=%s reason_after=%s only_reason_changed=%t owner_equal=%t reservation_equal=%t previous_reason_equal=%t assets_equal=%t value_equal=%t time_equal=%t",
-			beforeLock.Reason, diagLock.Reason, reflect.DeepEqual(&diagExpected, diagLock),
-			reflect.DeepEqual(beforeLock.Owner, diagLock.Owner), beforeLock.ReservationID == diagLock.ReservationID,
-			beforeLock.ReservationPreviousReason == diagLock.ReservationPreviousReason,
-			reflect.DeepEqual(beforeLock.Assets, diagLock.Assets), beforeLock.Value == diagLock.Value,
-			beforeLock.LockedTime == diagLock.LockedTime)
-	}
-	if result != nil {
-		t.Logf("rgb-read-fault-diag diagnostic_targets=%d target_recipient=%t settled=%d pending=%d reorged=%d conflicted=%d unresolved=%d",
-			len(result.Inconsistent), containsString(result.Inconsistent, recipientOutpoint), result.Settled,
-			result.Pending, result.Reorged, result.Conflicted, result.Unresolved)
-	}
 	// The partial diagnostic may quarantine only this carrier. It must retain
 	// the exact read error and claim no successful business transition.
 	if !errors.Is(refreshErr, readErr) || !errors.Is(refreshErr, ErrRGB11Inconsistent) || result == nil ||

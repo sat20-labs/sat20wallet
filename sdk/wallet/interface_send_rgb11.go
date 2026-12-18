@@ -94,6 +94,10 @@ func (p *Manager) sendRGB11AssetsWithChannel(localWallet common.Wallet, dest []*
 		}
 		return nil, 0, err
 	}
+	if channel != nil && channel.payout != nil {
+		channel.payout.bind(prepared.TxID)
+		return p.completeRGB11Send(ctx, prepared.State.TransferID, channel.payout)
+	}
 	return p.resumeRGB11Send(ctx, prepared.State.TransferID)
 }
 
@@ -108,6 +112,11 @@ func (p *Manager) ResumeRGB11Send(ctx context.Context, transferID string) (strin
 }
 
 func (p *Manager) resumeRGB11Send(ctx context.Context, transferID string) (*wire.MsgTx, int64, error) {
+	return p.completeRGB11Send(ctx, transferID, nil)
+}
+
+// A resumed or recovered transfer always starts without preparation facts.
+func (p *Manager) completeRGB11Send(ctx context.Context, transferID string, payout *rgb11PayoutCheck) (*wire.MsgTx, int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -157,7 +166,7 @@ func (p *Manager) resumeRGB11Send(ctx context.Context, transferID string) (*wire
 						fee += parent.TxOut[input.PreviousOutPoint.Index].Value
 						continue
 					}
-					previous, err := manager.l1IndexerClient.getIndexedTxOutput(input.PreviousOutPoint.String())
+					previous, err := manager.Manager.l1IndexerClient.getIndexedTxOutput(input.PreviousOutPoint.String())
 					if err != nil {
 						return result, err
 					}
@@ -195,6 +204,13 @@ func (p *Manager) resumeRGB11Send(ctx context.Context, transferID string) (*wire
 					return result, nil
 				}
 				return result, err
+			}
+			if payout != nil {
+				if payout.txID != txID || first.State.TransferID != transferID ||
+					first.ChannelSend == nil || first.ChannelSend.ChannelID != payout.channel {
+					return result, ErrRGB11Inconsistent
+				}
+				manager.payout = payout
 			}
 			_, err = manager.BroadcastRGB11AddressTransfer(transferID)
 			if errors.Is(err, ErrRGB11AddressDeliveryRequired) {

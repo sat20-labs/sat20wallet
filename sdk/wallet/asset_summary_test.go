@@ -113,6 +113,28 @@ func withRGB11SummaryColdIndexer(manager *Manager, evidence *rgb11FlowEvidence) 
 	}
 }
 
+func waitRGBSummaryView(t *testing.T, r *rgb11ScopeStateRegistry, scope string, minimum uint64) {
+	t.Helper()
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		r.mu.RLock()
+		generation := r.assetGenerations[scope]
+		ready := generation >= minimum && r.assetViews[scope] != nil
+		r.mu.RUnlock()
+		if ready {
+			return
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("RGB scope %q did not publish generation %d or later (current %d)", scope, minimum, generation)
+		case <-poll.C:
+		}
+	}
+}
+
 func TestGetAssetSummaryMergesLocalRGB11AndExcludesCarrierSats(t *testing.T) {
 	wallet := NewInternalWalletWithMnemonic(
 		"inflict resource march liquid pigeon salad ankle miracle badge twelve smart wire", "", &chaincfg.TestNet4Params,
@@ -224,11 +246,19 @@ func TestGetAssetSummaryMergesLocalRGB11AndExcludesCarrierSats(t *testing.T) {
 	if !manager.utxoLockerL1.IsLocked(proofs[0].OutPoint) {
 		t.Fatal("cold check did not restore the missing carrier marker")
 	}
+	manager.startRGBAssetPublication()
+	t.Cleanup(manager.stopAccountBackgroundTasks)
+	registry, scope := manager.rgbManager.scopeStates, rgb11StorageScope(60, 0)
+	registry.mu.RLock()
+	nextGeneration := registry.assetGenerations[scope] + 1
+	registry.mu.RUnlock()
+
 	proofs[0].Status = "valid"
 	proofs[0].Confirmations = 0
 	if err := manager.rgbManager.projectionStore.SaveProofState(proofs[0]); err != nil {
 		t.Fatal(err)
 	}
+	waitRGBSummaryView(t, registry, scope, nextGeneration)
 	pendingSummary, pendingAvailability, err := manager.GetAssetSummaryWithAvailability(wallet.GetAddress())
 	if err != nil {
 		t.Fatal(err)
@@ -260,6 +290,7 @@ func TestGetAssetSummaryMergesLocalRGB11AndExcludesCarrierSats(t *testing.T) {
 			{Name: indexer.ASSET_PLAIN_SAT, Amount: *indexer.NewDefaultDecimal(5_000), BindingSat: 1},
 		},
 	}
+	waitRGBSummaryView(t, registry, rgb11StorageScope(60, 1), 0)
 	second, err := manager.GetAssetSummary(secondAddress)
 	if err != nil {
 		t.Fatal(err)
@@ -419,14 +450,27 @@ func TestGetAssetSummaryPreservesIndexerAssetsWhenRGB11ProofIsMissing(t *testing
 	if len(state.Outputs) != 1 {
 		t.Fatalf("RGB11 outputs=%d want=1", len(state.Outputs))
 	}
-	proofKey := []byte(fmt.Sprintf(
-		"rgb11-%s-proof-%s-%s",
-		rgb11StorageScope(61, 0),
-		state.Outputs[0].OutPointStr,
-		issued.AssetName.String(),
-	))
+	manager.startRGBAssetPublication()
+	t.Cleanup(manager.stopAccountBackgroundTasks)
+	registry, scope := manager.rgbManager.scopeStates, rgb11StorageScope(61, 0)
+	registry.mu.RLock()
+	nextGeneration := registry.assetGenerations[scope] + 1
+	registry.mu.RUnlock()
+
+	point := state.Outputs[0].OutPointStr
+	proofKey := []byte(fmt.Sprintf("rgb11-%s-proof-%s-%s", scope, point, issued.AssetName.String()))
 	if err := manager.db.Delete(proofKey); err != nil {
 		t.Fatal(err)
+	}
+	// Simulate a missing on-disk proof outside the projection commit path.
+	manager.rgbManager.invalidateL1AssetScope(scope)
+	waitRGBSummaryView(t, registry, scope, nextGeneration)
+	proofs, err := manager.rgbManager.projectionStore.ListProofsAtOutpoint(point)
+	if err != nil || len(proofs) != 0 {
+		t.Fatalf("expected the persisted carrier proof to remain missing: proofs=%d err=%v", len(proofs), err)
+	}
+	if !isRGB11ExactCarrierMarker(manager.utxoLockerL1.GetLockedUtxoList()[point]) {
+		t.Fatal("missing proof released the RGB carrier marker")
 	}
 
 	summary, err := manager.GetAssetSummary(wallet.GetAddress())
@@ -578,7 +622,7 @@ func TestLocalRGBHoldingSurvivesUnavailablePublicSummary(t *testing.T) {
 		registry.mu.RLock()
 		published := registry.assetViews[key]
 		registry.mu.RUnlock()
-		if published != nil && published.outputs[f.outpoint] != nil {
+		if published != nil && published.index.Output(f.outpoint) != nil {
 			break
 		}
 		select {
@@ -936,7 +980,7 @@ func TestPSBTSiblingRGBApproval(t *testing.T) {
 	for {
 		registry.mu.RLock()
 		view := registry.assetViews[oldScope]
-		ready := view != nil && view.outputs[f.outpoint] != nil
+		ready := view != nil && view.index.Output(f.outpoint) != nil
 		registry.mu.RUnlock()
 		if ready {
 			break

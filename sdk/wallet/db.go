@@ -162,7 +162,7 @@ func GetItemsFromDB(prefix []byte, db db.KVDB) (map[string][]byte, error) {
 func (p *Manager) initDB() error {
 
 	// Status.DBver is the historical STP database schema version for shared
-	// core/bootstrap databases. Wallet owns the migrated Status object, but it
+	// core/bootstrap databases. Wallet owns the Status object, but it
 	// must not rewrite that version before STP has upgraded channel data.
 	if _, err := p.loadStatus(); err != nil {
 		return err
@@ -274,7 +274,7 @@ func loadWallet(db db.KVDB, id int64) (*WalletInDB, error) {
 }
 
 func (p *Manager) loadStatus() (*Status, error) {
-	status, loaded, err := loadStatusWithLegacyMigrationResult(p.db)
+	status, loaded, err := readStatusFromDB(p.db, DB_KEY_STATUS)
 	if err != nil {
 		return nil, err
 	}
@@ -286,6 +286,18 @@ func (p *Manager) loadStatus() (*Status, error) {
 		if len(wallets) != 0 {
 			return nil, fmt.Errorf("wallet selection is missing for an existing wallet")
 		}
+		legacyKey := []byte(legacySTPStatusDBKey())
+		var hasLegacy bool
+		if err := p.db.Scan(db.ScanOptions{Prefix: legacyKey, KeysOnly: true, Limit: 1}, func(key, _ []byte) error {
+			hasLegacy = bytes.Equal(key, legacyKey)
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("check for legacy STP status: %w", err)
+		}
+		if hasLegacy {
+			return nil, fmt.Errorf("legacy STP status exists without wallet-status")
+		}
+		status = newDefaultStatus()
 	}
 	targetChain := _chain
 	if p.cfg != nil && p.cfg.Chain != "" {
@@ -350,59 +362,6 @@ func loadStatusFromDB(kvdb db.KVDB) *Status {
 	return result
 }
 
-func loadStatusWithLegacyMigration(kvdb db.KVDB) *Status {
-	status, _, _ := loadStatusWithLegacyMigrationResult(kvdb)
-	return status
-}
-
-func loadStatusWithLegacyMigrationResult(kvdb db.KVDB) (*Status, bool, error) {
-	legacyStatus, hasLegacy, err := readLegacySTPStatusFromDB(kvdb)
-	if err != nil {
-		return nil, false, err
-	}
-	var status *Status
-	var hasStatus bool
-	if !hasLegacy {
-		status, hasStatus, err = readStatusFromDB(kvdb, DB_KEY_STATUS)
-		if err != nil {
-			return nil, false, err
-		}
-	}
-
-	// Legacy STP nodes used one wallet and account zero. Recover that wallet
-	// ID from the catalog while preserving the STP runtime and schema fields.
-	if hasLegacy {
-		status = legacyStatus
-		wallets, err := loadAllWalletFromDB(kvdb)
-		if err != nil {
-			return nil, false, fmt.Errorf("load legacy STP wallet: %w", err)
-		}
-		if len(wallets) != 1 {
-			return nil, false, fmt.Errorf("legacy STP requires one wallet, found %d", len(wallets))
-		}
-		for id := range wallets {
-			status.CurrentWallet = id
-		}
-		status.CurrentAccount = 0
-		status.TotalWallet = 1
-	} else if !hasStatus {
-		status = newDefaultStatus()
-	}
-	normalizeStatus(status)
-
-	if hasLegacy {
-		if err := saveStatusToDB(kvdb, status); err != nil {
-			return nil, false, fmt.Errorf("migrate legacy status: %w", err)
-		} else if err := kvdb.Delete([]byte(legacySTPStatusDBKey())); err != nil {
-			return nil, false, fmt.Errorf("delete migrated legacy status: %w", err)
-		} else {
-			Log.Infof("legacy status migrated")
-		}
-	}
-
-	return status, hasStatus || hasLegacy, nil
-}
-
 func newDefaultStatus() *Status {
 	result := &Status{
 		SoftwareVer:  SOFTWARE_VERSION,
@@ -442,38 +401,6 @@ func readLegacySTPStatusFromDB(kvdb db.KVDB) (*Status, bool, error) {
 
 func legacySTPStatusDBKey() string {
 	return GetDBKeyPrefix() + legacySTPStatusKey
-}
-
-func mergeLegacySTPStatus(status, legacy *Status) {
-	if status == nil || legacy == nil {
-		return
-	}
-	if legacy.SyncHeight != 0 {
-		status.SyncHeight = legacy.SyncHeight
-	}
-	if legacy.SyncHeightL1 != 0 {
-		status.SyncHeightL1 = legacy.SyncHeightL1
-	} else if legacy.SyncHeight != 0 {
-		status.SyncHeightL1 = legacy.SyncHeight
-	}
-	if legacy.SyncHeightL2 != 0 {
-		status.SyncHeightL2 = legacy.SyncHeightL2
-	}
-	if len(legacy.BlockHashMapL1) != 0 {
-		status.BlockHashMapL1 = legacy.BlockHashMapL1
-	}
-	if len(legacy.BlockHashMapL2) != 0 {
-		status.BlockHashMapL2 = legacy.BlockHashMapL2
-	}
-	if legacy.MaxFeeRateL1 != 0 {
-		status.MaxFeeRateL1 = legacy.MaxFeeRateL1
-	}
-	if legacy.HasStaked {
-		status.HasStaked = true
-	}
-	if legacy.ContractSubAccountIndex != 0 {
-		status.ContractSubAccountIndex = legacy.ContractSubAccountIndex
-	}
 }
 
 func saveStatusToDB(kvdb db.KVDB, status *Status) error {
@@ -629,10 +556,6 @@ func (p *Manager) saveStatus() error {
 		if err := saveStatusToDB(p.db, p.status); err != nil {
 			Log.Infof("saveStatus failed. %v", err)
 			return err
-		}
-		legacyKey := legacySTPStatusDBKey()
-		if legacyKey != DB_KEY_STATUS {
-			_ = p.db.Delete([]byte(legacyKey))
 		}
 		Log.Infof("saveStatus succ")
 	}
@@ -805,7 +728,7 @@ func (p *Manager) saveBlockMonitorProgress(l1 bool, height int, hash string, has
 	if l1 {
 		progress, hashes = &onDisk.SyncHeightL1, &onDisk.BlockHashMapL1
 	}
-	rewind := l1 && height < *progress
+	rewind := height < *progress
 	*progress = height
 	if hash != "" {
 		if *hashes == nil {

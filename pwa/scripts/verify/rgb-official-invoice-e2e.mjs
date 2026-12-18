@@ -16,6 +16,7 @@ const binaryPin = binaryPins[process.platform]
 const schemaPin = 'bd2c21d76ba225095b8f3e1ee8785a540a6d9cace77977439c7fbef00dee21e4'
 const niaSchema = 'rgb:sch:RWhwUfTMpuP2Zfx1~j4nswCANGeJrYOqDcKelaMV4zU#remote-digital-pegasus'
 const fixtureName = 'rgb-official-invoice.json'
+export const officialReturnFixture = 'rgb-official-invoice-return.json'
 const walletName = 'invoice'
 const psbtLimit = 4 * 1024 * 1024
 const fee = 400
@@ -53,7 +54,7 @@ function loopback(value) {
   return url
 }
 
-function coreRPC(manifest, wallet) {
+export function coreRPC(manifest, wallet) {
   assert.ok(manifest.mode === 'local-real-regtest' && manifest.network === 'regtest' &&
     manifest.remoteServices === false && manifest.fakeL1 === false, 'requires owned real Regtest')
   const url = loopback(`http://${manifest.endpoints.coreRPC}`)
@@ -101,7 +102,7 @@ async function runCLI(config, manifest, directory, args, wallet = true) {
   return result
 }
 
-function scriptAt(addr) {
+export function scriptAt(addr) {
   return address.toOutputScript(addr, networks.regtest)
 }
 
@@ -112,7 +113,15 @@ function privatize(path) {
   if (info.isDirectory()) for (const name of readdirSync(path)) privatize(join(path, name))
 }
 
-export async function startOfficialInvoiceSigner(manifest, config, registerCleanup) {
+export function startOfficialInvoiceSigner(manifest, config, registerCleanup) {
+  return startInvoiceSigner(manifest, config, registerCleanup, fixtureName)
+}
+
+export function startOfficialReturnSigner(manifest, config, registerCleanup) {
+  return startInvoiceSigner(manifest, config, registerCleanup, officialReturnFixture)
+}
+
+async function startInvoiceSigner(manifest, config, registerCleanup, fixture) {
   const rpc = coreRPC(manifest)
   const cores = manifest.processes.filter(entry => entry.command[0] === manifest.binaries.bitcoind &&
     entry.cwd === manifest.paths.bitcoinData && Number.isInteger(entry.pid) && entry.pid > 0)
@@ -128,7 +137,7 @@ export async function startOfficialInvoiceSigner(manifest, config, registerClean
   const root = mkdtempSync(join(realpathSync(manifest.paths.runtime), 'official-invoice-'))
   const signer = join(root, 'signer')
   const directory = join(root, 'cli')
-  const handoff = join(manifest.paths.runtime, fixtureName)
+  const handoff = join(manifest.paths.runtime, fixture)
   let createdHandoff = false
   let signerOpened = false
   let signerUnloaded = false
@@ -190,14 +199,19 @@ export async function startOfficialInvoiceSigner(manifest, config, registerClean
     assert.ok(addresses[0] !== addresses[1], 'receive and change scripts must differ')
     const handoffFD = openSync(handoff, 'wx', 0o600)
     createdHandoff = true
-    try { writeFileSync(handoffFD, JSON.stringify({ manifest, config, directory, signer, fundAddress: addresses[0] })) }
+    const handoffData = { manifest, directory, signer, fundAddress: addresses[0] }
+    try {
+      writeFileSync(handoffFD, JSON.stringify(fixture === fixtureName
+        ? { ...handoffData, config }
+        : { ...handoffData, descriptor: key.replaceAll("'", 'h'), walletName }))
+    }
     finally { closeSync(handoffFD) }
   } catch (error) {
     throw new OfficialSignerBlocked(error.message)
   }
 }
 
-function parsePSBT(data) {
+export function parsePSBT(data) {
   assert.ok(data.length <= psbtLimit && data.subarray(0, 5).equals(Buffer.from('70736274ff', 'hex')), 'requires binary PSBT v0')
   let offset = 5
   const take = size => {
@@ -245,24 +259,65 @@ function isWpkhKey(key, type, script) {
   return script.equals(Buffer.concat([Buffer.from([0, 20]), hash]))
 }
 
-function inputPoint(input) {
+export async function signOfficialPSBT(rpc, signerRPC, original, before, funding, expectedScript) {
+  // All original PSBT entries, including RGB proprietary data, must survive the signer.
+  const signed = await signerRPC('walletprocesspsbt', [original.toString('base64'), true, 'ALL', true, false])
+  const signedBytes = Buffer.from(signed.psbt, 'base64')
+  const after = parsePSBT(signedBytes)
+  const expectedGlobal = new Map(before.global)
+  if (expectedGlobal.get('fb')?.equals(Buffer.alloc(4)) && !after.global.has('fb')) {
+    // PSBTv0 permits omitting this default value.
+    expectedGlobal.delete('fb')
+  }
+  keepPSBTFields(expectedGlobal, after.global, () => false)
+  for (const [index, input] of after.inputs.entries()) {
+    keepPSBTFields(before.inputs[index], input, key => /^(00|01|03)$/.test(key) ||
+      isWpkhKey(key, '02', expectedScript) || isWpkhKey(key, '06', expectedScript))
+    assert.ok([...input.keys()].some(key => isWpkhKey(key, '02', expectedScript)), 'Core did not sign a signer input')
+    if (input.has('03')) assert.ok(input.get('03').equals(Buffer.from([1, 0, 0, 0])), 'unexpected signer sighash')
+    const coin = funding.get(inputPoint(before.tx.ins[index]))
+    if (input.has('00')) {
+      const parent = Transaction.fromBuffer(input.get('00'))
+      assert.ok(parent.getId() === coin.txid && parent.outs[coin.vout]?.value === satoshis(coin.amount) &&
+        parent.outs[coin.vout].script.equals(expectedScript), 'Core supplied a different input transaction')
+    }
+    if (input.has('01')) {
+      const prevout = input.get('01')
+      assert.ok(prevout.length === 9 + expectedScript.length && prevout.readBigUInt64LE() === BigInt(satoshis(coin.amount)) &&
+        prevout[8] === expectedScript.length && prevout.subarray(9).equals(expectedScript), 'Core supplied a different witness prevout')
+    }
+  }
+  for (const [index, fields] of after.outputs.entries()) {
+    keepPSBTFields(before.outputs[index], fields, key => isWpkhKey(key, '02', before.tx.outs[index].script))
+  }
+  const final = await rpc('finalizepsbt', [signed.psbt, true])
+  assert.ok(final.complete, 'Core could not extract a fully signed witness for inspection')
+  const witness = Transaction.fromHex(final.hex)
+  const stripped = witness.clone()
+  for (const input of stripped.ins) input.witness = []
+  assert.ok(stripped.toBuffer().equals(before.global.get('00')) && witness.ins.every(input => input.witness.length === 2),
+    'signed witness changed the unsigned transaction or omitted a signer input')
+  return { signedBytes, witness, hex: final.hex }
+}
+
+export function inputPoint(input) {
   return `${Buffer.from(input.hash).reverse().toString('hex')}:${input.index}`
 }
 
-function satoshis(btc) {
+export function satoshis(btc) {
   const amount = Math.round(btc * 100_000_000)
   assert.ok(Number.isSafeInteger(amount) && amount > 0, 'invalid confirmed input amount')
   return amount
 }
 
-function assertOwnedState(stdout, amount, point) {
+export function assertOwnedState(stdout, amount, point) {
   const owned = stdout.split('\nOwned:\n')
   assert.ok(owned.length === 2 && !stdout.includes('no wallets found'), 'official CLI did not report wallet-owned allocations')
   const rows = [...owned[1].matchAll(/^\s*(\d+)\t([0-9a-f]{64}:\d+)\t/gm)]
   assert.ok(rows.length === 1 && rows[0][1] === amount && rows[0][2] === point, 'official CLI owned RGB amount or carrier differs')
 }
 
-function transferHeaders(armor) {
+export function transferHeaders(armor) {
   const [header] = armor.split(/\r?\n\r?\n/, 1)
   const [title, ...rows] = header.split(/\r?\n/)
   assert.ok(title === '-----BEGIN RGB CONSIGNMENT-----', 'official CLI did not produce a consignment header')
@@ -353,45 +408,7 @@ assignments:
         receipt.precision === 2 && output?.value === carrier && output.script.length === 34 &&
         output.script[0] === 0x51 && output.script[1] === 32, 'browser validation receipt does not bind the exact official transfer')
 
-      // Core can add standard signing metadata; all original map entries,
-      // including RGB proprietary data, must survive unchanged.
-      const signed = await signerRPC('walletprocesspsbt', [original.toString('base64'), true, 'ALL', true, false])
-      const signedBytes = Buffer.from(signed.psbt, 'base64')
-      const after = parsePSBT(signedBytes)
-      const expectedGlobal = new Map(before.global)
-      if (expectedGlobal.get('fb')?.equals(Buffer.alloc(4)) && !after.global.has('fb')) {
-        // PSBTv0 permits omitting this default value.
-        expectedGlobal.delete('fb')
-      }
-      keepPSBTFields(expectedGlobal, after.global, () => false)
-      const expectedScript = scriptAt(fundAddress)
-      for (const [index, input] of after.inputs.entries()) {
-        keepPSBTFields(before.inputs[index], input, key => /^(00|01|03)$/.test(key) ||
-          isWpkhKey(key, '02', expectedScript) || isWpkhKey(key, '06', expectedScript))
-        assert.ok([...input.keys()].some(key => isWpkhKey(key, '02', expectedScript)), 'Core did not sign a signer input')
-        if (input.has('03')) assert.ok(input.get('03').equals(Buffer.from([1, 0, 0, 0])), 'unexpected signer sighash')
-        const coin = funding.get(points[index])
-        if (input.has('00')) {
-          const parent = Transaction.fromBuffer(input.get('00'))
-          assert.ok(parent.getId() === coin.txid && parent.outs[coin.vout]?.value === satoshis(coin.amount) &&
-            parent.outs[coin.vout].script.equals(expectedScript), 'Core supplied a different input transaction')
-        }
-        if (input.has('01')) {
-          const prevout = input.get('01')
-          assert.ok(prevout.length === 9 + expectedScript.length && prevout.readBigUInt64LE() === BigInt(satoshis(coin.amount)) &&
-            prevout[8] === expectedScript.length && prevout.subarray(9).equals(expectedScript), 'Core supplied a different witness prevout')
-        }
-      }
-      for (const [index, fields] of after.outputs.entries()) {
-        keepPSBTFields(before.outputs[index], fields, key => isWpkhKey(key, '02', before.tx.outs[index].script))
-      }
-      const final = await rpc('finalizepsbt', [signed.psbt, true])
-      assert.ok(final.complete, 'Core could not extract a fully signed witness for inspection')
-      const witness = Transaction.fromHex(final.hex)
-      const stripped = witness.clone()
-      for (const input of stripped.ins) input.witness = []
-      assert.ok(stripped.toBuffer().equals(before.global.get('00')) && witness.ins.every(input => input.witness.length === 2),
-        'signed witness changed the unsigned transaction or omitted a signer input')
+      const { signedBytes, witness, hex } = await signOfficialPSBT(rpc, signerRPC, original, before, funding, scriptAt(fundAddress))
       assert.ok(!(await rpc('getrawmempool')).includes(txid), 'transaction reached Core before official publication')
 
       const signedPath = join(directory, 'signed.psbt')
@@ -399,13 +416,13 @@ assignments:
       writeFileSync(signedPath, signedBytes, { mode: 0o600, flag: 'wx' })
       await cli('finalize', '--publish', signedPath, witnessPath)
       assert.ok(readFileSync(witnessPath).equals(witness.toBuffer()) &&
-        (await rpc('getrawmempool')).includes(txid) && await rpc('getrawtransaction', [txid, false]) === final.hex,
+        (await rpc('getrawmempool')).includes(txid) && await rpc('getrawtransaction', [txid, false]) === hex,
       'the official CLI did not publish the exact signed transaction to Core')
 
       const [block] = await rpc('generatetoaddress', [1, fundAddress])
       const confirmed = await rpc('getrawtransaction', [txid, true, block])
       const header = await rpc('getblockheader', [block])
-      assert.ok(header.height > 0 && confirmed.blockhash === block && confirmed.confirmations > 0 && confirmed.hex === final.hex,
+      assert.ok(header.height > 0 && confirmed.blockhash === block && confirmed.confirmations > 0 && confirmed.hex === hex,
         'Core did not confirm the exact published transaction')
       await waitObserved(async () => {
         const status = await esploraRead(manifest, `tx/${txid}/status`, true)

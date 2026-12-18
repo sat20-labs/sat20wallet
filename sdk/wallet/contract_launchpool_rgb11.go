@@ -317,7 +317,7 @@ func (p *Manager) prepareRGB11LaunchPoolForOwner(ctx context.Context, requestedO
 	digest := sha256.Sum256(fingerprint)
 	return runRGB11ManagedOperationWithManager(p, ctx, rgb11ManagedOperationNew,
 		func() (*rgb11Manager, error) { return p.stpRGB11Scope(requestedOwner) }, func(rgb *rgb11Manager) (*LaunchPoolContract, error) {
-			owner := hex.EncodeToString(rgb.wallet.GetPaymentPubKey().SerializeCompressed())
+			owner := hex.EncodeToString(rgb.scopeAccount().Wallet.GetPaymentPubKey().SerializeCompressed())
 			key := rgb11LaunchPoolKey("request", owner+"/"+requestID)
 			requestHash := hex.EncodeToString(digest[:])
 			raw, err := p.GetDB().Read(key)
@@ -417,7 +417,7 @@ func (p *Manager) reserveRGB11LaunchGenesis(rgb *rgb11Manager, key []byte, recor
 	if err != nil {
 		return nil, err
 	}
-	rgb.utxoLockerL1.Reload(rgb.wallet.GetAddress())
+	rgb.Manager.utxoLockerL1.Reload(rgb.scopeAccount().Wallet.GetAddress())
 	free, err := rgb.rgb11IssuePointFree(point, changes)
 	if err != nil {
 		return nil, err
@@ -439,7 +439,7 @@ func (p *Manager) reserveRGB11LaunchGenesis(rgb *rgb11Manager, key []byte, recor
 			return nil, err
 		}
 	}
-	if err := rgb.utxoLockerL1.persistProtectedInputs(batch, protectedInputSources{string(rgb11LaunchPoolKey("source", point)): {point: {}}}); err != nil {
+	if err := rgb.Manager.utxoLockerL1.persistProtectedInputs(batch, protectedInputSources{string(rgb11LaunchPoolKey("source", point)): {point: {}}}); err != nil {
 		return nil, err
 	}
 	return raw, nil

@@ -15,7 +15,7 @@ func TestSTPRGBSpliceFactsDoNotRequireUnusedTipEndpoint(t *testing.T) {
 	// deliberately is not: STP/core consumers in this slice never request it.
 	provider := observed.newView()
 	manager := &Manager{}
-	manager.rgbManager = &rgb11Manager{Manager: manager, accountOwner: manager, evidence: provider}
+	manager.rgbManager = &rgb11Manager{Manager: manager, evidence: provider}
 	inventory, err := rgb11wallet.EncodeChannelInventory(sources)
 	if err != nil {
 		t.Fatal(err)

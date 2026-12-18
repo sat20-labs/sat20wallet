@@ -70,6 +70,7 @@ func (p *Manager) removeChannelLocked(channel *Channel) bool {
 		delete(p.nodeMap, key)
 	}
 	delete(p.channelMap, channel.ChannelId)
+	p.trackChannelAssets(channel, false)
 	return true
 }
 
@@ -82,6 +83,7 @@ func (p *Manager) installChannelLocked(channel *Channel) {
 	}
 	p.nodeMap[getNodeMapKeyWithChannel(channel)] = channel.ChannelId
 	p.channelMap[channel.ChannelId] = channel
+	p.trackChannelAssets(channel, true)
 	p.rebindReservationChannelsLocked(channel)
 }
 

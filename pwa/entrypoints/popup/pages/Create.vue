@@ -60,16 +60,26 @@
         </Alert>
         <div class="relative">
           <div class="grid grid-cols-3 gap-2 p-4 bg-muted rounded-lg">
-            <div
-              v-for="(word, i) in mnemonic.split(' ')"
-              :key="i"
-              class="flex items-center space-x-2"
-            >
-              <span class="text-muted-foreground">{{ i + 1 }}.</span>
-              <span :class="showMnemonic ? '' : 'blur-sm select-none'">{{
-                word
-              }}</span>
-            </div>
+            <template v-if="showMnemonic">
+              <div
+                v-for="(word, i) in mnemonic.split(' ')"
+                :key="i"
+                class="flex items-center space-x-2"
+              >
+                <span class="text-muted-foreground">{{ i + 1 }}.</span>
+                <span>{{ word }}</span>
+              </div>
+            </template>
+            <template v-else>
+              <div
+                v-for="i in mnemonic.split(' ').length"
+                :key="i"
+                class="text-muted-foreground"
+                aria-hidden="true"
+              >
+                ••••
+              </div>
+            </template>
           </div>
           <Button type="button"
             variant="ghost"

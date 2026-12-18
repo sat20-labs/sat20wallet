@@ -21,7 +21,10 @@ const (
 )
 
 // Only refresh may rebuild on a proven extension of the canonical chain.
-type rgb11RefreshContext struct{ context.Context }
+type rgb11RefreshContext struct {
+	context.Context
+	work *rgb11LocalWork
+}
 
 type rgb11CandidateFactsKey struct{}
 type rgb11MonitorRefreshKey struct{}
@@ -43,13 +46,14 @@ func (p *rgb11Manager) rgb11CandidateFactSource(ctx context.Context) rgb11wallet
 	if facts := rgb11TrackedCandidateFacts(ctx); facts != nil {
 		return facts
 	}
-	return p.rgbManager.evidence
+	return p.evidence
 }
 
 var errRGB11TipAdvanced = errors.New("Bitcoin chain advanced during RGB11 refresh")
 
 type rgb11CandidateOp struct {
 	kind            rgb11CandidateKind
+	points          []string
 	requestID       string
 	raw             []byte
 	expectedTxID    string
@@ -67,8 +71,8 @@ type rgb11CandidateResult struct {
 
 func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 	op rgb11CandidateOp) (*rgb11CandidateResult, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.engineStore == nil ||
-		p.rgbManager.projectionStore == nil || p.rgbManager.evidence == nil {
+	if p == nil || p.engineStore == nil ||
+		p.projectionStore == nil || p.evidence == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	if ctx == nil {
@@ -85,9 +89,7 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 		return nil, err
 	}
 	scope := p.rgb11ScopeKey()
-	if op.kind == rgb11RefreshCandidate {
-		ctx = rgb11RefreshContext{ctx}
-	}
+
 	lastRetry := errRGB11StaleLocal
 	var deferSpliceAbsence bool
 	firstAnchor := rgb11FirstAnchorFrom(ctx)
@@ -104,7 +106,19 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 		if actualID != walletID || p.rgb11ScopeKey() != scope {
 			return nil, errAccountSnapshotChanged
 		}
-		current, err := p.readRGB11Local(walletID)
+		var current *RGB11WalletSnapshot
+		fork, _ := ctx.Value(rgb11ReplayKey{}).(*RGB11L1ReorgEvent)
+		if firstAnchor != nil || fork == nil && (ctx.Value(rgb11ReplayKey{}) != nil || ctx.Value(rgb11RecoveryAnchorKey{}) != nil) {
+			current, err = p.readRGB11Local(walletID)
+		} else {
+			seed := rgbSelection{fork: fork, points: op.points, refresh: op.kind == rgb11RefreshCandidate && op.expectedTxID == "", requests: []string{op.requestID}, txs: []string{op.expectedTxID}, transfers: []string{op.localTransferID}}
+			if point, ok := ctx.Value(rgb11SplicePointKey{}).(string); ok {
+				seed.points = []string{point}
+				seed.refresh = false
+			}
+			seed.addRaw(op.raw)
+			current, err = p.readRGBWindow(walletID, seed)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -112,19 +126,28 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 		if deferSpliceAbsence {
 			attemptCtx = context.WithValue(attemptCtx, deferSpliceAbsenceKey{}, true)
 		}
+		var selection *rgb11LocalWork
 		if op.kind == rgb11RefreshCandidate {
-			attemptCtx = rgb11RefreshContext{attemptCtx}
+			selection = newRGB11LocalWork(ctx)
+			if selection != nil {
+				for _, point := range op.points {
+					selection.points[point] = true
+				}
+			}
 		}
 		if op.kind == rgb11RefreshCandidate && (ctx.Value(rgb11RecoveryAnchorKey{}) != nil || firstAnchor != nil || monitor && attempt > 0) {
 			// A retry starts a new window and must never reuse stale facts.
-			facts := newRGB11CandidateEvidence(p.rgbManager.evidence)
+			facts := newRGB11CandidateEvidence(p.evidence)
 			if advance != nil {
 				status := advance.status
 				facts.statuses[status.TxID] = &status
 				attemptCtx = context.WithValue(attemptCtx, rgb11TxAdvanceKey{}, advance)
 				advance = nil
 			}
-			attemptCtx = rgb11RefreshContext{context.WithValue(attemptCtx, rgb11CandidateFactsKey{}, facts)}
+			attemptCtx = context.WithValue(attemptCtx, rgb11CandidateFactsKey{}, facts)
+		}
+		if op.kind == rgb11RefreshCandidate {
+			attemptCtx = rgb11RefreshContext{attemptCtx, selection}
 		}
 		result := &rgb11CandidateResult{current: current}
 		var first *rgb11ResolvedRecoveryProjection
@@ -136,15 +159,18 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 			result.candidate, result.receipt, err = p.buildRGB11PreparedReceiveCandidate(
 				attemptCtx, current, op.requestID, op.raw, op.expectedTxID, op.expectedVout, op.localTransferID)
 		case rgb11RefreshCandidate:
-			first, err = p.resolveRGB11Local(attemptCtx, current)
+			first, err = p.resolveRGB11Local(attemptCtx, current, selection, true)
 			if err == nil {
 				var view *rgb11wallet.LocalProjection
 				view, err = rgb11wallet.SplitLocalProjection(current.ProjectionRecords, first.faults...)
 				if err == nil {
 					work := *current
 					work.ProjectionRecords = view.Records
-					result.candidate, result.refresh, err = p.buildRGB11RefreshCandidate(attemptCtx, &work, time.Now().Unix(),
-						p.rgb11HistoryOnlyReceives(current, view))
+					var history map[string]bool
+					if selection == nil {
+						history = p.rgb11HistoryOnlyReceives(current, view)
+					}
+					result.candidate, result.refresh, err = p.buildRGB11RefreshCandidate(attemptCtx, &work, time.Now().Unix(), history)
 					if err == nil {
 						result.candidate.ProjectionRecords, err = view.Merge(result.candidate.ProjectionRecords)
 					}
@@ -167,13 +193,17 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 			first := *firstAnchor
 			first.complete = result.refresh != nil && result.refresh.Unresolved == 0 && result.refresh.Pending == 0 &&
 				result.refresh.Conflicted == 0 && result.refresh.Reorged == 0
-			attemptCtx = rgb11RefreshContext{context.WithValue(attemptCtx, rgb11FirstAnchorKey{}, &first)}
+			attemptCtx = rgb11RefreshContext{context.WithValue(attemptCtx, rgb11FirstAnchorKey{}, &first), selection}
 		}
 		if first != nil && len(first.faults) == 0 && result.candidate != nil && current.Version == result.candidate.Version &&
 			!rgb11SnapshotChanged(current, result.candidate) {
 			// Only an identical refresh candidate can reuse this attempt's
 			// resolution. Publication still rechecks chain evidence and the
 			// local baseline before atomically committing the fresh lock plan.
+			if selection.idle() {
+				result.resolved = current
+				return result, nil
+			}
 			result.resolved, err = p.publishRGB11CandidateSnapshot(attemptCtx, current, first)
 		} else {
 			result.resolved, err = p.applyRGB11CandidateSnapshot(attemptCtx, current, result.candidate)

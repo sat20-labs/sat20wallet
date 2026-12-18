@@ -119,12 +119,14 @@ func (p *Manager) rebuildAssetAddressIndexLocked() {
 		return
 	}
 	accounts := rgb11AccountsForWallets(p.walletInfoMap, nil)
+	p.l1AssetScopeIndex = make(map[string]localRGB11AddressScope, len(accounts))
 	p.l1AssetAddressIndex = make(map[string]localRGB11AddressScope, len(accounts))
 	for _, account := range accounts {
 		p.l1AssetAddressIndex[account.Address] = localRGB11AddressScope{
 			address: account.Address, walletID: account.WalletID,
 			accountIndex: account.AccountIndex, generation: p.accountGeneration,
 		}
+		p.l1AssetScopeIndex[rgb11StorageScope(account.WalletID, account.AccountIndex)] = p.l1AssetAddressIndex[account.Address]
 	}
 	p.l1AssetAddressGeneration = p.accountGeneration
 }
@@ -183,18 +185,18 @@ func (p *Manager) rootRGB11Manager() (*rgb11Manager, error) {
 }
 
 func (p *Manager) rgb11ManagerIsRoot(manager *rgb11Manager) bool {
-	if p == nil || manager == nil || manager.wallet == nil {
+	if p == nil || manager == nil || manager.scopeAccount().Wallet == nil {
 		return false
 	}
 	root, err := p.accountManagementRootWallet()
-	if err != nil || manager.wallet.GetSubAccount() != 0 {
+	if err != nil || manager.scopeAccount().Wallet.GetSubAccount() != 0 {
 		return false
 	}
 	rootID, err := dkvsAccountID(root)
 	if err != nil {
 		return false
 	}
-	managerID, err := dkvsAccountID(manager.wallet)
+	managerID, err := dkvsAccountID(manager.scopeAccount().Wallet)
 	return err == nil && rootID == managerID
 }
 
@@ -240,7 +242,7 @@ func (p *Manager) getOnlineL1AssetSummary(address string) (*indexerwire.AssetSum
 	return p.readOnlineL1AssetSummary(address, false)
 }
 
-func (p *Manager) readOnlineL1AssetSummary(address string, published bool) (*indexerwire.AssetSummary, map[string]L1AssetLocalAvailability, error) {
+func (p *Manager) readOnlineL1AssetSummary(address string, strict bool) (*indexerwire.AssetSummary, map[string]L1AssetLocalAvailability, error) {
 	if address == "" {
 		if p.wallet == nil {
 			return nil, nil, ErrRGB11WalletLocked
@@ -255,19 +257,16 @@ func (p *Manager) readOnlineL1AssetSummary(address string, published bool) (*ind
 	if base == nil {
 		return nil, nil, fmt.Errorf("get L1 asset summary for %s failed", address)
 	}
-	if published {
-		// The local RGB index is authoritative for RGB rows, even if a
-		// public provider happens to include a row with that protocol.
-		base.Data = slices.DeleteFunc(base.Data, func(row *indexer.AssetInfo) bool {
-			return row != nil && row.Name.Protocol == rgb11wallet.Protocol
-		})
-		base.Total = uint64(len(base.Data))
-	}
+	// Local providers are the only authority for their protocol's rows.
+	base.Data = slices.DeleteFunc(base.Data, func(row *indexer.AssetInfo) bool {
+		return row != nil && walletL1AssetProtocol(&row.Name) != nil
+	})
+	base.Total = uint64(len(base.Data))
 	if key != p.l1AssetSummaryBaseKey(address) {
 		return nil, nil, fmt.Errorf("L1 summary network changed during read")
 	}
-	view, script, localErr := p.l1AddressView(address, published)
-	if published && errors.Is(localErr, ErrL1AssetBalanceUnavailable) {
+	view, script, localErr := p.l1AddressQuery(address)
+	if strict && errors.Is(localErr, ErrL1AssetBalanceUnavailable) {
 		// Do not let a partial public summary turn an unavailable RGB
 		// index into an apparently complete zero balance.
 		return nil, nil, localErr
@@ -281,19 +280,15 @@ func (p *Manager) readOnlineL1AssetSummary(address string, published bool) (*ind
 	var availability map[string]L1AssetLocalAvailability
 	if localErr == nil {
 		classified := cloneAssetSummary(base)
-		whiteErr, localErr = p.correctL1SummaryWhiteFromOutputs(address, source, classified, view, carriers, published)
+		whiteErr, localErr = p.correctL1SummaryWhiteFromOutputs(address, source, classified, view, carriers)
 		if localErr == nil {
-			var scoped *l1AssetView
-			scoped, localErr = view.forScript(script)
-			if localErr == nil {
-				result, availability, localErr = mergeL1AssetSummaryView(p, classified, scoped)
-			}
+			result, availability, localErr = mergeL1AssetSummaryView(p, classified, view.forScript(script))
 		}
 	}
 	if key != p.l1AssetSummaryBaseKey(address) {
 		return nil, nil, fmt.Errorf("L1 summary network changed during read")
 	}
-	if published && localErr != nil {
+	if strict && localErr != nil {
 		// A scope change during the public output lookup must not leak
 		// a partial response that looks like a complete zero RGB balance.
 		return nil, nil, fmt.Errorf("%w: %w", ErrL1AssetBalanceUnavailable, localErr)
@@ -313,11 +308,12 @@ type completeL1PlainOutputs interface {
 }
 
 func (p *Manager) l1WhiteCarriers(address string, view *l1AssetView) (map[string]int64, error) {
-	var pending map[string]struct{}
-	if p.utxoLockerL1 != nil {
-		pending = p.utxoLockerL1.rgb11SpliceRecipientPoints()
+	locker := p.utxoLockerL1
+	if locker != nil {
+		locker.mutex.RLock()
+		defer locker.mutex.RUnlock()
 	}
-	if len(pending) == 0 && (view == nil || len(view.carriers) == 0) {
+	if (locker == nil || len(locker.spliceRecipients) == 0) && (view == nil || len(view.carriers) == 0) {
 		return nil, nil
 	}
 	script, err := AddrToPkScript(address, GetChainParam())
@@ -334,31 +330,24 @@ func (p *Manager) l1WhiteCarriers(address string, view *l1AssetView) (map[string
 	}
 	// A splice recipient is protected before its allocation is projected.
 	// Use its exact script so unrelated addresses need no extra indexer read.
-	for point := range pending {
-		if _, projected := members[point]; projected {
-			continue
-		}
-		key := rgb11SpliceRecipientKey(point)
-		raw, err := p.db.Read(key)
-		if errors.Is(err, indexer.ErrKeyNotFound) {
-			continue // receipt completed while this summary was being read
-		}
-		if err != nil {
-			return nil, err
-		}
-		receipt, err := p.readRGB11SpliceRecipient(key, raw)
-		if err != nil {
-			return nil, err
-		}
-		if bytes.Equal(receipt.Script, script) {
-			members[point] = receipt.Value
+	if locker != nil {
+		for point, carrier := range locker.spliceRecipients {
+			if _, projected := members[point]; projected {
+				continue
+			}
+			if carrier.err != nil {
+				return nil, carrier.err
+			}
+			if bytes.Equal(carrier.script, script) {
+				members[point] = carrier.value
+			}
 		}
 	}
 	return members, nil
 }
 
 func (p *Manager) correctL1SummaryWhiteFromOutputs(address string, source IndexerRPCClient, summary *indexerwire.AssetSummary,
-	view *l1AssetView, carriers map[string]int64, published bool) (whiteErr, localErr error) {
+	view *l1AssetView, carriers map[string]int64) (whiteErr, localErr error) {
 	channel := p.rgbManager != nil && p.GetChannel(address) != nil
 	if !channel && len(carriers) == 0 {
 		return nil, nil
@@ -383,7 +372,7 @@ func (p *Manager) correctL1SummaryWhiteFromOutputs(address string, source Indexe
 		// Check the raw inventory before excluding locally managed carriers.
 		minimum = &white.Amount
 	}
-	total, listErr, localErr := p.classifiedL1WhiteSats(address, script, source, view, minimum, published)
+	total, listErr, localErr := p.classifiedL1WhiteSats(address, script, source, view, minimum)
 	// Public list failure carries the same external unavailable sentinel as
 	// a local fault, but it never invalidates independently proven RGB rows.
 	if localErr != nil || listErr != nil {
@@ -414,13 +403,13 @@ func removeL1SummaryWhite(summary *indexerwire.AssetSummary) {
 	summary.Total = uint64(len(rows))
 }
 
-func (p *Manager) classifiedL1WhiteSats(address string, script []byte, source IndexerRPCClient, view *l1AssetView, minimum *Decimal, published bool) (total int64, listErr, localErr error) {
+func (p *Manager) classifiedL1WhiteSats(address string, script []byte, source IndexerRPCClient, view *l1AssetView, minimum *Decimal) (total int64, listErr, localErr error) {
 	exact, ok := source.(completeL1PlainOutputs)
 	if !ok {
 		return 0, fmt.Errorf("indexer does not provide a complete output list"), nil
 	}
 	outputs, fetchErr := exact.GetCompleteL1PlainOutputs(address)
-	current, _, err := p.l1AddressView(address, published)
+	current, _, err := p.l1AddressQuery(address)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -475,7 +464,7 @@ func l1DisplayPublicBase(base, adjusted *indexerwire.AssetSummary) *indexerwire.
 	out := *base
 	out.Data = make([]*indexer.AssetInfo, 0, len(base.Data))
 	for _, row := range base.Data {
-		if row == nil || row.Name.Protocol == rgb11wallet.Protocol {
+		if row == nil || walletL1AssetProtocol(&row.Name) != nil {
 			continue
 		}
 		if row.Name == indexer.ASSET_PLAIN_SAT {
@@ -627,38 +616,34 @@ func (p *Manager) mergeCachedL1Summary(address string, base l1SummaryBase) (*ind
 	if pending {
 		removeL1SummaryWhite(result)
 	}
-	scoped, err := view.forScript(script)
-	if err != nil {
-		return nil, nil, pending, err
-	}
-	summary, availability, err := mergeL1AssetSummaryView(p, result, scoped)
+	summary, availability, err := mergeL1AssetSummaryView(p, result, view.forScript(script))
 	return summary, availability, pending, err
 }
 
-func mergeL1AssetSummaryView(p *Manager, result *indexerwire.AssetSummary, view *l1AssetView) (*indexerwire.AssetSummary, map[string]L1AssetLocalAvailability, error) {
+func mergeL1AssetSummaryView(p *Manager, result *indexerwire.AssetSummary, view *rgb11wallet.Holdings) (*indexerwire.AssetSummary, map[string]L1AssetLocalAvailability, error) {
 	if view == nil {
 		return result, nil, nil
 	}
-	var locks map[string]*LockedUtxo
-	if len(view.outputsByAsset) != 0 && p.utxoLockerL1 != nil {
-		var err error
-		locks, err = p.utxoLockerL1.lockedUtxoSnapshot(true)
-		if err != nil {
-			return nil, nil, err
+	names := view.Names()
+	availability := make(map[string]L1AssetLocalAvailability, len(names))
+	// Compute the available/locked split against one coherent lock view.
+	type balance struct{ available, locked *Decimal }
+	values := make([]balance, len(names))
+	read := func(locks map[string]*LockedUtxo) {
+		blocked := assetLockFilter(nil, locks)
+		for i, name := range names {
+			values[i].available, values[i].locked = view.Balance(name, blocked)
 		}
 	}
-	// A frozen-only balance still appears in the wallet. Its carrier does
-	// not need an entry in the spend-selection index to be displayed.
-	names := make(map[indexer.AssetName]struct{}, len(view.available)+len(view.locked))
-	for _, asset := range view.available {
-		names[asset.Name] = struct{}{}
+	if p.utxoLockerL1 != nil && len(names) > 0 && !view.IsChannel() {
+		if err := p.utxoLockerL1.readAssetLocks(read); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		read(nil)
 	}
-	for _, asset := range view.locked {
-		names[asset.Name] = struct{}{}
-	}
-	availability := make(map[string]L1AssetLocalAvailability, len(names))
-	for name := range names {
-		available, locked := view.amount(&name, nil, locks)
+	for i, name := range names {
+		available, locked := values[i].available, values[i].locked
 		item := L1AssetLocalAvailability{Name: name, Available: "0", Locked: "0"}
 		if available != nil {
 			item.Precision, item.Available = available.Precision, available.String()
@@ -667,73 +652,21 @@ func mergeL1AssetSummaryView(p *Manager, result *indexerwire.AssetSummary, view 
 			item.Precision, item.Locked = locked.Precision, locked.String()
 		}
 		availability[name.String()] = item
-		amount, assets := available, view.available
-		if view.channelInventory {
-			amount, assets = locked, view.locked
+		amount := available
+		if view.IsChannel() {
+			amount = locked
 		}
 		if amount == nil || amount.Sign() <= 0 {
 			continue
 		}
-		template, _ := assets.Find(&name)
-		asset := template.Clone()
-		asset.Amount = *amount
-		merged := false
-		for _, current := range result.Data {
-			if current != nil && current.Name == name {
-				if err := current.Add(asset); err != nil {
-					return nil, nil, err
-				}
-				merged = true
-				break
-			}
-		}
-		if !merged {
-			result.Data = append(result.Data, asset)
-		}
+		// The public base has already excluded every local protocol.
+		result.Data = append(result.Data, &indexer.AssetInfo{Name: name, Amount: *amount})
 	}
 	sort.Slice(result.Data, func(i, j int) bool {
 		return result.Data[i].Name.String() < result.Data[j].Name.String()
 	})
 	result.Total = uint64(len(result.Data))
 	return result, availability, nil
-}
-
-func (p *Manager) newScopedRGB11Manager(account localRGB11Account) (*rgb11Manager, error) {
-	if account.Wallet == nil || account.Wallet.GetAddress() == "" {
-		return nil, ErrRGB11WalletLocked
-	}
-	owner := &Manager{
-		cfg:    p.cfg,
-		status: &Status{CurrentWallet: account.WalletID, CurrentAccount: account.AccountIndex},
-		wallet: account.Wallet,
-		walletInfoMap: map[int64]*WalletInfo{account.WalletID: {
-			WalletInDB: WalletInDB{Id: account.WalletID, Accounts: int(account.AccountIndex) + 1},
-			Wallet:     account.Wallet,
-		}},
-		tickerInfoMap:   make(map[string]*indexer.TickerInfo),
-		db:              p.db,
-		http:            p.http,
-		l1IndexerClient: p.l1IndexerClient,
-		l2IndexerClient: p.l2IndexerClient,
-		utxoLockerL1:    p.utxoLockerL1,
-		utxoLockerL2:    p.utxoLockerL2,
-		dkvs:            p.dkvs,
-	}
-	scoped, err := newRGB11Manager(owner, p.db, p.utxoLockerL1, newIndexerBitcoinEvidenceProvider(p.l1IndexerClient))
-	if err != nil {
-		return nil, err
-	}
-	scoped.accountOwner = p
-	if p.rgbManager != nil {
-		scoped.scopeStates = p.rgbManager.scopeStates
-		scoped.evidence = p.rgbManager.evidence
-	}
-	owner.rgbManager = scoped
-	if err := scoped.selectRGB11Scope(); err != nil {
-		return nil, err
-	}
-
-	return scoped, nil
 }
 
 // L1AssetDisplayRow gives all clients one authoritative balance row. A locked

@@ -9,7 +9,7 @@ import sys
 
 REQUIRES = (
     ("github.com/sat20-labs/indexer", "v0.3.0-20240926", "v1.2.3-0.20261121161103-16ac7bf018ec"),
-    ("github.com/sat20-labs/rgb11", "v1.0.1-0.20261120161554-b2db359450c0", "v1.0.1-0.20261122044538-d71d2bf3142e"),
+    ("github.com/sat20-labs/rgb11", "v1.0.1-0.20261120161554-b2db359450c0", "v1.0.1-0.20261213040230-702ebca66db7"),
 )
 
 # The root SDK graph must also build the SatoshiNet command in E-T, not just
@@ -39,7 +39,7 @@ golang.org/x/tools v0.38.0
 """
 
 RGB_SUMS = (
-    ("", "h1:BOVxF2wVrUQsDTZDcu/nII7AeM00dzE1mhRhyOmUX8k="),
+    ("", "h1:2ypSxBTzTRoaXH2VUu4+zSzTB7fTkk69IYIRWfRsXMY="),
     ("/go.mod", "h1:hLB9/8omKXpYQBcOm8QdFgUZa1AGlYXGqqrU+daDKYg="),
 )
 

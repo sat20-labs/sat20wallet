@@ -47,12 +47,8 @@ func TestRGB11MonitorConfirmsPending(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			f := newRGB11MonitorReceiveFixture(t)
+			f := newRGB11PendingReceiveFixture(t)
 			m := f.manager.rgbManager
-			f.setConfirmations(0)
-			if _, err := m.RefreshRGB11State(ctx); err != nil {
-				t.Fatal(err)
-			}
 			stored, err := m.projectionStore.LoadTransferState(f.state.TransferID)
 			if err != nil || stored.Status != "pending" {
 				t.Fatalf("setup must leave the RGB receipt pending: %v, %v", stored, err)

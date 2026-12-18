@@ -3,23 +3,41 @@ package wallet
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
-
-	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
+type rgb11RefreshLockWait struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *rgb11RefreshLockWait) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
 func TestRGB11RefreshLockContext(t *testing.T) {
-	manager := newRGB11MultiDeviceManager(t, newRGB11StatusPrivateKey(t), 57, accountGroupInactive)
-	manager.rgbManager.evidence = &rgb11StatusEvidence{
-		statuses:  make(map[string]*rgb11wallet.BitcoinTxStatus),
-		outspends: make(map[string]*rgb11wallet.BitcoinOutspend),
-	}
+	fixture := newRGB11PendingReceiveFixture(t)
+	manager := fixture.manager
+	// An idle published scope no longer takes the commit lock. Observe the
+	// normal confirmation of the original signed, unconfirmed receive.
+	fixture.setConfirmations(6)
 	beforeConsistency := manager.rgbManager.consistencyStatus
 	beforeLocks := manager.utxoLockerL1.GetLockedUtxoList()
-	manager.rgbManager.scopeStates.chainRefresh.Lock()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	lock := &manager.rgbManager.scopeStates.chainRefresh
+	lock.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			lock.Unlock()
+		}
+	}()
+	deadline, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	ctx := &rgb11RefreshLockWait{Context: deadline, waiting: make(chan struct{})}
 	done := make(chan error, 1)
 	go func() {
 		_, err := manager.RefreshRGB11State(ctx)
@@ -28,19 +46,37 @@ func TestRGB11RefreshLockContext(t *testing.T) {
 
 	select {
 	case err := <-done:
-		manager.rgbManager.scopeStates.chainRefresh.Unlock()
+		select {
+		case <-ctx.waiting:
+		default:
+			t.Fatalf("refresh never reached the context-aware wait: %v", err)
+		}
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("refresh lock error=%v", err)
 		}
-		if manager.rgbManager.consistencyStatus != beforeConsistency {
-			t.Fatalf("consistency changed while waiting: %s", manager.rgbManager.consistencyStatus)
-		}
-		if len(manager.utxoLockerL1.GetLockedUtxoList()) != len(beforeLocks) {
-			t.Fatal("locks changed while waiting for refresh ownership")
-		}
-	case <-time.After(200 * time.Millisecond):
-		manager.rgbManager.scopeStates.chainRefresh.Unlock()
+	case <-time.After(2 * time.Second):
+		lock.Unlock()
+		locked = false
 		<-done
 		t.Fatal("refresh ignored context while waiting for the chain lock")
+	}
+	if manager.rgbManager.consistencyStatus != beforeConsistency {
+		t.Fatalf("consistency changed while waiting: %s", manager.rgbManager.consistencyStatus)
+	}
+	if len(manager.utxoLockerL1.GetLockedUtxoList()) != len(beforeLocks) {
+		t.Fatal("locks changed while waiting for refresh ownership")
+	}
+	state, err := manager.rgbManager.projectionStore.LoadTransferState(fixture.state.TransferID)
+	if err != nil || state == nil || state.Status != "pending" {
+		t.Fatalf("a canceled commit advanced the original receive: %v, %v", state, err)
+	}
+	lock.Unlock()
+	locked = false
+	if _, err := manager.RefreshRGB11State(context.Background()); err != nil {
+		t.Fatalf("retrying the same confirmation after releasing the gate: %v", err)
+	}
+	state, err = manager.rgbManager.projectionStore.LoadTransferState(fixture.state.TransferID)
+	if err != nil || state == nil || state.Status != "settled" {
+		t.Fatalf("the original receive did not settle after releasing the gate: %v, %v", state, err)
 	}
 }

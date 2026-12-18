@@ -11,7 +11,10 @@ import (
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
+	swire "github.com/sat20-labs/satoshinet/wire"
 )
+
+type rgb11PayoutKey struct{}
 
 // These receipts let a second pool owner independently admit inventory that
 // arrived through a private-channel exit. A source's public RGB11 history and
@@ -20,6 +23,10 @@ import (
 func (p *Manager) rgb11ContractSigningReceipts(ctx context.Context, local common.Wallet,
 	channel string, bitcoin *wire.MsgTx, previous *txscript.MultiPrevOutFetcher) ([]*RGB11ChannelSettlementReceipt, error) {
 	var receipts []*RGB11ChannelSettlementReceipt
+	check, _ := ctx.Value(rgb11PayoutKey{}).(*rgb11PayoutCheck)
+	if check != nil && check.txID != bitcoin.TxID() {
+		return nil, ErrRGB11Inconsistent
+	}
 	script, err := GetPkScriptFromAddress(channel)
 	if err != nil {
 		return nil, err
@@ -39,8 +46,15 @@ func (p *Manager) rgb11ContractSigningReceipts(ctx context.Context, local common
 		if err != nil {
 			return nil, err
 		}
-		if len(source.PrivateWitness) == 0 && len(source.DescendTxIDs) == 0 {
+		if !poolHasReceipt(source) {
 			continue // The original public deposit was delivered to both owners.
+		}
+		if check != nil {
+			if err := check.consume(p, local, source, output.Value, output.PkScript); err != nil {
+				return nil, err
+			}
+			receipts = append(receipts, rgb11SettlementReceipt(source))
+			continue
 		}
 		receipt, err := p.ExportRGB11SettlementReceipt(ctx, local, channel, input.PreviousOutPoint.String())
 		if err != nil {
@@ -48,13 +62,46 @@ func (p *Manager) rgb11ContractSigningReceipts(ctx context.Context, local common
 		}
 		receipts = append(receipts, receipt)
 	}
+	if check != nil {
+		if err := check.finish(); err != nil {
+			return nil, err
+		}
+	}
 	return receipts, nil
+}
+
+// The two existing callbacks run on a single request-local adapter. Neither
+// the registered protocol nor the contract runtime keeps any payout state.
+type rgb11SigningSettlement struct {
+	rgb11STPProtocol
+	check rgb11PayoutCheck
+}
+
+func signingSettlement(runtime ContractRuntime) stpProofBackedPublicSettlement {
+	adapter := proofBackedPublicSettlement(runtime)
+	if rgb, ok := adapter.(rgb11STPProtocol); ok {
+		return &rgb11SigningSettlement{rgb11STPProtocol: rgb}
+	}
+	return adapter
+}
+
+func (s *rgb11SigningSettlement) registerSigningReceipts(p *ContractRuntimeBase, req *wwire.RemoteSignMoreData_Contract) error {
+	return p.registerPayoutReceipts(req, &s.check)
+}
+
+func (s *rgb11SigningSettlement) verifyContractWithdrawal(p *ContractRuntimeBase,
+	req *wwire.RemoteSignMoreData_Contract, descend *swire.MsgTx, deal *DealInfo) error {
+	return p.verifyPayout(req, descend, deal, &s.check)
+}
+
+func (p *ContractRuntimeBase) registerRGB11SigningReceipts(req *wwire.RemoteSignMoreData_Contract) error {
+	return p.registerPayoutReceipts(req, nil)
 }
 
 // Call after ordinary contract authorization and before reconstructing the
 // transaction. Admission is limited to exact inputs of this signed request;
 // an unrelated valid receipt cannot alter the contract's inventory here.
-func (p *ContractRuntimeBase) registerRGB11SigningReceipts(req *wwire.RemoteSignMoreData_Contract) error {
+func (p *ContractRuntimeBase) registerPayoutReceipts(req *wwire.RemoteSignMoreData_Contract, check *rgb11PayoutCheck) error {
 	material, err := rgbSignFromWire(req)
 	if err != nil {
 		return err
@@ -85,14 +132,48 @@ func (p *ContractRuntimeBase) registerRGB11SigningReceipts(req *wwire.RemoteSign
 	for _, input := range bitcoin.TxIn {
 		inputs[input.PreviousOutPoint.String()] = true
 	}
+	ctx := context.Background()
+	manager := p.stp.GetWalletMgr()
+	if check != nil {
+		check.channel = p.ChannelAddr
+		check.epoch = manager.l1CarrierReorgEpoch.Load()
+		check.branch = manager.poolReceiptBranch(check.channel)
+		check.chains, err = manager.newSettlementChains(ctx, p.localWallet)
+		if err != nil {
+			return err
+		}
+	}
 	for _, receipt := range material.Receipts {
 		if receipt == nil || !inputs[receipt.SourceOutpoint] {
 			return fmt.Errorf("unrelated or repeated RGB11 settlement receipt")
 		}
 		delete(inputs, receipt.SourceOutpoint)
-		if err := p.stp.GetWalletMgr().RegisterRGB11SettlementReceipt(context.Background(), p.localWallet, p.ChannelAddr, receipt); err != nil {
+		if check == nil {
+			if err := manager.RegisterRGB11SettlementReceipt(ctx, p.localWallet, p.ChannelAddr, receipt); err != nil {
+				return err
+			}
+			continue
+		}
+		source, err := manager.rgb11ChannelSourceFromReceipt(ctx, p.localWallet, check.channel, receipt)
+		if err != nil {
 			return err
 		}
+		validated, err := check.verifyReceipt(ctx, p.localWallet, source)
+		if err != nil {
+			return err
+		}
+		if err := check.chains.stable(); err != nil {
+			return err
+		}
+		if err := check.currentBranch(manager); err != nil {
+			return err
+		}
+		if err := manager.admitRGB11Source(ctx, p.localWallet, source, validated, false, check.epoch, check.branch); err != nil {
+			return err
+		}
+	}
+	if check != nil {
+		check.bind(bitcoin.TxID())
 	}
 	return nil
 }

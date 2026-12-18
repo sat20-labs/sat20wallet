@@ -18,7 +18,9 @@ import { createDappGrant, getCurrentDappScope } from '@/lib/authorized-origins'
 import { DAPP_CAPABILITIES } from '@/lib/dapp-grant-model'
 import { useApproveStore } from '@/store/approve'
 import { installDappIdentityEventCoordinator } from '@/lib/dapp-identity-events'
-import { installWalletIdentityCrossTabBoundary } from '@/lib/identity-boundary'
+import { assertWalletIdentityReady, installWalletIdentityCrossTabBoundary } from '@/lib/identity-boundary'
+import { finishNetworkReload, selectWalletNetwork } from '@/lib/network-reload'
+import { isRegtestBuild } from '@/utils/networkMode'
 
 const defaultLocale = 'en'
 
@@ -119,12 +121,33 @@ const renderStartupStatus = (state: 'slow' | 'error') => {
   const status = document.createElement('p')
   status.setAttribute('role', state === 'error' ? 'alert' : 'status')
   status.textContent = i18n.global.t(`startup.${state}`)
-  const retry = document.createElement('button')
-  retry.type = 'button'
-  retry.style.cssText = 'padding:10px 20px;border:1px solid currentColor;border-radius:6px;cursor:pointer;'
-  retry.textContent = i18n.global.t('startup.retry')
+  const button = (label: string) => {
+    const node = document.createElement('button')
+    node.type = 'button'
+    node.style.cssText = 'padding:10px 20px;border:1px solid currentColor;border-radius:6px;cursor:pointer;'
+    node.textContent = label
+    shell.append(node)
+    return node
+  }
+  shell.append(title, status)
+  const retry = button(i18n.global.t('startup.retry'))
   retry.addEventListener('click', () => window.location.reload())
-  shell.append(title, status, retry)
+  if (walletStorage.preferencesReady() && state === 'error' && !isRegtestBuild) {
+    const target = walletStorage.getValue('network') === Network.MAINNET ? Network.TESTNET : Network.MAINNET
+    const network = i18n.global.t(target === Network.MAINNET ? 'networkSelect.Mainnet' : 'networkSelect.Testnet')
+    const change = button(i18n.global.t('startup.openOtherNetwork', { network }))
+    change.addEventListener('click', async () => {
+      change.disabled = true
+      retry.disabled = true
+      try {
+        if (await selectWalletNetwork(target)) return
+      } catch {
+        status.textContent = i18n.global.t('pwaUi.network.switchFailed')
+      }
+      change.disabled = false
+      retry.disabled = false
+    })
+  }
   root.replaceChildren(shell)
 }
 
@@ -141,21 +164,17 @@ window.addEventListener('sat20:wasm-runtime-error', (event) => {
   renderStartupError(event.detail)
 })
 
-clearDevelopmentServiceWorkerCache().then(() => {
+clearDevelopmentServiceWorkerCache().then(async () => {
   // Registration must not wait for wallet or network initialization. This lets
   // the browser cache the app shell and WASM as early as possible.
   registerServiceWorker()
-  return loadWasm()
-}).then(async () => {
-  // 在应用启动时初始化存储状态
+  installWalletIdentityCrossTabBoundary(finishNetworkReload)
   await walletStorage.initializeState()
+  i18n.global.locale.value = walletStorage.getValue('language')
+  return loadWasm()
+}).then(() => {
+  assertWalletIdentityReady()
   installDappIdentityEventCoordinator()
-  installWalletIdentityCrossTabBoundary()
-
-  const savedLanguage = walletStorage.getValue('language')
-  if (savedLanguage) {
-    i18n.global.locale.value = savedLanguage
-  }
 
   const app = createApp(App)
   const pinia = createPinia()

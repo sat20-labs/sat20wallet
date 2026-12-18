@@ -13,7 +13,14 @@ const CROSS_TAB_CHANNEL = 'sat20-wallet-identity-v1'
 const CROSS_TAB_EVENT = 'wallet-identity-transition'
 const seenCrossTabTransitions = new Set<string>()
 let crossTabChannel: BroadcastChannel | null = null
-let crossTabReloadScheduled = false
+let crossTabReloadTimer: ReturnType<typeof setTimeout> | undefined
+let networkReloading = false
+
+const markNetworkReload = () => {
+  networkReloading = true
+  if (crossTabReloadTimer !== undefined) clearTimeout(crossTabReloadTimer)
+  crossTabReloadTimer = undefined
+}
 
 const emit = () => {
   const snapshot = { ...state }
@@ -28,7 +35,7 @@ const rememberCrossTabTransition = (token: string) => {
   }
 }
 
-export const installWalletIdentityCrossTabBoundary = () => {
+export const installWalletIdentityCrossTabBoundary = (finishNetworkReload: () => Promise<void>) => {
   if (crossTabChannel || typeof BroadcastChannel === 'undefined') return
   crossTabChannel = new BroadcastChannel(CROSS_TAB_CHANNEL)
   crossTabChannel.addEventListener('message', (event: MessageEvent) => {
@@ -37,6 +44,9 @@ export const installWalletIdentityCrossTabBoundary = () => {
       typeof message.token !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(message.token) ||
       seenCrossTabTransitions.has(message.token)) return
     rememberCrossTabTransition(message.token)
+    if (networkReloading) return
+    if (message.networkReload === true) markNetworkReload()
+
     // This tab's WASM manager still holds the previous identity. Keep it
     // fail-closed after cancelling approvals and notifying DApps, then reload
     // so its store and WASM manager both initialize from the newly selected
@@ -44,32 +54,35 @@ export const installWalletIdentityCrossTabBoundary = () => {
     // signing bound to the previous WASM wallet.
     state = { phase: 'QUIESCING', generation: state.generation + 1 }
     emit()
-    if (!crossTabReloadScheduled && typeof window !== 'undefined') {
-      crossTabReloadScheduled = true
-      window.setTimeout(() => window.location.reload(), 50)
+    if (networkReloading) {
+      void finishNetworkReload()
+    } else if (crossTabReloadTimer === undefined && typeof window !== 'undefined') {
+      crossTabReloadTimer = setTimeout(() => window.location.reload(), 50)
     }
   })
 }
 
 export const getWalletIdentityState = (): Readonly<WalletIdentityState> => ({ ...state })
 
-export const beginWalletIdentityTransition = (): number => {
+export const beginWalletIdentityTransition = (networkReload = false): number => {
+  if (networkReloading) return state.generation
+  if (networkReload) markNetworkReload()
   state = { phase: 'QUIESCING', generation: state.generation + 1 }
   emit()
   const token = crypto.randomUUID().replace(/-/g, '_')
   rememberCrossTabTransition(token)
-  crossTabChannel?.postMessage({ type: CROSS_TAB_EVENT, token })
+  crossTabChannel?.postMessage({ type: CROSS_TAB_EVENT, token, ...(networkReload ? { networkReload } : {}) })
   return state.generation
 }
 
 export const setWalletIdentityPhase = (generation: number, phase: Exclude<WalletIdentityPhase, 'READY'>) => {
-  if (state.generation !== generation) throw new Error('Stale wallet identity transition')
+  if (networkReloading || state.generation !== generation) throw new Error('Stale wallet identity transition')
   state = { phase, generation }
   emit()
 }
 
 export const completeWalletIdentityTransition = (generation: number) => {
-  if (state.generation !== generation) throw new Error('Stale wallet identity transition')
+  if (networkReloading || state.generation !== generation) throw new Error('Stale wallet identity transition')
   state = { phase: 'READY', generation }
   emit()
 }

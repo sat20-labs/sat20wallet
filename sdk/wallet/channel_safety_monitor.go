@@ -204,19 +204,18 @@ func (p *Manager) finalizePeerForceClose(channel *Channel, generation channelSaf
 			return fmt.Errorf("peer channel force-close canonical transaction is unavailable")
 		}
 		channel.Mutex.RLock()
-		ref := channel.rgbOwnerRef.Load()
-		useOwner := ref != nil && ref.matches(&channel.ChannelInDB)
+		loadSnapshot, snapshotCurrent := capturePeerCloseSnapshot(channel)
 		channel.Mutex.RUnlock()
 		var proofFrame *ChannelInDB
-		if useOwner {
-			proofFrame, err = p.detachedRGBChannel(ref)
+		if loadSnapshot != nil {
+			proofFrame, err = loadSnapshot(p)
 			if err != nil {
 				return err
 			}
 		}
 		channel.Mutex.Lock()
 		if p.GetChannel(channel.ChannelId) != channel || !channelSafetyTransitionMatches(channel, generation) ||
-			useOwner && channel.rgbOwnerRef.Load() != ref {
+			snapshotCurrent != nil && !snapshotCurrent() {
 			channel.Mutex.Unlock()
 			return fmt.Errorf("channel changed during peer channel force-close")
 		}
@@ -340,15 +339,15 @@ func (p *Manager) completePunishBroadcastState(channelID, commitTxID string, not
 	if err := p.persistTerminalTransition(channel, generation, CS_CLOSED_UNEXPECTED); err != nil {
 		return err
 	}
-	signed, err := loadSTPPunishChain(p.db, channelID, commitTxID)
+	deferred, err := punishNeedsSettlement(p.db, channelID, commitTxID)
 	if err != nil {
 		return err
 	}
-	if err := tower.completePunishCleanup(channelID, commitTxID, signed.NoticeOnBroadcast); err != nil {
+	if err := tower.completePunishCleanup(channelID, commitTxID, !deferred); err != nil {
 		return err
 	}
 	if len(notice) != 0 {
-		*notice[0] = signed.NoticeOnBroadcast
+		*notice[0] = !deferred
 	}
 	return nil
 }

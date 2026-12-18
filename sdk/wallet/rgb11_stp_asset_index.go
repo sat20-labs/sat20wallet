@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"sort"
@@ -23,16 +24,16 @@ type rgbSTPIndexTip struct {
 }
 
 type rgbSTPIndexRoot struct {
-	expansionCommitHeight int
-	tip                   rgbSTPIndexTip
-	scope                 [32]byte
-	inventory             [32]byte
-	inventoryRaw          []byte
-	facts                 map[string][]rgb11wallet.ValidatedAllocation
-	sources               []rgb11wallet.ChannelFunding
-	lastPackage           []byte
-	commitHeight          int
-	prior                 map[[32]byte]rgbSTPBuiltMain
+	tip          rgbSTPIndexTip
+	scope        [32]byte
+	inventory    [32]byte
+	inventoryRaw []byte
+	facts        map[string][]rgb11wallet.ValidatedAllocation
+	sources      []rgb11wallet.ChannelFunding
+	lastPackage  []byte
+	commitHeight int
+	prior        map[[32]byte]rgbSTPBuiltMain
+	exitProof    [32]byte // Owner archive published with a signed BTC exit.
 }
 
 type rgbSTPBacking struct {
@@ -105,7 +106,15 @@ func (p *Manager) offerRGBSTPIndex(tip *bitcoinMonitorTip) {
 		return
 	}
 	r.stpObservedTip = point
+	if r.stpReconciledTip.epoch != point.epoch {
+		// A change of branch invalidates branch-bound evidence. Only
+		// registered RGB channels can have such a publication.
+		maps.Copy(r.stpDirty, r.stpChannels)
+	}
 	r.stpReconciledTip = point
+	if len(r.stpDirty) == 0 {
+		return
+	}
 	r.stpIndexPending = point
 	if r.stpIndexRunning {
 		return
@@ -118,111 +127,131 @@ func (p *Manager) offerRGBSTPIndex(tip *bitcoinMonitorTip) {
 	go p.publishRGBSTPIndex(r, stop)
 }
 
-func (p *Manager) rgbSTPLiveChannels() []*Channel {
-	p.mutex.RLock()
-	defer p.mutex.RUnlock()
-	channels := make([]*Channel, 0, len(p.channelMap))
-	for _, c := range p.channelMap {
-		if c != nil {
-			channels = append(channels, c)
-		}
+// Signal only the running wallet monitor. Its initial wake covers channels
+// installed before Start. A pending wake already covers all dirty channels.
+func (r *rgb11ScopeStateRegistry) wakeSTPIndexLocked() {
+	if r.stopping || len(r.stpChannels) == 0 {
+		return
 	}
-	return channels
+	select {
+	case r.stpWake <- struct{}{}:
+	default:
+	}
 }
 
-// A channel-owned RGB carrier is not a personal-wallet carrier. Keep the
-// existing shared tip monitor alive even after the last wallet RGB asset
-// moves into an active private channel; this creates no second watcher.
+// Called on installation and removal under the manager lock. Index work
+// never takes that lock or a channel lock while holding the registry lock.
+func (p *Manager) trackChannelAssets(c *Channel, live bool) {
+	if p.rgbManager == nil || p.rgbManager.scopeStates == nil {
+		return
+	}
+	r := p.rgbManager.scopeStates
+	id := c.ChannelId
+	active := live && hasSTPRGBPayMaterial(c)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !active || r.stpChannels[id] != c {
+		r.putSTPRoot(id, nil)
+		delete(r.stpChannels, id)
+	}
+	if active {
+		r.stpChannels[id], r.stpDirty[id] = c, c
+		if c.Status == CS_READY && r.stpIndexRoots[id] == nil {
+			r.wakeSTPIndexLocked()
+		}
+	}
+}
+
+// Invalidate a publication when one of its funding outputs gains or
+// loses a local allocation. Other channels keep their authenticated facts.
+func (r *rgb11ScopeStateRegistry) touchFunding(point string) {
+	for id := range r.stpFunding[point] {
+		r.putSTPRoot(id, nil)
+		r.stpDirty[id] = r.stpChannels[id]
+	}
+}
+
+// Registry lock held. Roots are immutable once visible to a reader.
+func (r *rgb11ScopeStateRegistry) putSTPRoot(id string, root *rgbSTPIndexRoot) {
+	if old := r.stpIndexRoots[id]; old != nil {
+		for _, src := range old.sources {
+			r.stpFunding.set(src.OutPoint, id, false)
+		}
+		delete(r.stpIndexRoots, id)
+	}
+	delete(r.stpDirty, id)
+	if root != nil {
+		r.stpIndexRoots[id] = root
+		for _, src := range root.sources {
+			r.stpFunding.set(src.OutPoint, id, true)
+		}
+	}
+}
+
 func (p *Manager) hasRGBSTPIndexWork() bool {
 	if p.rgbManager == nil {
 		return false
 	}
-	for _, c := range p.rgbSTPLiveChannels() {
-		c.Mutex.RLock()
-		needed := c.Status == CS_READY && hasSTPRGBPayMaterial(c)
-		c.Mutex.RUnlock()
-		if needed {
-			return true
-		}
-	}
-	return false
+	r := p.rgbManager.scopeStates
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.stpChannels) != 0
 }
 
 func (p *Manager) publishRGBSTPIndex(r *rgb11ScopeStateRegistry, stop <-chan struct{}) {
 	defer p.finishAccountBackgroundTask()
 	for {
 		r.mu.Lock()
-		select {
-		case <-stop:
-			r.stpIndexRunning = false
-			r.mu.Unlock()
-			return
-		default:
-		}
 		tip := r.stpIndexPending
-		if tip.point.Hash == "" {
+		if tip.point.Hash == "" || r.stopping {
 			r.stpIndexRunning = false
 			r.mu.Unlock()
 			return
 		}
 		r.stpIndexPending = rgbSTPIndexTip{}
-		previous := r.stpIndexRoots
+		jobs := maps.Clone(r.stpDirty)
 		r.mu.Unlock()
-
-		fresh := make(map[string]*rgbSTPIndexRoot)
-	scan:
-		for _, channel := range p.rgbSTPLiveChannels() {
+		for id, c := range jobs {
 			select {
 			case <-stop:
-				break scan
+				r.mu.Lock()
+				r.stpIndexRunning = false
+				r.mu.Unlock()
+				return
 			default:
 			}
-			channel.Mutex.RLock()
-			id := channel.ChannelId
-			scope, backing := rgbSTPIndexScope(channel)
-			status := channel.Status
-			height := channel.CommitHeight
-			inventoryHash := rgbLiveInventoryDigest(channel)
-			channel.Mutex.RUnlock()
-			if scope == ([32]byte{}) || status != CS_READY {
+			r.mu.RLock()
+			prior, pending := r.stpIndexRoots[id], r.stpDirty[id]
+			r.mu.RUnlock()
+			if pending != c {
 				continue
 			}
-			prior := previous[id]
-			if prior != nil && prior.scope == scope && prior.tip.epoch == tip.epoch && prior.tip.projection == tip.projection &&
-				prior.commitHeight == height && prior.inventory == inventoryHash {
-				// Promotion on the same chain needs no proof validation.
-				copy := *prior
-				copy.tip = tip
-				fresh[id] = &copy
+			c.Mutex.RLock()
+			scope, backing := rgbSTPIndexScope(c)
+			ready := c.Status == CS_READY && scope != ([32]byte{})
+			c.Mutex.RUnlock()
+			if !ready {
 				continue
 			}
-			root, err := p.buildRGBSTPIndex(channel, scope, backing, prior, tip)
-			if err == nil {
-				fresh[id] = root
+			root, err := p.buildRGBSTPIndex(c, scope, backing, prior, tip)
+			if err != nil {
+				continue
 			}
-		}
-
-		r.mu.Lock()
-		if !r.stopping && r.stpObservedTip == tip && r.stpProjectionEpoch == tip.projection && p.l1CarrierReorgEpoch.Load() == tip.epoch {
-			for id, root := range fresh {
-				if now := r.stpIndexRoots[id]; now != nil && now.scope == root.scope &&
-					now.tip.epoch == tip.epoch && now.tip.projection == tip.projection && now.commitHeight > root.commitHeight {
-					copied := *now
-					copied.tip = tip
-					fresh[id] = &copied
+			// A payment, recovery or replacement may have won the race.
+			c.Mutex.RLock()
+			now, _ := rgbSTPIndexScope(c)
+			if c.Status == CS_READY && now == root.scope && c.CommitHeight == root.commitHeight &&
+				rgbLiveInventoryDigest(c) == root.inventory {
+				r.mu.Lock()
+				if !r.stopping && r.stpDirty[id] == c && r.stpIndexRoots[id] == prior &&
+					r.stpObservedTip == tip && r.stpReconciledTip == tip &&
+					r.stpProjectionEpoch == tip.projection && p.l1CarrierReorgEpoch.Load() == tip.epoch {
+					r.putSTPRoot(id, root)
 				}
+				r.mu.Unlock()
 			}
-			// A newer callback publication can arrive after this scan skipped
-			// the changing channel. Preserve only that exact same-tip result.
-			for id, now := range r.stpIndexRoots {
-				if now != nil && now.expansionCommitHeight > 0 && now.expansionCommitHeight == now.commitHeight &&
-					now != previous[id] && now.tip == tip && fresh[id] == nil {
-					fresh[id] = now
-				}
-			}
-			r.stpIndexRoots = fresh
+			c.Mutex.RUnlock()
 		}
-		r.mu.Unlock()
 	}
 }
 
@@ -365,11 +394,19 @@ func (p *Manager) readSTPRGBRoot(c *Channel, scope [32]byte) *rgbSTPIndexRoot {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	root := r.stpIndexRoots[c.ChannelId]
-	if r.stopping || root == nil || root.scope != scope || root.commitHeight != c.CommitHeight || root.tip != r.stpObservedTip ||
-		root.tip.epoch != p.l1CarrierReorgEpoch.Load() || root.tip.projection != r.stpProjectionEpoch {
+	if r.stopping || root == nil || root.scope != scope || root.commitHeight != c.CommitHeight || r.stpObservedTip != r.stpReconciledTip ||
+		root.tip.epoch != p.l1CarrierReorgEpoch.Load() || root.tip.epoch != r.stpReconciledTip.epoch ||
+		r.stpReconciledTip.projection != r.stpProjectionEpoch {
 		return nil
 	}
-	return root
+	// Same-branch growth changes only the reported tip. A funding edit
+	// would already have removed this exact root under the same lock.
+	if root.tip.point == r.stpReconciledTip.point {
+		return root
+	}
+	current := *root
+	current.tip.point = r.stpReconciledTip.point
+	return &current
 }
 
 // IsSTPL1AssetAligned reads only local publication at the global observed tip.
@@ -407,12 +444,13 @@ func hasSTPRGBPayMaterial(c *Channel) bool {
 	return false
 }
 
-func (p *Manager) needRGBSTPPayIndex(c *Channel, protocol string, ordinary bool) (*rgbSTPIndexRoot, error) {
-	if !ordinary || protocol != rgb11wallet.Protocol {
-		return nil, nil
-	}
+func (p *Manager) publishedRGBPayIndex(c *Channel) (*rgbSTPIndexRoot, error) {
 	c.Mutex.RLock()
 	defer c.Mutex.RUnlock()
+	return p.publishedRootLocked(c)
+}
+
+func (p *Manager) publishedRootLocked(c *Channel) (*rgbSTPIndexRoot, error) {
 	scope, _ := rgbSTPIndexScope(c)
 	if scope == ([32]byte{}) && !hasSTPRGBPayMaterial(c) {
 		return nil, nil
@@ -424,21 +462,49 @@ func (p *Manager) needRGBSTPPayIndex(c *Channel, protocol string, ordinary bool)
 	return root, nil
 }
 
-// Ordinary payments pin the verified funding snapshot at admission. A new
-// block on the same branch is not a new payment input. Re-check only the
-// branch revocation epoch here, not publication of later tip/projection work,
-// which can lag while the three-message exchange is already irrevocable.
-func (p *Manager) checkRGBPayNewState(info *RevocationInfo) error {
-	if info == nil || !info.RGBRecoveryJournal || info.ChannelEvidence == nil {
+// Maintain membership on the same events as the existing reservation maps.
+// A fundee registers its close before the signed snapshot gets a proof ref.
+// Only the durable reference permits settlement in the block consumer.
+func (p *Manager) indexAssetReservation(id int64, value Reservation) {
+	if p.rgbManager == nil || p.rgbManager.scopeStates == nil {
+		return
+	}
+	r := p.rgbManager.scopeStates
+	delete(r.closeWork, id)
+	delete(r.spliceWork, id)
+	switch v := value.(type) {
+	case *ClosingReservation:
+		if hasCloseProof(&v.ClosingDataInDB) || v.Channel != nil && len(v.Channel.ClosingAssetProofs[rgb11wallet.Protocol]) != 0 {
+			r.closeWork[id] = v
+		}
+	case *SplicingReservation:
+		if v.SettlementRef != ([32]byte{}) || v.AssetName != nil && v.AssetName.Protocol == rgb11wallet.Protocol {
+			r.spliceWork[id] = v
+		}
+	}
+}
+
+func (p *Manager) resetAssetReservations() {
+	if p.rgbManager != nil && p.rgbManager.scopeStates != nil {
+		clear(p.rgbManager.scopeStates.closeWork)
+		clear(p.rgbManager.scopeStates.spliceWork)
+	}
+}
+
+func (p *Manager) assetCloseWork() map[int64]*ClosingReservation {
+	if p.rgbManager == nil {
 		return nil
 	}
-	facts, err := stpRGBPriorReservationEvidence(info.ChannelEvidence)
-	if err != nil || facts == nil || facts.payIndex == nil {
-		return err
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	return maps.Clone(p.rgbManager.scopeStates.closeWork)
+}
+
+func (p *Manager) assetSpliceWork() map[int64]*SplicingReservation {
+	if p.rgbManager == nil {
+		return nil
 	}
-	if p.rgbManager == nil || info.Channel == nil ||
-		facts.payIndex.tip.epoch != p.l1CarrierReorgEpoch.Load() {
-		return fmt.Errorf("%w: Bitcoin branch changed during channel payment", errSTPRGBEvidenceMissing)
-	}
-	return nil
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	return maps.Clone(p.rgbManager.scopeStates.spliceWork)
 }

@@ -68,7 +68,6 @@ import {
 } from '@/components/ui/select'
 import { useWalletStore } from '@/store/wallet'
 import { storeToRefs } from 'pinia'
-import { restartApp } from '@/utils/app-restart'
 import { isRegtestBuild } from '@/utils/networkMode'
 import { confirmPendingBackupRisk } from '@/utils/pendingBackupRisk'
 
@@ -80,7 +79,7 @@ const handleNetworkChange = async (value: any) => {
   if (!value || value === network.value || isSwitchingNetwork.value) return
   if (!await confirmPendingBackupRisk(key => t(key))) return
   try {
-    if (await walletStore.prepareNetworkReload(value as Network)) restartApp()
+    await walletStore.prepareNetworkReload(value as Network)
   } catch (error) {
     console.error('Network switch failed:', error)
     toast({

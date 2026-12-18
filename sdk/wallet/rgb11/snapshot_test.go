@@ -452,24 +452,19 @@ func TestExportSnapshotRetainsAddressRecipientBodyForRedelivery(t *testing.T) {
 	if !hasObject {
 		t.Fatal("portable snapshot dropped the address recipient object after delivery")
 	}
-	rehydrated, err := rehydratePendingSnapshotRecords(records)
+	if err := store.SetScope("wallet-restored-address-redelivery-account-0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ImportSnapshot(records); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := store.LoadPendingTransfer("address-send")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, record := range rehydrated {
-		if !strings.HasPrefix(record.Key, "pending-") {
-			continue
-		}
-		var pending PendingTransfer
-		if err := decode(record.Value, &pending); err != nil {
-			t.Fatal(err)
-		}
-		if pending.RecipientObjectHash != hash || !bytes.Equal(pending.RecipientConsignment, recipient) {
-			t.Fatalf("recovered recipient body differs from original: %+v", pending)
-		}
-		return
+	if pending.RecipientObjectHash != hash || !bytes.Equal(pending.RecipientConsignment, recipient) {
+		t.Fatal("recovered recipient body differs from original")
 	}
-	t.Fatal("portable snapshot omitted address pending transfer")
 }
 
 func TestProjectionSnapshotRejectsInvalidReceiveReservation(t *testing.T) {

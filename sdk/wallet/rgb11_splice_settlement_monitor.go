@@ -109,6 +109,30 @@ func scopedRGBSpliceOut(resv *SplicingReservation) bool {
 	return ordinaryPrivateSpliceOut(resv) && resv.AssetName != nil && useRGBSpliceSnapshot(resv.Channel, resv.AssetName)
 }
 
+func ordinaryBTCExit(resv *SplicingReservation) bool {
+	return ordinaryPrivateSpliceOut(resv) && resv.AssetName != nil && IsPlainAsset(resv.AssetName) &&
+		len(resv.PreTxs) == 0 && !resv.StubIsSet && len(resv.OutReq.Utxos) == 0
+}
+
+// BTC input selection draws from the plain funding group and channel
+// point. Neither those nor the supplied fee inputs may use an RGB carrier.
+func (root *rgbSTPIndexRoot) checkBTCExit(c *Channel, fees []string) error {
+	if c.ChanPoint == nil || len(root.facts[c.ChanPoint.OutPointStr]) != 0 {
+		return errSTPRGBEvidenceMissing
+	}
+	for _, output := range c.FundingUtxos[PLAIN_ASSET] {
+		if output == nil || len(root.facts[output.OutPointStr]) != 0 {
+			return errSTPRGBEvidenceMissing
+		}
+	}
+	for _, point := range fees {
+		if len(root.facts[point]) != 0 {
+			return errSTPRGBEvidenceMissing
+		}
+	}
+	return nil
+}
+
 // MarkSpliceOutSettlement binds the signed BTC withdrawal to its exact
 // DeAnchor; the shared monitor only acts after the existing broadcast state.
 func (p *Manager) MarkSpliceOutSettlement(resv *SplicingReservation) error {
@@ -135,6 +159,9 @@ func (p *Manager) SaveSpliceOutSnapshot(resv *SplicingReservation) error {
 	}
 	if err := p.saveRuntimeChannel(c, true); err != nil {
 		return err
+	}
+	if ordinaryBTCExit(resv) {
+		p.publishRGBCommit(&resv.RevocationInfo)
 	}
 	p.backupChannel(c)
 	return nil
@@ -193,7 +220,7 @@ func (p *Manager) processRGBSplices(ctx context.Context, tip *bitcoinMonitorTip)
 	}
 	fresh := make(map[[32]byte]rgbSpliceReadyAt)
 	epoch := p.l1CarrierReorgEpoch.Load()
-	for id, resv := range p.GetSplicingReservations() {
+	for id, resv := range p.assetSpliceWork() {
 		if ctx.Err() != nil {
 			return
 		}
@@ -367,7 +394,7 @@ func (p *Manager) boundSpliceFacts(ctx context.Context, resv *SplicingReservatio
 	if err != nil {
 		return nil, err
 	}
-	record, err := p.readRGB11SpliceRecipient(rgb11SpliceRecipientKey(point), complete.Receipt)
+	record, err := readRGB11SpliceRecipient(rgb11SpliceRecipientKey(point), complete.Receipt)
 	if err != nil || record.Channel != resv.ChannelId ||
 		!bytes.Equal(record.Package, resv.AssetProofs[rgb11wallet.Protocol]) {
 		return nil, ErrRGB11AssetPreservation

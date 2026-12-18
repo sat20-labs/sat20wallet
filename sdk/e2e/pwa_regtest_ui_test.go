@@ -58,6 +58,34 @@ func TestSDKPWARealRegtestRGBAddressTransferBrowser(t *testing.T) {
 	runSDKPWARealRegtestBrowser(t, "rgb-address")
 }
 
+const rgbOrdinarySendFeature = "rgb-ordinary-send"
+
+var rgbOrdinarySendCases = []string{
+	"RGB PWA: ordinary IFA Direct sends 10 and preserves inflation control",
+	"RGB PWA: ordinary IFA manual Witness sends 10 and preserves inflation control",
+	"RGB PWA: first ordinary UDA Direct sends its single allocation",
+	"RGB PWA: first ordinary UDA manual Witness sends its single allocation",
+}
+
+func TestPWARegtestRGBOrdinarySendsBrowser(t *testing.T) {
+	selected := flag.Lookup("test.run")
+	if selected == nil || selected.Value.String() != "^("+t.Name()+")$" {
+		t.Skip("use only the explicit pwa-rgb-ordinary-send workspace stage")
+	}
+	require.Equal(t, "linux", runtime.GOOS, "ordinary RGB sends require the Linux Regtest owner")
+	require.Equal(t, "1", os.Getenv("SAT20_E2E_LOCAL_REAL"))
+	require.Empty(t, os.Getenv("SAT20_REAL_SATOSHINET_ATTACH"))
+	require.Empty(t, os.Getenv("SAT20_REAL_SDK_WALLET_DIR"))
+	require.Empty(t, os.Getenv("SAT20_REAL_PWA_EXISTING_URL"))
+	require.Empty(t, os.Getenv(pwaSharedRequestEnv))
+	require.True(t, pwaPOSFromFirst(t), "ordinary RGB sends reuse the owned H1 Regtest")
+	runSDKPWARealRegtestBrowser(t, rgbOrdinarySendFeature)
+}
+
+const rgbOfficialReturnFeature = "rgb-official-invoice-return"
+const rgbOfficialReturnFixture = "rgb-official-invoice-return.json"
+const rgbOfficialBlindFeature = "rgb-official-blind-prepare"
+
 func TestPWARegtestRGBChildBrowser(t *testing.T) {
 	require.Equal(t, "1", os.Getenv("SAT20_E2E_LOCAL_REAL"), "child Invoice uses the runner-owned Regtest")
 	require.Empty(t, os.Getenv("SAT20_REAL_SATOSHINET_ATTACH"))
@@ -782,20 +810,30 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 	}
 	confirmationAddress := ordinary1.GetWallet().GetAddressByIndex(1)
 	var officialInvoicePath string
-	if feature == "official-invoice-in" {
-		officialInvoicePath = filepath.Join(os.Getenv("SAT20_REAL_REGTEST_RUNTIME"), "rgb-official-invoice.json")
+	rgbOfficialReturn := feature == rgbOfficialReturnFeature
+	rgbOfficialBlind := feature == rgbOfficialBlindFeature
+	if feature == "official-invoice-in" || rgbOfficialReturn || rgbOfficialBlind {
+		runtime := os.Getenv("SAT20_REAL_REGTEST_RUNTIME")
+		signerPath := filepath.Join(runtime, "rgb-official-invoice.json")
+		count := 2
+		if rgbOfficialReturn || rgbOfficialBlind {
+			signerPath = filepath.Join(runtime, rgbOfficialReturnFixture)
+			count = 1
+		} else {
+			officialInvoicePath = signerPath
+		}
 		var signer struct {
 			FundAddress string `json:"fundAddress"`
 		}
-		info, err := os.Lstat(officialInvoicePath)
+		info, err := os.Lstat(signerPath)
 		require.NoError(t, err)
 		require.True(t, info.Mode().IsRegular() && info.Mode().Perm() == 0o600, "official RGB signer fixture must be private")
-		data, err := os.ReadFile(officialInvoicePath)
+		data, err := os.ReadFile(signerPath)
 		require.NoError(t, err)
 		require.NoError(t, json.Unmarshal(data, &signer))
 		require.True(t, strings.HasPrefix(signer.FundAddress, "bcrt1q"), "fund only the verified Regtest bech32 signer")
 		prepareRegtestPlainCoins(t, ordinary1, ordinary2, 1, 0, 300_000, mine)
-		txid, _, err := ordinary1.BatchSendPlainSats(signer.FundAddress, 100_000, 2, 2, nil)
+		txid, _, err := ordinary1.BatchSendPlainSats(signer.FundAddress, 100_000, count, 2, nil)
 		require.NoError(t, err, "fund the independent official CLI signer")
 		confirmSDKPWARegtestL1SDKTransaction(t, ordinary1, txid, mine)
 	}
@@ -814,10 +852,11 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 	var directSender, directReceiver map[string]string
 	var invoiceSender, invoiceReceiver map[string]string
 	rgbOfficialAccept := feature == "rgb-official-invoice-out-accept"
-	rgbOfficialOut := feature == "rgb-official-invoice-out" || rgbOfficialAccept
+	rgbOfficialOut := feature == "rgb-official-invoice-out" || rgbOfficialAccept || rgbOfficialReturn || rgbOfficialBlind
 	rgbOffline := feature == "rgb-offline-balance" || rgbOfficialOut
+	rgbOrdinarySend := feature == rgbOrdinarySendFeature
 	rgbManual := feature == "rgb" || feature == "rgb-ifa-inflation"
-	rgbDirect := feature == "rgb" || feature == "rgb-address"
+	rgbDirect := feature == "rgb" || feature == "rgb-address" || rgbOrdinarySend
 	rgbChildInvoice := feature == "rgb-child-invoice"
 	var accountProxy map[string]any
 	if feature == rgbAccountProxyFeature {
@@ -955,11 +994,28 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 				used[recipient["address"]] = true
 			}
 		}
+		if rgbOrdinarySend {
+			rgbSender = sdkPWARegtestSyntheticIdentity(t, runID+"-witness-sender")
+			rgbReceiver = sdkPWARegtestSyntheticIdentity(t, runID+"-witness-receiver")
+			recipients = append(recipients, rgbSender, rgbReceiver)
+			used := map[string]bool{actorA["address"]: true, actorB["address"]: true}
+			for _, recipient := range recipients {
+				require.True(t, strings.HasPrefix(recipient["address"], "bcrt1p"))
+				require.False(t, used[recipient["address"]], "ordinary RGB send pairs must use independent funded roots")
+				used[recipient["address"]] = true
+			}
+		}
 		require.NoError(t, ordinary1.SwitchAccount(1))
+		if rgbOrdinarySend {
+			prepareRegtestPlainCoins(t, ordinary1, ordinary2, 1, 0, 32_100_000, mine)
+		}
 		for _, recipient := range recipients {
 			txid, _, err := ordinary1.BatchSendPlainSats(recipient["address"], 1_000_000, 8, 2, nil)
 			require.NoError(t, err)
 			confirmSDKPWARegtestL1SDKTransaction(t, ordinary1, txid, mine)
+			if rgbOrdinarySend {
+				checkRGBOrdinaryFunding(t, ordinary1, recipient, txid)
+			}
 		}
 		require.NoError(t, ordinary1.SwitchAccount(0))
 	}
@@ -1398,10 +1454,19 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 				fixture["walletFixture"].(map[string]any)["rgbManualShallowFork"] = true
 			}
 		}
-		if rgbManual {
+		if rgbManual || rgbOrdinarySend {
 			fixture["walletFixture"].(map[string]any)["rgbWallets"] = map[string]any{"sender": rgbSender, "recipient": rgbReceiver}
 		} else if rgbOffline {
 			fixture["walletFixture"].(map[string]any)["rgbWallets"] = map[string]any{"sender": rgbSender}
+		}
+		if rgbOrdinarySend {
+			esplora, err := url.Parse(os.Getenv("SAT20_REAL_ESPLORA"))
+			require.NoError(t, err)
+			require.True(t, esplora.Scheme == "http" && net.ParseIP(esplora.Hostname()).IsLoopback() &&
+				esplora.Port() != "" && esplora.User == nil && esplora.RawQuery == "" && esplora.Fragment == "" &&
+				(esplora.Path == "" || esplora.Path == "/"), "ordinary RGB sends require the original owned Electrs")
+			prepared := fixture["walletFixture"].(map[string]any)
+			prepared["rgbOrdinarySend"], prepared["rgbOrdinaryEsplora"] = true, esplora.String()
 		}
 		if rgbOfficialOut {
 			fixture["walletFixture"].(map[string]any)["officialInvoiceOutPath"] = filepath.Join(os.Getenv("SAT20_REAL_REGTEST_RUNTIME"), "official-invoice-out.json")
@@ -1863,10 +1928,17 @@ func runSDKPWARealRegtestBrowser(t *testing.T, feature string) {
 		if feature == "rgb" {
 			cases = []string{"RGB PWA: NIA manual batch review receipt cancellation and pending resume", ifa, direct}
 		}
+		if rgbOrdinarySend {
+			cases = rgbOrdinarySendCases
+		}
 		if feature == "rgb-ifa-inflation" {
 			cases = []string{ifa}
 		}
-		if rgbOfficialAccept {
+		if rgbOfficialBlind {
+			cases = []string{"RGB PWA: clean official CLI no-expiry Blind transfer survives a cold reopen"}
+		} else if rgbOfficialReturn {
+			cases = []string{"RGB PWA: official CLI returns the NIA it received from the issuing wallet"}
+		} else if rgbOfficialAccept {
 			cases = []string{"RGB PWA: official CLI accepts the confirmed no-expiry invoice transfer"}
 		} else if rgbOfficialOut {
 			cases = []string{"RGB PWA: original CLI no-expiry invoice is rejected before a transfer is saved"}
@@ -2320,6 +2392,34 @@ func requireRGBMarketQuiet(t *testing.T, network *realSatoshiNet) {
 	counts, err := rgbMarketPendingCounts(network, snapshot)
 	require.NoError(t, err)
 	require.Equal(t, [2]int{}, counts, "neither node may have pending transactions before Market preparation")
+}
+
+func checkRGBOrdinaryFunding(t *testing.T, payer *wallet.Manager, actor map[string]string, txID string) {
+	t.Helper()
+	client, ok := payer.GetIndexerRPCClient().(*wallet.IndexerRPCClientMgr)
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		rows := client.GetUtxoListWithTicker(actor["address"], &indexercommon.ASSET_PLAIN_SAT)
+		if len(rows) != 8 {
+			return false
+		}
+		points := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			if row == nil || row.Value != 1_000_000 || len(row.Assets) != 0 ||
+				hex.EncodeToString(row.PkScript) != actor["pk_script"] ||
+				!strings.HasPrefix(row.OutPoint, txID+":") || points[row.OutPoint] {
+				return false
+			}
+			status, err := client.GetBitcoinUTXOStatus(row.OutPoint)
+			if err != nil || status == nil || status.Error != "" || !status.Exists || !status.Unspent ||
+				status.Confirmations < 1 || status.Outpoint != row.OutPoint || status.Value != row.Value ||
+				status.PkScript != actor["pk_script"] {
+				return false
+			}
+			points[row.OutPoint] = true
+		}
+		return true
+	}, rpcReadyTimeout, 250*time.Millisecond, "each ordinary RGB root needs eight original confirmed fee outputs")
 }
 
 // Fund only the selected cold probes' independent actors. Use the same

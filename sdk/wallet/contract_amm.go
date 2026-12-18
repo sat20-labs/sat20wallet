@@ -657,27 +657,6 @@ func (p *AmmContractRuntime) InitFromContent(content []byte, stp ContractManager
 		return err
 	}
 
-	if !p.isInitiator {
-		// 如果是launchpool直接部署的，需要设置下launchpool相关属性
-		launchPoolURL := GenerateContractURl(p.ChannelAddr, p.GetAssetName().String(), TEMPLATE_CONTRACT_LAUNCHPOOL)
-		contract := p.stp.GetContract(launchPoolURL)
-		if contract != nil &&
-			(contract.GetStatus() == CONTRACT_STATUS_CLOSED ||
-				contract.GetStatus() == CONTRACT_STATUS_CLOSING) {
-			launchpool, ok := contract.(*LaunchPoolContractRunTime)
-			if ok {
-				if launchpool.AssetAmtInPool.Cmp(p.originalAmt) == 0 &&
-					launchpool.SatsValueInPool == p.originalValue {
-					launchpool.mutex.Lock()
-					launchpool.AmmResvId = p.ResvId // 这个时候ResvId还是0 TODO
-					launchpool.AmmContractURL = p.URL()
-					launchpool.mutex.Unlock()
-					p.stp.SaveReservationWithLock(launchpool.resv)
-				}
-			}
-		}
-	}
-
 	return nil
 }
 
@@ -844,21 +823,29 @@ func (p *AmmContractRuntime) SetReady() {
 	p.Status = CONTRACT_STATUS_ADJUSTING
 	if p.CurrBlock <= p.EnableBlock {
 		launchPoolURL := GenerateContractURl(p.ChannelAddr, p.GetAssetName().String(), TEMPLATE_CONTRACT_LAUNCHPOOL)
-		contract := p.stp.GetContract(launchPoolURL)
-		if contract != nil && (contract.GetStatus() == CONTRACT_STATUS_CLOSED ||
-			contract.GetStatus() == CONTRACT_STATUS_CLOSING) {
-			launchpool, ok := contract.(*LaunchPoolContractRunTime)
-			if ok {
-				if launchpool.AssetAmtInPool.Cmp(p.originalAmt) == 0 &&
-					launchpool.SatsValueInPool == p.originalValue {
-					//
-					p.Status = CONTRACT_STATUS_READY
-					p.AssetAmtInPool = p.originalAmt.Clone()
-					p.SatsValueInPool = p.originalValue
-					p.k = indexer.DecimalMul(indexer.NewDecimal(p.SatsValueInPool, p.Divisibility+2), p.AssetAmtInPool)
-					p.TotalLptAmt = indexer.DecimalMul(indexer.NewDecimal(p.SatsValueInPool, MAX_ASSET_DIVISIBILITY), p.AssetAmtInPool).Sqrt()
-					p.BaseLptAmt = p.TotalLptAmt.Clone()
+		if pool, ok := p.stp.GetContract(launchPoolURL).(*LaunchPoolContractRunTime); ok {
+			pool.mutex.Lock()
+			matched := (pool.Status == CONTRACT_STATUS_CLOSED || pool.Status == CONTRACT_STATUS_CLOSING) &&
+				pool.AssetAmtInPool.Cmp(p.originalAmt) == 0 && pool.SatsValueInPool == p.originalValue
+			// 响应方在部署交易确认并验证后才有可用的 AMM ID。
+			link := matched && !p.isInitiator && p.ResvId != 0 && pool.AmmResvId == 0
+			if link {
+				pool.AmmResvId = p.ResvId
+				pool.AmmContractURL = p.URL()
+			}
+			pool.mutex.Unlock()
+			if link {
+				if err := p.stp.SaveReservationWithLock(pool.resv); err != nil {
+					Log.Errorf("save LaunchPool %s AMM link failed: %v", launchPoolURL, err)
 				}
+			}
+			if matched {
+				p.Status = CONTRACT_STATUS_READY
+				p.AssetAmtInPool = p.originalAmt.Clone()
+				p.SatsValueInPool = p.originalValue
+				p.k = indexer.DecimalMul(indexer.NewDecimal(p.SatsValueInPool, p.Divisibility+2), p.AssetAmtInPool)
+				p.TotalLptAmt = indexer.DecimalMul(indexer.NewDecimal(p.SatsValueInPool, MAX_ASSET_DIVISIBILITY), p.AssetAmtInPool).Sqrt()
+				p.BaseLptAmt = p.TotalLptAmt.Clone()
 			}
 		}
 	}
@@ -952,9 +939,15 @@ func (p *AmmContractRuntime) InvokeWithBlock_SatsNet(data *InvokeDataInBlock_Sat
 		p.swap(beforeAmt, beforeValue)
 		p.settle(data.Height)
 		p.ContractRuntimeBase.InvokeCompleted_SatsNet(data)
+		err = p.flushOrders()
 		p.mutex.Unlock()
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrDepositRetry, err)
+		}
 
-		p.sendInvokeResultTx_SatsNet()
+		if !data.Replaying {
+			p.sendInvokeResultTx_SatsNet()
+		}
 	} else {
 		p.mutex.Lock()
 		p.ContractRuntimeBase.InvokeCompleted_SatsNet(data)
@@ -973,19 +966,17 @@ func (p *AmmContractRuntime) InvokeWithBlock(data *InvokeDataInBlock) error {
 
 	if p.IsActive() {
 		p.mutex.Lock()
-		// 先保存池子中资产数量，因为processInvoke会更新池子数据，但这个更新不是我们所期望的
-		beforeAmt := p.AssetAmtInPool.Clone()
-		beforeValue := p.SatsValueInPool
-		Log.Infof("%s InvokeWithBlock %d %s %d", p.stp.GetMode(), data.Height, beforeAmt.String(), beforeValue)
-
-		p.PreprocessInvokeData(data)
-		// 确保在区块后马上执行swap，发送可以等等
-		p.swap(beforeAmt, beforeValue)
-		p.settle(data.Height)
+		// L1 仅验证充值来源，撮合与流动性结算统一在 L2 区块执行。
+		if err := p.PreprocessInvokeData(data); err != nil {
+			p.mutex.Unlock()
+			return err
+		}
 		p.ContractRuntimeBase.InvokeCompleted(data)
 		p.mutex.Unlock()
 
-		p.sendInvokeResultTx()
+		if !data.Replaying {
+			p.sendInvokeResultTx_SatsNet(data)
+		}
 	} else {
 		p.mutex.Lock()
 		p.ContractRuntimeBase.InvokeCompleted(data)
@@ -1055,7 +1046,6 @@ func (p *AmmContractRuntime) swap(assetAmtInPool *Decimal, satsValueInPool int64
 
 	Log.Debugf("%s start contract %s with action swap, buy %d, sell %d", p.stp.GetMode(), p.URL(), len(p.buyPool), len(p.sellPool))
 
-	url := p.URL()
 	ammPool := make([]*SwapHistoryItem, len(p.buyPool)+len(p.sellPool))
 	i := 0
 	for _, item := range p.buyPool {
@@ -1224,13 +1214,13 @@ func (p *AmmContractRuntime) swap(assetAmtInPool *Decimal, satsValueInPool int64
 		p.k = indexer.DecimalMul(indexer.NewDecimal(satsValueInPool, p.Divisibility+2), assetAmtInPool)
 
 		p.TotalDealCount++
-		SaveContractInvokeHistoryItem(p.stp.GetDB(), url, item)
+		p.writeOrder(item)
 		updated = true
 	}
 
 	for _, item := range refundItems {
 		p.addRefundItem(item, true)
-		SaveContractInvokeHistoryItem(p.stp.GetDB(), url, item)
+		p.writeOrder(item)
 	}
 
 	// 最终更新池子
@@ -1240,7 +1230,7 @@ func (p *AmmContractRuntime) swap(assetAmtInPool *Decimal, satsValueInPool int64
 		p.CurrBlock, satsValueInPool, assetAmtInPool.String(), p.k.String(), indexer.DecimalSub(p.k, oldK).String(), p.GetContractName())
 
 	// 交易的结果先保存
-	if updated {
+	if updated && p.writes == nil {
 		p.stp.SaveReservationWithLock(p.resv)
 		// if p.InvokeCount%100 == 0 {
 		// 	p.checkSelf()
@@ -1268,7 +1258,14 @@ func (p *AmmContractRuntime) saveLatestLiquidityData(height int) {
 	p.liquidityData.TotalAssets = p.AssetAmtInPool.Clone()
 	p.liquidityData.TotalSats = p.SatsValueInPool
 	p.liquidityData.TotalLPToken = p.TotalLptAmt.Clone()
-	saveLiquidityData(p.stp.GetDB(), p.URL(), p.liquidityData)
+	if p.writes != nil {
+		p.writes.values[GetLiquidityDataKey(p.URL(), 0)] = p.liquidityData
+		if height%5000 == 0 {
+			p.writes.values[GetLiquidityDataKey(p.URL(), height/5000)] = p.liquidityData
+		}
+	} else {
+		saveLiquidityData(p.stp.GetDB(), p.URL(), p.liquidityData)
+	}
 	p.refreshTime = 0
 }
 
@@ -1401,7 +1398,6 @@ func (p *AmmContractRuntime) updateLiquidity_add(oldAmtInPool *Decimal, oldValue
 	oldTotalLptAmt *Decimal, price *Decimal,
 	liqProviderMap map[string]*AddLPInfo, totalAddedAmt *Decimal, totalAddedValue int64) {
 	// 已经准备好了，更新数据
-	url := p.URL()
 	var totalAddedLptAmt *Decimal
 	for k, v := range liqProviderMap {
 		// 计算获得的LPToken数量
@@ -1449,10 +1445,10 @@ func (p *AmmContractRuntime) updateLiquidity_add(oldAmtInPool *Decimal, oldValue
 					item.RemainingAmt = item.RemainingAmt.Sub(v.ReserveAmt) // 余额部分
 					v.ReserveAmt = nil
 				}
-				SaveContractInvokeHistoryItem(p.stp.GetDB(), url, item)
+				p.writeOrder(item)
 			}
 		}
-		saveContractInvokerStatus(p.stp.GetDB(), url, trader)
+		p.writeTrader(trader)
 	}
 	p.addLiquidityMap = make(map[string]map[int64]*SwapHistoryItem)
 
@@ -1714,14 +1710,14 @@ func (p *AmmContractRuntime) updateLiquidity_remove(oldAmtInPool *Decimal, oldVa
 		trader.RetrieveAmt = trader.RetrieveAmt.Add(info.amt) // 在retrieve中发送出去
 		trader.RetrieveValue += info.value.Floor()
 		trader.SettleState = SETTLE_STATE_REMOVING_LIQ_READY
-		saveContractInvokerStatus(p.stp.GetDB(), url, trader)
+		p.writeTrader(trader)
 
 		// 更新用户的item
 		items := p.removeLiquidityMap[addr]
 		for _, item := range items {
 			if item.Done == ITEM_STATUS_INIT && item.Reason == INVOKE_REASON_NORMAL {
 				item.Padded = []byte(fmt.Sprintf("%d", 1)) // 设置下标志，防止重入
-				SaveContractInvokeHistoryItem(p.stp.GetDB(), url, item)
+				p.writeOrder(item)
 			}
 		}
 	}
@@ -1733,13 +1729,13 @@ func (p *AmmContractRuntime) updateLiquidity_remove(oldAmtInPool *Decimal, oldVa
 		svrTrader.RetrieveAmt = svrTrader.RetrieveAmt.Add(svrRetrieveInfo.amt)
 		svrTrader.RetrieveValue += svrRetrieveInfo.value.Floor()
 		svrTrader.SettleState = SETTLE_STATE_REMOVING_LIQ_READY
-		saveContractInvokerStatus(p.stp.GetDB(), url, svrTrader)
+		p.writeTrader(svrTrader)
 
 		foundationRetrieveInfo.amt.SetPrecision(p.dealDivisibility)
 		foundation.RetrieveAmt = foundation.RetrieveAmt.Add(foundationRetrieveInfo.amt)
 		foundation.RetrieveValue += foundationRetrieveInfo.value.Floor()
 		foundation.SettleState = SETTLE_STATE_REMOVING_LIQ_READY
-		saveContractInvokerStatus(p.stp.GetDB(), url, foundation)
+		p.writeTrader(foundation)
 	}
 
 	// 更新池子数据
@@ -1782,7 +1778,9 @@ func (p *AmmContractRuntime) initLiquidity(height int) error {
 		oldTotalLptAmt := indexer.DecimalMul(indexer.NewDecimal(totalAddedValue, MAX_ASSET_DIVISIBILITY), totalAddedAmt).Sqrt()
 		p.updateLiquidity_add(totalAddedAmt, totalAddedValue, oldTotalLptAmt, price, liqProviderMap, totalAddedAmt, totalAddedValue)
 		p.Status = CONTRACT_STATUS_READY
-		p.stp.SaveReservationWithLock(p.resv)
+		if p.writes == nil {
+			p.stp.SaveReservationWithLock(p.resv)
+		}
 		p.saveLatestLiquidityData(height) // 更新流动性数据
 
 		Log.Infof("%s initiated liquidity, k = %s, lpt = %s", url, p.k.String(), p.TotalLptAmt.String())
@@ -1966,7 +1964,7 @@ func (p *AmmContractRuntime) getBaseProfit() *Decimal {
 func (p *AmmContractRuntime) closeItemDirectly(item *SwapHistoryItem) {
 	item.Reason = INVOKE_REASON_NO_PROFIT
 	item.Done = ITEM_STATUS_CLOSED_DIRECTLY // 不退款，直接关闭
-	SaveContractInvokeHistoryItem(p.stp.GetDB(), p.URL(), item)
+	p.writeOrder(item)
 	delete(p.history, item.InUtxo)
 }
 
@@ -2070,7 +2068,9 @@ func (p *AmmContractRuntime) settle(height int) error {
 			p.removeBaseLiquidity(oldAmtInPool, oldValueInPool, oldTotalLptAmt) // 等上面完成，再处理
 
 			// TODO 到处都在 SaveReservationWithLock，需要增加确保数据有修改再保存
-			p.stp.SaveReservationWithLock(p.resv)
+			if p.writes == nil {
+				p.stp.SaveReservationWithLock(p.resv)
+			}
 			p.saveLatestLiquidityData(height)
 		}
 	}
@@ -2427,6 +2427,11 @@ func (p *AmmContractRuntime) RebuildRollbackState_SatsNet() error {
 	history := LoadContractInvokeHistory(p.stp.GetDB(), p.URL(), false, false)
 	items := make([]*SwapHistoryItem, 0, len(history))
 	for _, value := range history {
+		if p.writes != nil {
+			if _, removed := p.writes.raw[GetContractInvokeHistoryKey(p.URL(), value.GetKey())]; removed {
+				continue
+			}
+		}
 		item, ok := value.(*SwapHistoryItem)
 		if !ok {
 			return fmt.Errorf("unexpected AMM history type %T", value)

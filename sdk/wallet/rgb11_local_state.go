@@ -9,6 +9,7 @@ import (
 	"maps"
 	"runtime"
 	"slices"
+	"sort"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
@@ -40,10 +41,7 @@ func (p *rgb11Manager) commitRGB11LocalChecked(ctx context.Context, current, nex
 	if err != nil {
 		return err
 	}
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
-	if err != nil {
-		return err
-	}
+	proofs := view.Proofs
 	transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(next.ProjectionRecords)
 	if err != nil {
 		return err
@@ -69,7 +67,10 @@ func (p *rgb11Manager) commitRGB11LocalChecked(ctx context.Context, current, nex
 	}
 	if len(view.Points) != 0 {
 		owned := view.Outputs
-		locks := p.utxoLockerL1.GetLockedUtxoList()
+		locks, err := p.Manager.utxoLockerL1.rgbLockRows(slices.Collect(maps.Keys(view.Points)), "")
+		if err != nil {
+			return err
+		}
 		for point := range view.Points {
 			// The unfinished witness can contain a recipient's output. A
 			// blocked operation must not claim a previously foreign UTXO.
@@ -82,8 +83,23 @@ func (p *rgb11Manager) commitRGB11LocalChecked(ctx context.Context, current, nex
 	if err != nil {
 		return err
 	}
-	_, err = p.publishRGB11CandidateSnapshot(ctx, current, &rgb11ResolvedRecoveryProjection{
-		snapshot: next, lockReasons: reasons, confirmedSpends: confirmedSpends, localObservation: localObservation,
+	var work *rgb11LocalWork
+	if current.IsWindow() {
+		work = newRGB11LocalWork(ctx)
+		if work != nil {
+			if err := work.changes(current.ProjectionRecords, next.ProjectionRecords); err != nil {
+				return err
+			}
+			for pt := range confirmedSpends {
+				work.points[pt] = true
+			}
+			if err := work.include(ctx, view, false); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = p.publishRGB11CandidateSnapshot(ctx, current, &rgb11ResolvedRecoveryProjection{work: work,
+		snapshot: next, afterView: view, lockReasons: reasons, confirmedSpends: confirmedSpends, localObservation: localObservation,
 		tickerInfos: infos, faults: view.Faults, forkCommit: forkCommit, checkEvidence: checkEvidence,
 	})
 	return err
@@ -121,22 +137,25 @@ func rgb11ReceiveWitnesses(transfers []*rgb11wallet.TransferState) map[rgb11Recv
 }
 
 func (p *rgb11Manager) rgb11CarrierPoints(locks map[string]*LockedUtxo) ([]string, error) {
-	proofs, _, err := p.readRGB11ProofView()
+	view, err := p.localL1AssetView()
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]bool, len(proofs))
 	var points []string
-	for _, proof := range proofs {
-		if proof == nil || proof.Status == "inconsistent" || proof.Status == "orphaned" || seen[proof.OutPoint] {
+	for point := range view.points {
+		_, held := view.carriers[point]
+		protected := isRGB11CarrierLock(locks[point])
+		if !held && !protected {
 			continue
 		}
-		if proof.Status == "spending" && !isRGB11CarrierLock(locks[proof.OutPoint]) {
-			continue // retained history, not a currently tracked carrier
+		for _, proof := range view.index.Allocations(point) {
+			if held && rgb11wallet.ProofCurrent(proof) || proof.Status == "spending" && protected {
+				points = append(points, point)
+				break
+			}
 		}
-		seen[proof.OutPoint] = true
-		points = append(points, proof.OutPoint)
 	}
+	sort.Strings(points)
 	return points, nil
 }
 
@@ -161,7 +180,7 @@ func (p *rgb11Manager) applyRGB11CarrierObservations(ctx context.Context, observ
 	if err != nil {
 		return nil, err
 	}
-	current, err := p.readRGB11Local(id)
+	current, err := p.readRGBWindow(id, rgbSelection{points: slices.Collect(maps.Keys(observed))})
 	if err != nil {
 		return nil, err
 	}
@@ -169,10 +188,7 @@ func (p *rgb11Manager) applyRGB11CarrierObservations(ctx context.Context, observ
 	if err != nil {
 		return nil, err
 	}
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
-	if err != nil {
-		return nil, err
-	}
+	proofs := view.Proofs
 	transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(view.Records)
 	if err != nil {
 		return nil, err
@@ -287,47 +303,61 @@ func (p *rgb11Manager) applyRGB11CarrierObservations(ctx context.Context, observ
 }
 
 // applyRGB11BlockCarriers receives only the outpoints matched by UtxoLocker.
-func (p *Manager) applyRGB11BlockCarriers(ctx context.Context, points map[string]struct{}, blockHeight int64) error {
-	observed := make(rgb11CarrierObservation, len(points))
-	for point := range points {
-		observed[point] = nil
+func (p *Manager) applyRGB11BlockCarriers(ctx context.Context, points map[string]string, block l1CarrierPoint) error {
+	if len(points) == 0 || p.rgbManager == nil {
+		return nil
 	}
-	var reconciled map[string]struct{}
-	for _, account := range p.localRGB11Accounts() {
-		view, err := p.localL1AssetView(account.Address)
-		if err != nil {
-			return err
-		}
-		if view == nil {
-			continue
-		}
-		hasMatch := false
-		for point := range points {
-			if _, known := view.points[point]; known {
-				hasMatch = true
-				break
+	scopes := p.assetScopes()
+	r := p.rgbManager.scopeStates
+	// The block consumer owns cold materialization. Finish any pending scope
+	// before using absence from the reverse directory as evidence.
+	for key, scope := range scopes {
+		r.mu.RLock()
+		ready := r.assetViews[key] != nil
+		r.mu.RUnlock()
+		if !ready {
+			if _, err := p.localL1AssetView(scope.address); err != nil {
+				return err
 			}
 		}
-		if !hasMatch {
-			continue
+	}
+	selected := make(map[string]rgb11CarrierObservation)
+	r.mu.RLock()
+	for key := range scopes {
+		if r.assetViews[key] == nil {
+			r.mu.RUnlock()
+			return errL1ViewUnpublished
+		}
+	}
+	for point := range points {
+		for key := range r.byPoint[point] {
+			if _, ok := scopes[key]; ok {
+				if selected[key] == nil {
+					selected[key] = make(rgb11CarrierObservation)
+				}
+				selected[key][point] = nil
+			}
+		}
+	}
+	r.mu.RUnlock()
+	changed := false
+	for _, key := range slices.Sorted(maps.Keys(selected)) {
+		account, ok := p.materializeLocalRGB11Scope(scopes[key])
+		if !ok {
+			return ErrRGB11OperationScopeChanged
 		}
 		scoped, err := p.newScopedRGB11Manager(account)
 		if err != nil {
 			return err
 		}
-		matched, err := scoped.applyLocalRGB11CarrierCheck(ctx, observed, blockHeight, nil, false)
+		blockCtx := context.WithValue(ctx, rgbSpendBlockKey{}, &rgbSpendBlock{block, points})
+		matched, err := scoped.applyLocalRGB11CarrierCheck(blockCtx, selected[key], block.Height, nil, false)
 		if err != nil {
 			return err
 		}
-		if len(matched) != 0 && reconciled == nil {
-			reconciled = make(map[string]struct{})
-		}
-		for point := range matched {
-			reconciled[point] = struct{}{}
-		}
+		changed = changed || len(matched) != 0
 	}
-	if len(reconciled) != 0 {
-
+	if changed {
 		p.notifyAccountData()
 	}
 	return nil
@@ -769,6 +799,11 @@ func (p *Manager) startRGB11CarrierCheck(accounts []localRGB11Account, onlyFaile
 	}()
 }
 
+func rgb11ChainPending(state *rgb11wallet.TransferState) bool {
+	return rgb11ChainPendingSend(state) || state.Direction == "receive" &&
+		(state.Status == "awaiting_broadcast" || state.Status == "pending")
+}
+
 // Chain-owned phases still belong to the regular monitor, not an unpublished
 // input proof. The rule does not depend on the invoice or delivery transport.
 func rgb11ChainPendingSend(state *rgb11wallet.TransferState) bool {
@@ -811,12 +846,12 @@ func (p *rgb11Manager) coldAlignedCurrent(auth accountSyncNotice) bool {
 	return auth.outcome == accountSyncAligned && owner.cfg != nil && owner.rgbManager != nil &&
 		owner.rgbManager.scopeStates == p.scopeStates && owner.accountNoticeCurrentLocked(auth) &&
 		p.checkRGB11CatalogIDLocked(owner) == nil &&
-		accountWalletHasScope(owner.walletInfoMap[p.status.CurrentWallet], owner.cfg.Chain, auth.scope)
+		accountWalletHasScope(owner.walletInfoMap[p.scopeAccount().WalletID], owner.cfg.Chain, auth.scope)
 }
 
 func (p *rgb11Manager) readAlignedCarriers(auth *rgb11ColdAuth, locks map[string]*LockedUtxo) (*rgb11AlignedEvidence, error) {
 	owner := p.accountManagementOwner()
-	if p.utxoLockerL1 == nil {
+	if p.Manager.utxoLockerL1 == nil {
 		return nil, errRGB11StaleLocal
 	}
 	id, err := p.RGB11WalletID()
@@ -857,10 +892,7 @@ func (p *rgb11Manager) readAlignedCarriers(auth *rgb11ColdAuth, locks map[string
 	if err != nil || len(view.Faults) != 0 {
 		return nil, errRGB11StaleLocal
 	}
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
-	if err != nil {
-		return nil, err
-	}
+	proofs := view.Proofs
 	states, err := rgb11wallet.TransfersFromProjectionSnapshot(view.Records)
 	if err != nil {
 		return nil, err
@@ -930,7 +962,7 @@ func (p *rgb11Manager) readAlignedCarriers(auth *rgb11ColdAuth, locks map[string
 		if out == nil {
 			return nil, errRGB11StaleLocal
 		}
-		if rgb11ProofIsCurrent(proof) && !available {
+		if rgb11wallet.ProofCurrent(proof) && !available {
 			lock := locks[point]
 			coin := rgb11ColdCoin{value: out.OutValue.Value, zeroDepth: proof.Confirmations == 0}
 			if old, exists := e.pendingCoins[point]; exists && !old.zeroDepth {
@@ -1203,7 +1235,7 @@ func (p *rgb11Manager) completeAlignedCarriers(ctx context.Context, auth *rgb11C
 		owner.checkAccountWriteLocked(auth.notice.provider, auth.notice.scope) != nil {
 		return
 	}
-	locker := p.utxoLockerL1
+	locker := p.Manager.utxoLockerL1
 	locker.mutex.Lock()
 	defer locker.mutex.Unlock()
 	if locker.reload() != nil {

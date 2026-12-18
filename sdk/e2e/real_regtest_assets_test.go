@@ -28,6 +28,7 @@ import (
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
 	contractcommon "github.com/sat20-labs/satoshinet/contract"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -397,11 +398,20 @@ func prepareSDKPWARegtestAssetsInternal(t *testing.T, existingOnly ...bool) (*wa
 	if needsFunding {
 		mine(a.GetWallet().GetAddressByIndex(1), 100)
 	}
+	// These fixture managers do not start the asset-summary publisher.
+	// Funding requires real, available plain outputs rather than a display summary.
+	availablePlainSats := func(manager *wallet.Manager, address string) *indexercommon.Decimal {
+		t.Helper()
+		balance, _, err := manager.GetAssetAmountForJS(address, indexercommon.ASSET_PLAIN_SAT.String())
+		require.NoError(t, err, "read available plain sats for Regtest funding")
+		require.NotNil(t, balance, "available plain sats must be known")
+		return balance
+	}
 	for _, manager := range []*wallet.Manager{a, b} {
-		require.GreaterOrEqual(t, matureFunds(manager.GetWallet().GetAddress()), int64(100000))
-		balance := manager.GetAssetBalance("", &indexercommon.ASSET_PLAIN_SAT)
-		if balance == nil || balance.Cmp(indexercommon.NewDecimal(100000, 0)) < 0 {
-			address := manager.GetWallet().GetAddress()
+		address := manager.GetWallet().GetAddress()
+		require.GreaterOrEqual(t, matureFunds(address), int64(100000))
+		balance := availablePlainSats(manager, address)
+		if balance.Cmp(indexercommon.NewDecimal(100000, 0)) < 0 {
 			var input *indexercommon.TxOutput
 			for _, point := range matureCoinbases[address] {
 				candidate, err := manager.GetIndexerClient().GetTxOutput(point)
@@ -450,9 +460,8 @@ func prepareSDKPWARegtestAssetsInternal(t *testing.T, existingOnly ...bool) (*wa
 				require.NoError(t, err, "actual Core acceptance of SDK-signed funding split")
 				mine(a.GetWallet().GetAddressByIndex(1), 1)
 			}
-			balance = manager.GetAssetBalance("", &indexercommon.ASSET_PLAIN_SAT)
+			balance = availablePlainSats(manager, address)
 		}
-		require.NotNil(t, balance)
 		require.GreaterOrEqual(t, balance.Cmp(indexercommon.NewDecimal(100000, 0)), 0)
 	}
 	asset := &indexercommon.AssetName{Protocol: "brc20", Type: "f", Ticker: "sgas"}
@@ -710,13 +719,21 @@ func fundRegtestPlainCoins(t *testing.T, owner, a, b *wallet.Manager, targetA, t
 		require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
 		require.Contains(t, mempool, txid, "the owned Bitcoin Core must have the unconfirmed transaction")
 		if !miningFixture {
-			require.Eventually(t, func() bool {
+			// Core accepts the transaction before the indexer receives its P2P announcement.
+			start := time.Now()
+			reported := false
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				existing, err := owner.GetIndexerClient().GetExistingUtxos([]string{input.OutPointStr})
-				return err == nil && len(existing) == 0
-			}, 30*time.Second, 200*time.Millisecond, "indexer must observe the spend before mining")
+				if elapsed := time.Since(start); !reported && elapsed >= 30*time.Second {
+					reported = true
+					t.Logf("L1 spend observation after 30s: elapsed=%s remaining=%d err=%v", elapsed, len(existing), err)
+				}
+				assert.True(c, err == nil && len(existing) == 0, "input=%s remaining=%d err=%v", input.OutPointStr, len(existing), err)
+			}, rpcReadyTimeout, 200*time.Millisecond, "indexer must observe the spend before mining")
+			elapsed := time.Since(start)
 			require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getrawmempool"), &mempool))
 			require.Contains(t, mempool, txid)
-			t.Logf("L1 indexer observed the unconfirmed spend: txid=%s input=%s", txid, input.OutPointStr)
+			t.Logf("L1 indexer observed the unconfirmed spend: txid=%s input=%s elapsed=%s", txid, input.OutPointStr, elapsed)
 		}
 	}
 	var prevHash string

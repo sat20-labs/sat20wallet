@@ -52,9 +52,9 @@ func (p *rgb11Manager) stageRGB11Metadata(batch indexer.WriteBatch, scope string
 		return nil, err
 	}
 	// StageAccountChange retains owner.mutex until finish. Do not reacquire it.
-	info := owner.walletInfoMap[p.status.CurrentWallet]
-	if info == nil || info.Wallet == nil || walletFingerprint(info.Wallet) != walletFingerprint(p.wallet) ||
-		max(info.Accounts, 1) <= int(p.status.CurrentAccount) {
+	info := owner.walletInfoMap[p.scopeAccount().WalletID]
+	if info == nil || info.Wallet == nil || walletFingerprint(info.Wallet) != walletFingerprint(p.scopeAccount().Wallet) ||
+		max(info.Accounts, 1) <= int(p.scopeAccount().AccountIndex) {
 		finish(false)
 		return nil, ErrRGB11OperationScopeChanged
 	}

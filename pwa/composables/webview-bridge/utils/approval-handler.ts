@@ -36,6 +36,9 @@ export class ApprovalHandler {
 	  const identityGeneration = assertWalletIdentityReady(
 		  typeof currentUrl === "string" ? undefined : currentUrl.identityGeneration
 	  );
+      if (action === Message.MessageAction.SWITCH_NETWORK) {
+        approveStore.checkNetworkRequest(data?.network);
+      }
       if (!hasApprovalRenderer(action)) {
         throw new Error(`Wallet approval renderer is unavailable for ${action}`);
       }
@@ -75,7 +78,7 @@ export class ApprovalHandler {
         metadata,
       });
 	  assertNoMnemonicView();
-	  assertWalletIdentityReady(action === Message.MessageAction.SWITCH_NETWORK ? undefined : identityGeneration);
+	  assertWalletIdentityReady(identityGeneration);
 
       // 显示InAppBrowser
       if (!approveStore.isVisible.value) this.browserManager.showBrowser();
@@ -113,7 +116,7 @@ export class ApprovalHandler {
   ): Promise<T> {
     try {
 	  assertNoMnemonicView();
-	  assertWalletIdentityReady(expectedGeneration);
+      const identityGeneration = assertWalletIdentityReady(expectedGeneration);
       const policy = getDappActionPolicy(action);
       if (!policy) throw new Error(`Unsupported DApp action: ${action}`);
       if (policy.approval !== "none" && approvalToken !== this.approvedDirectToken) {
@@ -126,6 +129,7 @@ export class ApprovalHandler {
         throw new Error("No wallet available");
       }
 
+      assertWalletIdentityReady(identityGeneration);
       let result: any = null;
 
       switch (action) {
@@ -185,9 +189,18 @@ export class ApprovalHandler {
           if (unlockSNErr) throw unlockSNErr;
           result = unlockSNRes;
           break;
-        case Message.MessageAction.GET_CURRENT_NAME:
-          result = await service.getCurrentName(data.address);
+        case Message.MessageAction.GET_CURRENT_NAME: {
+          const identity = walletStorage.getState();
+          result = "";
+          // The wallet exposes only the currently selected address to this DApp.
+          if (!identity.locked && identity.address && data?.address === identity.address) {
+            const wallet = identity.wallets.find(item => item.id === identity.walletId);
+            const account = wallet?.accounts.find(item => item.index === identity.accountIndex &&
+              item.address === identity.address);
+            result = account?.did || "";
+          }
           break;
+        }
         case Message.MessageAction.GET_FEE_FOR_DEPLOY_CONTRACT:
           const [deployErr, deployRes] = await service.getFeeForDeployContract(
             data.templateName,
@@ -375,7 +388,7 @@ export class ApprovalHandler {
       }
 
 	  assertNoMnemonicView();
-	  assertWalletIdentityReady(expectedGeneration);
+      assertWalletIdentityReady(identityGeneration);
       return result as T;
     } catch (error) {
       throw error;

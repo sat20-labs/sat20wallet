@@ -15,7 +15,7 @@ import (
 // delivery idempotency. It has no assignment to maintain on this branch.
 // Use the full validated local snapshot, including the quarantined rows.
 func (p *rgb11Manager) rgb11HistoryOnlyReceives(snapshot *RGB11WalletSnapshot, view *rgb11wallet.LocalProjection) map[string]bool {
-	locker := p.utxoLockerL1
+	locker := p.Manager.utxoLockerL1
 	if p.accountManagementOwner().IsServerMode() || locker == nil {
 		return nil
 	}
@@ -24,15 +24,12 @@ func (p *rgb11Manager) rgb11HistoryOnlyReceives(snapshot *RGB11WalletSnapshot, v
 	if err != nil {
 		return nil
 	}
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
-	if err != nil {
-		return nil
-	}
+	proofs := view.Proofs
 	exact := make(map[rgb11RecvRef]bool, len(proofs))
 	projected := make(map[string]bool, len(proofs))
 	for _, proof := range proofs {
 		exact[rgb11ProofRecvRef(proof)] = true
-		if rgb11ProofIsCurrent(proof) {
+		if rgb11wallet.ProofCurrent(proof) {
 			projected[proof.OutPoint] = true
 		}
 	}
@@ -146,7 +143,7 @@ func (p *rgb11Manager) rgb11HistoryOnlyReceives(snapshot *RGB11WalletSnapshot, v
 				return true
 			}
 			// A completed splice can still own a separate exact replay.
-			_, err = p.db.Read(rgb11SpliceRecipientCompleteKey(point))
+			_, err = p.Manager.db.Read(rgb11SpliceRecipientCompleteKey(point))
 			return !errors.Is(err, indexer.ErrKeyNotFound)
 		}) {
 			result[receive.TransferID] = true

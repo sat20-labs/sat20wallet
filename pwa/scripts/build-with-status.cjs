@@ -90,8 +90,10 @@ const main = async () => {
       }, null, 2)}\n`, { flag: 'wx' })
       typecheckArgs.push('--project', typecheckConfig)
     }
-    await run('build wallet WASM', ['-C', path.resolve(root, '../sdk/wasm'), 'wallet-wasm'],
-      { ...process.env, WASM_DIR: path.join(buildDir || root, 'public', 'wasm') }, 'make')
+    const wasmDir = path.join(buildDir || root, 'public', 'wasm').replace(/\$/g, () => '$$')
+    await run('build wallet WASM', [
+      '-C', path.resolve(root, '../sdk/wasm'), 'pwa-wallet-wasm', 'PWA_WASM_DIR=' + wasmDir,
+    ], process.env, 'make')
     await run('write version metadata', [path.join(root, 'scripts', 'write-version.cjs')])
     await run('write WASM integrity metadata', [path.join(root, 'scripts', 'write-integrity-manifest.cjs')])
     if (profile !== 'skip-check') {

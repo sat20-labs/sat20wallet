@@ -154,7 +154,7 @@ func newRGB11RecoverySelectionFixture(t *testing.T) (*Manager, STPAssetRecoveryR
 		facts.spent[source.OutPoint] = commitTx.TxID()
 	}
 	manager := &Manager{}
-	manager.rgbManager = &rgb11Manager{Manager: manager, accountOwner: manager, evidence: facts}
+	manager.rgbManager = &rgb11Manager{Manager: manager, evidence: facts}
 	request := STPAssetRecoveryRequest{Channel: channel, Commitment: commitment,
 		Operation: STPOpForceClose, Branch: "sweep", RecipientScript: script,
 		CommitmentScript: []byte{0x51}, CSVDelay: 1, Height: 11, FeeRate: 1}

@@ -142,7 +142,7 @@ func (p *Manager) applySpliceBlockOutput(ctx context.Context, point l1CarrierPoi
 	if err != nil {
 		return err
 	}
-	record, err := p.readRGB11SpliceRecipient(key, raw)
+	record, err := readRGB11SpliceRecipient(key, raw)
 	if err != nil {
 		return err
 	}
@@ -273,7 +273,7 @@ func (p *rgb11Manager) publishSpliceBlockReceipt(ctx context.Context, before, ca
 	// Preserve the normal publication of verified local metadata for this
 	// contract, without reopening unrelated asset or ticker evidence.
 	var infos []*indexer.TickerInfo
-	if p.getTickerInfo(&allocation.AssetName) == nil {
+	if p.Manager.getTickerInfo(&allocation.AssetName) == nil {
 		metadata, err := coreconsignment.Decode(contract)
 		if err != nil {
 			return err

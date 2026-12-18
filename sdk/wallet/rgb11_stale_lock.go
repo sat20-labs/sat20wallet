@@ -89,11 +89,11 @@ func (p *rgb11Manager) planRGB11StaleLock(target RGB11StaleLockTarget) (*RGB11St
 	if target != rgb11StaleLockOnlyTarget {
 		return nil, errors.New("maintenance target is not the approved C/69fa lock")
 	}
-	if p == nil || p.status == nil || p.wallet == nil || p.rgbManager == nil || p.rgbManager.evidence == nil ||
-		p.rgbManager.projectionStore == nil || p.utxoLockerL1 == nil {
+	if p == nil || p.scopeAccount().WalletID == 0 || p.scopeAccount().Wallet == nil || p.evidence == nil ||
+		p.projectionStore == nil || p.Manager.utxoLockerL1 == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	accountID, err := dkvsAccountID(p.wallet)
+	accountID, err := dkvsAccountID(p.scopeAccount().Wallet)
 	if err != nil || accountID != target.ReceiverAccountID {
 		return nil, errors.New("active wallet is not the target receiver scope")
 	}
@@ -102,7 +102,7 @@ func (p *rgb11Manager) planRGB11StaleLock(target RGB11StaleLockTarget) (*RGB11St
 		return nil, errors.New("target asset name is invalid")
 	}
 	var transfer *rgb11wallet.TransferState
-	pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(target.TransferID)
+	pending, err := p.projectionStore.LoadPendingTransfer(target.TransferID)
 	if err == nil {
 		if pending == nil {
 			return nil, errors.New("target pending transfer is empty")
@@ -110,22 +110,22 @@ func (p *rgb11Manager) planRGB11StaleLock(target RGB11StaleLockTarget) (*RGB11St
 		state := pending.State
 		transfer = &state
 	} else if errors.Is(err, indexer.ErrKeyNotFound) {
-		transfer, err = p.rgbManager.projectionStore.LoadTransferState(target.TransferID)
+		transfer, err = p.projectionStore.LoadTransferState(target.TransferID)
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		return nil, err
 	}
-	transfers, err := p.rgbManager.projectionStore.ListTransfers()
+	transfers, err := p.projectionStore.ListTransfers()
 	if err != nil {
 		return nil, err
 	}
-	reservations, err := p.rgbManager.projectionStore.ListReceiveReservations()
+	reservations, err := p.projectionStore.ListReceiveReservations()
 	if err != nil {
 		return nil, err
 	}
-	balance, err := p.rgbManager.projectionStore.Balance(*asset)
+	balance, err := p.projectionStore.Balance(*asset)
 	if err != nil {
 		return nil, err
 	}
@@ -141,17 +141,17 @@ func (p *rgb11Manager) planRGB11StaleLock(target RGB11StaleLockTarget) (*RGB11St
 		}
 		reservationJSON = append(reservationJSON, string(raw))
 	}
-	lock, err := loadRGB11RawLock(p.db, target.OutPoint)
+	lock, err := loadRGB11RawLock(p.Manager.db, target.OutPoint)
 	if err != nil {
 		return nil, err
 	}
 	source := rgb11LockDiscardSource{
-		accountID: accountID, wallet: p.wallet, walletID: p.status.CurrentWallet,
-		subAccount: p.wallet.GetSubAccount(), lock: lock, transfer: transfer,
+		accountID: accountID, wallet: p.scopeAccount().Wallet, walletID: p.scopeAccount().WalletID,
+		subAccount: p.scopeAccount().Wallet.GetSubAccount(), lock: lock, transfer: transfer,
 		transfers: transfers, receiveReservations: reservations,
 		reservationJSON: reservationJSON, balance: balance,
-		getOutspend: p.rgbManager.evidence.GetOutspend,
-		getRawTx:    p.rgbManager.evidence.GetRawTx, getTxStatus: p.rgbManager.evidence.GetTxStatus,
+		getOutspend: p.evidence.GetOutspend,
+		getRawTx:    p.evidence.GetRawTx, getTxStatus: p.evidence.GetTxStatus,
 	}
 	return buildRGB11LockPlan(target, source)
 }

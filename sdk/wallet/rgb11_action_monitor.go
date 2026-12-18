@@ -113,10 +113,14 @@ func (p *Manager) monitorL1LocalState(ctx context.Context, consumer *l1CarrierMo
 	needsConsumer := consumer != nil && (needsBlocks || consumer.hasPending() || consumer.awaitingAncestry() || consumer.hasRGBPublication() || consumer.forkHint() != nil ||
 		(consumer.cursor != nil && (rgbNeeded || settingsHistory || p.utxoLockerL1.hasL1CarrierSpendHistory())))
 	punishEvents := p.hasRGBPunishEvents()
-	if !rgbNeeded && !needsConsumer && !punishEvents && (!managedInputs || !p.IsServerMode()) && !p.hasRGBSTPIndexWork() && !p.hasRGBForceWork() {
+	poolWork := p.hasRGBPoolWork()
+	if !rgbNeeded && !needsConsumer && !punishEvents && (!managedInputs || !p.IsServerMode()) && !p.hasRGBSTPIndexWork() && !p.hasRGBForceWork() && !poolWork {
 		return
 	}
 	tip, err := p.readBitcoinMonitorTip()
+	if poolWork && (tip == nil || err != nil) {
+		p.pauseRGBPoolQuotes()
+	}
 	if err != nil && ctx.Err() == nil {
 		Log.Warningf("Bitcoin monitor tip unavailable: %v", err)
 	}
@@ -203,6 +207,9 @@ func (p *Manager) monitorL1LocalState(ctx context.Context, consumer *l1CarrierMo
 		p.processRGBForceCloses(ctx, tip)
 		if tip != nil && punishEvents {
 			p.processRGBPunishEvents(ctx)
+		}
+		if poolWork || p.hasRGBPoolWork() {
+			p.publishRGBPoolSources(ctx, tip)
 		}
 	}
 }

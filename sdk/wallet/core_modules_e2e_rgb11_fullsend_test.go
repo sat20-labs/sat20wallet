@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"bytes"
-	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -158,7 +157,7 @@ func coreRGBFullSendRecoveryColdRestoreE2E(t *testing.T, cfg coreE2EConfig, chai
 	for _, proof := range state.Proofs {
 		if len(lastPrepared.State.InputOutPoints) != 0 && proof.OutPoint == lastPrepared.State.InputOutPoints[0] {
 			foundConsumedProof = true
-			consumedProofIsCurrent = rgb11ProofIsCurrent(proof)
+			consumedProofIsCurrent = rgb11wallet.ProofCurrent(proof)
 		}
 	}
 	coreAssert(t, foundConsumedProof, "cold restore omitted the last consumed allocation proof/consumer history")
@@ -166,7 +165,13 @@ func coreRGBFullSendRecoveryColdRestoreE2E(t *testing.T, cfg coreE2EConfig, chai
 	coreAssert(t, chain.broadcastCount() == initialBroadcastCount+hops,
 		"cold restore or settled-state adoption unexpectedly rebroadcast a transaction")
 
-	coreReorgControlledTransaction(t, chain, lastPrepared.TxID)
+	event := coreReorgControlledTransaction(t, chain, lastPrepared.TxID)
+	// The controlled devices have no asynchronous client checkpoint
+	// monitor. Feed the detected branch directly to the managed resolver.
+	// Only the live client monitor may release a latched branch change.
+	replay := context.WithValue(context.Background(), rgb11ReplayKey{}, event)
+	_, err = coldDevice.RefreshRGB11State(replay)
+	coreRequire(t, "apply the cold receiver branch event", err)
 	_, err = coldDevice.RefreshRGB11State(context.Background())
 	coreRequire(t, "reconcile controlled full-send reorg", err)
 	reorgBalance, err := coldDevice.GetRGB11AssetBalance(&issued.AssetName)
@@ -183,7 +188,7 @@ func coreRGBFullSendRecoveryColdRestoreE2E(t *testing.T, cfg coreE2EConfig, chai
 	}
 	foundReactivatedInput := false
 	for _, proof := range reorgState.Proofs {
-		if proof.OutPoint == lastPrepared.State.InputOutPoints[0] && rgb11ProofIsCurrent(proof) {
+		if proof.OutPoint == lastPrepared.State.InputOutPoints[0] && rgb11wallet.ProofCurrent(proof) {
 			foundReactivatedInput = true
 		}
 	}
@@ -195,6 +200,10 @@ func coreRGBFullSendRecoveryColdRestoreE2E(t *testing.T, cfg coreE2EConfig, chai
 	coreSuspendRGBDevice(t, coldDevice)
 	coreRequire(t, "resume original receiver for reorg comparison", receiver.StartDKVSSync())
 	coreSynchronizeRestoredAccount(t, receiver)
+	for _, device := range []*Manager{sender, receiver} {
+		_, err = device.RefreshRGB11State(replay)
+		coreRequire(t, "apply the live wallet branch event", err)
+	}
 	_, err = sender.RefreshRGB11State(context.Background())
 	coreRequire(t, "remove reorged recipient allocation from sender", err)
 	_, err = receiver.RefreshRGB11State(context.Background())
@@ -277,7 +286,7 @@ func coreVerifyRGB11DirectProviderRoundTrip(t *testing.T, source, target *Manage
 	}
 	var foundTargetProof bool
 	for _, proof := range state.Proofs {
-		if proof != nil && proof.AssetName == assetName && rgb11ProofIsCurrent(proof) {
+		if proof != nil && proof.AssetName == assetName && rgb11wallet.ProofCurrent(proof) {
 			foundTargetProof = true
 			break
 		}
@@ -418,7 +427,7 @@ func coreDeliverRGB11OfflineMailbox(t *testing.T, chain *coreE2EChain,
 	coreSuspendRGBDevice(t, source)
 	sourceView, err := source.captureRGB11NetworkScope(true)
 	coreRequire(t, "capture offline-mailbox original sender scope", err)
-	store := sourceView.rgbManager.projectionStore
+	store := sourceView.projectionStore
 	unsigned, err := store.LoadPendingTransfer(prepared.State.TransferID)
 	coreRequire(t, "read original unsigned transfer before delivery", err)
 	coreAssert(t, unsigned != nil && unsigned.State.Direction == "send" &&
@@ -1176,7 +1185,7 @@ func coreAssertRGB11SettledRecoveryPublished(t *testing.T, receiver *Manager,
 	}
 	var proofKey string
 	for _, proof := range state.Proofs {
-		if proof != nil && proof.ConsignmentHash == prepared.State.ConsignmentHash && rgb11ProofIsCurrent(proof) {
+		if proof != nil && proof.ConsignmentHash == prepared.State.ConsignmentHash && rgb11wallet.ProofCurrent(proof) {
 			proofKey = "proof-" + proof.OutPoint + "-" + proof.AssetName.String()
 			break
 		}
@@ -1519,7 +1528,7 @@ func coreRecoveryPackageStreamSize(t *testing.T, encoded []byte) int {
 		headerBytes = len(magic) + 1
 	)
 	if len(encoded) <= headerBytes || string(encoded[:len(magic)]) != magic ||
-		(encoded[len(magic)] != 1 && encoded[len(magic)] != 2) {
+		encoded[len(magic)] != 2 {
 		t.Fatal("core-e2e: malformed encoded recovery package during stream-size measurement")
 	}
 	return len(encoded) - headerBytes
@@ -1537,30 +1546,31 @@ func coreRecoveryPackageRaw(t *testing.T, encoded []byte) []byte {
 	const maxRawSize = 4 * 1024 * 1024
 	headerBytes := len(encoded) - coreRecoveryPackageStreamSize(t, encoded)
 	compressed := bytes.NewReader(encoded[headerBytes:])
-	var reader io.ReadCloser
-	if encoded[headerBytes-1] == 1 {
-		reader = flate.NewReader(compressed)
-	} else {
-		reader = io.NopCloser(brotli.NewReader(compressed))
-	}
+	reader := brotli.NewReader(compressed)
 	raw, err := io.ReadAll(io.LimitReader(reader, maxRawSize+1))
-	closeErr := reader.Close()
-	if err != nil || closeErr != nil || len(raw) == 0 || len(raw) > maxRawSize {
+	if err != nil || len(raw) == 0 || len(raw) > maxRawSize {
 		zeroBytes(raw)
-		t.Fatalf("core-e2e: invalid raw recovery package size: bytes=%d limit=%d read_error=%v close_error=%v",
-			len(raw), maxRawSize, err, closeErr)
+		t.Fatalf("core-e2e: invalid raw recovery package size: bytes=%d limit=%d read_error=%v",
+			len(raw), maxRawSize, err)
 	}
 	return raw
 }
 
-func coreReorgControlledTransaction(t *testing.T, chain *coreE2EChain, txid string) {
+func coreReorgControlledTransaction(t *testing.T, chain *coreE2EChain, txid string) *RGB11L1ReorgEvent {
 	t.Helper()
 	if chain == nil || txid == "" {
 		t.Fatal("core-e2e: missing controlled transaction for reorg")
 	}
-	chain.mu.Lock()
-	defer chain.mu.Unlock()
-	raw := chain.raw[txid]
+	// A normal refresh no longer polls terminal history. Deliver the
+	// branch change through the same detector and candidate resolver as the monitor.
+	rpc := &coreE2EL1Indexer{chain: chain}
+	hashAt := func(height int64) (string, error) { return rpc.GetBlockHash(int(height)) }
+	before, err := chain.GetTip()
+	coreRequire(t, "read the controlled old branch", err)
+	previous, err := buildRGB11L1MonitorCheckpoint(RGB11L1ChainPoint{Height: before.Height, Hash: before.BlockHash}, hashAt)
+	coreRequire(t, "build controlled branch checkpoint", err)
+	raw, err := chain.GetRawTx(txid)
+	coreRequire(t, "read controlled transaction for reorg", err)
 	if len(raw) == 0 {
 		t.Fatalf("core-e2e: controlled transaction %s is not present", txid)
 	}
@@ -1568,6 +1578,7 @@ func coreReorgControlledTransaction(t *testing.T, chain *coreE2EChain, txid stri
 	if err := tx.Deserialize(bytes.NewReader(raw)); err != nil {
 		t.Fatalf("core-e2e: decode controlled transaction for reorg: %v", err)
 	}
+	chain.mu.Lock()
 	for _, input := range tx.TxIn {
 		outpoint := input.PreviousOutPoint.String()
 		if chain.spent[outpoint] == txid {
@@ -1579,6 +1590,15 @@ func coreReorgControlledTransaction(t *testing.T, chain *coreE2EChain, txid stri
 	}
 	delete(chain.raw, txid)
 	chain.status[txid] = rgb11wallet.BitcoinTxStatus{TxID: txid}
+	replacement := sha256.Sum256([]byte(before.BlockHash + txid))
+	chain.tipHash = hex.EncodeToString(replacement[:])
+	chain.mu.Unlock()
+	after, err := chain.GetTip()
+	coreRequire(t, "read controlled replacement branch", err)
+	event, err := detectRGB11L1Reorg(previous, RGB11L1ChainPoint{Height: after.Height, Hash: after.BlockHash}, hashAt)
+	coreRequire(t, "detect controlled reorg", err)
+	coreAssert(t, event != nil && event.CommonAncestor != nil, "controlled transaction removal must signal a fork")
+	return event
 }
 
 func coreRGB11BalanceEquals(balance *Decimal, want uint64) bool {

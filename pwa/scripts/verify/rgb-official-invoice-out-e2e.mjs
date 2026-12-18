@@ -9,6 +9,15 @@ import { expect } from '@playwright/test'
 
 const run = promisify(execFile)
 const releasePin = 'e613f5e67aa85b733dd40d7b2da85395250606f13bf9d95e410533e6ec2cf4ba'
+const originalBaseline = 'rgb-cli-0.11.2-rc.2-original-linux'
+const cleanBaseline = 'rgb-cli-0.11.2-rc.2-clean-linux'
+const cleanReleasePin = 'a0a7a85894a0a6a9f9caba57615fc14b623ec27a75566a0560c13ed16922e0aa'
+const officialOutStage = 'pwa-rgb-official-invoice-out'
+const officialOutAcceptStage = 'pwa-rgb-official-invoice-out-accept'
+const officialRoundTripStage = 'pwa-rgb-official-round-trip'
+const officialBlindStage = 'pwa-rgb-official-blind-prepare'
+const rgbManualOfficialStage = 'pwa-rgb-manual-cold-official'
+const acceptsOfficialOut = stage => [officialOutAcceptStage, rgbManualOfficialStage, officialRoundTripStage].includes(stage)
 const receiptPin = '84636ad81bdd509fc0d327cd63ed988bc708da05c2fc741f2d5ad3bc3bd485c7'
 const niaPin = 'bd2c21d76ba225095b8f3e1ee8785a540a6d9cace77977439c7fbef00dee21e4'
 const configFile = 'official-invoice-out.json'
@@ -19,6 +28,7 @@ const acceptPhases = new Set([
   'cold-reopen-and-download', 'verify-original-package', 'reject-wrong-receipt',
   'sign-and-broadcast', 'confirm-on-core-and-esplora', 'accept-in-original-cli',
   'archive-summary', 'archive-row', 'archive-open', 'redownload-and-reimport',
+  'return-invoice', 'return-prepare', 'return-validate', 'return-sign-and-publish', 'return-confirm', 'return-balances',
 ])
 const digest = data => createHash('sha256').update(data).digest('hex')
 
@@ -28,13 +38,23 @@ function privateJSON(path) {
   return JSON.parse(readFileSync(path, 'utf8'))
 }
 
-function pinnedInputs({ cli, schema }) {
+function pinnedInputs({ cli, schema, cliBaseline }, stage) {
+  const clean = cliBaseline !== undefined
+  if (stage === officialBlindStage) assert.ok(clean, 'Blind prepare requires the clean official CLI baseline')
+  if (clean) {
+    assert.equal(cliBaseline, cleanBaseline, 'unknown official RGB CLI baseline')
+    assert.ok(acceptsOfficialOut(stage) || stage === officialBlindStage, 'clean official RGB CLI baseline is not allowed for this stage')
+  }
   assert.ok(typeof cli === 'string' && isAbsolute(cli) && typeof schema === 'string' && isAbsolute(schema))
   const binary = lstatSync(cli)
-  assert.ok(binary.isFile() && (binary.mode & 0o111) !== 0 && digest(readFileSync(cli)) === releasePin,
-    'requires the pinned original Linux release of RGB CLI 0.11.2-rc.2')
+  const cliSHA256 = binary.isFile() && (binary.mode & 0o111) !== 0 ? digest(readFileSync(cli)) : ''
+  const pin = clean ? cleanReleasePin : releasePin
+  assert.equal(cliSHA256, pin,
+    clean ? 'requires the pinned clean Linux build of RGB CLI 0.11.2-rc.2'
+      : 'requires the pinned original Linux release of RGB CLI 0.11.2-rc.2')
   assert.ok(lstatSync(schema).isFile() && digest(readFileSync(schema)) === niaPin, 'requires the pinned official NIA schema')
-  return { cli, schema }
+  return { inputs: clean ? { cli, schema, cliBaseline: cleanBaseline } : { cli, schema },
+    cliIdentity: { cliBaseline: clean ? cleanBaseline : originalBaseline, cliSHA256 } }
 }
 
 function pinnedReceipt(path) {
@@ -45,11 +65,11 @@ function pinnedReceipt(path) {
   return path
 }
 
-export function readOfficialOutConfig(path, accept = false) {
+export function readOfficialOutConfig(path, stage = officialOutStage) {
   assert.ok(path, 'official CLI invoice-out requires --rgb-interop-config PRIVATE_JSON')
   const config = privateJSON(path)
-  const inputs = pinnedInputs(config)
-  return accept ? { ...inputs, receiptTool: pinnedReceipt(config.receiptTool) } : inputs
+  const { inputs } = pinnedInputs(config, stage)
+  return acceptsOfficialOut(stage) ? { ...inputs, receiptTool: pinnedReceipt(config.receiptTool) } : inputs
 }
 
 function loopback(value) {
@@ -59,14 +79,14 @@ function loopback(value) {
   return url
 }
 
-export function writeOfficialOutFixture(manifest, config) {
+export function writeOfficialOutFixture(manifest, config, stage) {
   assert.ok(manifest.mode === 'local-real-regtest' && manifest.network === 'regtest' && manifest.remoteServices === false &&
     manifest.fakeL1 === false, 'requires fresh real Regtest')
   const runtime = realpathSync(manifest.paths.runtime)
   assert.equal(lstatSync(runtime).mode & 0o777, 0o700, 'requires a private runtime')
   const esplora = loopback(manifest.endpoints.esplora).href.replace(/\/$/, '')
   const inputs = config.receiptTool ? { receiptTool: pinnedReceipt(config.receiptTool) } : {}
-  writeFileSync(join(runtime, configFile), JSON.stringify({ ...pinnedInputs(config), ...inputs, esplora }), { mode: 0o600, flag: 'wx' })
+  writeFileSync(join(runtime, configFile), JSON.stringify({ ...pinnedInputs(config, stage).inputs, ...inputs, esplora }), { mode: 0o600, flag: 'wx' })
 }
 
 async function snapshot(controller) {
@@ -87,13 +107,14 @@ async function fillPrivate(locator, value, message) {
   catch { throw new Error(message) }
 }
 
-async function openOfficialOut(fixture, issued) {
+async function openOfficialOut(fixture, issued, stage) {
   assert.ok(fixture.config.Chain === 'regtest' && fixture.realBitcoinControl, 'requires the real Regtest browser')
   const runtime = realpathSync(process.env.SAT20_REAL_REGTEST_RUNTIME)
   const configPath = fixture.officialInvoiceOutPath
   assert.ok(basename(configPath) === configFile && dirname(configPath) === runtime, 'requires the current stage fixture')
-  const { cli, schema, esplora, receiptTool } = privateJSON(configPath)
-  pinnedInputs({ cli, schema })
+  const config = privateJSON(configPath)
+  const { inputs: { cli, schema }, cliIdentity } = pinnedInputs(config, stage)
+  const { esplora, receiptTool } = config
   const base = loopback(esplora).href.replace(/\/$/, '')
   const controller = loopback(fixture.control_url)
   const coreTip = await snapshot(controller)
@@ -104,10 +125,13 @@ async function openOfficialOut(fixture, issued) {
     return reply.ok ? (await reply.text()).trim() : ''
   }, { timeout: 120_000, message: 'Esplora and Core must observe the same non-genesis block' }).toBe(coreTip.hash)
 
-  const { descriptor, script } = privateJSON(join(runtime, 'official-invoice-out-wallet.json'))
+  const blind = stage === officialBlindStage
+  const returnSigner = blind || stage === officialRoundTripStage
+    ? (await import('./rgb-official-invoice-return-e2e.mjs')).openReturnSigner(runtime, base) : null
+  const { descriptor, script } = returnSigner ?? privateJSON(join(runtime, 'official-invoice-out-wallet.json'))
   assert.ok(/^\[[0-9a-f]{8}\/84h\/1h\/0h\]tpub[1-9A-HJ-NP-Za-km-z]+\/<0;1>\/\*$/.test(descriptor),
     'requires the new test receiver public descriptor')
-  const directory = mkdtempSync(join(runtime, 'official-out-cli-'))
+  const directory = returnSigner?.directory ?? mkdtempSync(join(runtime, 'official-out-cli-'))
   const contract = join(directory, 'contract.rgb')
   const contractID = issued.asset.contract_id
   assert.match(contractID, /^rgb:[!-~]+$/)
@@ -115,7 +139,7 @@ async function openOfficialOut(fixture, issued) {
   const opts = ['--network', 'regtest', '--no-network-prefix', '--data-dir', directory, '--esplora=' + base]
   const owner = process.env.SAT20_WORKSPACE_E2E_STAGE
   const command = async (args, useWallet = true) => {
-    const argv = useWallet ? [...opts, '--wallet', walletName, ...args] : [...opts, ...args]
+    const argv = useWallet ? [...opts, '--wallet', returnSigner?.walletName ?? walletName, ...args] : [...opts, ...args]
     const result = await run(cli, argv, {
       cwd: directory, env: owner ? { SAT20_WORKSPACE_E2E_STAGE: owner } : {},
       timeout: 120_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024,
@@ -123,29 +147,99 @@ async function openOfficialOut(fixture, issued) {
     assert.ok(result, 'original RGB CLI command failed')
     return result.stdout
   }
-  await command(['--wpkh', descriptor, 'create', walletName], false)
+  if (!returnSigner) await command(['--wpkh', descriptor, 'create', walletName], false)
   await command(['import', schema])
   await command(['import', contract])
-  const stdout = await command(['invoice', '--address-based', '--assignment-name', 'assetOwner', '--amount', '300', contractID])
+  const invoiceArgs = ['--assignment-name', 'assetOwner', '--amount', '300', contractID]
+  if (blind) {
+    const { signerRPC, fundAddress } = returnSigner
+    const coins = await signerRPC('listunspent', [1, 9999999, [fundAddress]])
+    assert.ok(coins.length === 1 && coins[0].confirmations > 0 && coins[0].spendable && coins[0].solvable &&
+      Math.round(coins[0].amount * 100_000_000) === 100_000, 'Blind invoice requires one confirmed, funded CLI output')
+  }
+  const stdout = await command(blind ? ['--sync', 'invoice', ...invoiceArgs] : ['invoice', '--address-based', ...invoiceArgs])
   const line = /^(rgb:[!-~]+)\n\n(?![\s\S])/.exec(stdout)
   assert.ok(line, 'expected exactly one ASCII RGB invoice followed by two line feeds')
   const invoice = line[1]
   const evidencePath = join(runtime, 'official-invoice-out-evidence.json')
-  return { base, controller, command, contractID, descriptor, directory, invoice, receiptTool, evidencePath, script }
+  return { base, controller, command, contractID, descriptor, directory, invoice, receiptTool, evidencePath, script, returnSigner, cliIdentity }
 }
 
-export async function runOfficialOut(fixture, sender, issued, ui, accept) {
-  const cli = await openOfficialOut(fixture, issued)
-  const { controller, contractID, invoice, evidencePath } = cli
-  const readWallet = async () => {
-    const state = await ui.view(sender)
-    const holding = state.assets.find(item => item.asset === issued.asset.asset && item.contract_id === contractID)
-    return {
-      holding: [holding?.available, holding?.pending],
-      transfers: (state.transfers || []).map(row => JSON.stringify([row.id, row.status, row.tx_id])).sort(),
-      locks: (state.locks || []).map(row => JSON.stringify([row.outpoint, row.scope, row.chain, row.verification_pending])).sort(),
-    }
+async function readOfficialWallet(ui, sender, asset, contractID) {
+  const state = await ui.view(sender)
+  const holding = state.assets.find(item => item.asset === asset.asset && item.contract_id === contractID)
+  return {
+    holding: [holding?.available, holding?.pending],
+    transfers: (state.transfers || []).map(row => JSON.stringify([row.id, row.status, row.tx_id])).sort(),
+    locks: (state.locks || []).map(row => JSON.stringify([row.outpoint, row.scope, row.chain, row.verification_pending])).sort(),
   }
+}
+
+export async function runOfficialBlindPrepare(fixture, sender, issued, ui) {
+  const cli = await openOfficialOut(fixture, issued, officialBlindStage)
+  const { base, controller, contractID, directory, invoice, evidencePath } = cli
+  const hasExpiry = new URL(invoice).searchParams.has('expiry')
+  assert.equal(hasExpiry, false, 'the original CLI invoice must have no expiry')
+  const readWallet = () => readOfficialWallet(ui, sender, issued.asset, contractID)
+  const before = await readWallet()
+  assert.deepEqual(before.holding, ['100', '0'], 'start with the issued, spendable NIA balance')
+  const chainBefore = await snapshot(controller)
+  await ui.button(ui.card(sender, issued.asset), ui.labels.invoiceMode).click()
+  let form = ui.dialog(sender, ui.labels.sendTitle)
+  const exportBinary = async () => {
+    const files = await ui.observe(sender, 'exportRGB11Transfer', () => ui.button(form, ui.labels.downloadConsignment).click())
+    const binary = files.filter(item => item.recipient_index === 0 && item.file.name.endsWith('.rgb'))
+    assert.equal(binary.length, 1, 'the Blind send must export one native recipient proof')
+    return Buffer.from(binary[0].file.data, 'base64')
+  }
+  await fillPrivate(form.locator('textarea'), invoice, 'could not fill the original Blind invoice')
+  const { code, data: prepared } = await ui.observe(sender, 'prepareRGB11Transfer', () => ui.button(form, ui.labels.prepare).click(), null)
+  const submitted = await sender.evaluate(() => JSON.parse(window.__rgbPageArgs[0]).invoices)
+  assert.ok(submitted?.length === 1 && submitted[0] === invoice, 'the browser must submit the exact CLI invoice unchanged')
+  assert.equal(code, 0, 'the original no-expiry Blind invoice must prepare normally')
+  assert.ok(prepared?.id && /^[0-9a-f]{64}$/.test(prepared.tx_id) && prepared.status === 'awaiting_receipts' &&
+    prepared.can_export && prepared.needs_receipts && prepared.recipients.length === 1 &&
+    prepared.recipients[0].destination === invoice && prepared.recipients[0].amount.asset === issued.asset.asset &&
+    prepared.recipients[0].amount.amount === '3' && prepared.recipients[0].amount.precision === 2,
+  'must persist the exact CLI invoice and its 3 NIA transfer')
+  const proof = await exportBinary()
+  const proofPath = join(directory, 'recipient-transfer.rgb')
+  writeFileSync(proofPath, proof, { mode: 0o600, flag: 'wx' })
+  writeFileSync(evidencePath, JSON.stringify({ contractID, invoice, proofPath, proofHash: digest(proof) }), { mode: 0o600, flag: 'wx' })
+  const after = await readWallet()
+  const task = JSON.stringify([prepared.id, 'awaiting_receipts', prepared.tx_id])
+  assert.ok(JSON.stringify(after.transfers) === JSON.stringify([...before.transfers, task].sort()),
+    'prepare must add exactly one pending task')
+  await ui.close(form)
+  await ui.coldReopen(sender)
+  const saved = (await ui.view(sender)).transfers.find(row => row.id === prepared.id)
+  assert.ok(saved?.tx_id === prepared.tx_id && saved.status === 'awaiting_receipts' && saved.needs_receipts &&
+    saved.recipients.length === 1 && saved.recipients[0].destination === invoice,
+  'the fresh runtime must restore the same Blind transfer and unmodified invoice')
+  const pending = sender.locator('div.rounded.border.border-zinc-700').filter({ has: sender.getByText(prepared.id, { exact: true }) })
+  await ui.button(pending, ui.labels.retryTask).click()
+  form = ui.dialog(sender, ui.labels.sendTitle)
+  await form.getByText(ui.labels.transferDetails, { exact: true }).click()
+  assert.ok((await exportBinary()).equals(proof), 'cold reopen must export the same binary proof')
+  await expect(ui.button(form, ui.invoiceLabels.confirmAndBroadcast)).toBeDisabled()
+  await ui.close(form)
+  const chainAfter = await snapshot(controller)
+  assert.ok(JSON.stringify(chainAfter) === JSON.stringify(chainBefore), 'prepare and cold reopen must leave Bitcoin unchanged')
+  const chainLookup = await fetch(base + '/tx/' + prepared.tx_id, { redirect: 'error', signal: AbortSignal.timeout(10_000) })
+  assert.equal(chainLookup.status, 404, 'Esplora must not have the unpublished Blind transaction')
+  const metrics = { ...cli.cliIdentity, hasExpiry, preparedCode: code,
+    savedTransferBefore: before.transfers.length, savedTransferAfter: after.transfers.length,
+    sameProfileColdReopen: true, sameOriginalProof: true, receiptRequired: true,
+    bitcoinUnchanged: true, interoperabilityPassed: false }
+  console.log(JSON.stringify({ event: 'official-blind-prepare-observed', ...metrics }))
+  return { metrics }
+}
+
+export async function runOfficialOut(fixture, sender, issued, ui, accept, roundTrip) {
+  const stage = roundTrip ? officialRoundTripStage : accept ? officialOutAcceptStage : officialOutStage
+  const cli = await openOfficialOut(fixture, issued, stage)
+  const { controller, contractID, invoice, evidencePath } = cli
+  const readWallet = () => readOfficialWallet(ui, sender, issued.asset, contractID)
   const before = await readWallet()
   assert.deepEqual(before.holding, ['100', '0'], 'must start with an issued spendable NIA balance')
   if (accept) {
@@ -178,7 +272,8 @@ export async function runOfficialOut(fixture, sender, issued, ui, accept) {
   assert.ok(JSON.stringify(await readWallet()) === JSON.stringify(before), 'rejecting the invoice must not persist a transfer or change locks')
   const chainAfter = await snapshot(controller)
   assert.ok(JSON.stringify(chainAfter) === JSON.stringify(chainBefore), 'rejecting the invoice must not add a pending or confirmed Bitcoin transaction')
-  return { metrics: { officialNoExpiryRejected: true, pendingTransferCreated: false, bitcoinBroadcast: false, interoperabilityPassed: false } }
+  return { metrics: { ...cli.cliIdentity, officialNoExpiryRejected: true, pendingTransferCreated: false,
+    bitcoinBroadcast: false, interoperabilityPassed: false } }
 }
 
 async function originalOfficialReceipt(cli, proof, txid, chainBefore, evidencePath) {
@@ -229,13 +324,14 @@ async function assertOfficialHolding(command, contractID, txid, outpoint) {
 }
 
 export async function openOfficialColdRecipient(fixture, issued) {
-  const cli = await openOfficialOut(fixture, issued)
+  const cli = await openOfficialOut(fixture, issued, rgbManualOfficialStage)
   assert.ok(/^0014[0-9a-f]{40}$/.test(cli.script) && cli.invoice.endsWith('?assignment_name=assetOwner') &&
     !new URL(cli.invoice).searchParams.has('expiry'), 'requires the exact original no-expiry Witness invoice')
   let verified
   return {
     invoice: cli.invoice,
     script: cli.script,
+    cliIdentity: cli.cliIdentity,
     async receipt(raw, txid) {
       assert.equal(verified, undefined, 'one original pre-broadcast receipt only')
       const proof = Buffer.from(raw, 'base64')
@@ -253,6 +349,37 @@ export async function openOfficialColdRecipient(fixture, issued) {
       await assertOfficialHolding(cli.command, cli.contractID, txid, outpoint)
     },
   }
+}
+
+async function confirmOfficialTx(cli, txid, chainBefore, outpoint) {
+  const { base, controller } = cli
+  const http = path => fetch(base + '/' + path, { redirect: 'error', signal: AbortSignal.timeout(10_000) })
+  const pendingCore = await snapshot(controller)
+  assert.ok(!pendingCore.confirmed_txids.includes(txid) &&
+    pendingCore.pending_txids.filter(id => !chainBefore.pending_txids.includes(id)).join() === txid,
+  'the real Core must have exactly the intended new pending transaction')
+  const result = await fetch(new URL('/confirm-l1', controller), {
+    method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wait_anchors: false, empty_blocks: 1 }), signal: AbortSignal.timeout(240_000),
+  })
+  assert.ok(result.ok, 'the original Bitcoin controller must confirm the exact transaction')
+  const mined = await result.json()
+  assert.ok(!mined.error && mined.l1.height === pendingCore.height + 1 && !mined.l1.pending_txids.includes(txid) &&
+    mined.l1.confirmed_txids.filter(id => !chainBefore.confirmed_txids.includes(id)).join() === txid,
+  'Core must confirm exactly the intended transaction in the new block')
+  await expect.poll(async () => {
+    const response = await http('tx/' + txid + '/status')
+    if (!response.ok) return null
+    const status = await response.json()
+    return [status.confirmed, status.block_height, status.block_hash]
+  }, { timeout: 120_000 }).toEqual([true, mined.l1.height, mined.l1.hash])
+  assert.equal((await (await http('block-height/' + mined.l1.height)).text()).trim(), mined.l1.hash)
+  const raw = await http('tx/' + txid + '/hex')
+  assert.ok(raw.ok, 'Esplora must return the signed transaction')
+  const signed = Transaction.fromHex((await raw.text()).trim())
+  assert.ok(signed.getId() === txid && signed.ins.every(input => input.witness.length > 0) &&
+    signed.outs[Number(outpoint.slice(65))]?.value > 0, 'the confirmed transaction must have complete input witnesses and the recipient output')
+  return { chain: mined.l1, signed }
 }
 
 async function acceptOfficialOut(sender, asset, ui, cli, phase) {
@@ -359,33 +486,9 @@ async function acceptOfficialOut(sender, asset, ui, cli, phase) {
   const sent = await ui.observe(sender, 'confirmRGB11Transfer', () => broadcast.click())
   assert.ok(sent.id === prepared.id && sent.tx_id === txid && sent.status === 'pending_chain',
     'the PWA must sign and broadcast the existing exact transaction')
-  const pendingCore = await snapshot(controller)
-  assert.ok(!pendingCore.confirmed_txids.includes(txid) &&
-    pendingCore.pending_txids.filter(id => !chainBefore.pending_txids.includes(id)).join() === txid,
-  'the real Core must have exactly the intended new pending transaction')
   await ui.close(form)
   phase('confirm-on-core-and-esplora')
-  const result = await fetch(new URL('/confirm-l1', controller), {
-    method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ wait_anchors: false, empty_blocks: 1 }), signal: AbortSignal.timeout(240_000),
-  })
-  assert.ok(result.ok, 'the original Bitcoin controller must confirm the exact transaction')
-  const mined = await result.json()
-  assert.ok(!mined.error && mined.l1.height === pendingCore.height + 1 && !mined.l1.pending_txids.includes(txid) &&
-    mined.l1.confirmed_txids.filter(id => !chainBefore.confirmed_txids.includes(id)).join() === txid,
-  'Core must confirm exactly the intended transaction in the new block')
-  await expect.poll(async () => {
-    const response = await http('tx/' + txid + '/status')
-    if (!response.ok) return null
-    const status = await response.json()
-    return [status.confirmed, status.block_height, status.block_hash]
-  }, { timeout: 120_000 }).toEqual([true, mined.l1.height, mined.l1.hash])
-  assert.equal((await (await http('block-height/' + mined.l1.height)).text()).trim(), mined.l1.hash)
-  const raw = await http('tx/' + txid + '/hex')
-  assert.ok(raw.ok, 'Esplora must return the signed transaction')
-  const signed = Transaction.fromHex((await raw.text()).trim())
-  assert.ok(signed.getId() === txid && signed.ins.every(input => input.witness.length > 0) &&
-    signed.outs[Number(outpoint.slice(65))]?.value > 0, 'the confirmed transaction must have complete input witnesses and the recipient output')
+  const { chain } = await confirmOfficialTx(cli, txid, chainBefore, outpoint)
 
   phase('accept-in-original-cli')
   await command(['accept', proofPath])
@@ -421,9 +524,14 @@ async function acceptOfficialOut(sender, asset, ui, cli, phase) {
   await command(['accept', settledPath])
   await officialHolding()
   assert.deepEqual((await readWallet()).holding, ['97', '0'])
-  assert.ok(JSON.stringify(await snapshot(controller)) === JSON.stringify(mined.l1), 'same proof re-import must not broadcast or confirm anything else')
+  assert.deepEqual(await snapshot(controller), chain, 'same proof re-import must not broadcast or confirm anything else')
 
-  return { metrics: { issued: '100', pwaChange: '97', officialReceived: '3', expiredInvoiceRejected: true,
+  const metrics = { ...cli.cliIdentity, issued: '100', pwaChange: '97', officialReceived: '3', expiredInvoiceRejected: true,
     sameProfileColdReopen: true, wrongReceiptDidNotBroadcast: true, sameProofReimported: true, interoperabilityPassed: true,
-    bitcoinBlockHeight: mined.l1.height, bitcoinBlockHash: mined.l1.hash, vout: Number(outpoint.slice(65)) } }
+    bitcoinBlockHeight: chain.height, bitcoinBlockHash: chain.hash, vout: Number(outpoint.slice(65)) }
+  if (!cli.returnSigner) return { metrics }
+  const { runOfficialReturn } = await import('./rgb-official-invoice-return-e2e.mjs')
+  const returned = await runOfficialReturn(cli, { txid, outpoint, schema: receipt.schema_id }, sender, asset, ui, phase,
+    () => snapshot(controller), (returnID, before, point) => confirmOfficialTx(cli, returnID, before, point))
+  return { metrics: { ...metrics, ...returned } }
 }

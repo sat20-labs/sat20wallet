@@ -8,6 +8,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcutil/psbt"
 	"github.com/btcsuite/btcd/txscript"
@@ -17,6 +18,7 @@ import (
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
+	"github.com/stretchr/testify/require"
 )
 
 var errDepositRecorderDenied = errors.New("keyless RGB11 recorder denies signing")
@@ -224,6 +226,17 @@ func TestRGB11DepositKeylessSigner(t *testing.T) {
 	if owner.calls.Load() != 0 || peer.calls.Load() != 0 || se.sends.Load()+re.sends.Load() != 0 {
 		t.Fatal("preparation invoked signer or broadcast")
 	}
+	// The incoming request reads the already published local index, even
+	// when this independent keyless recipient has no RGB holdings yet.
+	receiverScope, err := receiver.stpRGB11Scope(peer)
+	require.NoError(t, err, "resolve the receiver's exact RGB11 scope")
+	receiver.startRGBAssetPublication()
+	t.Cleanup(receiver.stopAccountBackgroundTasks)
+	require.Eventually(t, func() bool {
+		view, err := receiverScope.publishedView()
+		return err == nil && view != nil && len(view.points) == 0
+	}, 3*time.Second, 10*time.Millisecond, "publish the empty receiver RGB11 scope")
+
 	key := rgb11DepositKey("receive", deposit.Source.Output.OutPointStr)
 	re.unavailable.Store(true)
 	if _, err = sender.ResumeRGB11ContractDeposit(ctx, deposit.TransferID); err == nil || errors.Is(err, errDepositRecorderDenied) ||

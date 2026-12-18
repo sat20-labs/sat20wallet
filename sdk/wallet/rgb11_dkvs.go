@@ -46,7 +46,7 @@ func (p *rgb11Manager) EnableConfiguredRGB11AddressReceive(options RGB11ReceiveC
 	if err := p.requireAccountManagementRoot(); err != nil {
 		return nil, err
 	}
-	return p.accountManagementOwner().enableRGBAddress(p.wallet, options.Flags)
+	return p.accountManagementOwner().enableRGBAddress(p.scopeAccount().Wallet, options.Flags)
 }
 
 func (p *rgb11Manager) ResolveConfiguredRGB11AddressEndpoint(address string,
@@ -107,20 +107,20 @@ func rgb11AddressProcessedMetadata(kind, messageID string) string {
 }
 
 func (p *rgb11Manager) rgb11AddressMessageProcessed(kind, messageID string) bool {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return false
 	}
-	value, err := p.rgbManager.projectionStore.LoadLocalMetadata(
+	value, err := p.projectionStore.LoadLocalMetadata(
 		rgb11AddressProcessedMetadata(kind, messageID),
 	)
 	return err == nil && len(value) == 1 && value[0] == 1
 }
 
 func (p *rgb11Manager) markRGB11AddressMessageProcessed(kind, messageID string) error {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return ErrRGB11Inconsistent
 	}
-	return p.rgbManager.projectionStore.SaveLocalMetadata(
+	return p.projectionStore.SaveLocalMetadata(
 		rgb11AddressProcessedMetadata(kind, messageID), []byte{1},
 	)
 }
@@ -144,7 +144,7 @@ var errRGBACKSend = errors.New("RGB Direct ACK delivery failed")
 
 func (p *rgb11Manager) syncRGBMailbox(ctx context.Context,
 	verify dkvsindexer.RecordVerificationOptions, retryACK bool, mode accountMailboxReadMode) (*RGB11AddressMailboxSyncResult, error) {
-	if p == nil || p.wallet == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.scopeAccount().Wallet == nil || p.projectionStore == nil {
 		return nil, ErrRGB11Inconsistent
 	}
 	if err := p.requireAccountManagementRoot(); err != nil {
@@ -157,7 +157,7 @@ func (p *rgb11Manager) syncRGBMailbox(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	messages, err := owner.readAccountMailbox(p.wallet, verify, mode)
+	messages, err := owner.readAccountMailbox(p.scopeAccount().Wallet, verify, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -281,10 +281,10 @@ func (p *rgb11Manager) syncRGBMailbox(ctx context.Context,
 }
 
 func (p *rgb11Manager) resumeReadyRGB11AddressTransfers() error {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return ErrRGB11Inconsistent
 	}
-	states, err := p.rgbManager.projectionStore.ListTransfers()
+	states, err := p.rgbIndexedTransfers("outbound", "")
 	if err != nil {
 		return err
 	}
@@ -413,11 +413,11 @@ func (p *rgb11Manager) deliverRGBAddressBatch(batch []*rgb11wallet.PendingTransf
 }
 
 func (p *rgb11Manager) deliverRGBAddress(transferID string) (*RGB11AddressDeliveryResult, error) {
-	if p == nil || p.wallet == nil || p.rgbManager == nil ||
-		p.rgbManager.projectionStore == nil || transferID == "" {
+	if p == nil || p.scopeAccount().Wallet == nil ||
+		p.projectionStore == nil || transferID == "" {
 		return nil, ErrRGB11AddressDeliveryRequired
 	}
-	pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	pending, err := p.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return nil, err
 	}
@@ -453,7 +453,7 @@ func (p *rgb11Manager) deliverRGBAddress(transferID string) (*RGB11AddressDelive
 		}
 	}
 	expected := pending
-	pending, err = p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	pending, err = p.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return nil, err
 	}
@@ -473,7 +473,7 @@ func (p *rgb11Manager) deliverRGBAddress(transferID string) (*RGB11AddressDelive
 	}
 	baseline := cloneRGB11BroadcastIntent(pending)
 	owner := p.accountManagementOwner()
-	receipt, err := owner.sendAccountMessage(p.wallet, messageID, AccountMessageKindRGB11Consignment,
+	receipt, err := owner.sendAccountMessage(p.scopeAccount().Wallet, messageID, AccountMessageKindRGB11Consignment,
 		pending.State.ReceiverAccountID, pending.RecipientConsignment, true)
 	if err != nil {
 		return nil, err
@@ -491,12 +491,12 @@ func (p *rgb11Manager) deliverRGBAddress(transferID string) (*RGB11AddressDelive
 	pending.State.RelayDurability = rgbMailboxCommitted
 	pending.State.AckStatus = "mailbox-committed"
 	pending.State.Status = "delivered"
-	if err := p.rgbManager.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
+	if err := p.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
 		return nil, err
 	}
 	// A withdrawal copies the exact signed envelope into its durable plan before signing.
 	if !isRGBPublicPayout(pending) {
-		if err := owner.forgetAccountMessage(p.wallet, messageID); err != nil {
+		if err := owner.forgetAccountMessage(p.scopeAccount().Wallet, messageID); err != nil {
 			Log.Warnf("delete committed RGB Direct outbox: %v", err)
 		}
 	}
@@ -516,8 +516,8 @@ type rgb11AddressSendResult struct {
 // registry; neither its map mutex nor a wallet data lock spans network work.
 func (p *rgb11Manager) continueRGB11AddressSend(transferID string) (rgb11AddressSendResult, error) {
 	var empty rgb11AddressSendResult
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil ||
-		p.rgbManager.evidence == nil || transferID == "" {
+	if p == nil || p.projectionStore == nil ||
+		p.evidence == nil || transferID == "" {
 		return empty, ErrRGB11AddressDeliveryRequired
 	}
 	if p.scopeStates == nil {
@@ -583,7 +583,7 @@ func (p *rgb11Manager) continueRGB11AddressSend(transferID string) (rgb11Address
 	})
 	if shared {
 		Log.Infof("RGB send flight shared: manager=%d scope_tag=%s tx_tag=%s",
-			p.rgb11ReservationOwner().debugID, accountTraceScope(p.rgb11ScopeKey()), accountTraceScope(probe.State.WitnessTxID))
+			p.accountManagementOwner().debugID, accountTraceScope(p.rgb11ScopeKey()), accountTraceScope(probe.State.WitnessTxID))
 	}
 	result, ok := value.(rgb11AddressSendResult)
 	if !ok {
@@ -609,7 +609,7 @@ func (p *rgb11Manager) findPreparedRGB11AddressAllocation(prepared *rgb11wallet.
 	*rgb11wallet.ValidatedAllocation, string, error,
 ) {
 	if prepared == nil || prepared.Receipt == nil || len(prepared.WitnessTxIDs) != 1 ||
-		p.rgbManager == nil || p.rgbManager.evidence == nil {
+		p.evidence == nil {
 		return nil, "", ErrRGB11AddressMailbox
 	}
 	for index := range prepared.Receipt.Allocations {
@@ -621,7 +621,7 @@ func (p *rgb11Manager) findPreparedRGB11AddressAllocation(prepared *rgb11wallet.
 		if output == nil {
 			continue
 		}
-		if !rgb11AllocationControlledByWallet(p.wallet, allocation, output.PkScript) {
+		if !rgb11AllocationControlledByWallet(p.scopeAccount().Wallet, allocation, output.PkScript) {
 			continue
 		}
 		if txID := allocationOutpointTxID(allocation.OutPoint); txID != prepared.WitnessTxIDs[0] {
@@ -745,7 +745,7 @@ func (p *rgb11Manager) buildMinedDirectReceipt(ctx context.Context, raw []byte, 
 			points = append(points, point)
 		}
 	}
-	source := IndexerRPCClient(p.l1IndexerClient)
+	source := IndexerRPCClient(p.Manager.l1IndexerClient)
 	if provider != nil {
 		source = provider.client
 	}
@@ -835,7 +835,7 @@ func (p *rgb11Manager) commitDirectReceipt(ctx context.Context, current, next *R
 func (p *rgb11Manager) confirmedRGB11AddressState(ctx context.Context,
 	raw []byte, scoped ...rgb11wallet.BitcoinEvidenceProvider) (*rgb11wallet.PreparedValidation, error) {
 
-	evidence := p.rgbManager.evidence
+	evidence := p.evidence
 	if len(scoped) != 0 {
 		evidence = scoped[0]
 	}
@@ -1021,7 +1021,7 @@ func (p *rgb11Manager) acceptRGBMessage(ctx context.Context,
 	sendACK func(string, string, RGB11AddressACK) (*accountMessageReceipt, error)) (
 	*rgb11wallet.ValidationReceipt, *accountMessageReceipt, error) {
 
-	if p == nil || item == nil || sendACK == nil || p.wallet == nil || p.rgbManager == nil {
+	if p == nil || item == nil || sendACK == nil || p.scopeAccount().Wallet == nil {
 		return nil, nil, ErrRGB11AddressMailbox
 	}
 	if id, err := hex.DecodeString(item.ID); err != nil || len(id) != 32 {
@@ -1059,7 +1059,7 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 	}
 	receiverID, senderID, messageID := item.Recipient, item.Sender, item.ID
 	raw, mode := item.Body, "direct"
-	localID, err := accountWalletID(p.wallet)
+	localID, err := accountWalletID(p.scopeAccount().Wallet)
 	if err != nil || receiverID != localID {
 		return nil, nil, ErrRGB11AddressMailbox
 	}
@@ -1079,7 +1079,7 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 	if mined != nil {
 		prepared = mined.prepared
 	} else {
-		prepared, err = rgb11wallet.ValidatePreparedWith(ctx, rgb11wallet.NewRGB11ConsensusValidator(), raw, p.rgbManager.evidence)
+		prepared, err = rgb11wallet.ValidatePreparedWith(ctx, rgb11wallet.NewRGB11ConsensusValidator(), raw, p.evidence)
 	}
 	confirmed := mined != nil
 	if errors.Is(err, rgb11wallet.ErrValidationReceipt) {
@@ -1113,11 +1113,11 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 	if !ok {
 		return nil, nil, ErrRGB11AddressMailbox
 	}
-	pubkey := p.wallet.GetPubKey()
+	pubkey := p.scopeAccount().Wallet.GetPubKey()
 	if pubkey == nil || len(pubkey.SerializeCompressed()) != 33 {
 		return nil, nil, ErrRGB11WalletLocked
 	}
-	pkScript, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	pkScript, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1128,13 +1128,13 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 	if canonicalMessageID != messageID {
 		localTransferID = rgb11BatchRecipientID(canonicalTransferID, vout-1)
 	}
-	if state, loadErr := p.rgbManager.projectionStore.LoadTransferState(localTransferID); loadErr == nil {
+	if state, loadErr := p.projectionStore.LoadTransferState(localTransferID); loadErr == nil {
 		if !rgb11AddressACKStateIdentityMatches(state, state, senderID, receiverID, messageID,
 			receipt.ConsignmentHash, witnessTxID, allocation.OutPoint) {
 			return nil, nil, ErrRGB11AddressMailbox
 		}
 		expectedState := *state
-		expectedRequest, err := p.rgbManager.engine.LoadReceive(state.ReceiveRequestID)
+		expectedRequest, err := p.engine.LoadReceive(state.ReceiveRequestID)
 		if err != nil || !rgb11AddressACKRequestMatchesState(expectedRequest, state, receiverID,
 			receipt.ConsignmentHash, witnessTxID, pkScript) {
 			return nil, nil, ErrRGB11AddressMailbox
@@ -1144,12 +1144,12 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 				return nil, nil, err
 			}
 		}
-		state, err = p.rgbManager.projectionStore.LoadTransferState(localTransferID)
+		state, err = p.projectionStore.LoadTransferState(localTransferID)
 		if err != nil || !rgb11AddressACKStateIdentityMatches(&expectedState, state,
 			senderID, receiverID, messageID, receipt.ConsignmentHash, witnessTxID, allocation.OutPoint) {
 			return nil, nil, ErrRGB11AddressMailbox
 		}
-		request, err := p.rgbManager.engine.LoadReceive(state.ReceiveRequestID)
+		request, err := p.engine.LoadReceive(state.ReceiveRequestID)
 		if err != nil || !sameRGB11AddressReceiveRequest(expectedRequest, request) ||
 			!rgb11AddressACKRequestMatchesState(request, state, receiverID,
 				receipt.ConsignmentHash, witnessTxID, pkScript) {
@@ -1200,7 +1200,9 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
-	current, err := p.readRGB11Local(walletID)
+	seed := rgbSelection{requests: []string{request.RequestID}, txs: []string{witnessTxID}, transfers: []string{localTransferID}}
+	seed.addReceipt(receipt)
+	current, err := p.readRGBWindow(walletID, seed)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1216,8 +1218,10 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 			ctx, &candidate, request.RequestID, raw, witnessTxID, &vout, localTransferID, mined,
 		)
 	} else {
+		// The witness can enter the mempool after validation. Bind this
+		// receipt to the request using the proof checked above.
 		next, accepted, err = p.buildRGB11PreparedReceiveCandidate(
-			ctx, &candidate, request.RequestID, raw, witnessTxID, &vout, localTransferID,
+			ctx, &candidate, request.RequestID, raw, witnessTxID, &vout, localTransferID, prepared,
 		)
 	}
 	if err != nil {
@@ -1232,7 +1236,7 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 	state.TransportMode = RGB11AddressTransport
 	state.SenderAccountID = senderID
 	state.ReceiverAccountID = receiverID
-	state.ReceiverAddress = p.wallet.GetAddress()
+	state.ReceiverAddress = p.scopeAccount().Wallet.GetAddress()
 	state.Invoice = ""
 	state.SyntheticInvoiceRemoved = true
 	state.DeliveryMode = mode
@@ -1264,7 +1268,7 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 	if err != nil {
 		if errors.Is(err, errRGB11StaleLocal) {
 			Log.Warnf("RGB candidate operation rejected: op=direct_receive_new manager=%d scope_tag=%s message_tag=%s transfer_tag=%s confirmed=%t attempt=%d",
-				p.rgb11ReservationOwner().debugID, accountTraceScope(p.rgb11ScopeKey()), accountTraceScope(messageID),
+				p.accountManagementOwner().debugID, accountTraceScope(p.rgb11ScopeKey()), accountTraceScope(messageID),
 				accountTraceScope(localTransferID), confirmed, attempt+1)
 			if attempt < 2 {
 				// This candidate never committed. Re-read the same message's
@@ -1275,7 +1279,7 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 		return nil, nil, err
 	}
 	expectedState := *state
-	expectedRequest, err := p.rgbManager.engine.LoadReceive(state.ReceiveRequestID)
+	expectedRequest, err := p.engine.LoadReceive(state.ReceiveRequestID)
 	if err != nil || !rgb11AddressACKRequestMatchesState(expectedRequest, state,
 		receiverID, receipt.ConsignmentHash, witnessTxID, pkScript) {
 		return nil, nil, ErrRGB11AddressMailbox
@@ -1287,12 +1291,12 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 			return nil, nil, err
 		}
 	}
-	state, err = p.rgbManager.projectionStore.LoadTransferState(localTransferID)
+	state, err = p.projectionStore.LoadTransferState(localTransferID)
 	if err != nil || !rgb11AddressACKStateIdentityMatches(&expectedState, state,
 		senderID, receiverID, messageID, receipt.ConsignmentHash, witnessTxID, allocation.OutPoint) {
 		return nil, nil, ErrRGB11AddressMailbox
 	}
-	request, err = p.rgbManager.engine.LoadReceive(state.ReceiveRequestID)
+	request, err = p.engine.LoadReceive(state.ReceiveRequestID)
 	if err != nil || !sameRGB11AddressReceiveRequest(expectedRequest, request) ||
 		!rgb11AddressACKRequestMatchesState(request, state,
 			receiverID, receipt.ConsignmentHash, witnessTxID, pkScript) {
@@ -1317,20 +1321,20 @@ func (p *rgb11Manager) acceptRGB11MailboxAttempt(ctx context.Context,
 // Only an exact local result completes this mark; never repeat the network ACK.
 func (p *rgb11Manager) saveRGB11ReceiveACK(expected, desired *rgb11wallet.TransferState,
 	request *corewallet.ReceiveRequest, phase string) error {
-	err := p.rgbManager.projectionStore.CompareAndSaveTransferState(expected, desired)
+	err := p.projectionStore.CompareAndSaveTransferState(expected, desired)
 	if !errors.Is(err, rgb11wallet.ErrLocalSnapshotChanged) {
 		return err
 	}
-	current, readErr := p.rgbManager.projectionStore.LoadTransferState(desired.TransferID)
+	current, readErr := p.projectionStore.LoadTransferState(desired.TransferID)
 	wanted, wantErr := rgb11wallet.UpsertProjectionSnapshotTransfer(nil, desired)
 	observed, currentErr := rgb11wallet.UpsertProjectionSnapshotTransfer(nil, current)
-	currentRequest, requestErr := p.rgbManager.engine.LoadReceive(desired.ReceiveRequestID)
+	currentRequest, requestErr := p.engine.LoadReceive(desired.ReceiveRequestID)
 	requestEqual := requestErr == nil && request != nil && currentRequest != nil &&
 		request.Status == currentRequest.Status && request.FailureCode == currentRequest.FailureCode &&
 		sameRGB11AddressReceiveRequest(request, currentRequest)
 	stateEqual := readErr == nil && wantErr == nil && currentErr == nil &&
 		len(wanted) == 1 && len(observed) == 1 && sameRGB11SnapshotRecords(wanted, observed)
-	owner := p.rgb11ReservationOwner()
+	owner := p.accountManagementOwner()
 	scopeTag := accountTraceScope(p.rgb11ScopeKey())
 	if stateEqual && requestEqual && desired.Direction == "receive" && desired.AddressMode &&
 		desired.AckStatus == "ack-sent" && desired.DeliveryAcknowledged {
@@ -1349,14 +1353,14 @@ func (p *rgb11Manager) saveRGB11ReceiveACK(expected, desired *rgb11wallet.Transf
 
 func (p *rgb11Manager) sendRGB11AddressACKDirect(senderAccountID, messageID string,
 	ack RGB11AddressACK) (*accountMessageReceipt, error) {
-	if p == nil || p.wallet == nil || senderAccountID == "" || messageID == "" {
+	if p == nil || p.scopeAccount().Wallet == nil || senderAccountID == "" || messageID == "" {
 		return nil, ErrRGB11AddressMailbox
 	}
 	body, err := rgb11wallet.EncodeAddressACK(ack)
 	if err != nil {
 		return nil, err
 	}
-	receipt, err := p.accountManagementOwner().sendAccountMessage(p.wallet, messageID, AccountMessageKindRGB11ACK, senderAccountID, body, false)
+	receipt, err := p.accountManagementOwner().sendAccountMessage(p.scopeAccount().Wallet, messageID, AccountMessageKindRGB11ACK, senderAccountID, body, false)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRGBACKSend, err)
 	}
@@ -1379,7 +1383,7 @@ func (p *rgb11Manager) acceptRGB11AddressACKDirect(item *accountMessage) (*RGB11
 
 func (p *rgb11Manager) acceptRGB11AddressACKDecoded(senderID, receiverID, messageID string,
 	ack RGB11AddressACK) (*RGB11AddressACK, error) {
-	localID, err := accountWalletID(p.wallet)
+	localID, err := accountWalletID(p.scopeAccount().Wallet)
 	if err != nil || senderID != localID {
 		return nil, ErrRGB11AddressMailbox
 	}
@@ -1388,7 +1392,7 @@ func (p *rgb11Manager) acceptRGB11AddressACKDecoded(senderID, receiverID, messag
 	default:
 		return nil, ErrRGB11AddressMailbox
 	}
-	states, err := p.rgbManager.projectionStore.ListTransfers()
+	states, err := p.rgbIndexedTransfers("message", messageID)
 	if err != nil {
 		return nil, err
 	}
@@ -1403,7 +1407,7 @@ func (p *rgb11Manager) acceptRGB11AddressACKDecoded(senderID, receiverID, messag
 		if err != nil || expectedID != messageID {
 			continue
 		}
-		pending, err = p.rgbManager.projectionStore.LoadPendingTransfer(state.TransferID)
+		pending, err = p.projectionStore.LoadPendingTransfer(state.TransferID)
 		if err != nil {
 			return nil, err
 		}
@@ -1435,7 +1439,7 @@ func (p *rgb11Manager) acceptRGB11AddressACKDecoded(senderID, receiverID, messag
 	baseline := cloneRGB11BroadcastIntent(pending)
 	pending.State.AckStatus = "accepted"
 	pending.State.DeliveryAcknowledged = true
-	if err := p.rgbManager.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
+	if err := p.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
 		return nil, err
 	}
 	p.accountManagementOwner().NotifyAccountChanged()
@@ -1451,21 +1455,21 @@ func (p *rgb11Manager) compactRGB11AddressDeliveryIfFinal(pending *rgb11wallet.P
 	if pending == nil || !pending.State.AddressMode || !pending.State.DeliveryAcknowledged {
 		return nil
 	}
-	baseline := cloneRGB11BroadcastIntent(pending)
-	status, err := p.rgbManager.evidence.GetTxStatus(pending.State.WitnessTxID)
+	// ACK delivery does not establish ownership of the change. Resolve
+	// the exact witness and its siblings through normal chain settlement,
+	// including the proof, spent inputs, leases and balance publication.
+	status, err := p.evidence.GetTxStatus(pending.State.WitnessTxID)
 	if err != nil || status == nil || !status.Confirmed ||
-		status.Confirmations < int64(pending.State.MinConfirmations) {
+		status.Confirmations < max(1, int64(pending.State.MinConfirmations)) {
 		return err
 	}
-	pending.State.Status = "settled"
-	pending.State.DeliveryCacheCompacted = true
-	if err := p.rgbManager.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
+	ctx := context.WithValue(context.Background(), rgb11ChainObservationKey{}, true)
+	_, err = p.runRGB11Candidate(ctx, rgb11CandidateOp{kind: rgb11RefreshCandidate,
+		expectedTxID: pending.State.WitnessTxID})
+	if err != nil {
 		return err
 	}
-	if err := p.finalizeRGB11PendingChangeReservation(pending); err != nil {
-		return err
-	}
-	return p.rgbManager.projectionStore.CompactSettledRecipientConsignments([]string{pending.State.TransferID})
+	return p.projectionStore.CompactSettledRecipientConsignments([]string{pending.State.TransferID})
 }
 
 // RGB11AddressCarrierWarning is exposed to UI layers whenever an address owns
@@ -1578,10 +1582,10 @@ const (
 )
 
 func (p *rgb11Manager) RGB11WalletID() (string, error) {
-	if p == nil || p.wallet == nil || p.wallet.GetPubKey() == nil {
+	if p == nil || p.scopeAccount().Wallet == nil || p.scopeAccount().Wallet.GetPubKey() == nil {
 		return "", ErrRGB11WalletLocked
 	}
-	return rgb11WalletStorageNamespace + hex.EncodeToString(p.wallet.GetPubKey().SerializeCompressed()), nil
+	return rgb11WalletStorageNamespace + hex.EncodeToString(p.scopeAccount().Wallet.GetPubKey().SerializeCompressed()), nil
 }
 
 func (p *rgb11Manager) exportRGB11WalletSnapshot(walletID string) (*RGB11WalletSnapshot, []byte, error) {
@@ -1600,7 +1604,7 @@ func (p *rgb11Manager) readRGB11StrictSnapshot(walletID string, rawLocal bool) (
 // Retain the normalized backup beside the selected local view from the same
 // strict read. Recovery comparisons use backup bytes; atomic CAS uses raw bytes.
 func (p *rgb11Manager) readRGB11StrictViews(walletID string, rawLocal bool) (*RGB11WalletSnapshot, *RGB11WalletSnapshot, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || p.rgbManager.engineStore == nil || p.wallet == nil || walletID == "" {
+	if p == nil || p.projectionStore == nil || p.engineStore == nil || p.scopeAccount().Wallet == nil || walletID == "" {
 		return nil, nil, ErrRGB11Inconsistent
 	}
 	releaseRGB11Snapshot := p.beginRGB11ReservationRead()
@@ -1636,17 +1640,17 @@ func (p *rgb11Manager) readRGB11StrictViews(walletID string, rawLocal bool) (*RG
 // reservation read/commit gate, so a commit-time baseline check does not try
 // to reacquire that same RWMutex.
 func (p *rgb11Manager) exportRGB11WalletSnapshotLocked(walletID string) (*RGB11WalletSnapshot, []byte, error) {
-	projection, err := p.rgbManager.projectionStore.ExportSnapshot()
+	projection, err := p.projectionStore.ExportSnapshot()
 	if err != nil {
 		return nil, nil, err
 	}
-	engine, err := p.rgbManager.engineStore.ExportSnapshot()
+	engine, err := p.engineStore.ExportSnapshot()
 	if err != nil {
 		return nil, nil, err
 	}
 	snapshot := &RGB11WalletSnapshot{
 		Version: rgb11WalletSnapshotVersion, WalletID: walletID,
-		AccountIndex: p.wallet.GetSubAccount(), EngineBuildID: rgb11wallet.RGB11EngineBuildID,
+		AccountIndex: p.scopeAccount().Wallet.GetSubAccount(), EngineBuildID: rgb11wallet.RGB11EngineBuildID,
 		ProjectionRecords: projection, EngineRecords: engine,
 	}
 	return snapshot, nil, nil
@@ -1656,17 +1660,14 @@ func (p *rgb11Manager) accountManagementOwner() *Manager {
 	if p == nil {
 		return nil
 	}
-	if p.accountOwner != nil {
-		return p.accountOwner
-	}
 	return p.Manager
 }
 
 func (p *rgb11Manager) ResumeRGB11PreparedTransfer(transferID string) (*RGB11PreparedTransferPackage, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	pending, err := p.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return nil, err
 	}
@@ -1690,10 +1691,10 @@ func (p *rgb11Manager) ResumeRGB11PreparedTransfer(transferID string) (*RGB11Pre
 // settled transfer, so a sender can hand the same consignment to a receiver
 // whose out-of-band delivery was missed before account recovery.
 func (p *rgb11Manager) ExportRGB11SettledConsignment(transferID string) (*RGB11PreparedTransferPackage, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	store := p.rgbManager.projectionStore
+	store := p.projectionStore
 	pending, err := store.LoadPendingTransfer(transferID)
 	if err != nil {
 		return nil, err
@@ -1740,15 +1741,37 @@ func rgb11SettledRecipientMatches(pending *rgb11wallet.PendingTransfer,
 	return rgb11OOBRecipientMatches(pending, decoded, false)
 }
 
-// A zero deadline is only meaningful for a single ordinary witness invoice;
-// the original invoice and recipient proof still need to be checked.
-func rgb11SavedNoExpiry(pending *rgb11wallet.PendingTransfer) bool {
+// Bind a zero-deadline manual send to the original consignment, including the
+// recipient's canonical position when the consignment is shared by a batch.
+func rgb11NoExpiryProofID(pending *rgb11wallet.PendingTransfer) string {
 	s := &pending.State
-	return s.Expiry == 0 && s.RelayExpiry == 0 && s.Direction == "send" &&
-		s.TransportMode == "out-of-band" && !s.AddressMode && pending.ChannelSend == nil &&
-		!s.SyntheticInvoiceRemoved && s.RecipientVout != 0 && s.TransferID != "" &&
-		s.BatchID == "" && s.BatchSize == 1 && len(s.BatchTransferIDs) == 1 &&
-		s.BatchTransferIDs[0] == s.TransferID
+	if s.Expiry != 0 || s.RelayExpiry != 0 || s.Direction != "send" ||
+		s.TransportMode != "out-of-band" || s.AddressMode || pending.ChannelSend != nil ||
+		s.SyntheticInvoiceRemoved || s.TransferID == "" {
+		return ""
+	}
+	ids := s.BatchTransferIDs
+	if s.BatchSize != len(ids) || len(ids) == 0 || len(ids) > 32 {
+		return ""
+	}
+	if len(ids) == 1 {
+		if s.BatchID == "" && ids[0] == s.TransferID {
+			return s.TransferID
+		}
+		return ""
+	}
+	// Only witness recipients can be batched. The builder numbers their
+	// outputs from one in the same order as the batch member IDs.
+	if s.BatchID == "" || s.RecipientVout == 0 || uint64(s.RecipientVout) > uint64(len(ids)) ||
+		ids[s.RecipientVout-1] != s.TransferID {
+		return ""
+	}
+	for index, id := range ids {
+		if id != rgb11BatchRecipientID(s.BatchID, uint32(index)) {
+			return ""
+		}
+	}
+	return s.BatchID
 }
 
 // Check the original invoice and recipient object using only local material.
@@ -1762,9 +1785,12 @@ func rgb11OOBRecipientMatches(pending *rgb11wallet.PendingTransfer,
 	if err != nil || (requireNoExpiry && invoice.Expiry != nil) {
 		return ErrRGB11InvoiceMismatch
 	}
-	allowNoExpiry := invoice.Expiry == nil && rgb11SavedNoExpiry(pending)
-	if allowNoExpiry && decoded.Armor.ID != pending.State.TransferID {
-		return ErrRGB11InvoiceMismatch
+	allowNoExpiry := invoice.Expiry == nil
+	if allowNoExpiry {
+		proofID := rgb11NoExpiryProofID(pending)
+		if proofID == "" || decoded.Armor.ID != proofID {
+			return ErrRGB11InvoiceMismatch
+		}
 	}
 	storedAmount, err := decimalUint64(&pending.State.Asset.Amount)
 	if err != nil || storedAmount == 0 {
@@ -1965,6 +1991,11 @@ func rgb11RecipientTransferPackage(pending *rgb11wallet.PendingTransfer, recipie
 	if decoded.Armor == nil || decoded.Armor.Type != "transfer" {
 		return nil, ErrRGB11Inconsistent
 	}
+	if pending.State.TransportMode == "out-of-band" && pending.State.Expiry == 0 && pending.State.Status != "settled" {
+		if err := rgb11CheckNoExpiryOOB(pending, decoded); err != nil {
+			return nil, err
+		}
+	}
 	transferFile, err := coreconsignment.EncodeFile(decoded)
 	if err != nil {
 		return nil, err
@@ -1985,8 +2016,8 @@ func (p *rgb11Manager) BroadcastRGB11OutOfBand(transferIDs []string) (string, er
 }
 
 func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rgb11BroadcastObservedValidator) (string, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil ||
-		p.rgbManager.evidence == nil || len(transferIDs) == 0 {
+	if p == nil || p.projectionStore == nil ||
+		p.evidence == nil || len(transferIDs) == 0 {
 		return "", ErrRGB11BatchAckRequired
 	}
 	pendingList := make([]*rgb11wallet.PendingTransfer, 0, len(transferIDs))
@@ -1996,7 +2027,7 @@ func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rg
 			return "", ErrRGB11BatchAckRequired
 		}
 		seen[transferID] = struct{}{}
-		pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+		pending, err := p.projectionStore.LoadPendingTransfer(transferID)
 		if err != nil {
 			return "", err
 		}
@@ -2031,8 +2062,11 @@ func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rg
 			return "", ErrRGB11BatchAckRequired
 		}
 		if pending.State.Expiry == 0 {
-			if len(pendingList) != 1 || validate != nil || !rgb11SavedNoExpiry(pending) ||
-				rgb11CheckNoExpiryOOB(pending) != nil {
+			if validate != nil || !slices.Equal(expectedIDs, pending.State.BatchTransferIDs) {
+				return "", ErrRGB11BatchAckRequired
+			}
+			decoded, err := coreconsignment.DecodeArmor(string(pending.RecipientConsignment))
+			if err != nil || rgb11CheckNoExpiryOOB(pending, decoded) != nil {
 				return "", ErrRGB11BatchAckRequired
 			}
 		} else if pending.State.Expiry <= time.Now().Unix() {
@@ -2048,7 +2082,7 @@ func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rg
 	}
 	// Persist the user's out-of-band acceptance before the irreversible
 	// broadcast intent. A storage failure here remains safely retryable.
-	if err := p.rgbManager.projectionStore.CompareAndSavePendingTransferStates(baseline, pendingList); err != nil {
+	if err := p.projectionStore.CompareAndSavePendingTransferStates(baseline, pendingList); err != nil {
 		return "", err
 	}
 	return p.broadcastRGB11WithObservation(pendingList, nil, validate)
@@ -2056,25 +2090,24 @@ func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rg
 
 // Recheck the saved invoice and its bindings before accepting a zero deadline.
 // Reuse the pending record's proof; no lookup or chain work is required.
-func rgb11CheckNoExpiryOOB(pending *rgb11wallet.PendingTransfer) error {
+func rgb11CheckNoExpiryOOB(pending *rgb11wallet.PendingTransfer, decoded *coreconsignment.Container) error {
 	raw := pending.RecipientConsignment
 	hash := sha256.Sum256(raw)
 	if len(raw) == 0 || pending.RecipientObjectHash != pending.State.ConsignmentHash ||
 		hex.EncodeToString(hash[:]) != pending.RecipientObjectHash {
 		return ErrRGB11Inconsistent
 	}
-	decoded, err := coreconsignment.DecodeArmor(string(raw))
-	if err != nil || decoded == nil || decoded.Armor == nil || decoded.Armor.Type != "transfer" {
+	if decoded == nil || decoded.Armor == nil || decoded.Armor.Type != "transfer" {
 		return ErrRGB11Inconsistent
 	}
 	return rgb11OOBRecipientMatches(pending, decoded, true)
 }
 
 func (p *rgb11Manager) CancelRGB11OutOfBandTransfer(transferID string) error {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil || transferID == "" {
+	if p == nil || p.projectionStore == nil || transferID == "" {
 		return ErrRGB11OutOfBandRequired
 	}
-	pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	pending, err := p.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return err
 	}
@@ -2084,7 +2117,7 @@ func (p *rgb11Manager) CancelRGB11OutOfBandTransfer(transferID string) error {
 	}
 	pendingList := make([]*rgb11wallet.PendingTransfer, 0, len(ids))
 	for _, id := range ids {
-		item, err := p.rgbManager.projectionStore.LoadPendingTransfer(id)
+		item, err := p.projectionStore.LoadPendingTransfer(id)
 		if err != nil {
 			return err
 		}
@@ -2135,7 +2168,7 @@ func rgb11ObjectHash(raw []byte) string {
 func (p *rgb11Manager) loadExpiredRGB11Batch(transferID string, now int64) (
 	[]*rgb11wallet.PendingTransfer, bool, error,
 ) {
-	first, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	first, err := p.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2149,7 +2182,7 @@ func (p *rgb11Manager) loadExpiredRGB11Batch(transferID string, now int64) (
 	pendingList := make([]*rgb11wallet.PendingTransfer, 0, len(ids))
 	allTerminal := true
 	for _, id := range ids {
-		pending, loadErr := p.rgbManager.projectionStore.LoadPendingTransfer(id)
+		pending, loadErr := p.projectionStore.LoadPendingTransfer(id)
 		if loadErr != nil {
 			return nil, false, loadErr
 		}
@@ -2159,7 +2192,10 @@ func (p *rgb11Manager) loadExpiredRGB11Batch(transferID string, now int64) (
 		pendingList = append(pendingList, pending)
 	}
 	if allTerminal {
-		locks := p.utxoLockerL1.GetLockedUtxoList()
+		locks, err := p.Manager.utxoLockerL1.rgbLockRows(nil, first.ReservationID)
+		if err != nil {
+			return nil, false, err
+		}
 		for _, pending := range pendingList {
 			if pending.State.TransferID == "" || pending.State.Direction != "send" ||
 				pending.State.Status != "rejected" || pending.State.AckStatus != "rejected" ||
@@ -2287,7 +2323,10 @@ func (p *rgb11Manager) verifyExpiredRGB11Reservation(pendingList []*rgb11wallet.
 	if err != nil || reservationID == "" || len(expected) == 0 {
 		return fmt.Errorf("%w: invalid pending reservation", ErrRGB11Inconsistent)
 	}
-	locks := p.utxoLockerL1.GetLockedUtxoList()
+	locks, err := p.Manager.utxoLockerL1.rgbLockRows(expected, reservationID)
+	if err != nil {
+		return err
+	}
 	expectedSet := make(map[string]struct{}, len(expected))
 	for _, outpoint := range expected {
 		expectedSet[outpoint] = struct{}{}
@@ -2308,7 +2347,7 @@ func (p *rgb11Manager) verifyExpiredRGB11Reservation(pendingList []*rgb11wallet.
 }
 
 func (p *rgb11Manager) verifyExpiredRGB11BitcoinEvidence(pending *rgb11wallet.PendingTransfer) error {
-	status, err := p.rgbManager.evidence.GetTxStatus(pending.State.WitnessTxID)
+	status, err := p.evidence.GetTxStatus(pending.State.WitnessTxID)
 	if err != nil {
 		return fmt.Errorf("verify expired RGB11 witness status: %w", err)
 	}
@@ -2322,7 +2361,7 @@ func (p *rgb11Manager) verifyExpiredRGB11BitcoinEvidence(pending *rgb11wallet.Pe
 		return ErrRGB11AlreadyBroadcast
 	}
 	for _, outpoint := range pending.State.InputOutPoints {
-		outspend, outspendErr := p.rgbManager.evidence.GetOutspend(outpoint)
+		outspend, outspendErr := p.evidence.GetOutspend(outpoint)
 		if outspendErr != nil {
 			return fmt.Errorf("verify expired RGB11 input %s: %w", outpoint, outspendErr)
 		}
@@ -2332,7 +2371,7 @@ func (p *rgb11Manager) verifyExpiredRGB11BitcoinEvidence(pending *rgb11wallet.Pe
 		if outspend.Spent {
 			return ErrRGB11AlreadyBroadcast
 		}
-		utxo, utxoErr := p.rgbManager.evidence.GetUTXO(outpoint)
+		utxo, utxoErr := p.evidence.GetUTXO(outpoint)
 		if utxoErr != nil {
 			return fmt.Errorf("verify expired RGB11 input UTXO %s: %w", outpoint, utxoErr)
 		}
@@ -2365,8 +2404,8 @@ func (p *rgb11Manager) verifyNoLocalRGB11RelayEvidence(pendingList []*rgb11walle
 // mailbox batch after its transfer expiry. All external evidence is
 // checked before the atomic terminal state is persisted and locks are released.
 func (p *rgb11Manager) CancelExpiredRGB11Transfer(transferID string) error {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil ||
-		p.rgbManager.evidence == nil || p.utxoLockerL1 == nil || strings.TrimSpace(transferID) == "" {
+	if p == nil || p.projectionStore == nil ||
+		p.evidence == nil || p.Manager.utxoLockerL1 == nil || strings.TrimSpace(transferID) == "" {
 		return ErrRGB11ExpiredCancel
 	}
 	pendingList, terminal, err := p.loadExpiredRGB11Batch(strings.TrimSpace(transferID), time.Now().Unix())
@@ -2422,7 +2461,7 @@ func (p *rgb11Manager) cancelRGB11PendingBatchMode(pendingList []*rgb11wallet.Pe
 		if expected == nil || expected.State.TransferID == "" {
 			return ErrRGB11Inconsistent
 		}
-		current, err := p.rgbManager.projectionStore.LoadPendingTransfer(expected.State.TransferID)
+		current, err := p.projectionStore.LoadPendingTransfer(expected.State.TransferID)
 		if err != nil {
 			return err
 		}
@@ -2471,7 +2510,7 @@ func (p *rgb11Manager) cancelRGB11PendingBatchMode(pendingList []*rgb11wallet.Pe
 	}
 	// Persist the terminal state before unlocking. A failure after this point is
 	// fail-closed and is repaired by reservation reconciliation on restart.
-	if err := p.rgbManager.projectionStore.CompareAndSavePendingTransferStates(baseline, pendingList); err != nil {
+	if err := p.projectionStore.CompareAndSavePendingTransferStates(baseline, pendingList); err != nil {
 		return err
 	}
 	// A Direct preview has no command log. Record the batch once, when the
@@ -2490,7 +2529,7 @@ func (p *rgb11Manager) cancelRGB11PendingBatchMode(pendingList []*rgb11wallet.Pe
 		}
 	}
 	for index, expected := range pendingList {
-		current, err := p.rgbManager.projectionStore.LoadPendingTransfer(expected.State.TransferID)
+		current, err := p.projectionStore.LoadPendingTransfer(expected.State.TransferID)
 		if err != nil {
 			return err
 		}
@@ -2504,7 +2543,7 @@ func (p *rgb11Manager) cancelRGB11PendingBatchMode(pendingList []*rgb11wallet.Pe
 	if err := p.releaseRGB11PendingReservation(pendingList); err != nil {
 		return err
 	}
-	if err := p.rgbManager.projectionStore.CompactRejectedTransfers(ids); err != nil {
+	if err := p.projectionStore.CompactRejectedTransfers(ids); err != nil {
 		return err
 	}
 	if err := p.rebuildRGB11Locks(); err != nil {
@@ -2526,7 +2565,7 @@ func (p *rgb11Manager) readRGB11LocalLocked(walletID string) (*RGB11WalletSnapsh
 		return nil, err
 	}
 	return &RGB11WalletSnapshot{Version: rgb11WalletSnapshotVersion, WalletID: walletID,
-		AccountIndex: p.wallet.GetSubAccount(), EngineBuildID: rgb11wallet.RGB11EngineBuildID,
+		AccountIndex: p.scopeAccount().Wallet.GetSubAccount(), EngineBuildID: rgb11wallet.RGB11EngineBuildID,
 		ProjectionRecords: projection, EngineRecords: engine}, nil
 }
 
@@ -2548,44 +2587,4 @@ func (p *rgb11Manager) readRGB11Local(walletID string) (*RGB11WalletSnapshot, er
 		return nil, err
 	}
 	return snapshot, nil
-}
-
-func (p *rgb11Manager) localRGB11ProofView() ([]*rgb11wallet.AllocationProof, map[string]bool, error) {
-	return p.fundingRGB11ProofView(nil)
-}
-
-func (p *rgb11Manager) fundingRGB11ProofView(observed map[string]indexer.AssetName) ([]*rgb11wallet.AllocationProof, map[string]bool, error) {
-	walletID, err := p.RGB11WalletID()
-	if err != nil {
-		return nil, nil, err
-	}
-	full, err := p.readRGB11LocalLocked(walletID)
-	if err != nil {
-		return nil, nil, err
-	}
-	faults := p.rgb11ScopeState().ProofFaults
-	if len(observed) != 0 {
-		faults = slices.DeleteFunc(slices.Clone(faults), func(f rgb11wallet.ProofFault) bool {
-			name, ok := observed[f.OutPoint]
-			return ok && name == f.AssetName && errors.Is(f.Cause, errRGB11SpenderUnknown)
-		})
-	}
-	view, err := rgb11wallet.SplitLocalProjection(full.ProjectionRecords, faults...)
-	if err != nil {
-		return nil, nil, err
-	}
-	if _, err := p.protectedRGB11DamagedOutputs(view); err != nil {
-		return nil, nil, err
-	}
-	if len(observed) == 0 {
-		p.noteRGB11ProofFaults(view)
-	}
-	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(view.Records)
-	return proofs, view.Points, err
-}
-
-func (p *rgb11Manager) readRGB11ProofView() ([]*rgb11wallet.AllocationProof, map[string]bool, error) {
-	release := p.beginRGB11ReservationRead()
-	defer release()
-	return p.localRGB11ProofView()
 }

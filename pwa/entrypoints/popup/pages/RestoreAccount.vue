@@ -3,6 +3,7 @@
     <div class="mx-auto max-w-md space-y-4 pb-6 pt-6 sm:pt-10">
       <header class="space-y-2">
         <h1 class="text-2xl font-semibold">{{ rehearsalOnly ? t('accountManagement.ui.rehearsalTitle') : t('accountManagement.ui.restoreTitle') }}</h1>
+        <CurrentNetworkHint v-if="!rehearsalOnly" />
         <p v-if="rehearsalOnly" class="text-sm text-muted-foreground">{{ t('accountManagement.ui.rehearsalIntro') }}</p>
         <template v-else>
           <p class="text-sm text-muted-foreground">{{ t('accountManagement.ui.restoreIntro') }}</p>
@@ -97,6 +98,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Icon } from '@iconify/vue'
 import LayoutScroll from '@/components/layout/LayoutScroll.vue'
+import CurrentNetworkHint from '@/components/common/CurrentNetworkHint.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'

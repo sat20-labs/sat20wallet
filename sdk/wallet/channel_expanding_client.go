@@ -240,7 +240,7 @@ func (p *Manager) AdoptChannelExpansion(resv *SplicingReservation) error {
 		channel.AssetFunding = cloneSTPAssetProofs(admitted.funding)
 		channel.AssetEntropy = admitted.entropy
 	}
-	p.captureRGBExpand(resv)
+	p.captureExpansion(resv)
 	resv.SplicingOutput = admitted.input
 	resv.admittedExpansion = nil
 	return nil
@@ -285,11 +285,6 @@ func isPeerChannelPendingError(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "can't find channel") || strings.Contains(msg, "is not ready")
-}
-
-type expandReads struct {
-	inputs   map[swire.AssetName][]string
-	evidence map[string]stpPrepareExpansionEvidence
 }
 
 func (p *Manager) loadExpansionOutputs(address string, controlled map[string]bool,
@@ -441,7 +436,7 @@ func (p *Manager) planExpansion(channel *Channel, reads *expandReads, requested 
 		for _, asset := range output.Assets {
 			name := asset.Name
 			// Private allocations come from authenticated inventory only.
-			_, private := stpAssetProtocols.byName[name.Protocol].(stpExpansionInventoryAdapter)
+			_, private := stpAssetProtocols.byName[name.Protocol].(STPAssetExpansionFunding)
 			if private || requested != nil && name.Protocol != requested.Protocol ||
 				name.Protocol == indexer.PROTOCOL_NAME_ORDX && name.Type == indexer.ASSET_TYPE_NFT ||
 				asset.Amount.Sign() <= 0 ||

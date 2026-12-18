@@ -12,7 +12,6 @@ import (
 
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
-	"github.com/stretchr/testify/require"
 )
 
 var errRGBNetworkAuditBoundary = errors.New("test reached network transport boundary")
@@ -110,20 +109,28 @@ func (e *rgbNetworkAuditEvidence) Broadcast([]byte) (string, error) {
 // fixtures can start readiness workers that read the same manager mutex; those
 // workers are not part of the transport operation being checked.
 func TestRGBNetworkBoundariesHoldNoWalletLocks(t *testing.T) {
-	for _, entry := range []string{"public-refresh-bitcoin", "background-mailbox-dkvs", "root-registration-dkvs", "read-only-resolve-dkvs"} {
+	for _, entry := range []string{"public-refresh-bitcoin", "scoped-refresh-bitcoin"} {
+		t.Run(entry, func(t *testing.T) {
+			// An idle published scope needs no Bitcoin reads. Audit a refresh
+			// that actually has a newly accepted receipt awaiting confirmation.
+			f := newRGB11PendingReceiveFixture(t)
+			manager := f.manager
+			probe := &rgbNetworkAuditProbe{owner: manager}
+			manager.rgbManager.evidence = &rgbNetworkAuditEvidence{BitcoinEvidenceProvider: f.flow, probe: probe}
+			if entry == "public-refresh-bitcoin" {
+				_, _ = manager.RefreshRGB11State(context.Background())
+			} else {
+				_, _ = manager.rgbManager.RefreshRGB11State(context.Background())
+			}
+			probe.assertUnlocked(t)
+		})
+	}
+	for _, entry := range []string{"background-mailbox-dkvs", "root-registration-dkvs", "read-only-resolve-dkvs"} {
 		t.Run(entry, func(t *testing.T) {
 			old := _chain
 			_chain = "testnet"
 			defer func() { _chain = old }()
-			var evidence rgb11wallet.BitcoinEvidenceProvider
-			manager, remote, _, _ := accountTTLWithSeed(t, func(owner *Manager, endpoint *rgb11MemoryDKVSHTTP) {
-				if entry == "public-refresh-bitcoin" {
-					evidence = prepareWarmUnlockRGBEvidence(t, owner, endpoint)
-				}
-			})
-			if entry == "public-refresh-bitcoin" {
-				require.NoError(t, manager.SyncAccountManagementState(context.Background()))
-			}
+			manager, remote, _, _ := accountTTLNoopFixture(t)
 			manager.accountBackgroundWG.Wait()
 			manager.stopAccountBackgroundTasks()
 			manager.rgbManager.scopeStates.stopReconciliations()
@@ -133,12 +140,7 @@ func TestRGBNetworkBoundariesHoldNoWalletLocks(t *testing.T) {
 				t.Fatal(err)
 			}
 			client.Http = &rgbNetworkAuditHTTP{rgb11MemoryDKVSHTTP: remote, probe: probe}
-			if entry == "public-refresh-bitcoin" {
-				manager.rgbManager.evidence = &rgbNetworkAuditEvidence{BitcoinEvidenceProvider: evidence, probe: probe}
-			}
 			switch entry {
-			case "public-refresh-bitcoin":
-				_, _ = manager.RefreshRGB11State(context.Background())
 			case "background-mailbox-dkvs":
 				_, _ = manager.syncRootRGB11AddressMailbox(context.Background(), dkvsindexer.RecordVerificationOptions{})
 			case "root-registration-dkvs":
@@ -156,7 +158,7 @@ func TestRGBNetworkBoundariesHoldNoWalletLocks(t *testing.T) {
 			probe.assertUnlocked(t)
 		})
 	}
-	for _, entry := range []string{"scoped-refresh-bitcoin", "read-validation-bitcoin", "project-allocation-bitcoin"} {
+	for _, entry := range []string{"read-validation-bitcoin", "project-allocation-bitcoin"} {
 		t.Run(entry, func(t *testing.T) {
 			manager, _, imported, evidence, _ := newRGB11GenericSendFixture(t)
 			manager.rgbManager.scopeStates.stopReconciliations()
@@ -173,8 +175,6 @@ func TestRGBNetworkBoundariesHoldNoWalletLocks(t *testing.T) {
 			probe := &rgbNetworkAuditProbe{owner: manager}
 			manager.rgbManager.evidence = &rgbNetworkAuditEvidence{BitcoinEvidenceProvider: evidence, probe: probe}
 			switch entry {
-			case "scoped-refresh-bitcoin":
-				_, _ = manager.rgbManager.RefreshRGB11State(context.Background())
 			case "read-validation-bitcoin":
 				_, _ = manager.ValidateRGB11Consignment(context.Background(), raw)
 			case "project-allocation-bitcoin":

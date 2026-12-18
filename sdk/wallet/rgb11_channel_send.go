@@ -17,6 +17,7 @@ import (
 
 type rgb11ChannelSendContext struct {
 	data                    rgb11wallet.ChannelSendData
+	payout                  *rgb11PayoutCheck
 	wallet                  common.Wallet
 	pkScript                []byte
 	excluded                map[string]bool
@@ -76,7 +77,7 @@ func (p *rgb11Manager) rgb11ChannelInputWithinHeight(outpoint string) bool {
 		return true
 	}
 	if p.channelSend.excludeRecentBlock {
-		output, err := p.l1IndexerClient.getIndexedTxOutput(outpoint)
+		output, err := p.Manager.l1IndexerClient.getIndexedTxOutput(outpoint)
 		if err != nil || output == nil {
 			return false
 		}
@@ -146,7 +147,7 @@ func (p *Manager) newRGB11ChannelSendContext(local common.Wallet, channelID, rea
 // peer derive exactly its P2WSH script. An arbitrary witness supplied with an
 // imported consignment never establishes ownership.
 func (p *rgb11Manager) ownsRGB11ChannelScript(script []byte) bool {
-	if !txscript.IsPayToWitnessScriptHash(script) || p.wallet == nil {
+	if !txscript.IsPayToWitnessScriptHash(script) || p.scopeAccount().Wallet == nil {
 		return false
 	}
 	if p.channelSend != nil && bytes.Equal(script, p.channelSend.pkScript) {
@@ -157,11 +158,11 @@ func (p *rgb11Manager) ownsRGB11ChannelScript(script []byte) bool {
 		return false
 	}
 	if channel, err := AddrFromPkScript(script); err == nil {
-		if _, _, err := owner.channelOwnerWitness(p.wallet, channel); err == nil {
+		if _, _, err := owner.channelOwnerWitness(p.scopeAccount().Wallet, channel); err == nil {
 			return true
 		}
 	}
-	localKey := p.wallet.GetPaymentPubKey().SerializeCompressed()
+	localKey := p.scopeAccount().Wallet.GetPaymentPubKey().SerializeCompressed()
 	if node := owner.GetServerNode(); node != nil && node.Pubkey != nil {
 		_, expected, err := GetP2WSHscript(localKey, node.Pubkey.SerializeCompressed())
 		if err == nil && bytes.Equal(expected, script) {
@@ -207,12 +208,15 @@ func (p *rgb11Manager) signRGB11ChannelBatch(batch []*rgb11wallet.PendingTransfe
 	if owner == nil {
 		return ErrRGB11Inconsistent
 	}
-	context, err := owner.newRGB11ChannelSendContext(p.wallet, data.ChannelID, data.Reason, data.MoreData, data.PayFeeByLocal)
+	context, err := owner.newRGB11ChannelSendContext(p.scopeAccount().Wallet, data.ChannelID, data.Reason, data.MoreData, data.PayFeeByLocal)
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(context.data.WitnessScript, data.WitnessScript) || !bytes.Equal(context.data.PeerPubKey, data.PeerPubKey) {
 		return fmt.Errorf("RGB11 channel signing peer changed")
+	}
+	if p.payout != nil && !context.preserveChannelValue {
+		return ErrRGB11Inconsistent
 	}
 	packet, err := psbt.NewFromRawBytes(bytes.NewReader(first.SignedPSBT), false)
 	if err != nil {
@@ -253,7 +257,11 @@ func (p *rgb11Manager) signRGB11ChannelBatch(batch []*rgb11wallet.PendingTransfe
 		return err
 	}
 	if descend != nil {
-		receipts, err := owner.rgb11ContractSigningReceipts(stdcontext.Background(), context.wallet, data.ChannelID, tx, prevFetcher)
+		ctx := stdcontext.Background()
+		if p.payout != nil {
+			ctx = stdcontext.WithValue(ctx, rgb11PayoutKey{}, p.payout)
+		}
+		receipts, err := owner.rgb11ContractSigningReceipts(ctx, context.wallet, data.ChannelID, tx, prevFetcher)
 		if err != nil {
 			return err
 		}

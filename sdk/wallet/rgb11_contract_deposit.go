@@ -137,7 +137,7 @@ type rgb11LaunchInputClaim struct {
 // carry this authorization.
 func (p *rgb11Manager) rgb11LaunchInstallationClaim(pool *LaunchPoolContractRunTime,
 	recipient string, asset indexer.AssetName, amount *Decimal) (*rgb11LaunchInputClaim, error) {
-	issuer := p.wallet.GetPaymentPubKey().SerializeCompressed()
+	issuer := p.scopeAccount().Wallet.GetPaymentPubKey().SerializeCompressed()
 	if !pool.IsInitiator() || pool.HasRun != 0 || recipient != pool.Address() ||
 		!bytes.Equal(pool.LocalPubKey, issuer) || amount.Cmp(pool.launchAssetAmount(pool.MaxSupply)) != 0 {
 		return nil, fmt.Errorf("RGB11 launchpool installation does not match owner, destination or full supply")
@@ -147,7 +147,7 @@ func (p *rgb11Manager) rgb11LaunchInstallationClaim(pool *LaunchPoolContractRunT
 		return nil, err
 	}
 	point := identity.source.String()
-	raw, err := p.db.Read(rgb11LaunchPoolKey("source", point))
+	raw, err := p.Manager.db.Read(rgb11LaunchPoolKey("source", point))
 	if err != nil {
 		return nil, fmt.Errorf("read RGB11 launchpool installation source: %w", err)
 	}
@@ -295,7 +295,7 @@ func (p *Manager) prepareRGB11DepositWithBinding(ctx context.Context, contract C
 				return nil, fmt.Errorf("RGB11 deposit peer unavailable")
 			}
 			raw, err := json.Marshal(rgb11ContractDepositJournal{Deposit: *deposit, DirectPeer: directPeer,
-				OwnerPublicKey: rgb.wallet.GetPaymentPubKey().SerializeCompressed(), PeerPublicKey: append([]byte(nil), peerKey...)})
+				OwnerPublicKey: rgb.scopeAccount().Wallet.GetPaymentPubKey().SerializeCompressed(), PeerPublicKey: append([]byte(nil), peerKey...)})
 			if err != nil {
 				return nil, err
 			}

@@ -20,6 +20,7 @@ import (
 
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
+	"github.com/sat20-labs/sat20wallet/sdk/internal/browserdb"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	"github.com/sirupsen/logrus"
@@ -166,9 +167,18 @@ func parseConfigFromJS(jsConfig js.Value) (*common.Config, error) {
 		cfg.Log = "info"
 	}
 
+	if browserdb.PWA {
+		hasOwn := js.Global().Get("Object").Get("prototype").Get("hasOwnProperty")
+		if !hasOwn.Call("call", jsConfig, "Env").Bool() || !hasOwn.Call("call", jsConfig, "Chain").Bool() {
+			return nil, fmt.Errorf("PWA requires explicit Env and Chain fields")
+		}
+	}
+
 	// Env
 	if env := jsConfig.Get("Env"); env.Type() == js.TypeString {
 		cfg.Env = env.String()
+	} else if browserdb.PWA {
+		return nil, fmt.Errorf("PWA Env must be a string")
 	} else {
 		cfg.Env = "dev"
 	}
@@ -176,8 +186,27 @@ func parseConfigFromJS(jsConfig js.Value) (*common.Config, error) {
 	// Chain
 	if chain := jsConfig.Get("Chain"); chain.Type() == js.TypeString {
 		cfg.Chain = chain.String()
+	} else if browserdb.PWA {
+		return nil, fmt.Errorf("PWA Chain must be a string")
 	} else {
 		cfg.Chain = "testnet"
+	}
+
+	if browserdb.PWA {
+		switch cfg.Env {
+		case "dev", "test", "prd":
+		default:
+			return nil, fmt.Errorf("invalid PWA Env")
+		}
+		switch cfg.Chain {
+		case "mainnet", "testnet":
+		case "regtest":
+			if cfg.Env != "dev" {
+				return nil, fmt.Errorf("PWA regtest requires Env dev")
+			}
+		default:
+			return nil, fmt.Errorf("invalid PWA Chain")
+		}
 	}
 
 	// Peers
@@ -288,13 +317,20 @@ func initManager(this js.Value, p []js.Value) any {
 			managerLifecycleMu.Unlock()
 		}()
 
-		db := wallet.NewKVDB(cfg.DB)
+		storageScope := cfg.DB
+		if browserdb.PWA {
+			storageScope = cfg.Chain
+		}
+		db := wallet.NewKVDB(storageScope)
 		if db == nil {
 			wallet.Log.Errorf("NewKVDB failed")
 			return nil, -1, "NewKVDB failed"
 		}
 		mgr := wallet.NewManager(cfg, db)
 		if mgr == nil {
+			if browserdb.PWA {
+				_ = db.Close()
+			}
 			return nil, -1, "NewManager failed"
 		}
 		managerLifecycleMu.Lock()

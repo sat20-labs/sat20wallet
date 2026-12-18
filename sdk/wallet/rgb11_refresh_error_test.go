@@ -3,6 +3,7 @@ package wallet
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -20,6 +21,7 @@ import (
 	coreconsignment "github.com/sat20-labs/rgb11/consignment"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	"github.com/stretchr/testify/require"
 )
 
 type historicalErrorEvidence struct {
@@ -106,6 +108,69 @@ func (e *rgbHistForkEvidence) GetTip() (*rgb11wallet.BitcoinTip, error) {
 		return nil, err
 	}
 	return &rgb11wallet.BitcoinTip{Height: int64(height), BlockHash: hash}, nil
+}
+
+// The test router serves Bitcoin Core directly. Keep the monitor and both
+// witness reads pinned to that endpoint, including the retry after the fault.
+type historyChainRPC struct {
+	*conflictCoins
+	pairs, rawByID, statusByID map[string]int
+	missingPair                string
+	broadcasts                 int
+}
+
+func (c *historyChainRPC) GetSyncHeight() int {
+	tip, err := c.GetBitcoinTip()
+	if err != nil {
+		c.t.Errorf("read Bitcoin height: %v", err)
+		return -1
+	}
+	return int(tip.Height)
+}
+
+func (c *historyChainRPC) GetBitcoinTxEvidence(ids []string) (map[string]*indexerwire.BitcoinTxEvidence, error) {
+	rows, err := c.conflictCoins.GetBitcoinTxEvidence(ids)
+	for _, id := range ids {
+		c.pairs[id]++
+	}
+	if row := rows[c.missingPair]; c.missingPair != "" && err == nil && row != nil && row.Exists && row.Error == "" && row.RawTx != "" {
+		delete(rows, c.missingPair)
+		c.missingPair = ""
+	}
+	return rows, err
+}
+
+func (c *historyChainRPC) GetBitcoinRawTx(id string) (*indexerwire.BitcoinRawTx, error) {
+	c.rawByID[id]++
+	return c.conflictCoins.GetBitcoinRawTx(id)
+}
+
+func (c *historyChainRPC) GetBitcoinTxStatus(id string) (*indexerwire.BitcoinTxStatus, error) {
+	c.statusByID[id]++
+	return c.conflictCoins.GetBitcoinTxStatus(id)
+}
+
+func (c *historyChainRPC) BroadcastBitcoinTx(raw []byte) (string, error) {
+	c.broadcasts++
+	return c.conflictCoins.BroadcastBitcoinTx(raw)
+}
+
+func (c *historyChainRPC) emptyTip(miner string, parent *rgb11wallet.BitcoinTip) string {
+	t := c.t
+	t.Helper()
+	var mined struct{ Hash string }
+	require.NoError(t, json.Unmarshal([]byte(c.call("generateblock", miner, "[]")), &mined))
+	var block struct {
+		Height            int64
+		PreviousBlockHash string
+		Tx                []string
+	}
+	require.NoError(t, json.Unmarshal([]byte(c.call("getblock", mined.Hash, "1")), &block))
+	require.Len(t, block.Tx, 1)
+	require.Equal(t, parent.Height+1, block.Height)
+	require.Equal(t, parent.BlockHash, block.PreviousBlockHash)
+	require.Equal(t, mined.Hash, c.call("getbestblockhash"))
+	return mined.Hash
 }
 
 // Substitute only the read view of one proof; do not persist invalid fixture
@@ -256,7 +321,9 @@ func newRGB11HistoryErrorFixture(t *testing.T) (*Manager, *RGB11ImportResult, *r
 				if err != nil {
 					t.Fatal(err)
 				}
-				controlResult, controlRefreshErr := sender.rgbManager.RefreshRGB11State(ctx)
+				// Establish the fully checked history before measuring whether
+				// later evidence errors alter the committed confirmations or locks.
+				controlResult, controlRefreshErr := sender.rgbManager.RefreshRGB11State(context.WithValue(ctx, rgb11ReplayKey{}, true))
 				controlAfter, controlAfterErr := rgb11HistReadSnapshot(sender.rgbManager)
 				if controlBeforeErr != nil || controlAfterErr != nil {
 					t.Logf("healthy refresh audit read error: before=%t after=%t", controlBeforeErr != nil, controlAfterErr != nil)
@@ -340,7 +407,7 @@ func rgb11HistAssertLocks(t *testing.T, runtime *rgb11Manager, before, after map
 		if after[point] != nil {
 			t.Fatalf("retired history recreated active marker for %s", point)
 		}
-		if spent, unavailable := runtime.utxoLockerL1.l1InputState(point); !spent || !unavailable {
+		if spent, unavailable := runtime.Manager.utxoLockerL1.l1InputState(point); !spent || !unavailable {
 			t.Fatalf("retired history no longer excludes stale white-coin input %s", point)
 		}
 	}
@@ -356,7 +423,7 @@ func rgb11HistAssertAmounts(t *testing.T, runtime *rgb11Manager, name indexer.As
 	if err != nil {
 		t.Fatal(err)
 	}
-	available, frozen := view.amount(&name, nil, nil)
+	available, frozen := view.forScript(nil).Balance(name, nil)
 	state, err := runtime.GetRGB11State()
 	if err != nil || state == nil {
 		t.Fatalf("detailed balance unavailable: %v", err)
@@ -381,7 +448,7 @@ func rgb11HistAssertAmounts(t *testing.T, runtime *rgb11Manager, name indexer.As
 			available, frozen, amount(state.AvailableAssets), amount(state.PendingAssets), amount(state.Assets))
 	}
 	for _, point := range historical {
-		if view.outputs[point] != nil {
+		if view.index.Output(point) != nil {
 			t.Fatalf("spent history advertised as a current carrier: %s", point)
 		}
 	}
@@ -421,6 +488,9 @@ func rgb11HistAssertData(t *testing.T, runtime *rgb11Manager,
 func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence rgb11wallet.BitcoinEvidenceProvider,
 	first, second *rgb11wallet.PendingTransfer, spentChange string) {
 	t.Helper()
+	// Only branch replay revalidates settled history. Use the same refresh
+	// context as handleL1Reorg for fault classification and its retry.
+	replay := context.WithValue(context.Background(), rgb11ReplayKey{}, true)
 	for _, kind := range []string{"settled_history_evidence_error", "unknown_spender", "invalid_binding", "inconsistent_parent_mempool_child_confirmed"} {
 		t.Run(kind, func(t *testing.T) {
 			manager, _, evidence, first, second, spentChange := newRGB11HistoryErrorFixture(t)
@@ -530,7 +600,11 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			})
 			refreshRuntime := manager.rgbManager
 			liveDB, liveRegistry := manager.db, refreshRuntime.scopeStates
-			result, refreshErr := refreshRuntime.RefreshRGB11State(context.Background())
+			if _, err := refreshRuntime.RefreshRGB11State(context.Background()); err != nil ||
+				fault.hits != 0 || fault.rawHits != 0 || fault.unconfirmedHits != 0 || (proofFault != nil && proofFault.hits != 0) {
+				t.Fatalf("idle refresh revisited settled history or failed: %v", err)
+			}
+			result, refreshErr := refreshRuntime.RefreshRGB11State(replay)
 			after, err := refreshRuntime.projectionStore.LoadPendingTransfer(first.State.TransferID)
 			if err != nil {
 				t.Fatal(err)
@@ -673,7 +747,7 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			if proofFault != nil {
 				proofFault.disabled = true
 			}
-			if _, err := refreshRuntime.RefreshRGB11State(context.Background()); err != nil {
+			if _, err := refreshRuntime.RefreshRGB11State(replay); err != nil {
 				t.Fatalf("recovered retry: %v", err)
 			}
 			if manager.rgbManager != refreshRuntime || manager.db != liveDB || refreshRuntime.scopeStates != liveRegistry || refreshRuntime.consistencyStatus != "ok" || len(refreshRuntime.rgb11ScopeState().ProofFaults) != 0 {
@@ -717,7 +791,7 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			failure: errors.New("one historical observation unavailable"), keepStatus: true}
 		runtime.evidence = fault
 		for attempt := 0; attempt < 2; attempt++ {
-			result, err := runtime.RefreshRGB11State(context.Background())
+			result, err := runtime.RefreshRGB11State(replay)
 			if err != nil || result == nil || result.Settled != 0 || result.Pending != 0 || result.Reorged != 0 || result.Conflicted != 0 || result.Unresolved != 0 || len(result.Inconsistent) != 0 || fault.hits != 1 || runtime.consistencyStatus != "ok" || len(runtime.rgb11ScopeState().ProofFaults) != 0 {
 				t.Fatalf("single observation did not recover safely: attempt=%d hits=%d err=%v", attempt, fault.hits, err)
 			}
@@ -730,7 +804,57 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 	// A shallow reorg above the two witness blocks still requires paired
 	// Bitcoin evidence for the live change before the client accepts the tip.
 	t.Run("background_error_visible", func(t *testing.T) {
-		manager, imported, evidence, first, second, spentChange := newRGB11HistoryErrorFixture(t)
+		fault := &historyChainRPC{conflictCoins: newConflictCore(t), pairs: make(map[string]int),
+			rawByID: make(map[string]int), statusByID: make(map[string]int)}
+		evidence := &indexerBitcoinEvidenceProvider{client: fault, genesis: GetChainParam().GenesisHash.String()}
+		remote := newRGB11MemoryDKVSHTTP()
+		node := newRGB11MessageNodeClient(remote)
+		manager := newRGB11ActivatedFlowAccount(t, coreE2ESenderMnemonic, remote, node, evidence, fault)
+		recipient := newRGB11ActivatedFlowAccount(t, coreE2EReceiverMnemonic, remote, node, evidence, fault)
+		imported := fault.issue(manager, recipient, remote)
+		funding, err := evidence.GetTip()
+		require.NoError(t, err)
+		// The client processes each signed spend before its change can be
+		// selected as the next input. Keep both confirmations below the fork.
+		settle := func(amount string, height int64) *rgb11wallet.PendingTransfer {
+			t.Helper()
+			send := prepareChainSend(t, manager, recipient, imported.ContractID, amount)
+			id := send.State.TransferID
+			txid, err := manager.BroadcastRGB11OutOfBand([]string{id})
+			require.NoError(t, err)
+			require.Equal(t, send.TxID, txid)
+			block := fault.mine(txid)
+			require.NoError(t, manager.handleRGB11L1MonitorTick(t.Context()))
+			pending, err := manager.rgbManager.projectionStore.LoadPendingTransfer(id)
+			require.NoError(t, err)
+			require.Equal(t, "settled", pending.State.Status)
+			require.Equal(t, txid, pending.State.WitnessTxID)
+			status, err := evidence.GetTxStatus(txid)
+			require.NoError(t, err)
+			require.True(t, validRGB11ObservedTxStatus(status, txid) && status.Confirmed)
+			require.Equal(t, height, status.BlockHeight)
+			require.Equal(t, block, status.BlockHash)
+			raw, err := evidence.GetRawTx(txid)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(raw, pending.SignedTx))
+			return pending
+		}
+		first := settle("20000", funding.Height+1)
+		changes := rgb11PendingChangeOutpoints(first)
+		require.Len(t, changes, 1)
+		spentChange := changes[0]
+		second := settle("10000", funding.Height+2)
+		require.Contains(t, second.State.InputOutPoints, spentChange)
+		spends, err := manager.utxoLockerL1.loadCarrierSpendHistory()
+		require.NoError(t, err)
+		require.Equal(t, funding.Height+1, spends[imported.OutPoints[0]])
+		require.Equal(t, funding.Height+2, spends[spentChange])
+		parent, err := evidence.GetTip()
+		require.NoError(t, err)
+		require.Equal(t, funding.Height+2, parent.Height)
+		old := fault.emptyTip(fault.miner, parent)
+		require.Equal(t, 2, fault.broadcasts)
+		clear(fault.pairs)
 		before, err := rgb11HistReadSnapshot(manager.rgbManager)
 		if err != nil {
 			t.Fatal(err)
@@ -743,32 +867,6 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 		live, historical := rgb11HistCarrierPoints(t, before, first, second, spentChange)
 		backgroundManager := manager.rgbManager
 		registry := backgroundManager.scopeStates
-		chain := &rgb11L1MonitorIndexer{IndexerRPCClient: manager.l1IndexerClient.getActiveIndexer(),
-			height: 3, hashes: map[int]string{3: l1CarrierFixturePoint(3, "history old tip").Hash}}
-		for i, pending := range []*rgb11wallet.PendingTransfer{first, second} {
-			id := pending.State.WitnessTxID
-			status, err := evidence.GetTxStatus(id)
-			if err != nil || !validRGB11ObservedTxStatus(status, id) || !status.Confirmed ||
-				status.BlockHeight != int64(i+1) || status.BlockHash == "" {
-				t.Fatalf("fixture witness has no confirmed block at %d: %v", i+1, err)
-			}
-			raw, err := evidence.GetRawTx(id)
-			if err != nil || !bytes.Equal(raw, pending.SignedTx) {
-				t.Fatalf("fixture block lacks its exact signed witness: %v", err)
-			}
-			height := int(status.BlockHeight)
-			chain.hashes[height] = status.BlockHash
-			status.Confirmations = int64(chain.height - height + 1)
-			evidence.setStatus(id, *status)
-		}
-		monitor := NewIndexerRPCClientMgr()
-		monitor.Set(chain)
-		manager.l1IndexerClient = monitor
-		fault := &rgbHistForkEvidence{
-			rgb11L1MonitorEvidence: &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: evidence},
-			chain:                  chain,
-		}
-		backgroundManager.evidence = fault
 		liveID := second.State.WitnessTxID
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -776,19 +874,24 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			t.Fatalf("healthy monitor visited settled history: pairs=%v err=%v", fault.pairs, err)
 		}
 		baseline, err := backgroundManager.loadRGB11L1MonitorCheckpoint()
-		if err != nil || baseline.Tip.Hash != chain.hashes[chain.height] {
+		if err != nil || baseline.Tip.Hash != old || baseline.Tip.Height != parent.Height+1 {
 			t.Fatalf("missing healthy monitor checkpoint: %v", err)
 		}
 		if err := backgroundManager.requireRGB11CurrentL1Branch(); err != nil {
 			t.Fatalf("healthy branch was not ready before the fork: %v", err)
 		}
 		statusReads, rawReads := fault.statusByID[liveID], fault.rawByID[liveID]
-		chain.hashes[chain.height] = l1CarrierFixturePoint(3, "history replacement tip").Hash
+		require.Equal(t, old, fault.call("getbestblockhash"))
+		fault.call("invalidateblock", old)
+		require.Equal(t, parent.BlockHash, fault.call("getbestblockhash"))
+		replacement := fault.emptyTip(fault.call("getnewaddress"), parent)
+		require.NotEqual(t, old, replacement)
+		t.Logf("one-block fork at height=%d parent=%s old=%s replacement=%s", baseline.Tip.Height, parent.BlockHash, old, replacement)
 		fault.missingPair = liveID
 		if err := manager.handleRGB11L1MonitorTick(ctx); !errors.Is(err, errL1BranchRecoveryInProgress) {
 			t.Fatalf("fork monitor accepted a missing witness pair: %v", err)
 		}
-		if fault.pairs[liveID] != 1 || fault.statusByID[liveID] != statusReads || fault.rawByID[liveID] != rawReads {
+		if fault.missingPair != "" || fault.pairs[liveID] != 1 || fault.statusByID[liveID] != statusReads || fault.rawByID[liveID] != rawReads {
 			t.Fatal("fork did not request the live witness pair exactly once without scalar fallback")
 		}
 		checkpoint, err := backgroundManager.loadRGB11L1MonitorCheckpoint()
@@ -805,10 +908,9 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 		rgb11HistAssertData(t, backgroundManager, before, balance, &imported.AssetName)
 		rgb11HistAssertAmounts(t, backgroundManager, imported.AssetName, live, historical, 20000, 0)
 		rgb11HistAssertLocks(t, backgroundManager, locks, manager.utxoLockerL1.GetLockedUtxoList(), live, historical, false)
-		if fault.broadcasts != 0 {
+		if fault.broadcasts != 2 {
 			t.Fatal("background fault broadcast a transaction")
 		}
-		fault.missingPair = ""
 		if err := manager.handleRGB11L1MonitorTick(ctx); err != nil {
 			t.Fatalf("same fork did not recover: %v", err)
 		}
@@ -816,7 +918,7 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			t.Fatal("retry did not read the exact live witness pair from the same source")
 		}
 		checkpoint, err = backgroundManager.loadRGB11L1MonitorCheckpoint()
-		if err != nil || checkpoint.Tip.Height != baseline.Tip.Height || checkpoint.Tip.Hash != chain.hashes[chain.height] {
+		if err != nil || checkpoint.Tip.Height != baseline.Tip.Height || checkpoint.Tip.Hash != replacement {
 			t.Fatalf("recovered fork checkpoint=%v err=%v", checkpoint, err)
 		}
 		state, err = backgroundManager.GetRGB11State()
@@ -830,7 +932,7 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 		rgb11HistAssertAmounts(t, backgroundManager, imported.AssetName, live, historical, 20000, 0)
 		rgb11HistAssertLocks(t, backgroundManager, locks, manager.utxoLockerL1.GetLockedUtxoList(), live, historical, false)
 		if manager.rgbManager != backgroundManager || backgroundManager.scopeStates != registry ||
-			backgroundManager.evidence != fault || manager.l1IndexerClient.getActiveIndexer() != chain || fault.broadcasts != 0 {
+			backgroundManager.evidence != evidence || manager.l1IndexerClient.getActiveIndexer() != fault || fault.broadcasts != 2 {
 			t.Fatal("background retry replaced the runtime or Bitcoin source, or broadcast a transaction")
 		}
 	})

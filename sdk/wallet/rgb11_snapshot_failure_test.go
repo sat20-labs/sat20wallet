@@ -40,18 +40,36 @@ func (d *rgb11SnapshotReadFailureDB) NewAtomicWriteBatch() indexer.WriteBatch {
 // durable bytes. Disabling the wrapper restores the same runtime's normal DB view.
 type rgb11SnapshotProofReadFailureDB struct {
 	indexer.KVDB
-	outpoint, validationHash string
-	enabled                  bool
-	hits                     int
+	key, validationHash string
+	enabled             bool
+	readHits, batchHits int
+}
+
+func (d *rgb11SnapshotProofReadFailureDB) injectProofRead(key, value []byte) ([]byte, bool) {
+	hash := []byte(d.validationHash)
+	if d.enabled && string(key) == d.key && bytes.Count(value, hash) == 1 {
+		return bytes.Replace(value, hash, bytes.Repeat([]byte{'0'}, len(hash)), 1), true
+	}
+	return value, false
+}
+
+func (d *rgb11SnapshotProofReadFailureDB) Read(key []byte) ([]byte, error) {
+	value, err := d.KVDB.Read(key)
+	if err != nil {
+		return nil, err
+	}
+	value, hit := d.injectProofRead(key, value)
+	if hit {
+		d.readHits++
+	}
+	return value, nil
 }
 
 func (d *rgb11SnapshotProofReadFailureDB) BatchRead(prefix []byte, reverse bool, visit func([]byte, []byte) error) error {
-	needle := []byte("proof-" + d.outpoint)
-	validationHash := []byte(d.validationHash)
 	return d.KVDB.BatchRead(prefix, reverse, func(key, value []byte) error {
-		if d.enabled && bytes.Contains(key, needle) && bytes.Count(value, validationHash) == 1 {
-			value = bytes.Replace(value, validationHash, bytes.Repeat([]byte{'0'}, len(validationHash)), 1)
-			d.hits++
+		value, hit := d.injectProofRead(key, value)
+		if hit {
+			d.batchHits++
 		}
 		return visit(key, value)
 	})
@@ -89,6 +107,52 @@ func rgb11SnapshotRawDBRecords(t *testing.T, database indexer.KVDB, scope string
 	return rows
 }
 
+// The source fixture is static at its funding tip. Normalize only the copied
+// evidence for the existing carrier before recording the healthy baseline.
+func alignSnapshotCarrierDepth(t *testing.T, store *rgb11wallet.ProjectionStore, evidence *rgb11AddressEvidence,
+	point string, asset indexer.AssetName) int64 {
+	t.Helper()
+	proof, err := store.LoadProof(point, asset)
+	if err != nil || proof == nil || proof.OutPoint != point || proof.AssetName != asset {
+		t.Fatalf("read healthy fixture proof for the target carrier: %v", err)
+	}
+	txid, err := rgb11RecoveryProofOutpoint(proof)
+	if err != nil {
+		t.Fatalf("read target carrier producer identity: %v", err)
+	}
+	tip, err := evidence.GetTip()
+	if err != nil || tip == nil || tip.BlockHash == "" {
+		t.Fatalf("read healthy fixture Bitcoin tip: %v", err)
+	}
+	status, err := evidence.GetTxStatus(txid)
+	if err != nil || status == nil || status.TxID != txid || !status.Confirmed || status.InMempool {
+		t.Fatalf("read confirmed fixture carrier producer: %v", err)
+	}
+	if status.BlockHeight <= 0 || status.BlockHeight != tip.Height || status.BlockHash != tip.BlockHash {
+		t.Fatalf("fixture carrier is not included at its observed tip: tip_height=%d included_height=%d hash_match=%t",
+			tip.Height, status.BlockHeight, status.BlockHash == tip.BlockHash)
+	}
+	utxo, err := evidence.GetUTXO(point)
+	if err != nil || utxo == nil {
+		t.Fatalf("read confirmed fixture carrier UTXO: %v", err)
+	}
+	output, err := store.LoadOutput(point)
+	if err != nil || !rgb11SnapshotOutputMatchesUTXO(output, utxo) {
+		t.Fatalf("fixture carrier observation does not match the original projection: %v", err)
+	}
+	depth := tip.Height - status.BlockHeight + 1
+	if proof.Confirmations != depth {
+		t.Fatalf("fixture proof depth differs from its chain placement: proof=%d chain=%d", proof.Confirmations, depth)
+	}
+	statusCopy, utxoCopy := *status, *utxo
+	statusCopy.Confirmations, utxoCopy.Confirmations = depth, depth
+	evidence.setStatus(txid, statusCopy)
+	evidence.mu.Lock()
+	evidence.utxos[point] = &utxoCopy
+	evidence.mu.Unlock()
+	return depth
+}
+
 func TestRGB11SnapshotFailureRevokesLiveReadiness(t *testing.T) {
 	for _, path := range []string{"internal", "public"} {
 		t.Run(path, func(t *testing.T) {
@@ -98,11 +162,18 @@ func TestRGB11SnapshotFailureRevokesLiveReadiness(t *testing.T) {
 					manager.rgbManager.scopeStates.stopReconciliations()
 					recipient.rgbManager.scopeStates.stopReconciliations()
 					ctx := context.Background()
+					targetPoint := rgb11GenericFixtureSource(t, manager, imported)
+					targetDepth := alignSnapshotCarrierDepth(t, manager.rgbManager.projectionStore, evidence,
+						targetPoint, imported.AssetName)
 					if !manager.accountManagedRecoveryConfigured() {
 						t.Fatal("public fixture is not recovery-configured")
 					}
 					if err := manager.SyncAccountManagementState(ctx); err != nil {
 						t.Fatalf("complete healthy RGB module backup before the fault: %v", err)
+					}
+					if kind == "read_unavailable" {
+						// Exercise the full snapshot prefix read even when the wallet is idle.
+						ctx = context.WithValue(ctx, rgb11ReplayKey{}, true)
 					}
 					healthyResult, err := manager.RefreshRGB11State(ctx)
 					if err != nil {
@@ -180,6 +251,10 @@ func TestRGB11SnapshotFailureRevokesLiveReadiness(t *testing.T) {
 					}
 					badOutpoint := proofs[0].OutPoint
 					if kind == "invalid_proof" {
+						if badOutpoint != targetPoint || proofs[0].AssetName != imported.AssetName ||
+							proofs[0].Confirmations != targetDepth {
+							t.Fatal("healthy snapshot proof differs from the fixture carrier and its observed depth")
+						}
 						healthyProofLock := beforeLocks[badOutpoint]
 						if healthyProofLock == nil || healthyProofLock.Reason != sdkcommon.UtxoLockRGB || healthyProofLock.ReservationID != "" {
 							t.Fatalf("fixture proof carrier is not at a healthy RGB lock baseline: outpoint=%s lock=%+v", badOutpoint, healthyProofLock)
@@ -189,11 +264,22 @@ func TestRGB11SnapshotFailureRevokesLiveReadiness(t *testing.T) {
 					hits := func() int { return 0 }
 					var snapshotFault *rgb11SnapshotReadFailureDB
 					var proofFault *rgb11SnapshotProofReadFailureDB
+					defer func() {
+						manager.db = originalDB
+						manager.rgbManager = originalRuntime
+						originalRuntime.evidence = evidence
+					}()
 					if kind == "invalid_proof" {
-						fault := &rgb11SnapshotProofReadFailureDB{KVDB: originalDB, outpoint: proofs[0].OutPoint, validationHash: proofs[0].ValidationHash}
+						fault := &rgb11SnapshotProofReadFailureDB{
+							KVDB: originalDB, key: "rgb11-" + scope + "-proof-" + badOutpoint + "-" + proofs[0].AssetName.String(),
+							validationHash: proofs[0].ValidationHash,
+						}
+						if fault.validationHash == "" || bytes.Count(beforeRawDBRows[fault.key], []byte(fault.validationHash)) != 1 {
+							t.Fatal("fault target must match one proof record in the original store")
+						}
 						proofFault = fault
 						manager.db = fault
-						hits = func() int { return fault.hits }
+						hits = func() int { return fault.readHits + fault.batchHits }
 					} else {
 						wantErr = errors.New("temporary local RGB snapshot read unavailable")
 						fault := &rgb11SnapshotReadFailureDB{KVDB: originalDB, prefix: []byte("rgb11-" + rgb11StorageScope(manager.status.CurrentWallet, manager.status.CurrentAccount) + "-"), failure: wantErr}
@@ -206,8 +292,13 @@ func TestRGB11SnapshotFailureRevokesLiveReadiness(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					manager.rgbManager.scopeStates = originalRuntime.scopeStates
-					manager.rgbManager.consistencyStatus = originalRuntime.consistencyStatus
+					if proofFault == nil {
+						manager.rgbManager.scopeStates = originalRuntime.scopeStates
+						manager.rgbManager.consistencyStatus = originalRuntime.consistencyStatus
+					} else {
+						// The original runtime remains available for the durable-state audit.
+						manager.rgbManager.scopeStates.stopReconciliations()
+					}
 					if err := manager.rgbManager.selectRGB11Scope(); err != nil {
 						t.Fatal(err)
 					}
@@ -217,16 +308,42 @@ func TestRGB11SnapshotFailureRevokesLiveReadiness(t *testing.T) {
 						snapshotFault.armed = true
 						t.Cleanup(func() { snapshotFault.armed = false })
 					}
+					var readsBeforeRefresh int
 					if proofFault != nil {
-						// Arm only after manager/scope setup so the injection targets refresh.
+						// Establish publication with the same runtime and store used for the fault and retry.
+						healthyResult, err = manager.RefreshRGB11State(ctx)
+						if err != nil || healthyResult == nil {
+							t.Fatalf("healthy public refresh on fault runtime: %v", err)
+						}
+						published, err := faultRuntime.publishedView()
+						if err != nil || published == nil || len(published.faults) != 0 {
+							t.Fatalf("fault runtime did not publish a healthy baseline: %v", err)
+						}
+						healthyState, err := manager.GetRGB11State()
+						if err != nil || healthyState == nil || healthyState.ConsistencyStatus != "ok" ||
+							!state.AvailableAssets.Equal(healthyState.AvailableAssets) {
+							t.Fatalf("fault runtime did not expose the original healthy balance: %v", err)
+						}
+						baseline, _, err := faultRuntime.exportRGB11WalletSnapshot(walletID)
+						if err != nil || !reflect.DeepEqual(baseline, before) {
+							t.Fatalf("fault runtime did not read the original healthy backup: %v", err)
+						}
 						proofFault.enabled = true
 						t.Cleanup(func() { proofFault.enabled = false })
+						beforeState := proofFault.batchHits
+						observed, err := manager.GetRGB11State()
+						t.Logf("local failure path=%s step=detailed-state batch_hits=%d", path, proofFault.batchHits-beforeState)
+						if proofFault.batchHits <= beforeState || err != nil || observed == nil || observed.ConsistencyStatus != "broken" {
+							t.Fatalf("detailed state did not observe the exact proof fault: state_present=%t err=%v", observed != nil, err)
+						}
+						faults := faultRuntime.rgb11ScopeState().ProofFaults
+						if len(faults) != 1 || faults[0].OutPoint != badOutpoint ||
+							faults[0].AssetName != proofs[0].AssetName || !errors.Is(faults[0].Cause, wantErr) {
+							t.Fatal("detailed state reported a different proof fault")
+						}
+						readsBeforeRefresh = proofFault.readHits
 					}
-					defer func() {
-						manager.db = originalDB
-						manager.rgbManager = originalRuntime
-						originalRuntime.evidence = evidence
-					}()
+					hitsBeforeRefresh := hits()
 					var result *RGB11RefreshResult
 					var refreshErr error
 					if path == "public" {
@@ -234,10 +351,14 @@ func TestRGB11SnapshotFailureRevokesLiveReadiness(t *testing.T) {
 					} else {
 						result, refreshErr = manager.rgbManager.RefreshRGB11State(ctx)
 					}
-					if hits() == 0 || !errors.Is(refreshErr, wantErr) {
-						t.Fatalf("wrong local failure: hits=%d err=%v", hits(), refreshErr)
+					t.Logf("local failure path=%s step=refresh kind=%s hits=%d", path, kind, hits()-hitsBeforeRefresh)
+					if hits() <= hitsBeforeRefresh || !errors.Is(refreshErr, wantErr) {
+						t.Fatalf("wrong local failure: hits=%d->%d err=%v", hitsBeforeRefresh, hits(), refreshErr)
 					}
 					if kind == "invalid_proof" {
+						if proofFault.readHits <= readsBeforeRefresh {
+							t.Fatal("refresh did not read the fault through its exact-key window")
+						}
 						if result == nil {
 							t.Fatal("invalid proof lost its partial refresh diagnostic")
 						}
@@ -264,11 +385,13 @@ func TestRGB11SnapshotFailureRevokesLiveReadiness(t *testing.T) {
 						// Restore only readability. The public getter can now re-read intact proofs.
 						snapshotFault.armed = false
 					}
+					hitsBeforeState := hits()
 					failedState, stateErr := manager.GetRGB11State()
 					if stateErr != nil || failedState == nil {
 						t.Fatalf("history read failed: %v", stateErr)
 					}
-					t.Logf("local failure path=%s kind=%s available_count=%d consistency=%s hits=%d", path, kind, len(failedState.AvailableAssets), failedState.ConsistencyStatus, hits())
+					t.Logf("local failure path=%s step=post-refresh-state kind=%s available_count=%d consistency=%s hits=%d",
+						path, kind, len(failedState.AvailableAssets), failedState.ConsistencyStatus, hits()-hitsBeforeState)
 					if snapshotFault != nil {
 						if !state.AvailableAssets.Equal(failedState.AvailableAssets) || !reflect.DeepEqual(state.Proofs, failedState.Proofs) {
 							t.Fatal("restored DB reads did not expose original balances and proofs")
@@ -318,12 +441,13 @@ func TestRGB11SnapshotFailureRevokesLiveReadiness(t *testing.T) {
 						t.Fatal("snapshot fault changed typed proof/output/transfer records")
 					}
 					if kind == "invalid_proof" {
-						hitsBeforeBackup := hits()
-						backupSnapshot, _, backupErr := originalRuntime.exportRGB11WalletSnapshot(walletID)
-						if hits() <= hitsBeforeBackup || backupSnapshot != nil ||
+						hitsBeforeBackup := proofFault.batchHits
+						backupSnapshot, _, backupErr := faultRuntime.exportRGB11WalletSnapshot(walletID)
+						t.Logf("local failure path=%s step=backup batch_hits=%d", path, proofFault.batchHits-hitsBeforeBackup)
+						if proofFault.batchHits <= hitsBeforeBackup || backupSnapshot != nil ||
 							!errors.Is(backupErr, rgb11wallet.ErrInvalidProof) {
 							t.Fatalf("complete backup did not reject injected invalid proof %s: hits=%d->%d snapshot_present=%t err=%v",
-								proofs[0].OutPoint, hitsBeforeBackup, hits(), backupSnapshot != nil, backupErr)
+								proofs[0].OutPoint, hitsBeforeBackup, proofFault.batchHits, backupSnapshot != nil, backupErr)
 						}
 					} else {
 						after, _, backupErr := faultRuntime.exportRGB11WalletSnapshot(walletID)

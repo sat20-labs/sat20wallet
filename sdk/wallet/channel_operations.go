@@ -264,11 +264,10 @@ func (p *Manager) BatchUnlockFromChannelV2(channelId string, destAddr []string, 
 			MoreData:        moreData,
 		},
 		RevocationInfo: RevocationInfo{
-			RGBRecoveryJournal: true,
-			ChannelEvidence:    channelEvidence,
-			OldChannel:         oldChannel,
-			Channel:            channel,
-			FeeRate:            p.GetFeeRate(),
+			ChannelEvidence: channelEvidence,
+			OldChannel:      oldChannel,
+			Channel:         channel,
+			FeeRate:         p.GetFeeRate(),
 		},
 		TickerInfo: tickerInfo,
 	}
@@ -402,12 +401,11 @@ func (p *Manager) LockToChannel(channelId string, assetName string, amt string,
 			Amt:             dAmt,
 		},
 		RevocationInfo: RevocationInfo{
-			RGBRecoveryJournal: ordinary,
-			ChannelEvidence:    channelEvidence,
-			OldChannel:         oldChannel,
-			Channel:            channel,
-			FeeRate:            p.GetFeeRate(),
-			RevealPrivKey:      revealPrivKey,
+			ChannelEvidence: channelEvidence,
+			OldChannel:      oldChannel,
+			Channel:         channel,
+			FeeRate:         p.GetFeeRate(),
+			RevealPrivKey:   revealPrivKey,
 		},
 		TickerInfo: tickerInfo,
 	}
@@ -1557,7 +1555,7 @@ func (p *Manager) channelOutsideAssets(channel *Channel, stakeAsset string) (ind
 			}
 		}
 		for _, asset := range output.Assets {
-			if _, private := stpAssetProtocols.byName[asset.Name.Protocol].(stpExpansionInventoryAdapter); private {
+			if _, private := stpAssetProtocols.byName[asset.Name.Protocol].(STPAssetExpansionFunding); private {
 				continue
 			}
 			if err := outside.Add(&asset); err != nil {
@@ -1814,16 +1812,9 @@ func (p *Manager) installDKVSChannel(candidate, current *Channel, owner common.W
 	if p.utxoLockerL1 == nil && len(stpProtectedInputs(&candidate.ChannelInDB)) != 0 {
 		return nil, fmt.Errorf("channel backup cannot restore protected inputs without the L1 locker")
 	}
-	if err := p.saveRuntimeChannel(candidate, canStoreRGBChan(&candidate.ChannelInDB)); err != nil {
+	candidate, err = p.installStoredFrame(candidate, current)
+	if err != nil {
 		return nil, err
-	}
-	if candidate.Status == CS_READY {
-		candidate.stripOwnedRGBLive()
-	}
-	if current != nil {
-		current.ChannelInDB, current.PeerRPC, current.localWallet = candidate.ChannelInDB, candidate.PeerRPC, candidate.localWallet
-		current.rgbOwnerRef.Store(candidate.rgbOwnerRef.Load())
-		candidate = current
 	}
 	if candidate.Status > CS_CLOSED {
 		p.installChannelLocked(candidate)

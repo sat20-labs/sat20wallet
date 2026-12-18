@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { expect } from '@playwright/test'
@@ -14,6 +15,8 @@ const pwaRoot = fileURLToPath(new URL('../../', import.meta.url))
 const offlineBalanceCase = 'RGB PWA: local NIA balance survives an unavailable public Bitcoin summary'
 export const rgbOfficialOutCase = 'RGB PWA: original CLI no-expiry invoice is rejected before a transfer is saved'
 export const rgbOfficialAcceptCase = 'RGB PWA: official CLI accepts the confirmed no-expiry invoice transfer'
+export const rgbOfficialReturnCase = 'RGB PWA: official CLI returns the NIA it received from the issuing wallet'
+export const rgbOfficialBlindCase = 'RGB PWA: clean official CLI no-expiry Blind transfer survives a cold reopen'
 import { rgbChildInvoiceCase, runRgbChildInvoice } from './rgb-child-invoice-e2e.mjs'
 export const rgbColdCheckpointCase = 'RGB PWA: first Witness receive settles after a same-backup cold reopen with a canonical local checkpoint'
 export const rgbColdProbeCases = Object.freeze([
@@ -23,6 +26,12 @@ export const rgbColdProbeCases = Object.freeze([
 
 export const rgbScopeCase = 'RGB PWA: NIA Direct between roots keeps the created subaccount separate'
 export const rgbPriBackupCase = 'RGB PWA: account backup restores exact RGB holdings and history in a clean browser'
+export const rgbOrdinarySendCases = Object.freeze([
+  'RGB PWA: ordinary IFA Direct sends 10 and preserves inflation control',
+  'RGB PWA: ordinary IFA manual Witness sends 10 and preserves inflation control',
+  'RGB PWA: first ordinary UDA Direct sends its single allocation',
+  'RGB PWA: first ordinary UDA manual Witness sends its single allocation',
+])
 export const requiredPwaRgbCases = [
   'RGB PWA: NIA manual batch review receipt cancellation and pending resume',
   'RGB PWA: IFA issue and inflation through actual forms',
@@ -323,12 +332,19 @@ export async function runPwaRgbCases(t, fixture) {
     await close(form)
     await expect(card(page, asset)).toBeVisible()
   }
-  const receive = async (page, asset, amount, mode = 'witness', transport = 'manual', normalOnly = false) => {
+  const receive = async (page, asset, amount, mode = 'witness', transport = 'manual', normalOnly = false, verifyDefaults = false) => {
     await button(card(page, asset), messages.l1AssetsTabs.receive).click()
     const form = dialog(page, inv.title)
     await form.locator('input').first().fill(amount)
-    await form.locator('select:has(option[value="witness"])').selectOption(mode)
-    await form.locator('select:has(option[value="manual"])').selectOption(transport)
+    const modeSelect = form.locator('select:has(option[value="witness"])')
+    const transportSelect = form.locator('select:has(option[value="manual"])')
+    if (verifyDefaults) {
+      await expect(modeSelect).toHaveValue(mode)
+      await expect(transportSelect).toHaveValue(transport)
+    } else {
+      await modeSelect.selectOption(mode)
+      await transportSelect.selectOption(transport)
+    }
     if (transport === 'proxy') {
       assert.ok(fixture.rgbProxy, 'the real RGB relay must be provided')
       await expect(form.locator('input').nth(1)).toBeVisible()
@@ -350,13 +366,13 @@ export async function runPwaRgbCases(t, fixture) {
     await close(form)
     return result
   }
-  const receivePackage = async (page, asset, request, data, keepOpen = false) => {
+  const receiveFile = async (page, asset, request, file, keepOpen = false) => {
     await button(card(page, asset), messages.l1AssetsTabs.receive).click()
     const form = dialog(page, inv.title)
     await form.locator('select:has(option[value=' + JSON.stringify(request.id) + '])').selectOption(request.id)
     await expect(form.locator('textarea[readonly]').first()).toHaveValue(request.invoice)
     await expect(form.getByText(inv.validateFilesHelp, { exact: true })).toBeVisible()
-    await form.locator('input[type=file]').setInputFiles({ name: 'pwa-transfer.asc', mimeType: 'text/plain', buffer: Buffer.from(data, 'base64') })
+    await form.locator('input[type=file]').setInputFiles(file)
     const result = await observe(page, 'prepareRGB11Consignment', () => button(form, tr.prepareReceive).click())
     assert.equal(Boolean(result.receipt), true)
     await expect(form.locator('textarea[readonly]').last()).toHaveValue(result.receipt)
@@ -364,6 +380,9 @@ export async function runPwaRgbCases(t, fixture) {
     if (!keepOpen) await close(form)
     return result
   }
+  const receivePackage = (page, asset, request, data, keepOpen = false) => receiveFile(page, asset, request, {
+    name: 'pwa-transfer.asc', mimeType: 'text/plain', buffer: Buffer.from(data, 'base64'),
+  }, keepOpen)
   const checkRecipients = async (page, form, prepared, displayName) => {
     for (const [index, recipient] of prepared.recipients.entries()) {
       const row = form.getByRole('listitem').nth(index)
@@ -660,8 +679,382 @@ export async function runPwaRgbCases(t, fixture) {
       sent: outgoing.broadcast.tx_id, recovered_carrier: point, spent: spend.broadcast.tx_id,
       recovered: '20', final_owner: '15', final_peer: '85' } }
   }
+
+  const ordinarySends = async () => {
+    assert.ok(network === 'regtest' && fixture.rgbOrdinarySend === true && fixture.realBitcoinControl === true)
+    assert.deepEqual(t.selectedCases, rgbOrdinarySendCases)
+    const { rgbProxyEvidence: { ownedURL, chainSnapshot, localAssetLocks } } = await import('./rgb-proxy-invoice-e2e.mjs')
+    const core = ownedURL(fixture.control_url, ['http:'])
+    const electrs = ownedURL(fixture.rgbOrdinaryEsplora, ['http:'])
+    assert.equal(core.pathname, '/')
+    assert.equal(electrs.pathname, '/')
+    assert.notEqual(core.origin, electrs.origin)
+    const endpoints = new Set([fixture.config.IndexerL1, fixture.config.SlaveIndexerL1].filter(item => item?.Host)
+      .map(({ Scheme, Host, Proxy }) => {
+        assert.equal(String(Proxy).replace(/^\/+|\/+$/g, ''), 'btc/regtest')
+        return ownedURL(Scheme + '://' + Host + '/btc/regtest/v3/bitcoin/tx/broadcast', ['http:']).href
+      }))
+    assert.ok(endpoints.size > 0)
+    const txPattern = /^[0-9a-f]{64}$/
+    const pointPattern = /^[0-9a-f]{64}:(0|[1-9][0-9]*)$/
+    const get = path => fetch(new URL(path, electrs), { redirect: 'error', signal: AbortSignal.timeout(15_000) })
+    const json = async path => {
+      const reply = await get(path)
+      assert.ok(reply.ok, 'owned Electrs evidence read failed')
+      return reply.json()
+    }
+    const outspend = point => {
+      assert.match(point, pointPattern)
+      const [txid, vout] = point.split(':')
+      return json('/tx/' + txid + '/outspend/' + vout)
+    }
+    const checkUnspent = async (point, script) => {
+      assert.match(point, pointPattern)
+      const [txid, vout] = point.split(':')
+      const tx = await json('/tx/' + txid)
+      const output = tx.vout[Number(vout)]
+      assert.ok(tx.txid === txid && tx.status.confirmed === true &&
+        output?.scriptpubkey === script && Number.isSafeInteger(output.value) && output.value > 0)
+      assert.equal((await outspend(point)).spent, false)
+    }
+    const holding = (state, asset) => state.assets.find(row => row.asset === asset.asset && row.contract_id === asset.contract_id)
+    const amounts = (state, asset) => {
+      const row = holding(state, asset)
+      return [row?.available ?? '0', row?.pending ?? '0']
+    }
+    const healthy = row => row.reason === 'rgb' && !row.damaged && !row.verification_pending
+    const exactCarrier = (state, asset, amount) => {
+      assert.equal(state.lock_scope.network, 'regtest')
+      assert.equal(state.lock_scope.account_index, 0)
+      const rows = localAssetLocks(state, asset).filter(healthy)
+      assert.equal(rows.length, 1, 'expected one healthy RGB carrier in the original account')
+      assert.ok(rows[0].assets.some(item => item.asset === asset.asset && item.amount === amount))
+      assert.match(rows[0].outpoint, pointPattern)
+      return rows[0].outpoint
+    }
+    const noCredit = async (page, asset, request) => {
+      const state = await view(page)
+      assert.equal(amounts(state, asset)[0], '0', 'validation and delivery must not credit spendable RGB before confirmation')
+      if (request) assert.ok(state.receives.some(row => row.id === request.id && row.status !== 'completed'))
+    }
+    const jobs = [
+      { pair: 'directWallets', kind: 'IFA', ticker: 'PWAIFD', amount: '10', change: '90' },
+      { pair: 'rgbWallets', kind: 'IFA', ticker: 'PWAIFW', amount: '10', change: '90' },
+      { pair: 'directWallets', kind: 'UDA', ticker: 'PWAUDD', amount: '1', change: '0' },
+      { pair: 'rgbWallets', kind: 'UDA', ticker: 'PWAUDW', amount: '1', change: '0' },
+    ]
+    const actors = [fixture.directWallets, fixture.rgbWallets].flatMap(pair => [pair?.sender, pair?.recipient])
+    assert.ok(actors.every(actor => actor?.address && /^bcrt1p[0-9a-z]+$/.test(actor.address) &&
+      /^5120[0-9a-f]{64}$/.test(actor.pk_script) && Number(actor.account_index || 0) === 0))
+    assert.equal(new Set(actors.map(actor => actor.address)).size, 4, 'the two lanes require four independently funded roots')
+
+    const sessions = new Map()
+    const open = async key => {
+      if (sessions.has(key)) return sessions.get(key)
+      const pair = fixture[key]
+      const from = await fresh(pair.sender)
+      const to = await fresh(pair.recipient)
+      if (key === 'directWallets') {
+        // Direct uses the original active-account mailbox registration.
+        for (const [page, actor] of [[from, pair.sender], [to, pair.recipient]]) {
+          await setupAccount(t, page, actor.password)
+        }
+        await refreshed(to)
+      }
+      const submitted = []
+      const expected = []
+      let unreadable = false
+      const watch = request => {
+        if (request.method() !== 'POST' || !endpoints.has(request.url())) return
+        try {
+          const body = request.postData()
+          assert.ok(body && body.length <= (8 << 20))
+          const { raw_tx: rawTx } = JSON.parse(body)
+          assert.ok(typeof rawTx === 'string' && rawTx.length % 2 === 0 && /^[0-9a-f]+$/i.test(rawTx))
+          submitted.push(Transaction.fromHex(rawTx).getId())
+        } catch { unreadable = true }
+      }
+      const contexts = [from.context(), to.context()]
+      for (const context of contexts) context.on('request', watch)
+      const checkPosts = () => {
+        assert.equal(unreadable, false, 'the actual Bitcoin broadcast request must be readable')
+        assert.deepEqual(submitted, expected, 'each original transaction must be posted exactly once')
+      }
+      const session = { pair, from, to, expected, checkPosts,
+        stop: () => contexts.forEach(context => context.off('request', watch)) }
+      sessions.set(key, session)
+      return session
+    }
+
+    const confirmClick = async (page, method, confirm, feedback) => {
+      await expect(confirm).toBeEnabled()
+      let started, firstFeedback
+      const result = await observe(page, method, async () => {
+        started = performance.now()
+        await Promise.all([confirm.click(), feedback().then(() => { firstFeedback = performance.now() })])
+      }, null)
+      return { result, started, firstFeedback }
+    }
+    const operation = async (page, id, txid) => {
+      await button(page.getByRole('navigation'), messages.navigation.setting).click()
+      await button(page, messages.pwaUi.settings.logs).click()
+      const row = page.locator('details[data-transfer-id=' + JSON.stringify(id) + ']')
+      await expect(row).toHaveCount(1, { timeout: poll.timeout })
+      await row.locator('summary').click()
+      await expect(row.locator('summary')).toContainText(messages.walletComponents.states_completed, { timeout: poll.timeout })
+      await checkBitcoinReference(row, txid)
+      await button(page.getByRole('navigation'), messages.navigation.home).click()
+      await button(page, 'RGB').click()
+    }
+    const seenContracts = new Set(), seenTransactions = new Set()
+    try {
+      for (const [index, job] of jobs.entries()) {
+        await t.check(rgbOrdinarySendCases[index], async () => {
+          const session = await open(job.pair)
+          const { from, to, pair, expected, checkPosts } = session
+          const { kind, ticker, amount, change } = job
+          const direct = job.pair === 'directWallets'
+          t.markOrdinaryPhase('asset-setup')
+          const issued = await issue(from, kind, ticker)
+          const { asset } = issued
+          assert.equal(asset.kind, kind)
+          assert.ok(!seenContracts.has(asset.contract_id), 'each leaf must issue its own contract')
+          seenContracts.add(asset.contract_id)
+          await importContract(to, issued, true)
+          const fromBefore = await view(from)
+          assert.deepEqual(amounts(fromBefore, asset), [kind === 'IFA' ? '100' : '1', '0'])
+          assert.deepEqual(amounts(await view(to), asset), ['0', '0'])
+          assert.ok(!fromBefore.transfers.some(row => row.recipients.some(recipient => recipient.amount.asset === asset.asset)))
+          const source = exactCarrier(fromBefore, asset, kind === 'IFA' ? '100' : '1')
+          await checkUnspent(source, pair.sender.pk_script)
+          let right, control
+          if (kind === 'IFA') {
+            control = { asset: asset.asset.replace(/^rgb11:f:/, 'rgb11:control:') }
+            assert.notEqual(control.asset, asset.asset)
+            right = exactCarrier(fromBefore, control, '20')
+            assert.notEqual(right, source)
+            assert.equal(holding(fromBefore, asset).can_inflate, true)
+            await checkUnspent(right, pair.sender.pk_script)
+          }
+          const before = await chainSnapshot(core)
+          assert.deepEqual(before.pending_txids, [], 'each leaf must start with an idle owned Bitcoin mempool')
+          await expect.poll(async () => {
+            const response = await get('/blocks/tip/hash')
+            return response.ok ? (await response.text()).trim() : ''
+          }, poll).toBe(before.hash)
+          checkPosts()
+
+          let request, receiptPoint, id, txid, start, feedback, actionable, destination
+          if (direct) {
+            t.markOrdinaryPhase('direct-preview')
+            const review = messages.assetOperationDialog
+            const confirmDialog = dialog(from, review.pleaseConfirm)
+            await button(card(from, asset), messages.l1AssetsTabs.send).click()
+            const form = from.getByRole('dialog')
+            destination = pair.recipient.address
+            await form.getByPlaceholder(review.enterAddress, { exact: true }).fill(destination)
+            await form.getByPlaceholder(review.enterAmount, { exact: true }).fill(amount)
+            const preview = await observe(from, 'previewAssetSend', () => button(form, review.confirm).click())
+            assert.ok(preview.previewId && Number(preview.feeSats) > 0)
+            await expect(confirmDialog.getByText(destination, { exact: true })).toBeVisible()
+            await expect(confirmDialog.getByText(review.amount, { exact: true }).locator('+ dd')).toHaveText(new RegExp('^' + amount + '(?:\\s+.+)?$'))
+            await expect(confirmDialog.getByText(preview.feeSats + ' sats', { exact: true })).toBeVisible()
+            checkPosts()
+            await noCredit(to, asset)
+            const confirm = button(confirmDialog, review.confirm)
+            t.markOrdinaryPhase('broadcast')
+            const measured = await confirmClick(from, 'sendAssets', confirm, () => Promise.any([
+              expect(confirm).toBeDisabled({ timeout: poll.timeout }),
+              expect(confirmDialog).toBeHidden({ timeout: poll.timeout }),
+            ]))
+            start = measured.started; feedback = measured.firstFeedback
+            const submitted = measured.result
+            assert.ok(submitted.code === 0 || submitted.data?.code === 'ASSET_SEND_PENDING', 'original Direct submit failed')
+            assert.ok(await from.evaluate(({ destination, asset, amount, preview }) => {
+              const args = window.__rgbPageArgs
+              return args[0] === destination && args[1] === asset && args[2] === amount && args[4] === preview
+            }, { destination, asset: asset.asset, amount, preview: preview.previewId }))
+            await expect(confirmDialog).toBeHidden()
+            await expect(button(from.getByRole('tabpanel', { name: 'Bitcoin', exact: true }), messages.common.refresh)).toBeEnabled()
+            actionable = performance.now()
+            id = preview.previewId.split('/').at(-1)
+            let pending
+            await expect.poll(async () => {
+              pending = (await view(from)).transfers.find(row => row.id === id)
+              return pending?.status
+            }, poll).toBe('pending_chain')
+            txid = pending.tx_id
+            if (submitted.code === 0) assert.equal(submitted.data.txId, txid)
+          } else {
+            t.markOrdinaryPhase('invoice-validation')
+            request = await receive(to, asset, amount, 'witness', 'manual', true, true)
+            assert.ok(request.invoice && request.status === 'waiting' && request.amount.asset === asset.asset &&
+              request.amount.amount === amount)
+            destination = request.invoice
+            const { form, prepared } = await prepare(from, asset, [request], false, issued.displayName)
+            id = prepared.id
+            txid = prepared.tx_id
+            assert.match(txid, txPattern)
+            assert.ok(prepared.recipients.length === 1 && prepared.recipients[0].destination === request.invoice)
+            const files = await observe(from, 'exportRGB11Transfer', () => button(form, tr.downloadConsignment).click())
+            const packages = files.filter(item => item.recipient_index === 0 && item.file.name.endsWith('.asc') && item.file.data)
+            assert.equal(packages.length, 1)
+            const received = await receivePackage(to, asset, request, packages[0].file.data, true)
+            assert.ok(received.id === request.id && received.invoice === request.invoice &&
+              received.tx_id === txid && received.status === 'awaiting_confirmation' && received.receipt)
+            const receipt = JSON.parse(received.receipt)
+            assert.ok(receipt.stage === 'validated-awaiting-broadcast' && receipt.contract_id === asset.contract_id &&
+              receipt.witness_txid === txid && receipt.invoice_hash === createHash('sha256').update(request.invoice).digest('hex') &&
+              receipt.amount_raw === (BigInt(amount) * 10n ** BigInt(asset.precision)).toString())
+            receiptPoint = receipt.recipient_outpoint
+            assert.match(receiptPoint, pointPattern)
+            assert.ok(receiptPoint.startsWith(txid + ':'))
+            checkPosts()
+            assert.deepEqual(await chainSnapshot(core), before, 'receipt validation must leave the original mempool unchanged')
+            await noCredit(to, asset, request)
+
+            const confirm = button(form, inv.confirmAndBroadcast)
+            await expect(confirm).toBeDisabled()
+            await form.getByPlaceholder(tr.pasteRecipientSummary, { exact: true }).fill(received.receipt)
+            const pendingStatus = form.getByRole('status').filter({ hasText: messages.walletComponents.states_pending_chain })
+            t.markOrdinaryPhase('broadcast')
+            const measured = await confirmClick(from, 'confirmRGB11Transfer', confirm, () => Promise.any([
+              expect(confirm).toBeDisabled({ timeout: poll.timeout }),
+              expect(pendingStatus).toBeVisible({ timeout: poll.timeout }),
+            ]))
+            start = measured.started; feedback = measured.firstFeedback
+            assert.equal(measured.result.code, 0, 'the original receipt must confirm the ordinary send')
+            const sent = measured.result.data
+            assert.ok(sent.id === id && sent.tx_id === txid && sent.status === 'pending_chain')
+            await expect(pendingStatus).toBeVisible({ timeout: poll.timeout })
+            await expect(form.getByRole('button', { name: 'Close', exact: true }).last()).toBeEnabled()
+            actionable = performance.now()
+            await close(form)
+          }
+          assert.match(txid, txPattern)
+          assert.ok(!seenTransactions.has(txid))
+          seenTransactions.add(txid)
+          expected.push(txid)
+          t.markOrdinaryPhase('chain-confirmation')
+          await expect.poll(async () => (await chainSnapshot(core)).pending_txids, poll).toEqual([txid])
+          const pending = await chainSnapshot(core)
+          assert.equal(pending.hash, before.hash)
+          assert.ok(!pending.confirmed_txids.includes(txid))
+          checkPosts()
+          await noCredit(to, asset, request)
+
+          const mining = performance.now()
+          const mined = await chainSnapshot(core, '/confirm-l1')
+          assert.equal(mined.height, before.height + 1)
+          assert.deepEqual(mined.pending_txids, [])
+          assert.deepEqual(mined.confirmed_txids.filter(value => !before.confirmed_txids.includes(value)), [txid])
+          await expect.poll(async () => {
+            const response = await get('/tx/' + txid + '/status')
+            if (!response.ok) return false
+            const status = await response.json()
+            return status.confirmed === true && status.block_height === mined.height && status.block_hash === mined.hash
+          }, poll).toBe(true)
+          const confirmation = performance.now()
+          const raw = await get('/tx/' + txid + '/hex')
+          assert.ok(raw.ok)
+          const tx = Transaction.fromHex((await raw.text()).trim())
+          assert.equal(tx.getId(), txid)
+          assert.ok(tx.ins.every(input => input.witness.length > 0))
+          const inputs = tx.ins.map(input => Buffer.from(input.hash).reverse().toString('hex') + ':' + input.index)
+          const vin = inputs.indexOf(source)
+          assert.ok(vin >= 0 && inputs.lastIndexOf(source) === vin)
+          const spent = await outspend(source)
+          assert.ok(spent.spent === true && spent.txid === txid && spent.vin === vin &&
+            spent.status.confirmed === true && spent.status.block_hash === mined.hash)
+
+          t.markOrdinaryPhase('settlement')
+          await balance(from, asset, change)
+          await balance(to, asset, amount)
+          const a = await view(from), b = await view(to)
+          assert.deepEqual(amounts(a, asset), [change, '0'])
+          assert.deepEqual(amounts(b, asset), [amount, '0'])
+          const credited = exactCarrier(b, asset, amount)
+          assert.ok(credited.startsWith(txid + ':'))
+          const output = tx.outs[Number(credited.split(':')[1])]
+          assert.ok(output?.value > 0)
+          if (direct) assert.equal(output.script.toString('hex'), pair.recipient.pk_script)
+          else assert.equal(credited, receiptPoint, 'the receiver must hold the precise output in its own validated receipt')
+          await checkUnspent(credited, output.script.toString('hex'))
+
+          if (change !== '0') {
+            const changePoint = exactCarrier(a, asset, change)
+            assert.ok(changePoint.startsWith(txid + ':') && changePoint !== credited)
+            assert.equal(tx.outs[Number(changePoint.split(':')[1])]?.script.toString('hex'), pair.sender.pk_script)
+            await checkUnspent(changePoint, pair.sender.pk_script)
+            assert.equal(exactCarrier(a, control, '20'), right)
+            assert.equal(holding(a, asset).can_inflate, true)
+            assert.equal(holding(b, asset).can_inflate, false)
+            assert.equal(localAssetLocks(b, control).length, 0)
+            await checkUnspent(right, pair.sender.pk_script)
+          } else {
+            assert.equal(localAssetLocks(a, asset).filter(healthy).length, 0)
+          }
+          for (const state of [a, b]) {
+            assert.ok(!state.locks.some(lock => lock.reason === 'pending-rgb' &&
+              (lock.outpoint === source || lock.outpoint.startsWith(txid + ':') || lock.transfer_ids.includes(id))),
+            'the completed send must release pending locks')
+          }
+          for (const [page, actor] of [[from, pair.sender], [to, pair.recipient]]) {
+            const locks = await walletCall(page, 'getAllLockedUtxo', actor.address)
+            assert.ok(!Object.hasOwn(locks, source), 'the spent RGB source must have no remaining wallet lock')
+          }
+          const senderCard = card(from, asset)
+          const senderAmount = senderCard.getByText(tr.availableAmount + ': ' + change, { exact: true })
+          if (kind === 'IFA') {
+            await expect(senderAmount).toBeVisible()
+          } else {
+            await expect(button(from, tr.issue)).toBeVisible()
+            await expect.poll(async () => (await senderCard.count()) === 0 || await senderAmount.isVisible(), poll).toBe(true)
+          }
+          t.markOrdinaryPhase('history')
+          const history = a.transfers.filter(row => row.id === id || row.tx_id === txid ||
+            row.recipients.some(recipient => recipient.amount.asset === asset.asset))
+          assert.equal(history.length, 1)
+          const [send] = history
+          assert.deepEqual([send.id, send.tx_id, send.status], [id, txid, 'completed'])
+          assert.ok(send.recipients.length === 1 && send.recipients[0].destination === destination)
+          assert.deepEqual(send.recipients.map(({ amount }) => [amount.asset, amount.amount]), [[asset.asset, amount]])
+          if (request) {
+            const receives = b.receives.filter(row => row.id === request.id || row.tx_id === txid || row.amount.asset === asset.asset)
+            assert.equal(receives.length, 1)
+            const [receive] = receives
+            assert.ok(receive.id === request.id && receive.tx_id === txid && receive.invoice === request.invoice && receive.status === 'completed')
+            const receiveForm = dialog(to, inv.title)
+            await expect(receiveForm.getByRole('status').filter({ hasText: messages.walletComponents.states_completed }))
+              .toBeVisible({ timeout: poll.timeout })
+            await close(receiveForm)
+          }
+          await expect(card(to, asset).getByText(tr.availableAmount + ': ' + amount, { exact: true })).toBeVisible()
+          await operation(from, id, txid)
+          checkPosts()
+          const final = await chainSnapshot(core)
+          assert.deepEqual(final.pending_txids, [])
+          assert.deepEqual(final.confirmed_txids.filter(value => !before.confirmed_txids.includes(value)), [txid])
+          return { metrics: { txid, recipient_outpoint: credited, sender_available: change, recipient_available: amount,
+            broadcast_count: 1, core_electrs_same_block: true,
+            submit_first_feedback_ms: Math.round(feedback - start), submit_ui_actionable_ms: Math.round(actionable - start),
+            chain_confirmation_ms: Math.round(confirmation - mining),
+            ...(right ? { sender_control: '20', recipient_control: '0' } : {}) } }
+        })
+      }
+      assert.equal(seenContracts.size, rgbOrdinarySendCases.length)
+      assert.equal(seenTransactions.size, rgbOrdinarySendCases.length)
+      for (const { checkPosts } of sessions.values()) checkPosts()
+    } finally {
+      for (const { stop } of sessions.values()) stop()
+    }
+  }
   let sender, receiver
   try {
+    if (fixture.rgbOrdinarySend) {
+      await ordinarySends()
+      return
+    }
     const selected = t.selectedCases || requiredPwaRgbCases
     if (t.rgbColdProbe) {
       const withCheckpoint = fixture.rgbColdCheckpoint === true
@@ -1023,12 +1416,14 @@ export async function runPwaRgbCases(t, fixture) {
       return
     }
     if (fixture.officialInvoiceOutPath) {
-      assert.ok(selected.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase].includes(selected[0]))
-      const accept = selected[0] === rgbOfficialAcceptCase
-      if (accept) assert.ok(!process.env.DEBUG && !process.env.PWDEBUG && !process.env.SAT20_PWA_DIAGNOSTIC,
+      assert.ok(selected.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase, rgbOfficialReturnCase, rgbOfficialBlindCase].includes(selected[0]))
+      const blind = selected[0] === rgbOfficialBlindCase
+      const accept = selected[0] === rgbOfficialAcceptCase || selected[0] === rgbOfficialReturnCase
+      const roundTrip = selected[0] === rgbOfficialReturnCase
+      if (accept || blind) assert.ok(!process.env.DEBUG && !process.env.PWDEBUG && !process.env.SAT20_PWA_DIAGNOSTIC,
         'official invoice-out requires browser debugging and diagnostics to be disabled')
       await t.check(selected[0], async () => {
-        const { runOfficialOut } = await import('./rgb-official-invoice-out-e2e.mjs')
+        const { runOfficialOut, runOfficialBlindPrepare } = await import('./rgb-official-invoice-out-e2e.mjs')
         sender = await fresh(actors.sender)
         const issued = await issue(sender, 'NIA', 'PWACLOUT')
         const coldReopen = async page => {
@@ -1070,8 +1465,11 @@ export async function runPwaRgbCases(t, fixture) {
           await button(page, 'RGB').click()
           await expect(card(page, issued.asset)).toBeVisible()
         }
+        if (blind) return runOfficialBlindPrepare(fixture, sender, issued, { button, card, close, coldReopen,
+          dialog, labels: tr, observe, view, invoiceLabels: inv })
         return runOfficialOut(fixture, sender, issued, { button, card, close, coldReopen, dialog, labels: tr, observe, view,
-          invoiceLabels: inv, refresh: messages.common.refresh }, accept)
+          receive, receiveFile, invoiceLabels: inv, refresh: messages.common.refresh,
+          completedLabel: messages.walletComponents.states_completed }, accept, roundTrip)
       })
       return
     }

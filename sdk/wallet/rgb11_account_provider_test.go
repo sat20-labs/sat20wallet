@@ -191,7 +191,7 @@ func (rgb11ManagedRecoveryEvidence) Broadcast([]byte) (string, error)         { 
 func seedRGB11DurableAccountRecoveryState(t *testing.T, manager *rgb11Manager) (
 	string, indexer.AssetName, string) {
 	t.Helper()
-	if manager == nil || manager.rgbManager == nil || manager.rgbManager.projectionStore == nil {
+	if manager == nil || manager.projectionStore == nil {
 		t.Fatal("RGB11 projection store is unavailable")
 	}
 	raw := []byte("durable-rgb11-account-managed-recovery")
@@ -209,7 +209,7 @@ func seedRGB11DurableAccountRecoveryState(t *testing.T, manager *rgb11Manager) (
 		OperationID: "managed-recovery-operation", AssignmentType: 4000,
 		AssignmentIndex: 0, StateClass: "fungible", SealDisclosure: []byte{1, 2, 3},
 	}
-	receipt, err := manager.rgbManager.projectionStore.ValidateAndStoreConsignment(
+	receipt, err := manager.projectionStore.ValidateAndStoreConsignment(
 		context.Background(), rgb11ManagedRecoveryValidator{receipt: &rgb11wallet.ValidationReceipt{
 			Version: 1, EngineBuildID: rgb11wallet.RGB11EngineBuildID,
 			ConsignmentHash: consignmentHash, ContractID: contractID, SchemaID: "managed-recovery-schema",
@@ -235,7 +235,7 @@ func seedRGB11DurableAccountRecoveryState(t *testing.T, manager *rgb11Manager) (
 		ConsignmentHash: consignmentHash, ValidationHash: receiptHash,
 		WitnessTxID: strings.Repeat("22", 32), Status: "settled", Confirmations: 1,
 	}
-	if err := manager.rgbManager.projectionStore.CommitProjection(output, asset, proof); err != nil {
+	if err := manager.projectionStore.CommitProjection(output, asset, proof); err != nil {
 		t.Fatal(err)
 	}
 	return outpoint, assetName, contractID
@@ -364,7 +364,7 @@ func TestRGB11AccountManagedProviderRejectsUnverifiableRecoveryClosure(t *testin
 	if rootTicker != seededTicker || string(rootTicker.Content) != string(ext) {
 		t.Fatalf("failed recovery import changed root ticker cache: %+v", rootTicker)
 	}
-	if proof, err := targetScoped.rgbManager.projectionStore.LoadProof(outpoint, assetName); err == nil && proof != nil {
+	if proof, err := targetScoped.projectionStore.LoadProof(outpoint, assetName); err == nil && proof != nil {
 		t.Fatal("unverifiable recovery imported proof despite failing validation")
 	}
 }

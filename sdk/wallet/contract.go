@@ -84,10 +84,10 @@ const (
 	INVOKE_API_DEPOSIT         string = "deposit"  // L1->L2  免费
 	INVOKE_API_WITHDRAW        string = "withdraw" // L2->L1  收
 	INVOKE_API_MINT            string = "mint"
-	INVOKE_API_STAKE           string = "stake"   // 如果是L1的stake，必须要有op_return携带invokeParam，否则会被认为是deposit
-	INVOKE_API_UNSTAKE         string = "unstake" // 可以unstake到一层
-	INVOKE_API_ADDLIQUIDITY    string = "addliq"  // 如果是L1，必须要有op_return携带invokeParam，否则会被认为是deposit
-	INVOKE_API_REMOVELIQUIDITY string = "removeliq"
+	INVOKE_API_STAKE           string = "stake"     // 如果是L1的stake，必须要有op_return携带invokeParam，否则会被认为是deposit
+	INVOKE_API_UNSTAKE         string = "unstake"   // 可以unstake到一层
+	INVOKE_API_ADDLIQUIDITY    string = "addliq"    // 仅 L2
+	INVOKE_API_REMOVELIQUIDITY string = "removeliq" // 仅 L2
 	INVOKE_API_PROFIT          string = "profit"
 	INVOKE_API_RECYCLE         string = "recycle"
 	INVOKE_API_REWARD          string = "reward"
@@ -526,6 +526,7 @@ type InvokeItem struct {
 
 	OrderType      int //
 	UtxoId         uint64
+	AnchorPos      uint64 `json:"-"` // 充值的 L2 位置，UtxoId 仍是 L1 来源位置
 	OrderTime      int64
 	AssetName      string
 	ServiceFee     int64
@@ -1052,6 +1053,9 @@ type ContractRuntimeBase struct {
 	LocalPubKey    []byte
 	RemotePubKey   []byte
 	CoreNodePubKey []byte // 提供合约创建的核心节点的pubkey
+	// 本地验证过的 L1 来源。待确认记录不参与 InvokeCount 和状态根。
+	writes          *orderWrites
+	PendingDeposits map[string]*InvokeItem `json:"-"`
 	// --- 同步修改 SetWithPeer
 
 	history     map[string]*InvokeItem // key:utxo 单独记录数据库，区块缓存, 6个区块以后，并且已经成交的可以删除
@@ -2259,6 +2263,10 @@ func (p *ContractRuntimeBase) PreprocessInvokeData(data *InvokeDataInBlock) erro
 			}
 
 			_, err = p.runtime.VerifyAndAcceptInvokeItem(tx, data.Height)
+			if errors.Is(err, ErrL1InvokeRetry) {
+				p.CurrBlockL1 = data.Height - 1
+				return err
+			}
 			if err == nil {
 				Log.Infof("%s invoke %s succeed", p.RelativePath(), tx.Tx.TxID())
 				bUpdate = true
@@ -2268,7 +2276,10 @@ func (p *ContractRuntimeBase) PreprocessInvokeData(data *InvokeDataInBlock) erro
 		}
 		if bUpdate {
 			p.refreshTime = 0
-			p.stp.SaveReservation(p.resv)
+			if err := p.stp.SaveReservation(p.resv); err != nil {
+				p.CurrBlockL1 = data.Height - 1
+				return fmt.Errorf("%w: save L1 block: %v", ErrL1InvokeRetry, err)
+			}
 		}
 	} else {
 		Log.Infof("%s allowInvoke failed, %v", p.URL(), err)
@@ -2285,6 +2296,10 @@ func (p *ContractRuntimeBase) InvokeWithBlock(data *InvokeDataInBlock) error {
 		}
 	}
 	p.mutex.Lock()
+	if err := p.flushOrders(); err != nil {
+		p.mutex.Unlock()
+		return fmt.Errorf("%w: %v", ErrL1InvokeRetry, err)
+	}
 	if p.EnableBlockL1 == INIT_ENABLE_BLOCK || data.Height < p.EnableBlockL1 {
 		if p.EnableBlockL1 != INIT_ENABLE_BLOCK && p.CurrBlockL1 < data.Height {
 			// 需要考虑索引器重建数据的可能性，这种情况下，不要更新 p.CurrBlock
@@ -2349,6 +2364,9 @@ func (p *ContractRuntimeBase) InvokeWithBlock(data *InvokeDataInBlock) error {
 		}
 	}
 	for outpoint, pos := range data.ContractOutputs {
+		if pending := p.PendingDeposits[outpoint]; pending != nil && pending.UtxoId == REORG_UTXOID {
+			pending.UtxoId = pos
+		}
 		item := p.history[outpoint]
 		if item != nil && item.FromL1 && item.UtxoId == REORG_UTXOID {
 			if err := p.setL1Position(item, pos); err != nil {
@@ -2384,37 +2402,45 @@ func (p *ContractRuntimeBase) resyncBlock_SatsNet(start, end int) {
 
 func (p *ContractRuntimeBase) PreprocessInvokeData_SatsNet(data *InvokeDataInBlock_SatsNet) error {
 
-	err := p.AllowInvoke_SatsNet()
-	if err == nil {
-
-		bUpdate := false
-		for _, tx := range data.InvokeTxVect {
-			if tx.Handled {
-				continue
-			}
-			if !p.IsMyInvoke_SatsNet(tx) {
-				continue
-			}
-			err := p.CheckInvokeTx_SatsNet(tx)
-			if err != nil {
-				Log.Warningf("%s CheckInvokeTx_SatsNet failed, %v", p.RelativePath(), err)
-				continue
-			}
-
-			_, err = p.runtime.VerifyAndAcceptInvokeItem_SatsNet(tx, data.Height)
-			if err == nil {
-				Log.Infof("%s Invoke_SatsNet %s succeed", p.RelativePath(), tx.Tx.TxID())
-				bUpdate = true
-			} else {
-				Log.Errorf("%s Invoke_SatsNet %s failed, %v", p.RelativePath(), tx.Tx.TxID(), err)
-			}
+	if p.usesL2Deposits() {
+		p.beginOrders()
+	}
+	allowCalls := p.AllowInvoke_SatsNet() == nil
+	bUpdate := false
+	for _, tx := range data.InvokeTxVect {
+		if tx.Handled {
+			continue
 		}
-		if bUpdate {
-			p.refreshTime = 0
+		if tx.DepositURL != "" {
+			if tx.DepositURL == p.URL() && tx.deposit != nil {
+				p.runtime.(depositRuntime).acceptDeposit(tx, data.Height)
+				tx.Handled = true
+				bUpdate = true
+			}
+			continue
+		}
+		if !allowCalls || !p.IsMyInvoke_SatsNet(tx) {
+			continue
+		}
+		err := p.CheckInvokeTx_SatsNet(tx)
+		if err != nil {
+			Log.Warningf("%s CheckInvokeTx_SatsNet failed, %v", p.RelativePath(), err)
+			continue
+		}
+
+		_, err = p.runtime.VerifyAndAcceptInvokeItem_SatsNet(tx, data.Height)
+		if err == nil {
+			Log.Infof("%s Invoke_SatsNet %s succeed", p.RelativePath(), tx.Tx.TxID())
+			bUpdate = true
+		} else {
+			Log.Errorf("%s Invoke_SatsNet %s failed, %v", p.RelativePath(), tx.Tx.TxID(), err)
+		}
+	}
+	if bUpdate {
+		p.refreshTime = 0
+		if p.writes == nil {
 			p.stp.SaveReservation(p.resv)
 		}
-	} else {
-		//Log.Infof("%s not allowed yet, %v", p.RelativePath(), err)
 	}
 	return nil
 }
@@ -2427,6 +2453,10 @@ func (p *ContractRuntimeBase) InvokeWithBlock_SatsNet(data *InvokeDataInBlock_Sa
 
 	//
 	p.mutex.Lock()
+	if err := p.flushOrders(); err != nil {
+		p.mutex.Unlock()
+		return fmt.Errorf("%w: %v", ErrDepositRetry, err)
+	}
 	if p.EnableTxId == "" {
 		for _, invoke := range data.InvokeTxVect {
 
@@ -2513,7 +2543,17 @@ func (p *ContractRuntimeBase) InvokeWithBlock_SatsNet(data *InvokeDataInBlock_Sa
 		}
 	}
 
-	// 到这里才是正常调用
+	// 必须在提交高度及分配本区块任何 ID 前核对所有充值。
+	if deposits, ok := p.runtime.(depositRuntime); ok && p.usesL2Deposits() {
+		if p.CurrBlock+1 != data.Height {
+			p.mutex.Unlock()
+			return fmt.Errorf("%w: missing L2 blocks before %d", ErrDepositRetry, data.Height)
+		}
+		if err := deposits.prepareDeposits(data); err != nil {
+			p.mutex.Unlock()
+			return fmt.Errorf("%w: %v", ErrDepositRetry, err)
+		}
+	}
 	p.CurrBlock = data.Height
 	p.lastInvokeCount = p.InvokeCount
 	p.mutex.Unlock()
@@ -2532,7 +2572,9 @@ func (p *ContractRuntimeBase) checkSelf() error {
 func (p *ContractRuntimeBase) calcAssetMerkleRoot() {
 	p.assetMerkleRootMap[(p.lastInvokeCount)] = p.CurrAssetMerkleRoot
 	p.CurrAssetMerkleRoot = p.runtime.CalcRuntimeMerkleRoot()
-	p.stp.SaveReservationWithLock(p.resv)
+	if p.writes == nil {
+		p.stp.SaveReservationWithLock(p.resv)
+	}
 
 	if len(p.assetMerkleRootMap) > 10 {
 		// 删除最小的一个
@@ -2553,6 +2595,19 @@ func (p *ContractRuntimeBase) refreshDealInfoMerkleRoot(dealInfo *DealInfo) {
 // 核心是检查输入InUtxo还在不在，不在的话，删除该记录
 func (p *ContractRuntimeBase) HandleReorg_SatsNet(orgHeight, currHeight int) error {
 	p.mutex.Lock()
+	if proofBackedPublicSettlement(p.runtime) != nil {
+		p.stp.GetWalletMgr().invalidatePoolReceipts(p.ChannelAddr, p.runtime.GetAssetName())
+	}
+	// 分叉后即使只有普通提款，原分支消耗的编号也必须一起回退。
+	if p.usesL2Deposits() && orgHeight > 0 {
+		affected := p.CurrBlock >= orgHeight
+		p.mutex.Unlock()
+		if !affected {
+			return nil
+		}
+		_, err := p.RollbackToHeight_SatsNet(orgHeight - 1)
+		return err
+	}
 	defer p.mutex.Unlock()
 	url := p.URL()
 	history := loadContractInvokeHistoryFromHeight(p.stp.GetDB(), url, false, orgHeight, true)
@@ -2592,6 +2647,10 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 	}
 
 	p.mutex.Lock()
+	if err := p.flushOrders(); err != nil {
+		p.mutex.Unlock()
+		return nil, err
+	}
 	previousHeight := p.CurrBlock
 	if targetHeight > previousHeight {
 		p.mutex.Unlock()
@@ -2607,6 +2666,19 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 	}
 
 	history := LoadContractInvokeHistory(p.db, p.URL(), false, false)
+	if p.usesL2Deposits() {
+		if _, err := p.db.Read([]byte(paymentKey(p.URL()))); !errors.Is(err, indexer.ErrKeyNotFound) {
+			p.mutex.Unlock()
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("unresolved withdrawal for %s", p.URL())
+		}
+		if int64(len(history)) != p.InvokeCount {
+			p.mutex.Unlock()
+			return nil, fmt.Errorf("incomplete order history for %s", p.URL())
+		}
+	}
 	historyItems := make([]InvokeHistoryItem, 0, len(history))
 	resolvedUtxoIDs := make(map[InvokeHistoryItem]uint64)
 	orphanedItems := make(map[InvokeHistoryItem]bool)
@@ -2627,18 +2699,55 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 		resolvedUtxoIDs[item] = utxoID
 	}
 	removed := make([]InvokeHistoryItem, 0)
+	dropped := make(map[InvokeHistoryItem]bool)
+	var relock []string
+	var paid bool
 	for _, item := range history {
 		height := item.GetHeight()
 		if utxoID, ok := resolvedUtxoIDs[item]; ok {
 			height, _, _ = indexer.FromUtxoId(utxoID)
 		}
-		if item.FromSatsNet() && (orphanedItems[item] || height > targetHeight) {
-			removed = append(removed, item)
+		if depositAfter(item, targetHeight) {
+			relock = append(relock, item.GetInvokeUtxo())
+		} else if !item.FromSatsNet() || (!orphanedItems[item] && height <= targetHeight) {
+			continue
+		} else if order, ok := item.(*InvokeItem); ok && p.usesL2Deposits() &&
+			order.OrderType == ORDERTYPE_WITHDRAW && order.ToL1 && order.OutTxId != "" {
+			paid = true
 		}
+		removed = append(removed, item)
+		dropped[item] = true
+	}
+	if paid {
+		// 已付款时只允许重扫原链。来源或位置变化不能删除已付款凭据，也不能再次发款。
+		if err := p.checkPaidReplay(removed); err != nil {
+			p.mutex.Unlock()
+			return nil, err
+		}
+		for _, item := range removed {
+			row := item.(*InvokeItem)
+			p.history[row.InUtxo] = row
+		}
+		p.CurrBlock = targetHeight
+		result.InvokeCountAfter = p.InvokeCount
+		p.mutex.Unlock()
+		return result, nil
 	}
 	sort.Slice(removed, func(i, j int) bool {
 		return removed[i].GetId() > removed[j].GetId()
 	})
+
+	// 运行高度可能晚于实际结算。修改历史前先核实发放、退款和退回资产的交易。
+	reopen := previousHeight > targetHeight && (p.Status < CONTRACT_STATUS_INIT || p.Status >= CONTRACT_STATUS_CLOSING)
+	if pool, ok := p.runtime.(*LaunchPoolContractRunTime); ok && reopen &&
+		p.Status == CONTRACT_STATUS_CLOSED && len(removed) == 0 {
+		confirmed, err := pool.resultsConfirmedBy(targetHeight)
+		if err != nil {
+			p.mutex.Unlock()
+			return nil, fmt.Errorf("check LaunchPool %s settlement: %w", result.URL, err)
+		}
+		reopen = !confirmed
+	}
 
 	var rollbackPlan contractRollbackPlan
 	if planner, ok := p.runtime.(contractRollbackPlanner); ok &&
@@ -2688,7 +2797,21 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 		}
 	}
 
+	if len(relock) != 0 {
+		if err := p.stp.GetWalletMgr().utxoLockerL1.LockUtxos(relock, common.UtxoLockContractDeposit); err != nil {
+			p.mutex.Unlock()
+			return nil, fmt.Errorf("restore pending deposit locks: %w", err)
+		}
+	}
+	if p.usesL2Deposits() {
+		p.beginOrders()
+	}
 	for _, item := range removed {
+		if depositAfter(item, targetHeight) {
+			order := item.(*InvokeItem)
+			p.writes.raw[GetContractInvokeResultKey(p.URL(), order.OutTxId)] = nil
+			p.restoreDeposit(order)
+		}
 		if rollbackPlan == nil {
 			if disabler, ok := p.runtime.(contractRollbackItemDisabler); ok {
 				disabler.DisableRollbackItem_SatsNet(item)
@@ -2696,13 +2819,20 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 				p.runtime.DisableItem(item)
 			}
 		}
-		if err := deleteContractInvokeHistoryItem(p.db, p.URL(), item); err != nil {
+		if p.writes != nil {
+			p.writes.raw[GetContractInvokeHistoryKey(p.URL(), item.GetKey())] = nil
+			p.writes.raw[GetContractInvokeHistoryKey2(p.URL(), item.GetInvokeUtxo())] = nil
+		} else if err := deleteContractInvokeHistoryItem(p.db, p.URL(), item); err != nil {
 			p.mutex.Unlock()
 			return nil, err
 		}
-		if rollbackPlan == nil {
+		if rollbackPlan == nil && !depositAfter(item, targetHeight) {
 			if invokeItem, ok := item.(*InvokeItem); ok && invokeItem.OutTxId != "" {
-				_ = deleteContractInvokeResult(p.db, p.URL(), invokeItem.OutTxId)
+				if p.writes != nil {
+					p.writes.raw[GetContractInvokeResultKey(p.URL(), invokeItem.OutTxId)] = nil
+				} else {
+					_ = deleteContractInvokeResult(p.db, p.URL(), invokeItem.OutTxId)
+				}
 			}
 		}
 		delete(p.history, item.GetInvokeUtxo())
@@ -2715,7 +2845,7 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 
 	maxRetainedID := int64(-1)
 	for _, item := range history {
-		if orphanedItems[item] || (item.FromSatsNet() && item.GetHeight() > targetHeight) {
+		if dropped[item] {
 			continue
 		}
 		if item.GetId() > maxRetainedID {
@@ -2725,7 +2855,7 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 	p.InvokeCount = maxRetainedID + 1
 	p.lastInvokeCount = p.InvokeCount
 	p.CurrBlock = targetHeight
-	if previousHeight > targetHeight && (p.Status < CONTRACT_STATUS_INIT || p.Status >= CONTRACT_STATUS_CLOSING) {
+	if reopen {
 		p.Status = CONTRACT_STATUS_READY
 		if p.resv != nil {
 			p.resv.SetStatus(RS_DEPLOY_CONTRACT_RUNNING)
@@ -2741,6 +2871,21 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 	p.CurrAssetMerkleRoot = nil
 	p.assetMerkleRootMap = make(map[int64][]byte)
 	p.responseHistory = make(map[int][]*InvokeItem)
+	if p.writes != nil {
+		if rebuilder, ok := p.runtime.(contractRollbackStateRebuilder); ok {
+			if err := rebuilder.RebuildRollbackState_SatsNet(); err != nil {
+				p.writes.rollbackErr = fmt.Errorf("rollback incomplete, reload contract from database: %w", err)
+				p.mutex.Unlock()
+				return nil, err
+			}
+		}
+		p.CurrAssetMerkleRoot = p.runtime.CalcRuntimeMerkleRoot()
+		if err := p.flushOrders(); err != nil {
+			p.writes.rollbackErr = fmt.Errorf("rollback incomplete, reload contract from database: %w", err)
+			p.mutex.Unlock()
+			return nil, err
+		}
+	}
 	result.RemovedInvokeCount = len(removed)
 	result.InvokeCountAfter = p.InvokeCount
 	p.mutex.Unlock()
@@ -2750,7 +2895,7 @@ func (p *ContractRuntimeBase) RollbackToHeight_SatsNet(targetHeight int) (*Contr
 			return nil, fmt.Errorf("apply contract %s rollback: %w", result.URL, err)
 		}
 	} else {
-		if rebuilder, ok := p.runtime.(contractRollbackStateRebuilder); ok {
+		if rebuilder, ok := p.runtime.(contractRollbackStateRebuilder); ok && !p.usesL2Deposits() {
 			if err := rebuilder.RebuildRollbackState_SatsNet(); err != nil {
 				return nil, fmt.Errorf("rebuild contract %s rollback state: %w", result.URL, err)
 			}
@@ -2823,6 +2968,9 @@ func (p *ContractRuntimeBase) resolveCanonicalInvokeUtxoID_SatsNet(item InvokeHi
 func (p *ContractRuntimeBase) HandleReorg(orgHeight, currHeight int) error {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	if proofBackedPublicSettlement(p.runtime) != nil {
+		p.stp.GetWalletMgr().invalidatePoolReceipts(p.ChannelAddr, p.runtime.GetAssetName())
+	}
 	return p.rewindL1(orgHeight)
 }
 
@@ -2874,6 +3022,11 @@ func (p *ContractRuntimeBase) rewindL1(orgHeight int) error {
 		}
 		if err := p.setL1Position(item, REORG_UTXOID); err != nil {
 			return err
+		}
+	}
+	for _, item := range p.PendingDeposits {
+		if item.GetHeight() >= orgHeight {
+			item.UtxoId = REORG_UTXOID
 		}
 	}
 	p.CurrBlockL1 = min(p.CurrBlockL1, orgHeight-1)
@@ -2998,16 +3151,25 @@ func (p *ContractRuntimeBase) invokeCompleted() {
 	}
 }
 
-func (p *ContractRuntimeBase) buildDepositAnchorTx(itemId int64, output *indexer.TxOutput, destAddr string,
+func (p *ContractRuntimeBase) buildDepositAnchorTx(output *indexer.TxOutput, destAddr string,
 	height int, reason string, reuse ...*rgb11DepositHandoff) (*swire.MsgTx, error) {
 	if output == nil {
 		return nil, fmt.Errorf("deposit source is unavailable")
 	}
 	assetName := p.contractDepositAnchorAsset(output)
 
-	more, _ := EncodeInvokeResultMore(height, []int64{itemId})
-	invoice, _ := UnsignedContractResultInvoice(p.URL(), reason, more)
-	nullDataScript, _ := sindexer.NullDataScript(sindexer.CONTENT_TYPE_INVOKERESULT, invoice)
+	more, err := EncodeInvokeResultMore(height, nil)
+	if err != nil {
+		return nil, err
+	}
+	invoice, err := UnsignedContractResultInvoice(p.URL(), reason, more)
+	if err != nil {
+		return nil, err
+	}
+	nullDataScript, err := sindexer.NullDataScript(sindexer.CONTENT_TYPE_INVOKERESULT, invoice)
+	if err != nil {
+		return nil, err
+	}
 
 	if len(reuse) != 0 && reuse[0] != nil {
 		ctx := context.WithValue(context.Background(), rgb11DepositHandoffKey{}, reuse[0])
@@ -3023,7 +3185,7 @@ func (p *ContractRuntimeBase) buildDepositAnchorTx(itemId int64, output *indexer
 }
 
 func (p *ContractRuntimeBase) notifyAndSendDepositAnchorTxs(anchorTxs []*swire.MsgTx) error {
-	// 通知peer, 仅仅为了同步更新merkle root
+	// 对端校验来源和输出。此时不记账，也不分配订单 ID。
 	localKey := p.LocalPubKey
 	peerPubKey := p.RemotePubKey
 	witness, _, err := GetP2WSHscript(localKey, peerPubKey)
@@ -3087,28 +3249,12 @@ func (p *ContractRuntimeBase) notifyAndSendDepositAnchorTxs(anchorTxs []*swire.M
 		return err
 	}
 
-	// peer已经广播过，这个再次广播
+	// 对端已广播。重复提交可能返回已知交易，只有 L2 扫块可以确认到账。
 	for _, tx := range anchorTxs {
-		_, err := p.stp.BroadcastTx_SatsNet(tx)
-		if err != nil && strings.Contains(err.Error(), "can't find utxo") {
-			// -26: TX rejected: The anchor tx is invalid 3e4946319fc0facddbbda06b0153c8fe2be9dffe5db469ef5566e5325f661197:http://127.0.0.1:8023/btc/testnet/v3/utxo/info/77e2027afa5cf8fb90dfc41c22ba0184c1450b6640c26b96148fb77f49d226ff:1 response failed: can't find utxo 77e2027afa5cf8fb90dfc41c22ba0184c1450b6640c26b96148fb77f49d226ff:1
-			parts := strings.Split(err.Error(), "can't find utxo")
-			if len(parts) == 2 {
-				utxo := strings.TrimSpace(parts[1])
-				item, ok := p.history[utxo]
-				if ok {
-					h, _, _ := indexer.FromUtxoId(item.UtxoId)
-					if h+6 < p.CurrBlockL1 {
-						// 这个输入无效，这条记录设置为异常，不再重试
-						Log.Errorf("deposit detect an invalid item %d, set to invalid. ", item.Id)
-						item.Reason = INVOKE_REASON_UTXO_NOT_FOUND
-						item.Done = ITEM_STATUS_CLOSED_DIRECTLY
-					}
-				}
-			}
+		if _, err := p.stp.BroadcastTx_SatsNet(tx); err != nil {
+			Log.Debugf("deposit anchor %s rebroadcast: %v", tx.TxID(), err)
 		}
 	}
-
 	return nil
 }
 
@@ -3223,11 +3369,25 @@ func (p *ContractRuntimeBase) sendTx(dealInfo *DealInfo,
 
 	var fee int64
 	var txId string
-	more, _ := EncodeInvokeResultMore(height, dealInfo.ItemIDs)
-	invoice, _ := UnsignedContractResultInvoice(p.RelativePath(), reason, more)
-	nullDataScript, _ := sindexer.NullDataScript(sindexer.CONTENT_TYPE_INVOKERESULT, invoice)
+	more, err := EncodeInvokeResultMore(height, dealInfo.ItemIDs)
+	if err != nil {
+		return "", 0, stubFee, err
+	}
+	invoice, err := UnsignedContractResultInvoice(p.RelativePath(), reason, more)
+	if err != nil {
+		return "", 0, stubFee, err
+	}
+	nullDataScript, err := sindexer.NullDataScript(sindexer.CONTENT_TYPE_INVOKERESULT, invoice)
+	if err != nil {
+		return "", 0, stubFee, err
+	}
+	ordinary := reason == INVOKE_RESULT_WITHDRAW && sendDeAnchorTx && proofBackedPublicSettlement(p.runtime) == nil
+	attempts := 3
+	if ordinary {
+		attempts = 1
+	}
 	if len(sendInfoVect) > 0 {
-		for i := 0; i < 3; i++ {
+		for i := 0; i < attempts; i++ {
 			if maxConfirmedInputHeight > 0 {
 				txId, fee, err = p.stp.CoBatchSendV3_Height(p.localWallet, sendInfoVect, dealInfo.AssetName.String(), dealInfo.FeeRate,
 					"contract", url, dealInfo.InvokeCount, nullDataScript,
@@ -3265,7 +3425,7 @@ func (p *ContractRuntimeBase) sendTx(dealInfo *DealInfo,
 				return "", 0, stubFee, fmt.Errorf("only one output in stub is supported")
 			}
 			sendInfo := sendInfoVectWithStub[0]
-			for i := 0; i < 3; i++ {
+			for i := 0; i < attempts; i++ {
 				if maxConfirmedInputHeight > 0 {
 					txId, fee, err = p.stp.CoSendOrdxWithStub_Height(p.localWallet, sendInfo.Address,
 						sendInfo.AssetName.String(), sendInfo.AssetAmt.Int64(), dealInfo.FeeRate,
@@ -3302,7 +3462,7 @@ func (p *ContractRuntimeBase) sendTx(dealInfo *DealInfo,
 		}
 	}
 
-	if adapter := proofBackedPublicSettlement(p.runtime); adapter == nil || !adapter.deferPublicInvokeResult(reason) {
+	if adapter := proofBackedPublicSettlement(p.runtime); !ordinary && (adapter == nil || !adapter.deferPublicInvokeResult(reason)) {
 		saveContractInvokeResult(p.stp.GetDB(), url, txId, reason)
 	}
 	return txId, fee, stubFee, nil
@@ -4029,11 +4189,14 @@ type InvokeTx_SatsNet struct {
 	TxOutput    *TxOutput_SatsNet
 	Address     string
 	InvokeParam *sindexer.ContractInvokeData
+	DepositURL  string // 仅限区块内的 deposit AnchorTx
+	deposit     *InvokeItem
 	Invoker     string
 	Handled     bool
 }
 
 type InvokeDataInBlock_SatsNet struct {
+	Replaying    bool
 	Height       int
 	BlockHash    string
 	InvokeTxVect []*InvokeTx_SatsNet
@@ -4052,6 +4215,7 @@ type InvokeTx struct {
 }
 
 type InvokeDataInBlock struct {
+	Replaying       bool
 	ContractOutputs map[string]uint64 // canonical positions before live UTXO filtering
 	Height          int
 	BlockHash       string

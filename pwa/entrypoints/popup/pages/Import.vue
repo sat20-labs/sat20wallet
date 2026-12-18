@@ -4,6 +4,7 @@
       <div class="flex flex-col items-center justify-center gap-2 mb-4">
         <img src="@/assets/sat20-logo.svg" alt="ORDX" class="w-12 h-12 mb-2" />
         <h1 class="text-xl font-semibold">{{ $t('import.title') }}</h1>
+        <CurrentNetworkHint />
       </div>
       <p class="text-muted-foreground mb-4 text-center">
         {{ $t('import.subtitle') }}
@@ -119,6 +120,7 @@ import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import * as z from 'zod'
 import LayoutScroll from '@/components/layout/LayoutScroll.vue'
+import CurrentNetworkHint from '@/components/common/CurrentNetworkHint.vue'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Button } from '@/components/ui/button'
 import { Alert, AlertDescription } from '@/components/ui/alert'

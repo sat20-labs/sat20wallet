@@ -66,7 +66,7 @@ func (p *Manager) forceCloseReady(ref [32]byte) (rgbForceCloseReady, bool) {
 }
 
 func (p *Manager) hasRGBForceWork() bool {
-	for _, resv := range p.GetClosingReservations() {
+	for _, resv := range p.assetCloseWork() {
 		if resv == nil || resv.Channel == nil {
 			continue
 		}
@@ -88,7 +88,7 @@ func (p *Manager) processRGBForceCloses(ctx context.Context, tip *bitcoinMonitor
 	}
 	fresh := make(map[[32]byte]rgbForceCloseReady)
 	epoch := p.l1CarrierReorgEpoch.Load()
-	for id, resv := range p.GetClosingReservations() {
+	for id, resv := range p.assetCloseWork() {
 		if ctx.Err() != nil {
 			return
 		}

@@ -271,14 +271,6 @@ func expansionRGBSources(raw []byte) (map[string]indexer.AssetInfo, error) {
 	return sources, nil
 }
 
-func (rgb11STPProtocol) expansionAssetName(p *Manager, name *indexer.AssetName) (*indexer.AssetName, error) {
-	return p.RGB11LocalAsset(name)
-}
-
-func (rgb11STPProtocol) expansionInventory(raw []byte) (map[string]indexer.AssetInfo, error) {
-	return expansionRGBSources(raw)
-}
-
 func (rgb11STPProtocol) rebuildContractAssetSend(p *ContractRuntimeBase, tx *wire.MsgTx, req *wwire.RemoteSignMoreData_Contract) (*contractAssetSendView, error) {
 	dependency, err := rgbSignFromWire(req)
 	if err != nil {
@@ -395,15 +387,14 @@ func (rgb11STPProtocol) publicSettlementLiquidity(p *SwapContractRuntime) (*Deci
 	if p.localWallet == nil {
 		return nil, false, nil
 	}
-	sources, err := p.stp.GetWalletMgr().ListRGB11ChannelSources(context.Background(), p.localWallet, p.ChannelAddr, p.GetAssetName())
+	list, err := p.stp.GetWalletMgr().readRGBPoolList(p.localWallet, p.ChannelAddr, *p.GetAssetName())
 	if err != nil {
 		return nil, false, err
 	}
-	var amount *Decimal
-	for _, source := range sources {
-		amount = amount.Add(source.GetAsset(p.GetAssetName()))
+	if list.amount == nil {
+		return nil, true, nil
 	}
-	return amount, true, nil
+	return list.amount.Clone(), true, nil
 }
 
 func (rgb11STPProtocol) verifyLaunchPoolInstall(p *LaunchPoolContractRunTime, req *wwire.RemoteSignMoreData_Contract) (*DealInfo, error) {

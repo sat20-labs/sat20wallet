@@ -1,5 +1,6 @@
 {
   "startup": {
+    "openOtherNetwork": "打开 {network}",
     "title": "SAT20 钱包",
     "slow": "启动耗时较长，所需请求可能暂时不可用。请检查网络，准备好后重新加载。",
     "error": "钱包未能启动，所需资源或服务可能暂时不可用。请检查网络后重试；已保存的钱包数据未被清除。",
@@ -628,7 +629,7 @@
     "balance": "当前余额"
   },
   "switchNetwork": {
-    "title": "允许此网站切换网络？"
+    "title": "确认向此网站提供当前网络"
   },
   "txDetail": {
     "outpoint": "输出点",
@@ -764,6 +765,7 @@
   },
   "networkSelect": {
     "selectNetwork": "选择网络",
+    "currentNetwork": "当前网络：",
     "Mainnet": "Mainnet",
     "Testnet": "Testnet",
     "Regtest": "Regtest"
@@ -851,11 +853,11 @@
     "showBalance": "显示余额",
     "showPhrase": "显示助记词",
     "biometricUnlock": "生物识别解锁",
-    "biometricUnlockDescription": "启用支持 WebAuthn PRF 的生物识别快速解锁钱包",
+    "biometricUnlockDescription": "设备支持 WebAuthn PRF 时，可为 {network} 启用生物识别解锁。",
     "createBiometricCredential": "创建生物识别凭据",
     "deleteBiometricCredential": "删除生物识别凭据",
     "biometricEnabled": "生物识别功能已启用！",
-    "biometricDisabled": "生物识别功能已关闭，所有凭据已删除。",
+    "biometricDisabled": "本网络的生物识别解锁已关闭，绑定已删除。",
     "clearBiometricFailed": "清除生物识别凭据失败: {error}",
     "createCredentialSuccess": "生物识别凭据创建成功！现在可以使用生物识别快速解锁钱包。",
     "createCredentialFailed": "创建生物识别凭据失败: {error}",
@@ -2319,7 +2321,7 @@
     "changeFailed": "修改失败",
     "checkPassword": "请检查旧密码是否正确",
     "changeSuccess": "修改成功",
-    "passwordUpdated": "密码已更新；如需生物识别解锁，请重新启用。",
+    "passwordUpdated": "本网络的密码已更新。如需生物识别解锁，请在本网络重新启用。",
     "assetName": "资产名称：",
     "operationFailed": "操作失败",
     "stakeSubmitted": "操作成功，节点质押已提交！",
@@ -2356,7 +2358,7 @@
     "verifySafetyFailed": "无法验证通道安全状态。",
     "forceCloseFailed": "强制关闭通道失败。",
     "forceCloseStarted": "已发起强制关闭。",
-    "biometricClearFailed": "密码已更新，但旧生物识别绑定清除失败：{error}。请在安全设置中删除绑定后重新启用。",
+    "biometricClearFailed": "本网络的密码已更新。生物识别绑定清除失败：{error}。请在安全设置中删除本网络的绑定后重新启用。",
     "viewTransaction": "查看交易 {txid}",
     "unlockPartial": "部分 UTXO 解锁失败：\n{errors}",
     "unlockCount": "成功解锁 {count} 个 UTXO",

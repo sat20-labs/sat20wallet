@@ -39,7 +39,7 @@ import { sdkUICases as sdkJourneys, sdkAccountCases as accountJourneys, sdkUIRol
 import { setupAccount, restoreAccount, waitAccountBackup } from './account-fixture-e2e.mjs'
 import { autopayPageCase, runAutopayPageCase } from './autopay-page-e2e.mjs'
 import { accountPageCases, runAccountPageCases } from './account-pages-e2e.mjs'
-import { rgbScopeCase, rgbPriBackupCase, rgbOfficialOutCase, rgbOfficialAcceptCase, rgbColdProbeCases, rgbColdCheckpointCase, runPwaRgbCases } from './wallet-rgb-e2e.mjs'
+import { rgbScopeCase, rgbPriBackupCase, rgbOfficialOutCase, rgbOfficialAcceptCase, rgbOfficialReturnCase, rgbOfficialBlindCase, rgbColdProbeCases, rgbColdCheckpointCase, rgbOrdinarySendCases, runPwaRgbCases } from './wallet-rgb-e2e.mjs'
 import { rgbChildInvoiceCase } from './rgb-child-invoice-e2e.mjs'
 const sdkUICases = [...sdkJourneys, ...accountPageCases]
 const sdkAccountCases = [...accountJourneys, ...accountPageCases]
@@ -335,6 +335,7 @@ const posFixture = regtestMode && (focusedWalletCases || sdkWASM)
   ? { ...regtestWalletFixture, config: regtestConfig }
   : legacyPosFixture
 const localRegtest = regtestMode && process.env.SAT20_E2E_LOCAL_REAL === '1'
+const rgbOrdinarySend = focusedWalletCases?.some(name => rgbOrdinarySendCases.includes(name)) === true
 const runeOpenSelected = focusedWalletCases?.includes(runeOpenMintCase) === true
 const runeOpenActor = regtestWalletFixture?.runeOpenWallet
 if (runeOpenSelected || runeOpenActor !== undefined) {
@@ -451,6 +452,15 @@ if (!storageWasm) {
   assert.ok(config?.IndexerL2?.Host, 'launch via go test ./e2e -run ^TestSDKAccountPWAConnectedBrowser$')
   assert.equal(config.Chain, expectedNetwork)
 }
+if (rgbOrdinarySend || regtestWalletFixture?.rgbOrdinarySend !== undefined) {
+  assert.ok(rgbOrdinarySend && localRegtest && process.platform === 'linux' && !sdkWASM && !storageWasm &&
+    regtestFixture?.remoteAttach === false && !regtestWalletFixture.existingPwaURL &&
+    regtestWalletFixture.rgbOrdinarySend === true && regtestWalletFixture.realBitcoinControl === true &&
+    regtestWalletFixture.directWallets && regtestWalletFixture.rgbWallets &&
+    typeof regtestWalletFixture.rgbOrdinaryEsplora === 'string' && typeof regtestWalletFixture.control_url === 'string',
+  'ordinary RGB sends require the original owned Regtest, two funded root pairs and the real Bitcoin endpoints')
+  assert.deepEqual(focusedWalletCases, rgbOrdinarySendCases, 'ordinary RGB sends require all four original UI leaves in order')
+}
 if (regtestMode && !sdkUIOnly) {
   console.log(JSON.stringify({
     event: 'regtest-anchor-link',
@@ -475,8 +485,8 @@ for (const origin of nodeAPIOrigins) {
   assert.ok(['127.0.0.1', 'localhost'].includes(new URL(origin).hostname), 'fixture endpoints must be loopback')
 }
 const officialInvoiceOut = localRegtest && !sdkWASM && Boolean(regtestWalletFixture?.officialInvoiceOutPath) &&
-  focusedWalletCases?.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase].includes(focusedWalletCases[0])
-const officialOutPrivacy = officialInvoiceOut && focusedWalletCases[0] === rgbOfficialAcceptCase
+  focusedWalletCases?.length === 1 && [rgbOfficialOutCase, rgbOfficialAcceptCase, rgbOfficialReturnCase, rgbOfficialBlindCase].includes(focusedWalletCases[0])
+const officialOutPrivacy = officialInvoiceOut && focusedWalletCases[0] !== rgbOfficialOutCase
 const officialInvoiceCase = 'RGB PWA: official CLI witness invoice validates before broadcast and completes on chain'
 const officialInvoice = localRegtest && !sdkWASM && Boolean(regtestWalletFixture?.officialInvoicePath) &&
   focusedWalletCases?.length === 1 && focusedWalletCases[0] === officialInvoiceCase
@@ -630,7 +640,7 @@ if (nodeRoleSelected || regtestWalletFixture?.nodeRoleRegtest || regtestWalletFi
 }
 const dappSatsSelected = focusedWalletCases?.some(name => regtestPwaDappCases.includes(name)) === true
 const macOfflineGroup = process.env.SAT20_PWA_DARWIN_OFFLINE_GROUP === '1'
-const privateRgbOutput = macOfflineGroup || nodeRoleSelected || faucetSelected || rgbOfflineCloseSelected || dappSatsSelected || officialOutPrivacy || Boolean(accountProxy) || rgbColdProbe || mainWalletFunds ||
+const privateRgbOutput = rgbOrdinarySend || macOfflineGroup || nodeRoleSelected || faucetSelected || rgbOfflineCloseSelected || dappSatsSelected || officialOutPrivacy || Boolean(accountProxy) || rgbColdProbe || mainWalletFunds ||
   focusedWalletCases?.includes(pwaRgbExpandCase) === true
 const sharedRgbSpliceRecheck = regtestWalletFixture?.rgbSharedSpliceRecheck === true
 const sharedRgbCases = sharedRgbSpliceRecheck ? requiredPwaRgbCrossLayerCases
@@ -669,6 +679,7 @@ const executable = process.env.SAT20_BROWSER_EXECUTABLE || (localRegtest ? undef
 if (regtestMode && focusedWalletCases) {
   const currentlyRegtestReadyCases = new Set([...requiredPwaWalletBasicCases, ...requiredPwaBiometricCases,
     ...(rgbPriReady ? rgbPriCases : []),
+    ...(rgbOrdinarySend ? rgbOrdinarySendCases : []),
     ...(officialInvoice ? [officialInvoiceCase] : []),
     ...(officialInvoiceOut ? [focusedWalletCases[0]] : []),
     ...(accountScopeRgb ? [rgbScopeCase] : []),
@@ -772,6 +783,11 @@ const runnerResources = createRunnerResources(darwinOwnedRGB ? {
   preserveOnUnconfirmed: true, retainEvidence: true, expected: { browser: 'browser', vite: 'vite' },
 } : undefined)
 let runnerPrimaryError
+const ordinarySendFail = 'RGB_ORDINARY_SEND_CASE_FAILED'
+const ordinarySendPhases = new Set(['asset-setup', 'direct-preview', 'invoice-validation', 'broadcast',
+  'chain-confirmation', 'settlement', 'history'])
+let ordinarySendPhase = 'runner-setup'
+let ordinaryPageError = false
 let crossBusinessAssertion
 let crossBusinessChannel
 let crossFailureVerified = false
@@ -857,7 +873,7 @@ async function startRgbCrossLayerMarket(fixture, networkConfig) {
   }
 }
 try {
-const integrationDapp = posFixture && !rgbCrossLayerFixture && !officialInvoice && !officialInvoiceOut && !darwinOwnedRGB && !childInvoiceRgb && !rgbPriReady && !accountProxy && !runeOpenSelected && !rgbColdProbe && !mainWalletFunds && !rgbExpandSelected && !rgbOfflineCloseSelected && !faucetSelected && !nodeRoleSelected
+const integrationDapp = posFixture && !rgbCrossLayerFixture && !officialInvoice && !officialInvoiceOut && !darwinOwnedRGB && !childInvoiceRgb && !rgbPriReady && !accountProxy && !runeOpenSelected && !rgbColdProbe && !mainWalletFunds && !rgbExpandSelected && !rgbOfflineCloseSelected && !faucetSelected && !nodeRoleSelected && !rgbOrdinarySend
   ? runnerResources.own('dapp', await createPwaIntegrationDapp(expectedNetwork)) : null
 const marketServer = rgbCrossLayerFixture
   ? runnerResources.own('market', await startRgbCrossLayerMarket(rgbCrossLayerFixture, regtestConfig)) : null
@@ -1226,6 +1242,7 @@ if (focusedWalletCases) {
   assert.ok(posFixture && focusedWalletCases.length, 'wallet rerun requires the existing wallet fixture and exact cases')
   const known = sdkWASM ? [...requiredSDKWASMCases, ...sdkUICases] : [...requiredPwaPosCases, ...optionalPwaEscapeCases, ...requiredPwaL1ProtocolCases, ...requiredPwaWalletBasicCases, ...requiredPwaBiometricCases, ...requiredPwaMintCases,
     ...(rgbPriReady ? rgbPriCases : []),
+    ...(rgbOrdinarySend ? rgbOrdinarySendCases : []),
     ...(officialInvoice ? [officialInvoiceCase] : []),
     ...(officialInvoiceOut ? [focusedWalletCases[0]] : []),
     ...(accountScopeRgb ? [rgbScopeCase] : []),
@@ -1287,13 +1304,16 @@ async function check(name, action) {
   if (focusedRGBCases && !focusedRGBCases.includes(name)) return
   const startedAt = Date.now()
   const started_at = new Date(startedAt).toISOString()
+  if (rgbOrdinarySend) ordinarySendPhase = 'wallet-setup'
   recordProgress(name, 'running', 0)
-  console.log(JSON.stringify({ case: name, status: 'running', started_at, duration_ms: 0 }))
+  console.log(JSON.stringify({ case: name, status: 'running', started_at, duration_ms: 0,
+    ...(rgbOrdinarySend ? { phase: ordinarySendPhase } : {}) }))
   let metrics
   const proxyRegression = standardProxy && accountProxy.rgbBlindGroupCases.includes(name)
-  const pageErrorCount = rgbColdProbe || mainWalletFunds || proxyRegression || rgbManualCold ? pageErrors.length : 0
+  const pageErrorCount = rgbOrdinarySend || rgbColdProbe || mainWalletFunds || proxyRegression || rgbManualCold ? pageErrors.length : 0
   try {
     metrics = (await action())?.metrics
+    if (rgbOrdinarySend && pageErrors.length !== pageErrorCount) throw new Error('RGB_ORDINARY_SEND_PAGE_ERROR')
     if (mainWalletFunds && pageErrors.length !== pageErrorCount) throw new Error('MAIN_WALLET_PAGE_ERROR')
     if (rgbColdProbe && pageErrors.length !== pageErrorCount) throw new Error('RGB_COLD_PROBE_PAGE_ERROR')
     if (proxyRegression && pageErrors.length !== pageErrorCount) throw new Error('BLIND_COLD_PAGE_ERROR')
@@ -1354,6 +1374,11 @@ async function check(name, action) {
     if (crossExpand && (error !== crossBusinessAssertion || !requiredPwaRgbCrossLayerCases.includes(name) ||
         !browser.isConnected() || pageErrors.length !== 0)) crossBusinessAssertion = undefined
     recordProgress(name, 'fail', Date.now() - startedAt)
+    if (rgbOrdinarySend) {
+      console.error(JSON.stringify({ case: name, status: 'fail', started_at, duration_ms: Date.now() - startedAt,
+        error_code: ordinarySendFail, phase: ordinarySendPhase, page_error_seen: pageErrors.length !== pageErrorCount }))
+      throw new Error(ordinarySendFail)
+    }
     if (runeOpenSelected && name === runeOpenMintCase) {
       // Playwright errors can contain the value passed to fill(). The
       // runner's private PASS metrics are separate and remain unchanged.
@@ -1756,6 +1781,11 @@ async function device(sharedContext, waitForReady = true, beforeGoto, diagnostic
     }
   })
   page.on('pageerror', error => {
+    if (rgbOrdinarySend) {
+      ordinaryPageError = true
+      pageErrors.push('RGB_ORDINARY_SEND_PAGE_ERROR')
+      return
+    }
     if (runeOpenSelected) {
       pageErrors.push('RUNE_OPEN_PAGE_ERROR')
       return
@@ -2490,6 +2520,17 @@ try {
       await runSDKWASMCases({ check, device, pageErrors, preserveBrowserFailureState }, posFixture)
     }
   }
+  else if (rgbOrdinarySend) {
+    assert.ok(posFixture && !marketServer && !integrationDapp, 'ordinary RGB sends use only their original owned Regtest services')
+    await runPwaRgbCases({ check, device, ready, unlock, catalog, walletCall, accountCall, selectedCases: focusedWalletCases,
+      markOrdinaryPhase(phase) {
+        assert.ok(ordinarySendPhases.has(phase), 'unknown ordinary RGB send phase')
+        ordinarySendPhase = phase
+      },
+    }, posFixture)
+    ordinarySendPhase = 'runner-finalize'
+    assert.equal(pageErrors.length, 0, 'ordinary RGB sends must not produce unhandled page errors')
+  }
   else if (rgbOfflineCloseSelected) {
     assert.ok(posFixture && !marketServer && !integrationDapp, 'offline recovery starts no unrelated services')
     const helpers = { check, device, ready, unlock, catalog, walletCall, accountCall, selectedCases: focusedWalletCases }
@@ -2758,7 +2799,12 @@ try {
 }
 
 } catch (error) {
-  runnerPrimaryError = macOfflineGroup ? new Error('Mac offline browser stage failed')
+  if (rgbOrdinarySend && error?.message !== ordinarySendFail) {
+    console.error(JSON.stringify({ event: 'rgb-ordinary-send-runner-failure',
+      error_code: ordinarySendFail, phase: ordinarySendPhase, page_error_seen: ordinaryPageError }))
+  }
+  runnerPrimaryError = rgbOrdinarySend ? new Error(ordinarySendFail)
+    : macOfflineGroup ? new Error('Mac offline browser stage failed')
     : runeOpenSelected ? new Error('Runes browser acceptance failed')
     : rgbManualCold ? new Error('RGB manual cold browser acceptance failed')
     : rgbColdProbe ? new Error('RGB cold probe browser acceptance failed')
@@ -2773,7 +2819,12 @@ try {
   // For this edge, a cleanup error must prevent the receipt even if the
   // browser assertion already failed. The original failure is in the log.
   const closeRunner = runnerResources.close(crossFailed ? undefined : runnerPrimaryError || (darwinOwnedRGB && business !== 'pass'))
-  const receipt = runeOpenSelected || rgbColdProbe || mainWalletFunds || dappSatsSelected ? await closeRunner.catch(() => {
+  const receipt = rgbOrdinarySend || runeOpenSelected || rgbColdProbe || mainWalletFunds || dappSatsSelected ? await closeRunner.catch(() => {
+    if (rgbOrdinarySend) {
+      console.error(JSON.stringify({ event: 'rgb-ordinary-send-runner-failure',
+        error_code: ordinarySendFail, phase: 'runner-close', page_error_seen: ordinaryPageError }))
+      throw new Error(ordinarySendFail)
+    }
     throw new Error(runeOpenSelected ? 'Runes browser cleanup failed'
       : rgbColdProbe ? 'RGB cold probe browser cleanup failed'
         : dappSatsSelected ? 'SatoshiNet DApp browser cleanup failed' : 'Main-wallet browser cleanup failed')

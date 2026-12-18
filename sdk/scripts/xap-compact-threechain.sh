@@ -208,7 +208,7 @@ pinned=$(printf '%s\n' \
   "github.com/sat20-labs/xaplib|v0.0.0|$WORK/xaplib" \
   "github.com/sat20-labs/xaplib/chainindex|v0.0.0|$WORK/xaplib/chainindex")
 if [ "$(printf '%s\n' "$graph" | sed '$d')" != "$pinned" ] || \
-   [ "$(printf '%s\n' "$graph" | tail -1 | cut -d'|' -f1-2)" != 'github.com/sat20-labs/rgb11|v1.0.1-0.20261122044538-d71d2bf3142e' ]; then
+   [ "$(printf '%s\n' "$graph" | tail -1 | cut -d'|' -f1-2)" != 'github.com/sat20-labs/rgb11|v1.0.1-0.20261213040230-702ebca66db7' ]; then
  echo 'XAP resolved a different fixture or RGB11 graph; refusing the builds' >&2
  exit 2
 fi

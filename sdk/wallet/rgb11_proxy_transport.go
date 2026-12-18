@@ -309,10 +309,10 @@ func rgb11TransferFile(raw []byte) ([]byte, error) {
 
 func (p *rgb11Manager) publishRGB11ProxyConsignment(ctx context.Context,
 	transferID string) (string, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return "", ErrRGB11Inconsistent
 	}
-	pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	pending, err := p.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return "", err
 	}
@@ -338,7 +338,7 @@ func (p *rgb11Manager) publishRGB11ProxyConsignment(ctx context.Context,
 		}
 	}
 	expected := pending
-	pending, err = p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	pending, err = p.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return "", err
 	}
@@ -373,7 +373,7 @@ func (p *rgb11Manager) publishRGB11ProxyConsignment(ctx context.Context,
 		}
 		pending.State.Status = "relayed"
 		pending.State.RelayDurability = "STANDARD_PROXY"
-		if err := p.rgbManager.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
+		if err := p.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
 			return "", err
 		}
 		p.accountManagementOwner().NotifyAccountChanged()
@@ -392,7 +392,7 @@ func (p *rgb11Manager) ensureRGB11ProxyPositiveAck(ctx context.Context,
 	if expected == nil || expected.RequestID == "" {
 		return ErrRGB11Inconsistent
 	}
-	current, err := p.rgbManager.engine.LoadReceive(expected.RequestID)
+	current, err := p.engine.LoadReceive(expected.RequestID)
 	if err != nil {
 		return err
 	}
@@ -412,7 +412,7 @@ func (p *rgb11Manager) ensureRGB11ProxyPositiveAck(ctx context.Context,
 		current.TransferID == "" || current.ObjectHash == "" {
 		return ErrRGB11Inconsistent
 	}
-	state, err := p.rgbManager.projectionStore.LoadTransferState(current.TransferID)
+	state, err := p.projectionStore.LoadTransferState(current.TransferID)
 	if err != nil {
 		return err
 	}
@@ -428,10 +428,10 @@ func (p *rgb11Manager) ensureRGB11ProxyPositiveAck(ctx context.Context,
 
 func (p *rgb11Manager) ReceiveRGB11ProxyConsignment(ctx context.Context,
 	requestID string) (*RGB11ProxyReceiveResult, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.engine == nil {
+	if p == nil || p.engine == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	request, err := p.rgbManager.engine.LoadReceive(requestID)
+	request, err := p.engine.LoadReceive(requestID)
 	if err != nil {
 		return nil, err
 	}
@@ -442,7 +442,7 @@ func (p *rgb11Manager) ReceiveRGB11ProxyConsignment(ctx context.Context,
 	recipientID := invoice.Beneficiary.String()
 	if request.Status == corewallet.ReceiveAccepted {
 		txID := request.WitnessTxID
-		if state, loadErr := p.rgbManager.projectionStore.LoadTransferState(request.TransferID); loadErr == nil {
+		if state, loadErr := p.projectionStore.LoadTransferState(request.TransferID); loadErr == nil {
 			txID = state.WitnessTxID
 		}
 		for _, endpoint := range endpoints {
@@ -455,7 +455,7 @@ func (p *rgb11Manager) ReceiveRGB11ProxyConsignment(ctx context.Context,
 		return nil, errors.New("failed to retry RGB11 proxy acknowledgment")
 	}
 	if request.Status == corewallet.ReceiveAcknowledged {
-		raw, loadErr := p.rgbManager.projectionStore.LoadObject(request.ObjectHash)
+		raw, loadErr := p.projectionStore.LoadObject(request.ObjectHash)
 		if loadErr != nil {
 			return nil, loadErr
 		}
@@ -471,7 +471,7 @@ func (p *rgb11Manager) ReceiveRGB11ProxyConsignment(ctx context.Context,
 			}
 			for _, endpoint := range endpoints {
 				if err := p.ensureRGB11ProxyPositiveAck(ctx, endpoint.url, recipientID, request); err == nil {
-					state, _ := p.rgbManager.projectionStore.LoadTransferState(request.TransferID)
+					state, _ := p.projectionStore.LoadTransferState(request.TransferID)
 					var vout *uint32
 					if state != nil && len(state.OutputOutPoints) > 0 {
 						value, ok := outpointVout(state.OutputOutPoints[0])
@@ -490,7 +490,7 @@ func (p *rgb11Manager) ReceiveRGB11ProxyConsignment(ctx context.Context,
 		}
 		actualTxID := request.WitnessTxID
 		var actualVout *uint32
-		if state, loadErr := p.rgbManager.projectionStore.LoadTransferState(request.TransferID); loadErr == nil {
+		if state, loadErr := p.projectionStore.LoadTransferState(request.TransferID); loadErr == nil {
 			actualTxID = state.WitnessTxID
 			if len(state.OutputOutPoints) == 1 {
 				if value, ok := outpointVout(state.OutputOutPoints[0]); ok &&
@@ -606,11 +606,11 @@ func (p *rgb11Manager) finishRGB11ProxyTerminal(requestID string, raw []byte, va
 	if !rgb11ProxyTerminalError(validationErr) {
 		return validationErr
 	}
-	if p == nil || p.rgbManager == nil || p.rgbManager.engine == nil ||
-		p.rgbManager.projectionStore == nil {
+	if p == nil || p.engine == nil ||
+		p.projectionStore == nil {
 		return validationErr
 	}
-	request, err := p.rgbManager.engine.LoadReceive(requestID)
+	request, err := p.engine.LoadReceive(requestID)
 	if err != nil {
 		return errors.Join(validationErr, err)
 	}
@@ -633,32 +633,35 @@ func (p *rgb11Manager) finishRGB11ProxyTerminal(requestID string, raw []byte, va
 	}
 	objectHash := sha256.Sum256(raw)
 	if transferID != "" && len(raw) != 0 {
-		if err := p.rgbManager.rejectRGB11ReceiveLocal(
+		if err := p.rejectRGB11ReceiveLocal(
 			requestID, transferID, hex.EncodeToString(objectHash[:]), "validation-failed",
 		); err != nil && !errors.Is(err, corewallet.ErrReceiveState) {
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
 	if request.TransferID != "" {
-		if state, loadErr := p.rgbManager.projectionStore.LoadTransferState(request.TransferID); loadErr == nil {
+		if state, loadErr := p.projectionStore.LoadTransferState(request.TransferID); loadErr == nil {
 			baseline := *state
 			state.AckStatus = "rejected"
 			state.Status = "rejected"
 			state.RejectReason = "validation-failed"
 			// Publish the matching terminal state before releasing any carrier.
 			// A concurrent accepted/settled receive must keep all of its protections.
-			if err := p.rgbManager.projectionStore.CompareAndSaveTransferState(&baseline, state); err != nil {
+			if err := p.projectionStore.CompareAndSaveTransferState(&baseline, state); err != nil {
 				return errors.Join(validationErr, cleanupErr, err)
 			}
-			locked := p.utxoLockerL1.GetLockedUtxoList()
+			locked, err := p.Manager.utxoLockerL1.rgbLockRows(state.OutputOutPoints, "")
+			if err != nil {
+				return errors.Join(validationErr, cleanupErr, err)
+			}
 			for _, outpoint := range state.OutputOutPoints {
 				if lock := locked[outpoint]; lock != nil && lock.Reason == sdkcommon.UtxoLockRGBPending {
-					if err := p.utxoLockerL1.UnlockUtxo(outpoint); err != nil {
+					if err := p.Manager.utxoLockerL1.UnlockUtxo(outpoint); err != nil {
 						cleanupErr = errors.Join(cleanupErr, err)
 					}
 				}
 			}
-			if err := p.rgbManager.projectionStore.DeletePreparedReceive(request.TransferID); err != nil &&
+			if err := p.projectionStore.DeletePreparedReceive(request.TransferID); err != nil &&
 				!errors.Is(err, indexer.ErrKeyNotFound) {
 				cleanupErr = errors.Join(cleanupErr, err)
 			}
@@ -829,10 +832,10 @@ func (p *rgb11Manager) deliverRGB11Proxy(ctx context.Context, transferIDs []stri
 
 func (p *rgb11Manager) FetchRGB11ProxyAck(ctx context.Context,
 	transferID string) (*RGB11ProxyAckResult, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil {
+	if p == nil || p.projectionStore == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+	pending, err := p.projectionStore.LoadPendingTransfer(transferID)
 	if err != nil {
 		return nil, err
 	}
@@ -872,7 +875,7 @@ func (p *rgb11Manager) FetchRGB11ProxyAck(ctx context.Context,
 		result.Accepted = *decision
 		if *decision {
 			pending.State.AckStatus = "accepted"
-			if err := p.rgbManager.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
+			if err := p.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
 				return nil, err
 			}
 		} else if pending.State.Status == "prepared" || pending.State.Status == "relayed" {
@@ -889,7 +892,7 @@ func (p *rgb11Manager) FetchRGB11ProxyAck(ctx context.Context,
 			}
 		} else {
 			pending.State.AckStatus = "rejected-after-broadcast"
-			if err := p.rgbManager.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
+			if err := p.projectionStore.CompareAndSavePendingTransferStates([]*rgb11wallet.PendingTransfer{baseline}, []*rgb11wallet.PendingTransfer{pending}); err != nil {
 				return nil, err
 			}
 		}
@@ -909,8 +912,8 @@ func (p *rgb11Manager) FetchRGB11ProxyAck(ctx context.Context,
 
 func (p *rgb11Manager) loadRGB11ProxyPendingBatch(
 	transferIDs []string) ([]*rgb11wallet.PendingTransfer, error) {
-	if p == nil || p.rgbManager == nil || p.rgbManager.projectionStore == nil ||
-		p.rgbManager.evidence == nil || len(transferIDs) == 0 {
+	if p == nil || p.projectionStore == nil ||
+		p.evidence == nil || len(transferIDs) == 0 {
 		return nil, ErrRGB11BatchAckRequired
 	}
 	pendingList := make([]*rgb11wallet.PendingTransfer, 0, len(transferIDs))
@@ -920,7 +923,7 @@ func (p *rgb11Manager) loadRGB11ProxyPendingBatch(
 			return nil, ErrRGB11BatchAckRequired
 		}
 		seen[transferID] = struct{}{}
-		pending, err := p.rgbManager.projectionStore.LoadPendingTransfer(transferID)
+		pending, err := p.projectionStore.LoadPendingTransfer(transferID)
 		if err != nil {
 			return nil, err
 		}
@@ -1052,7 +1055,7 @@ func (p *rgb11Manager) cancelRGB11Proxy(ctx context.Context, id, reason string) 
 
 // Existing monitor ticks follow only deliveries the user already confirmed.
 func (p *rgb11Manager) followRGB11Proxy(ctx context.Context) error {
-	states, err := p.projectionStore.ListTransfers()
+	states, err := p.rgbIndexedTransfers("proxy", "")
 	if err != nil {
 		return err
 	}

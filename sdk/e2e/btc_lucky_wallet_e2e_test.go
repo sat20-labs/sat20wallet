@@ -96,7 +96,7 @@ func configureLuckyPOSV2(t *testing.T) {
 	})
 }
 
-func newLuckyMgrFixture(t *testing.T) *luckyMgrFixture {
+func newLuckyMgrFixture(t *testing.T, coreArgs ...string) *luckyMgrFixture {
 	t.Helper()
 	_, source, _, ok := runtime.Caller(0)
 	require.True(t, ok)
@@ -106,7 +106,7 @@ func newLuckyMgrFixture(t *testing.T) *luckyMgrFixture {
 	t.Setenv("SAT20_REAL_REGTEST_RUNTIME", testCaseDirectory(t))
 	t.Setenv("SAT20_REAL_SATOSHINET_ATTACH", "")
 
-	core, coreWallet, mine := spRealBitcoind(t)
+	core, coreWallet, mine := spRealBitcoind(t, coreArgs...)
 	coreWallet.client.Timeout = 2 * time.Minute
 	mine()
 	var address string

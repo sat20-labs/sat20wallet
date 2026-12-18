@@ -276,7 +276,7 @@ func (p *UtxoLocker) stageWalletUnlock(batch indexer.WriteBatch, ids map[int64]b
 		defer p.mutex.Unlock()
 		if committed {
 			for point := range activePoints {
-				delete(p.lockmap, point)
+				p.publishLockedPoint(point, nil)
 			}
 		}
 	}, nil

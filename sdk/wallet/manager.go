@@ -169,6 +169,7 @@ type Manager struct {
 	l1AssetSummaryMu            sync.RWMutex
 	l1AssetSummaryBases         map[string]l1SummaryBase
 	l1AssetAddressIndex         map[string]localRGB11AddressScope
+	l1AssetScopeIndex           map[string]localRGB11AddressScope
 	l1AssetAddressGeneration    uint64
 	localL1AssetUpdateCallback  func()
 	localL1AssetEventPending    bool
@@ -584,6 +585,7 @@ func (p *Manager) resetResvMapsLocked() {
 	p.paymentChannelMap = make(map[int64]*PaymentReservation)
 	p.fundingChannelMap = make(map[int64]*FundingReservation)
 	p.closingChannelMap = make(map[int64]*ClosingReservation)
+	p.resetAssetReservations()
 	p.splicingChannelMap = make(map[int64]*SplicingReservation)
 	p.localActionPerformMap = make(map[int64]Reservation)
 	p.remoteActionPerformMap = make(map[int64]Reservation)
@@ -709,8 +711,10 @@ func (p *Manager) addResvLocked(r Reservation) {
 		p.fundingChannelMap[id] = r.(*FundingReservation)
 	case RESV_TYPE_CLOSE:
 		p.closingChannelMap[id] = r.(*ClosingReservation)
+		p.indexAssetReservation(id, r)
 	case RESV_TYPE_SPLICING:
 		p.splicingChannelMap[id] = r.(*SplicingReservation)
+		p.indexAssetReservation(id, r)
 	case RESV_TYPE_LOCALACTION:
 		p.localActionPerformMap[id] = r
 	case RESV_TYPE_REMOTEACTION:
@@ -735,8 +739,10 @@ func (p *Manager) DelResvWithId(id int64) {
 		delete(p.fundingChannelMap, id)
 	case RESV_TYPE_CLOSE:
 		delete(p.closingChannelMap, id)
+		p.indexAssetReservation(id, nil)
 	case RESV_TYPE_SPLICING:
 		delete(p.splicingChannelMap, id)
+		p.indexAssetReservation(id, nil)
 	case RESV_TYPE_LOCALACTION:
 		delete(p.localActionPerformMap, id)
 	case RESV_TYPE_REMOTEACTION:

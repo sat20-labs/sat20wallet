@@ -345,8 +345,48 @@ func (p *Manager) accountWatchEcho(ctx context.Context, store *dkvsStore, keys [
 	if !store.watchCovers(keys...) {
 		return false
 	}
-	notices = p.takeAccountEchoLocked(ctx, store, liveKeys, byKey, records)
+	echoes := p.takeAccountEchoLocked(ctx, store, liveKeys, byKey, records)
+	if p.needsRGB11WatchSync(liveKeys, byKey, echoes[rgb11AccountManagedProviderID]) {
+		return false
+	}
+	notices = echoes
 	return true
+}
+
+// A first backup can be acknowledged before Watch sees the new record.
+// If the cold scope still needs its alignment notice, let the normal sync
+// verify the whole batch before notifying any observer. Caller holds p.mutex.
+func (p *Manager) needsRGB11WatchSync(keys []string, rows map[string]*accountLocalKV, echoes []accountSyncNotice) bool {
+	if p.rgbManager == nil || p.rgbManager.scopeStates == nil ||
+		!p.rgbManager.scopeStates.hasColdStartup(rgb11ColdAwaitAccount) {
+		return false
+	}
+	missing := make(map[string]bool)
+	for _, key := range keys {
+		if row := rows[key]; row.Provider == rgb11AccountManagedProviderID {
+			missing[row.Scope] = true
+		}
+	}
+	for _, notice := range echoes {
+		delete(missing, notice.scope)
+	}
+	if len(missing) == 0 {
+		return false
+	}
+	catalog, err := p.accountManagedCatalogLocked()
+	if err != nil {
+		return true
+	}
+	for _, scope := range catalog.Scopes {
+		if !missing[scope.ID()] {
+			continue
+		}
+		key := rgb11StorageScope(scope.WalletID, scope.AccountIndex)
+		if p.rgbManager.scopeStates.load(key).coldStartup == rgb11ColdAwaitAccount {
+			return true
+		}
+	}
+	return false
 }
 
 func sameConfirmedAccountRecord(row *accountLocalKV, remote *dkvsValue, profile *accountManagementProfile) bool {

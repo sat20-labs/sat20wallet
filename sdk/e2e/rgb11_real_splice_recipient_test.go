@@ -2,10 +2,12 @@ package e2e
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	indexercommon "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
 	"github.com/stretchr/testify/require"
 )
@@ -239,6 +241,7 @@ func TestSDKPWARealRegtestRGBDerivedSpliceAndSiblingRecipient(t *testing.T) {
 	require.Positive(t, spliceTx.TxOut[point.Index].Value)
 	require.Equal(t, spliceTx.TxOut[point.Index].Value, row.Value, "first stored splice lock must carry the exact BTC face value")
 
+	checkSpliceReceiptFork(t, a, issue.AssetName, linkedPoint, out, miner)
 	reopen()
 	require.Equal(t, active, a.GetWallet().GetAddress())
 	requireE2EAccountWrite(t, a)
@@ -258,4 +261,76 @@ func TestSDKPWARealRegtestRGBDerivedSpliceAndSiblingRecipient(t *testing.T) {
 	_, err = peerRecipient.AcceptRGB11Consignment(ctx, again.RequestID, []byte(reSpend.RecipientConsignment))
 	require.NoError(t, err)
 	require.Equal(t, uint64(10), rgb11RegtestBalance(t, peerRecipient, issue.AssetName))
+}
+
+// Disconnect only the just-confirmed splice in the runner's private Regtest.
+// Let the wallet observe the competing branch before mining the receipt again.
+func checkSpliceReceiptFork(t *testing.T, a *wallet.Manager, asset indexercommon.AssetName, point, txid, miner string) {
+	t.Helper()
+	endpoint, err := urlForRGB11RegtestIndexer("http://" + a.GetIndexerClient().Host() + "/btc/regtest")
+	require.NoError(t, err)
+	core := proxyForkRequireOwned(t, endpoint)
+	index := wallet.NewIndexerClient(endpoint.Scheme, endpoint.Host, "btc/regtest",
+		&wallet.NetClient{Client: &http.Client{Timeout: 10 * time.Second}})
+	core.awaitTip(t, index)
+	old := core.confirmedTx(t, txid)
+	h := core.height(t)
+	require.Greater(t, h, int64(1))
+	require.Equal(t, 1, old.Confirmations)
+	require.Equal(t, old.BlockHash, core.hash(t, h))
+	parent := core.hash(t, h-1)
+	proxyForkAwaitAnchor(t, a, h, old.BlockHash)
+	require.Equal(t, h, core.height(t))
+	require.Equal(t, old.BlockHash, core.hash(t, h))
+	core.rpc(t, "invalidateblock", old.BlockHash)
+	require.Equal(t, h-1, core.height(t))
+	require.Equal(t, parent, core.hash(t, h-1))
+	sibling := core.mineBlock(t, "raw(51)", nil)
+	require.NotEqual(t, old.BlockHash, sibling)
+	tip := core.mineBlock(t, miner, nil)
+	core.awaitTip(t, index)
+	requireLuckyIndexedBTCHash(t, a, int(h-1), parent)
+	requireLuckyIndexedBTCHash(t, a, int(h), sibling)
+	t.Logf("splice fork depth=1 ancestor=%s old=%s replacement=%s tip=%s", parent, old.BlockHash, sibling, tip)
+	var pool []string
+	require.NoError(t, json.Unmarshal(core.rpc(t, "getrawmempool"), &pool))
+	require.Contains(t, pool, txid)
+	status, err := index.GetBitcoinTxStatus(txid)
+	require.NoError(t, err)
+	require.True(t, status != nil && status.InMempool && !status.Confirmed)
+	// The fork stays open while the receipt is only in the mempool.
+	// Observe the downgraded proof before asking the miner to confirm it.
+	store := proxyColdStore(t, a)
+	require.Eventually(t, func() bool {
+		proof, err := store.LoadProof(point, asset)
+		return err == nil && proof != nil && proof.Status == "valid" && proof.Confirmations == 0
+	}, rpcReadyTimeout, 200*time.Millisecond, "the original receipt must lose its confirmation")
+	address := a.GetWallet().GetAddress()
+	view, err := a.GetL1AssetDisplay(address, true)
+	require.NoError(t, err)
+	require.NotNil(t, view)
+	require.Equal(t, "known", view.LocalStatus)
+	found := false
+	for _, row := range view.Assets {
+		if row.AssetName == asset {
+			require.Equal(t, "0", row.AvailableAmount)
+			require.Equal(t, "10", row.LockedAmount)
+			found = true
+		}
+	}
+	require.True(t, found && a.IsLocked(address, point), "the mempool receipt must remain visible and protected")
+
+	core.mine(t, index, miner, 1)
+	again := core.confirmedTx(t, txid)
+	require.Equal(t, core.hash(t, h+2), again.BlockHash)
+	require.Equal(t, old.WitnessHash, again.WitnessHash)
+	require.True(t, old.Hex == again.Hex, "the original signed splice must be mined intact")
+	proxyForkAssertCarrier(t, core, index, again, txid, point)
+	anchor, _ := proxyForkAwaitAnchor(t, a, h+2, again.BlockHash)
+	require.Contains(t, anchor.Blocks, wallet.RGB11L1ChainPoint{Height: h, Hash: sibling})
+	require.Contains(t, anchor.Blocks, wallet.RGB11L1ChainPoint{Height: h + 1, Hash: tip})
+	require.Eventually(t, func() bool {
+		points, err := a.GetUtxosWithAssetForJS(address, "10", asset.String())
+		return err == nil && len(points) == 1 && points[0] == point
+	}, rpcReadyTimeout, 200*time.Millisecond, "only the re-mined receipt may become spendable")
 }

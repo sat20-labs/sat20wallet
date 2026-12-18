@@ -52,7 +52,7 @@ func (p *rgb11Manager) acceptRGBGroup(ctx context.Context, item *accountMessage,
 	if p.requireAccountManagementRoot() != nil {
 		return false, ErrRGB11AddressMailbox
 	}
-	local, err := accountWalletID(p.wallet)
+	local, err := accountWalletID(p.scopeAccount().Wallet)
 	if err != nil || item.Recipient != local {
 		return false, ErrRGB11AddressMailbox
 	}
@@ -61,11 +61,11 @@ func (p *rgb11Manager) acceptRGBGroup(ctx context.Context, item *accountMessage,
 	}
 	vouts, raw, tx := envelope.vouts, envelope.raw, envelope.tx
 	id, txid, proof := item.ID, tx.TxID(), envelope.proof
-	pubkey := p.wallet.GetPubKey()
+	pubkey := p.scopeAccount().Wallet.GetPubKey()
 	if pubkey == nil {
 		return false, ErrRGB11WalletLocked
 	}
-	script, err := AddrToPkScript(p.wallet.GetAddress(), GetChainParam())
+	script, err := AddrToPkScript(p.scopeAccount().Wallet.GetAddress(), GetChainParam())
 	if err != nil {
 		return false, err
 	}
@@ -81,7 +81,9 @@ func (p *rgb11Manager) acceptRGBGroup(ctx context.Context, item *accountMessage,
 	if err != nil {
 		return false, err
 	}
-	current, err := p.readRGB11Local(walletID)
+	seed := rgbSelection{txs: []string{txid}, transfers: ids}
+	seed.addRaw(raw)
+	current, err := p.readRGBWindow(walletID, seed)
 	if err != nil {
 		return false, err
 	}
@@ -151,7 +153,7 @@ func (p *rgb11Manager) acceptRGBGroup(ctx context.Context, item *accountMessage,
 		}
 		state.AddressMode, state.AddressMessageID, state.TransportMode = true, id, rgbGroupTransport
 		state.BatchID, state.BatchTransferIDs, state.BatchSize, state.RecipientVout = id, ids, len(ids), vout
-		state.SenderAccountID, state.ReceiverAccountID, state.ReceiverAddress = item.Sender, item.Recipient, p.wallet.GetAddress()
+		state.SenderAccountID, state.ReceiverAccountID, state.ReceiverAddress = item.Sender, item.Recipient, p.scopeAccount().Wallet.GetAddress()
 		state.Invoice, state.SyntheticInvoiceRemoved = "", true
 		state.DeliveryMode, state.DeliveryRecordKey, state.DeliveryRecordHash = "direct", item.Receipt.Key, item.Receipt.Hash
 		state.DeliveryTemporary, state.DeliveryIssueHeight, state.DeliveryTTL = item.Receipt.TTL > 0, item.Receipt.IssueHeight, item.Receipt.TTL
@@ -231,7 +233,7 @@ func checkRGBGroupReplay(current *RGB11WalletSnapshot, item *accountMessage,
 
 func (p *rgb11Manager) rgbGroupReceiveFacts(ctx context.Context, raw []byte, tx *wire.MsgTx, vouts []uint32) (
 	*rgb11wallet.PreparedValidation, *rgb11DirectReceipt, error) {
-	facts := newRGB11CandidateEvidence(p.rgbManager.evidence)
+	facts := newRGB11CandidateEvidence(p.evidence)
 	id := tx.TxID()
 	_, paired := facts.BitcoinEvidenceProvider.(rgb11TxPairSource)
 	if paired {

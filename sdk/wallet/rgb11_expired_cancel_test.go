@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -331,7 +332,7 @@ func TestRGB11SettledConsumesLock(t *testing.T) {
 	restartedLocker := NewUtxoLocker(fixture.manager.db, nil, L1_NETWORK_BITCOIN)
 	restartedLocker.Init()
 	fixture.manager.utxoLockerL1 = restartedLocker
-	fixture.manager.rgbManager.utxoLockerL1 = restartedLocker
+	fixture.manager.rgbManager.Manager.utxoLockerL1 = restartedLocker
 	if err := fixture.manager.rgbManager.rebuildRGB11Locks(); err != nil {
 		t.Fatal(err)
 	}
@@ -357,6 +358,58 @@ func TestRGB11SettledConsumesLock(t *testing.T) {
 	if lock == nil || lock.Reason != sdkcommon.UtxoLockRGBPending ||
 		lock.ReservationID != pending.ReservationID {
 		t.Fatalf("reorg did not restore fail-closed input reservation: %+v", lock)
+	}
+}
+
+func assertCancelConsignmentMismatch(t *testing.T, f *expiredCancelFixture, mutate func(*testing.T, *expiredCancelFixture)) {
+	t.Helper()
+	runtime := f.manager.rgbManager
+	store, scope, id := runtime.projectionStore, runtime.rgb11ScopeKey(), f.transferIDs[0]
+	original, err := store.LoadPendingTransfer(id)
+	if err != nil || original == nil || original.State.Status != "prepared" ||
+		original.RecipientObjectHash == "" || original.State.ConsignmentHash != original.RecipientObjectHash {
+		t.Fatalf("original prepared transfer must pass a complete read: %v", err)
+	}
+
+	read := func() (*rgb11wallet.PendingTransfer, *RGB11TransferReservation, *LockedUtxo) {
+		release := runtime.beginRGB11ReservationRead()
+		defer release()
+		pending, err := store.ReadPendingTransferRecord(id)
+		if err != nil {
+			t.Fatalf("read private journal: %v", err)
+		}
+		reservationID := rgb11TransferResvID(scope, "send:"+id)
+		stored, err := LoadReservation(f.manager.db, nil, RESV_TYPE_RGB11, reservationID)
+		common, ok := stored.(*RGB11TransferReservation)
+		if err != nil || !ok || common == nil || common.State == nil || common.Scope != scope ||
+			common.Id != reservationID || common.State.TransferID != id {
+			t.Fatalf("read matching common reservation: %v", err)
+		}
+		return pending, common, f.manager.utxoLockerL1.GetLockedUtxoList()[f.input]
+	}
+
+	mutate(t, f)
+	before, common, lock := read()
+	if before.State.ConsignmentHash == original.State.ConsignmentHash ||
+		before.RecipientObjectHash != original.RecipientObjectHash ||
+		common.State.ConsignmentHash != before.State.ConsignmentHash {
+		t.Fatal("fixture mismatch did not reach the private and common journals")
+	}
+	if before.State.Status != "prepared" || common.State.Status != "prepared" || common.Status == RS_CLOSED ||
+		original.ReservationID == "" || before.ReservationID != original.ReservationID ||
+		common.LockOwner != original.ReservationID ||
+		lock == nil || lock.Reason != sdkcommon.UtxoLockRGBPending || lock.ReservationID != original.ReservationID {
+		t.Fatal("fixture did not preserve the original prepared reservation before cancellation")
+	}
+	if err := runtime.CancelExpiredRGB11Transfer(id); !errors.Is(err, rgb11wallet.ErrValidationReceipt) {
+		t.Fatalf("cancellation did not reject the mismatched consignment: %v", err)
+	}
+	if pending, err := store.LoadPendingTransfer(id); pending != nil || !errors.Is(err, rgb11wallet.ErrValidationReceipt) {
+		t.Fatalf("complete read did not reject the mismatched consignment after cancellation: %v", err)
+	}
+	after, afterCommon, afterLock := read()
+	if !reflect.DeepEqual(before, after) || !reflect.DeepEqual(common, afterCommon) || !reflect.DeepEqual(lock, afterLock) {
+		t.Fatal("failed cancellation changed the prepared journal, common reservation or input lock")
 	}
 }
 
@@ -537,6 +590,10 @@ func TestCancelExpiredRGB11TransferRejectsUnsafeStateAndEvidence(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newExpiredCancelFixture(t, 1)
+			if test.name == "consignment-mismatch" {
+				assertCancelConsignmentMismatch(t, fixture, test.mutate)
+				return
+			}
 			test.mutate(t, fixture)
 			beforeLock := fixture.manager.utxoLockerL1.GetLockedUtxoList()[fixture.input]
 			if beforeLock == nil {

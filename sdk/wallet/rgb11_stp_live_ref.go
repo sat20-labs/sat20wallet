@@ -128,7 +128,7 @@ func (p *Manager) saveRuntimeChannel(c *Channel, rgbOwned bool, views ...stpAsse
 	if len(views) != 0 {
 		view = views[0]
 	}
-	frame, err := p.rgbFundingFrame(c, view)
+	frame, err := p.channelFundingFrame(c, view)
 	if err != nil {
 		return err
 	}
@@ -144,6 +144,21 @@ func (p *Manager) saveRuntimeChannel(c *Channel, rgbOwned bool, views ...stpAsse
 			frame.LocalAssetsMerkleRoot, frame.RemoteAssetsMerkleRoot, frame.ChannelHash
 	}
 	c.setRGBOwnerRef(ref, frame)
+	if c.Status == CS_READY && hasSTPRGBPayMaterial(c) && p.rgbManager != nil {
+		r := p.rgbManager.scopeStates
+		r.mu.Lock()
+		// Enabling the L2 change saves the channel again after the BTC
+		// exit. The archive binds the generation, both branches and their
+		// recovery proofs. Never clear a pending invalidation here.
+		root, owner := r.stpIndexRoots[c.ChannelId], c.rgbOwnerRef.Load()
+		unchanged := root != nil && owner != nil && root.exitProof == owner.proof &&
+			root.commitHeight == owner.height && root.scope == owner.scope && root.inventory == owner.digests[0] &&
+			root.tip.epoch == p.l1CarrierReorgEpoch.Load() && root.tip.projection == r.stpProjectionEpoch
+		if r.stpChannels[c.ChannelId] == c && !unchanged {
+			r.stpDirty[c.ChannelId] = c
+		}
+		r.mu.Unlock()
+	}
 	return nil
 }
 
@@ -372,7 +387,7 @@ func (p *Manager) runtimeRGBFunding(c *Channel, view stpAssetEvidenceView) ([]by
 
 // Keep the common path sharing its signed frame. Only the RGB owner fills a
 // detached compatibility/commit frame when runtime no longer mirrors inventory.
-func (p *Manager) rgbFundingFrame(c *Channel, view stpAssetEvidenceView) (*ChannelInDB, error) {
+func (p *Manager) channelFundingFrame(c *Channel, view stpAssetEvidenceView) (*ChannelInDB, error) {
 	if len(c.AssetFunding[rgb11wallet.Protocol]) != 0 || c.rgbOwnerRef.Load() == nil && view == nil {
 		return &c.ChannelInDB, nil
 	}
@@ -402,10 +417,10 @@ func sameRuntimeSTPFunding(c *Channel, stored map[string][]byte) bool {
 	return scope == ref.scope && equalSTPAssetProofs(hideRGBProof(stored), c.AssetFunding)
 }
 
-// rgbBorrowOldBranch expands the unchanged opposite role only in a detached
+// paymentJournalFrame expands the unchanged opposite role only in a detached
 // journal frame. It never substitutes the new role or changes live commitments.
 // The source has already been loaded from the exact committed channel row.
-func rgbBorrowOldBranch(frame, old *ChannelInDB, role string) (*ChannelInDB, error) {
+func paymentJournalFrame(frame, old *ChannelInDB, role string) (*ChannelInDB, error) {
 	if old == nil || len(old.AssetFunding[rgb11wallet.Protocol]) == 0 {
 		return frame, nil
 	}

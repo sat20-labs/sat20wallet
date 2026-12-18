@@ -330,6 +330,42 @@ func (p *PendingTransfer) HasLocalObject(hash string) bool {
 	return false
 }
 
+// LoadConsignments resolves journal references from one store or one
+// captured snapshot, checking their hashes before the operation uses them.
+func (p *PendingTransfer) LoadConsignments(load func(string) ([]byte, error)) error {
+	if p.RecipientObjectHash != "" && p.RecipientObjectHash != p.State.ConsignmentHash {
+		return ErrValidationReceipt
+	}
+	var err error
+	p.RecipientConsignment = nil
+	if p.State.Status != "settled" || !p.State.DeliveryCacheCompacted {
+		p.RecipientConsignment, err = loadConsignment(load, p.RecipientObjectHash)
+		if err != nil {
+			return err
+		}
+	}
+	p.LocalConsignment, err = loadConsignment(load, p.LocalObjectHash)
+	if err != nil {
+		return err
+	}
+	return p.LoadPreservedChanges(load)
+}
+
+func loadConsignment(load func(string) ([]byte, error), hash string) ([]byte, error) {
+	if hash == "" {
+		return nil, nil
+	}
+	raw, err := load(hash)
+	if err != nil {
+		return nil, err
+	}
+	change := LocalChange{ObjectHash: hash, Consignment: raw}
+	if err := change.bindObject(); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
 func (p *PendingTransfer) LoadPreservedChanges(load func(string) ([]byte, error)) error {
 	for i := range p.PreservedChanges {
 		change := &p.PreservedChanges[i]

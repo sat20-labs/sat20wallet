@@ -517,8 +517,8 @@ func coreRGB11SameRootCASLoserE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2
 	coreAssert(t, baseRecord != nil && baseRecord.Seq == baselineA.revision &&
 		dkvsindexer.RecordHash(baseRecord).String() == baselineA.hash,
 		"R09 devices did not confirm the independently verified module baseline")
-	// The signed baseline deduplicates historical consignments into immutable
-	// objects; cold devices must still hold the complete inline local material.
+	// The signed baseline and cold devices must bind the same immutable
+	// objects. The private journal only carries their hashes.
 	baseRecovery, err := rgb11wallet.DecodeRecoveryPackage(baseline.payloads[scope])
 	coreRequire(t, "decode R09 historical module baseline", err)
 	basePendings, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(baseRecovery.ProjectionRecords)
@@ -535,15 +535,8 @@ func coreRGB11SameRootCASLoserE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2
 		baseHistory.RecipientObjectHash != "" && baseHistory.LocalObjectHash != "" &&
 		len(baseHistory.RecipientConsignment) == 0 && len(baseHistory.LocalConsignment) == 0,
 		"R09 baseline omitted its settled historical identity or deduplicated object references")
-	var recipientObject, localObject []byte
-	for _, record := range baseRecovery.ProjectionRecords {
-		if record.Key == "object-"+baseHistory.RecipientObjectHash {
-			recipientObject = record.Value
-		}
-		if record.Key == "object-"+baseHistory.LocalObjectHash {
-			localObject = record.Value
-		}
-	}
+	recipientObject := rgb11SnapshotObject(baseRecovery.ProjectionRecords, baseHistory.RecipientObjectHash)
+	localObject := rgb11SnapshotObject(baseRecovery.ProjectionRecords, baseHistory.LocalObjectHash)
 	coreAssert(t, len(recipientObject) > 0 && len(localObject) > 0 &&
 		rgb11ObjectHash(recipientObject) == baseHistory.RecipientObjectHash &&
 		rgb11ObjectHash(localObject) == baseHistory.LocalObjectHash,
@@ -569,14 +562,21 @@ func coreRGB11SameRootCASLoserE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2
 			historical.RecipientObjectHash == baseHistory.RecipientObjectHash &&
 			historical.LocalObjectHash == baseHistory.LocalObjectHash &&
 			bytes.Equal(historical.SignedTx, baseHistory.SignedTx) &&
-			bytes.Equal(historical.RecipientConsignment, recipientObject) &&
-			bytes.Equal(historical.LocalConsignment, localObject),
-			"R09 cold history lost its exact inline consignments, object binding or witness")
+			bytes.Equal(historical.SignedPSBT, baseHistory.SignedPSBT) &&
+			len(historical.RecipientConsignment) == 0 && len(historical.LocalConsignment) == 0 &&
+			bytes.Equal(rgb11SnapshotObject(raw.ProjectionRecords, historical.RecipientObjectHash), recipientObject) &&
+			bytes.Equal(rgb11SnapshotObject(raw.ProjectionRecords, historical.LocalObjectHash), localObject),
+			"R09 cold history duplicated or lost its exact objects, bindings or witness")
+		loaded, err := device.rgbManager.projectionStore.LoadPendingTransfer(historical.State.TransferID)
+		coreRequire(t, "load R09 historical cold objects through the store", err)
+		coreAssert(t, bytes.Equal(loaded.RecipientConsignment, recipientObject) &&
+			bytes.Equal(loaded.LocalConsignment, localObject),
+			"R09 cold history failed to materialize the original consignments")
 		historyBalance, err := device.GetRGB11AssetBalance(&historyAsset.AssetName)
 		coreRequire(t, "read R09 historical cold balance", err)
 		coreAssert(t, historyBalance != nil && historyBalance.Value.Uint64() == 1,
 			"R09 cold device lost its independent historical allocation")
-		t.Logf("core-e2e: R09 historical fixture: actor=%d raw_inline=true remote_deduplicated=true object_binding=true witness_equal=true",
+		t.Logf("core-e2e: R09 historical fixture: actor=%d raw_inline=false remote_deduplicated=true object_binding=true witness_equal=true",
 			device.debugID)
 	}
 	baseHash := dkvsindexer.RecordHash(baseRecord)

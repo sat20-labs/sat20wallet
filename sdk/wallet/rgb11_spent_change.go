@@ -16,7 +16,7 @@ func (p *rgb11Manager) loadRGB11HistoricalReceipt(pending *rgb11wallet.PendingTr
 		return nil, err
 	}
 	hash := sha256.Sum256(pending.LocalConsignment)
-	receipt, err := p.rgbManager.projectionStore.LoadValidationReceipt(hex.EncodeToString(hash[:]))
+	receipt, err := p.projectionStore.LoadValidationReceipt(hex.EncodeToString(hash[:]))
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +38,7 @@ func (p *rgb11Manager) validateRGB11SpentChangeHistory(ctx context.Context,
 	if err != nil {
 		return err
 	}
-	proofs, err := p.rgbManager.projectionStore.ListProofs()
+	proofs, err := p.projectionStore.ListProofsAtOutpoint(allocation.OutPoint)
 	if err != nil {
 		return err
 	}
@@ -56,7 +56,7 @@ func (p *rgb11Manager) validateRGB11SpentChangeHistory(ctx context.Context,
 	if !bound {
 		return fmt.Errorf("%w: RGB11 spent change lacks matching validated history", ErrRGB11Inconsistent)
 	}
-	transfers, err := p.rgbManager.projectionStore.ListTransfers()
+	transfers, err := p.rgbIndexedTransfers("point", allocation.OutPoint)
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func (p *rgb11Manager) validateRGB11SpentChangeHistory(ctx context.Context,
 				candidate = state.WitnessTxID
 			}
 		}
-		if _, verified := verifyRGB11ExpectedSpend(p.rgbManager.evidence, allocation.OutPoint, candidate); !verified {
+		if _, verified := verifyRGB11ExpectedSpend(p.evidence, allocation.OutPoint, candidate); !verified {
 			return fmt.Errorf("RGB11 spent change has no independently verified successor")
 		}
 		spender = candidate
@@ -98,14 +98,14 @@ func (p *rgb11Manager) validateRGB11SpentChangeHistory(ctx context.Context,
 		if !consumes {
 			continue
 		}
-		successor, err := p.rgbManager.projectionStore.LoadPendingTransfer(state.TransferID)
+		successor, err := p.projectionStore.LoadPendingTransfer(state.TransferID)
 		if err != nil {
 			return err
 		}
 		if err := validateRGB11PendingTransaction(successor); err != nil {
 			return err
 		}
-		status, err := p.rgbManager.evidence.GetTxStatus(spender)
+		status, err := p.evidence.GetTxStatus(spender)
 		if err != nil {
 			return err
 		}
@@ -115,7 +115,7 @@ func (p *rgb11Manager) validateRGB11SpentChangeHistory(ctx context.Context,
 		validator := rgb11wallet.NewRGB11ValidatorWithReveals(successor.ChangeSeals...)
 		// The successor may itself have become history. Revalidate its entire
 		// operation ancestry and witnesses, not its former spendable projection.
-		if err := validator.ValidateHistoricalConsignment(ctx, successor.LocalConsignment, p.rgbManager.evidence); err != nil {
+		if err := validator.ValidateHistoricalConsignment(ctx, successor.LocalConsignment, p.evidence); err != nil {
 			return err
 		}
 		return nil

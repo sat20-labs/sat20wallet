@@ -263,7 +263,7 @@ func (c *settlementChains) satoshiPrevious(tx *swire.MsgTx) (*stxscript.MultiPre
 	return fetcher, nil
 }
 
-func (c *settlementChains) stable() error {
+func (c *settlementChains) stableHeaders() error {
 	for height, hash := range c.satoshiHeaders {
 		actual, err := c.manager.l2IndexerClient.GetBlockHash(height)
 		if err != nil || actual != hash || c.manager.l2IndexerClient.GetSyncHeight() < height {
@@ -275,6 +275,13 @@ func (c *settlementChains) stable() error {
 		if err != nil || header == nil || header.Hash != hash || header.Confirmations <= 0 {
 			return fmt.Errorf("channel settlement Bitcoin header changed during validation: %w", err)
 		}
+	}
+	return nil
+}
+
+func (c *settlementChains) stable() error {
+	if err := c.stableHeaders(); err != nil {
+		return err
 	}
 	if shared, ok := c.bitcoin.(*rgb11CandidateEvidence); ok && shared.observedTip != nil {
 		source, ok := shared.BitcoinEvidenceProvider.(*indexerBitcoinEvidenceProvider)

@@ -296,7 +296,7 @@ func (p *FaucetContractRuntime) VerifyAndAcceptInvokeItem_SatsNet(invokeTx *Invo
 	case INVOKE_API_ADDLIQUIDITY:
 		// 更新合约状态
 		invokeTx.Handled = true
-		p.updateContract_liquidity(address, output, ORDERTYPE_ADDLIQUIDITY, output.GetAsset(p.GetAssetName()), output.GetPlainSat(), true, false, false)
+		p.updateContract_liquidity(address, output, ORDERTYPE_ADDLIQUIDITY, output.GetAsset(p.GetAssetName()), output.GetPlainSat(), true)
 		return nil, nil
 
 	case INVOKE_API_SWAP:

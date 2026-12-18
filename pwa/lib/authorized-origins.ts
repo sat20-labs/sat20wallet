@@ -23,21 +23,36 @@ const fingerprint = async (walletId: string, publicKey: string): Promise<string>
   return [...new Uint8Array(hash)].map((value) => value.toString(16).padStart(2, '0')).join('')
 }
 
+const decodePersistentGrants = (value: string | null): DappGrant[] => {
+  const envelope = parseDappGrantEnvelope(value)
+  if (!envelope || value === '') throw new Error('Invalid DApp authorization records')
+  return envelope.grants.filter(grant => !grant.sessionOnly)
+}
+
 const readPersistentGrants = async (): Promise<DappGrant[]> => {
   const { value } = await Storage.get({ key: DAPP_GRANTS_KEY })
-  const envelope = parseDappGrantEnvelope(value)
-  return envelope?.grants ?? []
+  return decodePersistentGrants(value)
 }
 
-const writePersistentGrants = async (grants: DappGrant[]): Promise<void> => {
-  await Storage.set({
-    key: DAPP_GRANTS_KEY,
-    value: JSON.stringify({ version: DAPP_GRANT_SCHEMA_VERSION, grants }),
-  })
-}
+const updatePersistentGrants = async (
+  check: () => void,
+  update: (grants: DappGrant[]) => DappGrant[],
+) => Storage.update({
+  key: DAPP_GRANTS_KEY,
+  update: value => {
+    check()
+    return JSON.stringify({ version: DAPP_GRANT_SCHEMA_VERSION, grants: update(decodePersistentGrants(value)) })
+  },
+})
 
-const grantKey = (grant: Pick<DappGrant, 'origin' | 'network' | 'walletFingerprint' | 'accountIndex' | 'identityGeneration'>) =>
-  `${grant.origin}\0${grant.network}\0${grant.walletFingerprint}\0${grant.accountIndex}\0${grant.identityGeneration}`
+const sameScope = (grant: DappGrantScope, scope: DappGrantScope) =>
+  grant.network === scope.network &&
+  grant.walletFingerprint === scope.walletFingerprint &&
+  grant.accountIndex === scope.accountIndex &&
+  grant.identityGeneration === scope.identityGeneration
+
+const grantKey = (grant: DappGrant) =>
+  [grant.origin, grant.network, grant.walletFingerprint, grant.accountIndex, grant.identityGeneration].join('\0')
 
 export interface DappGrantTarget {
   origin: string
@@ -58,10 +73,7 @@ export const snapshotCurrentDappGrantTargets = (identityGeneration: number, now 
     const scope = { network, walletFingerprint, accountIndex, identityGeneration }
     const origins = new Set(
       [...sessionSnapshot, ...persistent]
-        .filter((grant) => grant.network === scope.network &&
-          grant.walletFingerprint === scope.walletFingerprint &&
-          grant.accountIndex === scope.accountIndex &&
-          grant.identityGeneration === scope.identityGeneration &&
+        .filter((grant) => sameScope(grant, scope) &&
           (grant.expiresAt === undefined || grant.expiresAt > now))
         .map((grant) => grant.origin)
     )
@@ -70,16 +82,14 @@ export const snapshotCurrentDappGrantTargets = (identityGeneration: number, now 
 }
 
 export const getCurrentDappScope = async (): Promise<DappGrantScope> => {
-	const identityGeneration = assertWalletIdentityReady()
+  const identityGeneration = assertWalletIdentityReady()
   await walletStorage.initializeState()
+  assertWalletIdentityReady(identityGeneration)
   const state = walletStorage.getState()
   if (state.locked || !state.walletId || !state.pubkey) throw new Error('Wallet must be unlocked before granting DApp access')
-  return {
-    network: state.network,
-    walletFingerprint: await fingerprint(state.walletId, state.pubkey),
-    accountIndex: state.accountIndex,
-	identityGeneration,
-  }
+  const walletFingerprint = await fingerprint(state.walletId, state.pubkey)
+  assertWalletIdentityReady(identityGeneration)
+  return { network: state.network, walletFingerprint, accountIndex: state.accountIndex, identityGeneration }
 }
 
 export const createDappGrant = async (grant: DappGrant, assertApprovalValid: () => void = () => {}): Promise<void> => {
@@ -87,16 +97,23 @@ export const createDappGrant = async (grant: DappGrant, assertApprovalValid: () 
   const capabilities = normalizeCapabilities(grant.capabilities)
   if (!capabilities) throw new Error('Invalid DApp grant capabilities')
   const normalized = { ...grant, origin: canonicalOrigin(grant.origin)!, capabilities }
+  const check = () => {
+    assertWalletIdentityReady(normalized.identityGeneration)
+    assertApprovalValid()
+  }
+
+  check()
+  const scope = await getCurrentDappScope()
+  check()
+  if (!sameScope(normalized, scope)) throw new Error('DApp grant does not match the active wallet account')
   const key = grantKey(normalized)
-  assertApprovalValid()
   if (normalized.sessionOnly) {
     sessionGrants.set(key, normalized)
     return
   }
-  const grants = (await readPersistentGrants()).filter((item) => grantKey(item) !== key)
-  grants.push(normalized)
-  assertApprovalValid()
-  await writePersistentGrants(grants)
+
+  await updatePersistentGrants(check, grants => [...grants.filter(item => grantKey(item) !== key), normalized])
+  check()
 }
 
 export const getMatchingDappGrant = async (
@@ -107,8 +124,11 @@ export const getMatchingDappGrant = async (
 ): Promise<DappGrant | null> => {
   const exactOrigin = canonicalOrigin(origin)
   if (!exactOrigin) return null
+  const generation = assertWalletIdentityReady()
+  if (generation !== scope.identityGeneration) return null
   const grants = [...sessionGrants.values(), ...(await readPersistentGrants())]
-  return grants.find((grant) => grantMatchesScope(grant, exactOrigin, scope, capability, now)) ?? null
+  assertWalletIdentityReady(generation)
+  return grants.find(grant => grantMatchesScope(grant, exactOrigin, scope, capability, now)) ?? null
 }
 
 export const isDappCapabilityGranted = async (
@@ -120,10 +140,13 @@ export const isDappCapabilityGranted = async (
 export const revokeDappGrant = async (origin: string, scope?: DappGrantScope): Promise<void> => {
   const exactOrigin = canonicalOrigin(origin)
   if (!exactOrigin) return
+  const generation = assertWalletIdentityReady(scope?.identityGeneration)
   const retainedSession = removeMatchingDappGrants([...sessionGrants.values()], exactOrigin, scope)
   sessionGrants.clear()
   for (const grant of retainedSession) sessionGrants.set(grantKey(grant), grant)
-  await writePersistentGrants(removeMatchingDappGrants(await readPersistentGrants(), exactOrigin, scope))
+  await updatePersistentGrants(() => { assertWalletIdentityReady(generation) },
+    grants => removeMatchingDappGrants(grants, exactOrigin, scope))
+  assertWalletIdentityReady(generation)
 }
 
 export const clearSessionDappGrants = () => sessionGrants.clear()

@@ -8,11 +8,11 @@ import (
 	"time"
 
 	db "github.com/sat20-labs/indexer/common"
-	"github.com/sat20-labs/sat20wallet/sdk/wallet/lightnode"
+	"github.com/sat20-labs/sat20wallet/sdk/internal/browserdb"
 )
 
-func NewKVDB(_ string) db.KVDB {
-	return lightnode.NewKVDB()
+func NewKVDB(storageScope string) db.KVDB {
+	return browserdb.New(storageScope)
 }
 
 func NewHTTPClient() HttpClient {

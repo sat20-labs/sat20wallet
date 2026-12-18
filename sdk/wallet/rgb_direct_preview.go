@@ -56,8 +56,8 @@ func (p *Manager) previewBoundRGBDirectTransfer(ctx context.Context, request RGB
 			defer p.rgbOperationMu.RUnlock()
 			p.mutex.RLock()
 			selected := p.status != nil && p.wallet != nil &&
-				p.status.CurrentWallet == manager.status.CurrentWallet &&
-				p.status.CurrentAccount == manager.status.CurrentAccount &&
+				p.status.CurrentWallet == manager.scopeAccount().WalletID &&
+				p.status.CurrentAccount == manager.scopeAccount().AccountIndex &&
 				send.generation == p.accountGeneration
 			p.mutex.RUnlock()
 			if !selected {
@@ -98,8 +98,8 @@ func (p *Manager) adoptRGBDirectPreview(ctx context.Context, preview *rgb11Direc
 			defer p.rgbOperationMu.RUnlock()
 			p.mutex.RLock()
 			selected := p.status != nil && p.wallet != nil &&
-				p.status.CurrentWallet == manager.status.CurrentWallet &&
-				p.status.CurrentAccount == manager.status.CurrentAccount &&
+				p.status.CurrentWallet == manager.scopeAccount().WalletID &&
+				p.status.CurrentAccount == manager.scopeAccount().AccountIndex &&
 				(preview.send == nil || preview.send.generation == p.accountGeneration)
 			p.mutex.RUnlock()
 			if !selected {
@@ -128,11 +128,11 @@ func (p *Manager) adoptRGBDirectPreview(ctx context.Context, preview *rgb11Direc
 			committed := false
 			defer func() {
 				if !committed {
-					_ = manager.utxoLockerL1.ReleaseReservation(reserved, reservationID)
+					_ = manager.Manager.utxoLockerL1.ReleaseReservation(reserved, reservationID)
 				}
 			}()
 			if len(preview.change) != 0 {
-				if err := manager.utxoLockerL1.TryReserve(preview.change, sdkcommon.UtxoLockRGBPending, reservationID); err != nil {
+				if err := manager.Manager.utxoLockerL1.TryReserve(preview.change, sdkcommon.UtxoLockRGBPending, reservationID); err != nil {
 					return err
 				}
 				reserved = append(reserved, preview.change...)
@@ -143,7 +143,11 @@ func (p *Manager) adoptRGBDirectPreview(ctx context.Context, preview *rgb11Direc
 			}
 			// Append the already-built journal to current local storage. Do not
 			// overwrite other operations with a snapshot captured at preview time.
-			current, err := manager.readRGB11Local(walletID)
+			var seed rgbSelection
+			for _, pending := range preview.pending {
+				seed.addState(&pending.State)
+			}
+			current, err := manager.readRGBWindow(walletID, seed)
 			if err != nil {
 				return err
 			}

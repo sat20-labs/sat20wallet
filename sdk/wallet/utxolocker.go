@@ -64,6 +64,7 @@ type rgb11ReservationLockTarget struct {
 // ReplacedOwners are the only existing operation reservations that this
 // candidate may move or retire; all other lock owners remain protected.
 type rgb11LockPlan struct {
+	window           bool
 	importSwap       *rgb11ImportSwap
 	retained         map[string]*LockedUtxo
 	FrozenInputs     map[string]string
@@ -71,6 +72,7 @@ type rgb11LockPlan struct {
 	ReplacedOwners   map[string]struct{}
 	DesiredOwners    map[string]rgb11ReservationLockTarget
 	Consumed         map[string]struct{}
+	consumedBy       map[string]string
 	ConfirmedMarkers map[string]int64
 	UnverifiedSpends map[string]bool
 	UnlockedHistory  map[string]bool
@@ -105,12 +107,14 @@ type UtxoLocker struct {
 	mutex                      sync.RWMutex
 	network                    string
 	address                    string                 // 暂时不区分地址，降低复杂性
+	leased                     assetOwners            // reservation ID -> active outpoints, maintained with lockmap
 	lockmap                    map[string]*LockedUtxo // utxo -> lock time
 	refreshTime                int64
 	loaded                     bool
 	loadErr                    error
 	protectedInputs            map[string]int
 	protectedSources           protectedInputSources
+	spliceRecipients           map[string]spliceCarrier
 	channelCarriers            stpChannelCarrierIndex
 	protectedSpent             map[string]int64
 	protectedRevision          int64
@@ -197,6 +201,12 @@ func (p *UtxoLocker) reload() (err error) {
 			return fmt.Errorf("UTXO locks changed during reload; retry")
 		}
 		p.lockmap, p.satsNetAccepted, p.satsNetAcceptedScopes = locks, accepted, scopes
+		p.leased = make(assetOwners)
+		for point, lock := range locks {
+			if lock != nil && lock.ReservationID != "" {
+				p.leased.set(lock.ReservationID, point, true)
+			}
+		}
 		p.confirmedCarrierSpends, p.confirmedCarrierRevision = spends, carrierRevision
 	}
 	if locksChanged || p.settingsOverrideReadFailed {
@@ -228,6 +238,7 @@ func (p *UtxoLocker) reload() (err error) {
 			if err != nil {
 				return fmt.Errorf("load managed-input spends: %w", err)
 			}
+			recipients := p.loadSpliceCarriers(sources)
 			after, err := p.readProtectedInputRevision()
 			if err != nil {
 				return err
@@ -237,6 +248,7 @@ func (p *UtxoLocker) reload() (err error) {
 			}
 			p.protectedSources, p.protectedInputs, p.protectedSpent, p.protectedRevision = sources, points, spent, revision
 			p.channelCarriers = carriers
+			p.spliceRecipients = recipients
 		}
 	}
 	p.refreshTime, p.loaded = lastTime, true
@@ -649,10 +661,10 @@ func (p *UtxoLocker) persistLockChangesLocked(puts map[string]*LockedUtxo, delet
 		return err
 	}
 	for utxo, lock := range puts {
-		p.lockmap[utxo] = cloneLockedUtxo(lock)
+		p.publishLockedPoint(utxo, lock)
 	}
 	for _, utxo := range deletes {
-		delete(p.lockmap, utxo)
+		p.publishLockedPoint(utxo, nil)
 	}
 	if len(add) != 0 && p.satsNetAccepted == nil {
 		p.satsNetAccepted = make(satsNetAcceptedInputs)
@@ -863,7 +875,7 @@ func (p *UtxoLocker) stageRGB11LockReasonsForDeposit(batch db.WriteBatch, reason
 	return func(committed bool) {
 		if committed {
 			for utxo, lock := range puts {
-				p.lockmap[utxo] = cloneLockedUtxo(lock)
+				p.publishLockedPoint(utxo, lock)
 			}
 		}
 		p.mutex.Unlock()
@@ -982,7 +994,7 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 	prefix := []byte(GetDBKeyPrefix() + DB_KEY_LOCKEDUTXO + p.network + "-")
 	current := make(map[string]*LockedUtxo)
 	var carrierValueOwners map[string]bool
-	err := p.db.BatchRead(prefix, false, func(key, raw []byte) error {
+	readRow := func(key, raw []byte) error {
 		if !strings.HasPrefix(string(key), string(prefix)) {
 			return fmt.Errorf("invalid UTXO lock key")
 		}
@@ -1009,7 +1021,13 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 		}
 		current[outpoint] = lock
 		return nil
-	})
+	}
+	var err error
+	if plan.window {
+		err = p.readRGBLockRows(plan, readRow)
+	} else {
+		err = p.db.BatchRead(prefix, false, readRow)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1064,20 +1082,22 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 
 	// A cached RGB owner with no backing DB record is a broken lock invariant;
 	// do not silently publish a candidate that would make its input selectable.
-	for outpoint, memory := range p.lockmap {
-		if memory == nil || memory.ReservationID == "" {
-			continue
-		}
-		if _, replaced := plan.ReplacedOwners[memory.ReservationID]; !replaced {
-			if _, desired := plan.DesiredOwners[outpoint]; !desired {
+	if !plan.window {
+		for outpoint, memory := range p.lockmap {
+			if memory == nil || memory.ReservationID == "" {
 				continue
 			}
+			if _, replaced := plan.ReplacedOwners[memory.ReservationID]; !replaced && plan.consumedBy[outpoint] != memory.ReservationID {
+				if _, desired := plan.DesiredOwners[outpoint]; !desired {
+					continue
+				}
+			}
+			if current[outpoint] == nil {
+				return nil, fmt.Errorf("read active RGB11 lock %s: %w", outpoint, db.ErrKeyNotFound)
+			}
 		}
-		if current[outpoint] == nil {
-			return nil, fmt.Errorf("read active RGB11 lock %s: %w", outpoint, db.ErrKeyNotFound)
-		}
-	}
 
+	}
 	for point := range plan.NewCarriers {
 		if p.retiredRGB11CarrierLocked(point) {
 			return nil, fmt.Errorf("%w: new RGB11 carrier %s was confirmed spent", ErrUtxoReserved, point)
@@ -1254,7 +1274,7 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 			}
 			if lock != nil {
 				if lock.ReservationID != "" {
-					if _, replaceable := allowedOwners[lock.ReservationID]; !replaceable {
+					if _, replaceable := allowedOwners[lock.ReservationID]; !replaceable && plan.consumedBy[outpoint] != lock.ReservationID {
 						return nil, fmt.Errorf("%w: %s", ErrUtxoReservationOwner, outpoint)
 					}
 				} else if lock.Reason != sdkcommon.UtxoLockRGB && lock.Reason != sdkcommon.UtxoLockRGBPending {
@@ -1438,6 +1458,13 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 	}
 	for point, next := range puts {
 		p.recordRGB11LockPublication(publication, point, current[point], next)
+		if plan.window && reflect.DeepEqual(current[point], next) {
+			delete(puts, point)
+		}
+	}
+	if plan.window && len(touched) > 0 && len(puts)+len(deletes)+len(spent) == 0 {
+		unlockOnError = false
+		return func(bool) { p.mutex.Unlock() }, nil
 	}
 	return stage(puts, deletes)
 }
@@ -1499,10 +1526,10 @@ func (p *UtxoLocker) stageRGB11LockRows(batch db.WriteBatch, puts map[string]*Lo
 	return func(committed bool) {
 		if committed {
 			for outpoint, lock := range puts {
-				p.lockmap[outpoint] = cloneLockedUtxo(lock)
+				p.publishLockedPoint(outpoint, lock)
 			}
 			for _, outpoint := range deletes {
-				delete(p.lockmap, outpoint)
+				p.publishLockedPoint(outpoint, nil)
 			}
 		}
 		p.mutex.Unlock()
@@ -1862,6 +1889,34 @@ func (p *UtxoLocker) GetLockedUtxoList() map[string]*LockedUtxo {
 	return result
 }
 
+// Copy only the requested carriers and all leases belonging to the given
+// owner. Writes still reload the lock revision and check the exact rows
+// under the commit gate. Never expose a mutable lock beyond this section.
+func (p *UtxoLocker) rgbLockRows(points []string, owner string) (map[string]*LockedUtxo, error) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if err := p.reload(); err != nil {
+		return nil, err
+	}
+	result := make(map[string]*LockedUtxo)
+	add := func(point string) {
+		if row := p.lockmap[point]; row != nil {
+			result[point] = cloneLockedUtxo(row)
+		} else if _, ok := p.satsNetAccepted[point]; ok {
+			result[point] = &LockedUtxo{Reason: sdkcommon.UtxoLockBroadcasted}
+		}
+	}
+	for _, point := range points {
+		add(point)
+	}
+	if owner != "" {
+		for point := range p.leased[owner] {
+			add(point)
+		}
+	}
+	return result, nil
+}
+
 func (p *UtxoLocker) lockedUtxoSnapshot(checked bool) (map[string]*LockedUtxo, error) {
 	return p.lockedUtxoView(checked, false)
 }
@@ -2107,14 +2162,14 @@ func (p *UtxoLocker) l1MonitorWork() (rgbCarriers, managedInputs, settingsHistor
 }
 
 // checkBitcoinBlock filters the input set before any RGB scope is consulted.
-func (p *UtxoLocker) checkBitcoinBlock(transactions []*btcutil.Tx, height ...int64) (map[string]struct{}, error) {
+func (p *UtxoLocker) checkBitcoinBlock(transactions []*btcutil.Tx, height ...int64) (map[string]string, error) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	if err := p.reload(); err != nil {
 		return nil, err
 	}
 	var deleted []string
-	var rgb map[string]struct{}
+	var rgb map[string]string
 	var confirmed map[string]int64
 	for _, tx := range transactions {
 		for _, input := range tx.MsgTx().TxIn {
@@ -2131,9 +2186,9 @@ func (p *UtxoLocker) checkBitcoinBlock(transactions []*btcutil.Tx, height ...int
 			}
 			if isRGB11ExactCarrierMarker(lock) {
 				if rgb == nil {
-					rgb = make(map[string]struct{})
+					rgb = make(map[string]string)
 				}
-				rgb[point] = struct{}{}
+				rgb[point] = tx.Hash().String()
 			} else if !isRGB11CarrierLock(lock) {
 				// Keep operation-owned fee leases on their original lifecycle.
 				// Their reason alone is not an RGB allocation on this outpoint.
@@ -2300,7 +2355,7 @@ func (p *UtxoLocker) CheckUtxos(utxos []string) string {
 // The cold check repairs only missing derived carrier markers. Never
 // overwrite a manual, contract or reservation owner.
 func (p *UtxoLocker) restoreRGB11CarrierMarkers(view *l1AssetView) error {
-	if p == nil || view == nil || len(view.outputs) == 0 {
+	if p == nil || view == nil || len(view.index.Outputs()) == 0 {
 		return nil
 	}
 	p.mutex.Lock()
@@ -2309,12 +2364,12 @@ func (p *UtxoLocker) restoreRGB11CarrierMarkers(view *l1AssetView) error {
 		return err
 	}
 	puts := make(map[string]*LockedUtxo)
-	for point, output := range view.outputs {
+	for point, output := range view.index.Outputs() {
 		if p.retiredRGB11CarrierLocked(point) {
 			continue // a cached view may predate the block monitor's retirement
 		}
 		reason := sdkcommon.UtxoLockRGBPending
-		if len(view.availableByPoint[point]) != 0 && view.faults[point] == nil {
+		if view.index.IsAvailable(point) && view.faults[point] == nil {
 			reason = sdkcommon.UtxoLockRGB
 		}
 		if existing := p.lockmap[point]; existing != nil {
@@ -2332,4 +2387,88 @@ func (p *UtxoLocker) restoreRGB11CarrierMarkers(view *l1AssetView) error {
 		return nil
 	}
 	return p.persistReservationChangesLocked(puts, nil)
+}
+
+// Under the Locker mutex, use the existing lock revision to locate every
+// lease belonging to a replaced owner (including plain fee inputs). Re-read
+// each affected durable row so RAM never substitutes for ownership evidence.
+func (p *UtxoLocker) readRGBLockRows(plan rgb11LockPlan, read func([]byte, []byte) error) error {
+	if err := p.reload(); err != nil {
+		return err
+	}
+	points := make(map[string]bool)
+	for k := range plan.Reasons {
+		points[k] = true
+	}
+	for k := range plan.Consumed {
+		points[k] = true
+	}
+	for k := range plan.ConfirmedMarkers {
+		points[k] = true
+	}
+	for k := range plan.DesiredOwners {
+		points[k] = true
+	}
+	for k := range plan.FrozenInputs {
+		points[k] = true
+	}
+	for k := range plan.UnverifiedSpends {
+		points[k] = true
+	}
+	for k := range plan.retained {
+		points[k] = true
+	}
+	for k := range plan.DamagedCarriers {
+		points[k] = true
+	}
+	for k := range plan.NewCarriers {
+		points[k] = true
+	}
+	for owner := range plan.ReplacedOwners {
+		for point := range p.leased[owner] {
+			points[point] = true
+		}
+	}
+	for point := range points {
+		key := []byte(GetLockedUtxoKey(p.network, point))
+		raw, err := p.db.Read(key)
+		if errors.Is(err, db.ErrKeyNotFound) {
+			if lock := p.lockmap[point]; lock != nil && lock.ReservationID != "" {
+				return fmt.Errorf("read active RGB11 lock %s: %w", point, err)
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := read(key, raw); err != nil {
+			return err
+		}
+	}
+	rev, err := loadLastLockTime(p.db, p.network)
+	if err != nil && !errors.Is(err, db.ErrKeyNotFound) {
+		return err
+	}
+	if rev != p.refreshTime {
+		return errRGB11StaleLocal
+	}
+	return nil
+}
+
+// Called with the Locker mutex, after the durable batch succeeds.
+func (p *UtxoLocker) publishLockedPoint(point string, next *LockedUtxo) {
+	if old := p.lockmap[point]; old != nil && old.ReservationID != "" {
+		p.leased.set(old.ReservationID, point, false)
+	}
+	if next == nil {
+		delete(p.lockmap, point)
+		return
+	}
+	if next.ReservationID != "" {
+		if p.leased == nil {
+			p.leased = make(assetOwners)
+		}
+		p.leased.set(next.ReservationID, point, true)
+	}
+	p.lockmap[point] = cloneLockedUtxo(next)
 }

@@ -30,7 +30,7 @@ func (p *rgb11Manager) ensureRGB11ProxyAnchor(ctx context.Context) error {
 	if _, err := p.loadRGB11ProxyAnchor(); !errors.Is(err, indexer.ErrKeyNotFound) {
 		return err
 	}
-	if p.utxoLockerL1 == nil || p.requireRGB11CurrentL1Branch() != nil {
+	if p.Manager.utxoLockerL1 == nil || p.requireRGB11CurrentL1Branch() != nil {
 		return errRGB11FirstAnchorPending
 	}
 	owner := p.accountManagementOwner()
@@ -128,7 +128,7 @@ func (p *rgb11Manager) publishRGB11ProxyAnchor(ctx context.Context, before *RGB1
 	if err := owner.checkAccountWriteLocked(rgb11AccountManagedProviderID, scope); err != nil {
 		return err
 	}
-	locker := p.utxoLockerL1
+	locker := p.Manager.utxoLockerL1
 	locker.mutex.Lock()
 	defer locker.mutex.Unlock()
 	if err := locker.reload(); err != nil {

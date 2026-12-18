@@ -606,8 +606,7 @@ func TestClientL1ConflictClosesGateBeforeAncestorLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	unaffected := &rgb11Manager{
-		Manager:      &Manager{status: &Status{CurrentWallet: rgb.status.CurrentWallet, CurrentAccount: rgb.status.CurrentAccount + 1}},
-		accountOwner: fixture.manager, scopeStates: rgb.scopeStates,
+		Manager: fixture.manager, account: &localRGB11Account{WalletID: rgb.scopeAccount().WalletID, AccountIndex: rgb.scopeAccount().AccountIndex + 1}, scopeStates: rgb.scopeStates,
 	}
 	unavailable := errors.New("test ancestor lookup unavailable")
 	hashAt := func(height int64) (string, error) {
@@ -1051,7 +1050,7 @@ func TestRGB11SpliceRequiresPriorConsumerAndRechecksCompletedInclusion(t *testin
 	database := newMemoryKVDB()
 	locker := NewUtxoLocker(database, nil, L1_NETWORK_BITCOIN)
 	manager := &Manager{db: database, utxoLockerL1: locker}
-	scope := &rgb11Manager{Manager: manager, accountOwner: manager}
+	scope := &rgb11Manager{Manager: manager}
 	manager.rgbManager = scope
 	if err := manager.requireRGB11SpliceRecvFrontier(); err != nil {
 		t.Fatalf("client local custody should not wait for a raw block consumer: %v", err)

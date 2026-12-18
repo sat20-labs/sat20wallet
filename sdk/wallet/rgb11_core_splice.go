@@ -393,7 +393,7 @@ func (p *Manager) refreshCoreSplicePoint(ctx context.Context, tip *bitcoinMonito
 	if err != nil || !signed.HasWitness() || signed.WitnessHash().String() != event.wtxid {
 		return ErrRGB11AssetPreservation
 	}
-	record, err := p.readRGB11SpliceRecipient(rgb11SpliceRecipientKey(point), archive.Receipt)
+	record, err := readRGB11SpliceRecipient(rgb11SpliceRecipientKey(point), archive.Receipt)
 	if err != nil {
 		return err
 	}

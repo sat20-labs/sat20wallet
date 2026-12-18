@@ -1,5 +1,6 @@
 {
   "startup": {
+    "openOtherNetwork": "Open {network}",
     "title": "SAT20 Wallet",
     "slow": "Startup is taking longer than expected. A required request may be unavailable. Check your connection and retry when ready.",
     "error": "The wallet could not start. Required resources or services may be unavailable. Check your connection and retry. Your saved wallet data has not been cleared.",
@@ -628,7 +629,7 @@
     "balance": "Balance"
   },
   "switchNetwork": {
-    "title": "Allow this site to switch the network?"
+    "title": "Confirm the active network for this site"
   },
   "txDetail": {
     "outpoint": "Outpoint",
@@ -764,6 +765,7 @@
   },
   "networkSelect": {
     "selectNetwork": "Select Network",
+    "currentNetwork": "Current network:",
     "Mainnet": "Mainnet",
     "Testnet": "Testnet",
     "Regtest": "Regtest"
@@ -851,11 +853,11 @@
     "showBalance": "Show Balance",
     "showPhrase": "Show Phrase",
     "biometricUnlock": "Biometric Unlock",
-    "biometricUnlockDescription": "Enable biometric unlock only when WebAuthn PRF is supported",
+    "biometricUnlockDescription": "Enable biometric unlock for {network} when this device supports WebAuthn PRF.",
     "createBiometricCredential": "Create Biometric Credential",
     "deleteBiometricCredential": "Delete Biometric Credential",
     "biometricEnabled": "Biometric authentication enabled!",
-    "biometricDisabled": "Biometric authentication disabled, all credentials deleted.",
+    "biometricDisabled": "Biometric unlock is disabled for this network and its bindings have been removed.",
     "clearBiometricFailed": "Failed to clear biometric credentials: {error}",
     "createCredentialSuccess": "Biometric credential created successfully! You can now use biometric authentication for quick unlock.",
     "createCredentialFailed": "Failed to create biometric credential: {error}",
@@ -2319,7 +2321,7 @@
     "changeFailed": "Change failed",
     "checkPassword": "Check that your current password is correct",
     "changeSuccess": "Changed successfully",
-    "passwordUpdated": "Password updated. Re-enable biometric unlock if you want to use it.",
+    "passwordUpdated": "Password updated for this network. Re-enable biometric unlock here if you want to use it.",
     "assetName": "Asset name:",
     "operationFailed": "Operation failed",
     "stakeSubmitted": "Node staking submitted successfully!",
@@ -2356,7 +2358,7 @@
     "verifySafetyFailed": "Unable to verify channel safety.",
     "forceCloseFailed": "Failed to force close the channel.",
     "forceCloseStarted": "Force close initiated.",
-    "biometricClearFailed": "Password updated, but clearing the previous biometric binding failed: {error}. Delete the binding in security settings, then enable it again.",
+    "biometricClearFailed": "Password updated for this network. Biometric binding removal failed: {error}. Remove the binding in Security, then enable it again.",
     "viewTransaction": "View transaction {txid}",
     "unlockPartial": "Some UTXOs could not be unlocked:\n{errors}",
     "unlockCount": "Successfully unlocked {count} UTXOs",

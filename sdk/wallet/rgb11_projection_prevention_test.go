@@ -663,7 +663,14 @@ func runRGB11RecoveryProjectionPeerSpend(t *testing.T, scenario rgb11ProjectionS
 		// A fresh runtime has no in-memory diagnosis. Its persisted holdings
 		// must still match the last complete local commit after this failure.
 		reopened.rgbManager.consistencyStatus = ""
-		reopened.utxoLockerL1.Init()
+		if err := reopened.utxoLockerL1.Init(); err != nil {
+			t.Fatalf("reload owner carrier locks: %v", err)
+		}
+		// The isolated reopen does not call Manager.Start. Use its local
+		// publisher and wait for the recovered scope before the first read.
+		reopened.startRGBAssetPublication()
+		t.Cleanup(reopened.stopAccountBackgroundTasks)
+		waitRGBSummaryView(t, reopened.rgbManager.scopeStates, reopened.rgbManager.rgb11ScopeKey(), 0)
 		reopenedState, stateErr := reopened.GetRGB11State()
 		reopenedBalance, balanceErr := reopened.GetRGB11AssetBalance(&issued.AssetName)
 		if stateErr != nil || balanceErr != nil || reopenedBalance == nil || reopenedBalance.Value.Uint64() != 60 {
@@ -834,7 +841,9 @@ func runRGB11RecoveryProjectionPeerSpend(t *testing.T, scenario rgb11ProjectionS
 			return
 		}
 		setRGB11ProjectionTestSpend(t, evidence, rpc, pOutpoint, secondPending, secondTxID)
-		if _, refreshErr := owner.RefreshRGB11State(ctx); refreshErr != nil {
+		// The fixture keeps a fixed tip, so replay the peer's reconfirmation
+		// explicitly instead of waiting for a block notification.
+		if _, refreshErr := owner.RefreshRGB11State(context.WithValue(ctx, rgb11ReplayKey{}, true)); refreshErr != nil {
 			t.Fatalf("refresh after peer spender reconfirmation: %v", refreshErr)
 		}
 		assertRGB11ProjectionBalance(t, owner, issued.AssetName, 35)

@@ -23,12 +23,12 @@ const (
 	rgb11RecordReceipt            = uint8(1)
 	rgb11RecordOutput             = uint8(2)
 	rgb11RecordProof              = uint8(3)
-	rgb11RecordPending            = uint8(4)
 	rgb11RecordTransfer           = uint8(5)
 	rgb11RecordReceiveKey         = uint8(6)
 	rgb11RecordReceiveReservation = uint8(7)
-	rgb11RecordChannelPending     = uint8(8)
-	rgb11RecordMultiPending       = uint8(9)
+	rgb11RecordPending            = uint8(10)
+	rgb11RecordChannelPending     = uint8(11)
+	rgb11RecordMultiPending       = uint8(12)
 )
 
 func encode(value any) ([]byte, error) {
@@ -1111,6 +1111,7 @@ func encodePendingTransfer(e *strict.Encoder, pending *PendingTransfer) error {
 	if pending == nil {
 		return ErrValidationReceipt
 	}
+	// Consignment bodies are loaded through their immutable object references.
 	if err := encodeTransferState(e, &pending.State); err != nil {
 		return err
 	}
@@ -1120,7 +1121,7 @@ func encodePendingTransfer(e *strict.Encoder, pending *PendingTransfer) error {
 	if err := encodeText(e, pending.LocalObjectHash); err != nil {
 		return err
 	}
-	for _, value := range [][]byte{pending.RecipientConsignment, pending.LocalConsignment, pending.SignedTx, pending.SignedPSBT} {
+	for _, value := range [][]byte{pending.SignedTx, pending.SignedPSBT} {
 		if err := encodeBlob(e, value); err != nil {
 			return err
 		}
@@ -1138,6 +1139,7 @@ func decodePendingTransfer(d *strict.Decoder, pending *PendingTransfer) error {
 	if pending == nil {
 		return ErrValidationReceipt
 	}
+	pending.RecipientConsignment, pending.LocalConsignment = nil, nil
 	if err := decodeTransferState(d, &pending.State); err != nil {
 		return err
 	}
@@ -1148,7 +1150,7 @@ func decodePendingTransfer(d *strict.Decoder, pending *PendingTransfer) error {
 	if pending.LocalObjectHash, err = decodeText(d); err != nil {
 		return err
 	}
-	for _, target := range []*[]byte{&pending.RecipientConsignment, &pending.LocalConsignment, &pending.SignedTx, &pending.SignedPSBT} {
+	for _, target := range []*[]byte{&pending.SignedTx, &pending.SignedPSBT} {
 		if *target, err = decodeBlob(d); err != nil {
 			return err
 		}

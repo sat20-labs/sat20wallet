@@ -61,12 +61,12 @@ func (p *rgb11Manager) prepareRGB11Issue(ctx context.Context, count int) (*rgb11
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	address := p.wallet.GetAddress()
+	address := p.scopeAccount().Wallet.GetAddress()
 	script, err := AddrToPkScript(address, GetChainParam())
 	if err != nil {
 		return nil, nil, err
 	}
-	source := p.l1IndexerClient.getActiveIndexer()
+	source := p.Manager.l1IndexerClient.getActiveIndexer()
 	issue := &rgb11IssueEvidence{genesis: GetChainParam().GenesisHash.String(), script: script, indexer: source, outputs: make(map[string]*rgb11wallet.BitcoinUTXO, count)}
 	candidates := source.GetUtxoListWithTicker(address, &indexer.ASSET_PLAIN_SAT)
 	selected := make([]string, 0, count)
@@ -74,7 +74,7 @@ func (p *rgb11Manager) prepareRGB11Issue(ctx context.Context, count int) (*rgb11
 	if err != nil {
 		return nil, nil, err
 	}
-	p.utxoLockerL1.Reload(address)
+	p.Manager.utxoLockerL1.Reload(address)
 	// Sort only usable rows; nil entries from the indexer are not candidates.
 	for _, item := range candidates {
 		if item == nil || item.Value <= 0 || !bytes.Equal(item.PkScript, script) {

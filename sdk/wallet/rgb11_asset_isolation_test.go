@@ -131,6 +131,24 @@ func (f *rgbFaultFixture) breakB(t *testing.T, kind string) (string, []byte, []b
 	return key, append([]byte(nil), original...), append([]byte(nil), damaged...)
 }
 
+func (f *rgbFaultFixture) observeProofFault(t *testing.T, key string, original, damaged []byte) {
+	t.Helper()
+	stored, err := f.sender.db.Read([]byte(key))
+	if err != nil || bytes.Equal(stored, original) || !bytes.Equal(stored, damaged) {
+		t.Fatalf("fixture target record did not change as expected: %v", err)
+	}
+	state, err := f.sender.GetRGB11State()
+	if err != nil || state == nil || state.ConsistencyStatus != "broken" {
+		t.Fatalf("detailed state did not observe the carrier fault: state_present=%t err=%v", state != nil, err)
+	}
+	for _, fault := range f.sender.rgbManager.rgb11ScopeState().ProofFaults {
+		if fault.OutPoint == f.bPoint {
+			return
+		}
+	}
+	t.Fatal("detailed state did not report the intended carrier")
+}
+
 func TestRGBFaultIndependentSend(t *testing.T) {
 	for _, kind := range []string{"binding", "decode", "seal", "output", "receipt"} {
 		t.Run(kind, func(t *testing.T) {
@@ -141,7 +159,7 @@ func TestRGBFaultIndependentSend(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			key, _, damaged := f.breakB(t, kind)
+			key, original, damaged := f.breakB(t, kind)
 			if kind == "output" || kind == "receipt" {
 				f.sender.rgbManager.invalidateL1AssetView()
 				if err := f.sender.restoreLocalRGB11CarrierLocks(f.sender.localRGB11Accounts()); err != nil {
@@ -150,6 +168,8 @@ func TestRGBFaultIndependentSend(t *testing.T) {
 				if err := f.sender.rgbManager.rebuildRGB11Locks(); err != nil {
 					t.Fatalf("explicit rebuild rejected independent carriers: %v", err)
 				}
+			} else {
+				f.observeProofFault(t, key, original, damaged)
 			}
 			if _, err := f.sender.RefreshRGB11State(ctx); err == nil {
 				t.Fatal("damaged asset B was not reported")
@@ -166,7 +186,7 @@ func TestRGBFaultIndependentSend(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if amount, _ := localAssets.locked.Find(&f.b.AssetName); amount != nil {
+			if _, amount := localAssets.forScript(nil).Balance(f.b.AssetName, nil); amount != nil {
 				t.Fatal("generic asset view published an unverified amount for damaged B")
 			}
 			rows, err := f.sender.indexedTickerOutputs(f.sender.GetWallet().GetAddress(), &f.a.AssetName)
@@ -322,6 +342,39 @@ func TestRGBForkPreservesIsolatedFault(t *testing.T) {
 	}
 }
 
+// Set the matching synthetic chain facts without changing the transaction or projection.
+func setRGBFaultForkPlacement(t *testing.T, evidence *rgb11AddressEvidence, rpc *rgb11FlowIndexer,
+	chain *rgb11L1MonitorIndexer, point string, height int) {
+	t.Helper()
+	txid := allocationOutpointTxID(point)
+	hash := chain.hashes[height]
+	depth := int64(chain.height - height + 1)
+	output := rpc.outputs[point]
+	if hash == "" || depth < 1 || output == nil {
+		t.Fatal("fixture lacks a confirmed carrier at the requested block")
+	}
+	evidence.mu.Lock()
+	utxo := evidence.utxos[point]
+	if utxo != nil {
+		utxo.Confirmations = depth
+	}
+	evidence.mu.Unlock()
+	if utxo == nil {
+		t.Fatal("fixture lacks matching UTXO evidence")
+	}
+	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid, Confirmed: true,
+		Confirmations: depth, BlockHeight: int64(height), BlockHash: hash})
+	_, txIndex, vout := indexer.FromUtxoId(output.UtxoId)
+	output.UtxoId = indexer.ToUtxoId(height, txIndex, vout)
+	for _, candidate := range rpc.plain {
+		if candidate.OutPoint == point {
+			candidate.UtxoId = output.UtxoId
+			return
+		}
+	}
+	t.Fatal("fixture lacks the matching indexer outpoint")
+}
+
 func TestRGBForkKeepsCommonSpend(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -338,12 +391,31 @@ func TestRGBForkKeepsCommonSpend(t *testing.T) {
 			if !tc.stable {
 				height = 10
 			}
+			hashes := rgb11MonitorHashes("old-", 10)
+			var chain *rgb11L1MonitorIndexer
+			if tc.name == "damaged-common-chain" {
+				chain = &rgb11L1MonitorIndexer{height: 10, hashes: hashes}
+				setRGBFaultForkPlacement(t, f.evidence, f.rpc, chain, f.aPoint, 1)
+				setRGBFaultForkPlacement(t, f.evidence, f.rpc, chain, f.bPoint, 9)
+				m.evidence = &rgbHistForkEvidence{
+					rgb11L1MonitorEvidence: &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: f.evidence},
+					chain:                  chain,
+				}
+				// Record B's old inclusion through ordinary scoped verification.
+				if _, err := m.refreshRGB11State(ctx, f.bPoint); err != nil {
+					t.Fatalf("verify healthy B on the old branch: %v", err)
+				}
+				proof, err := m.projectionStore.LoadProof(f.bPoint, f.b.AssetName)
+				if err != nil || proof == nil || proof.Confirmations != 2 {
+					t.Fatalf("healthy B did not reach depth 2 on the old branch: %v", err)
+				}
+				height = 8
+			}
 			// The original applied-block path can retire a local STP carrier
 			// without a wallet send journal. Its durable marker is the evidence.
 			if _, err := m.applyRGB11CarrierObservations(ctx, rgb11CarrierObservation{f.aPoint: nil}, height, nil, false); err != nil {
 				t.Fatal(err)
 			}
-			hashes := rgb11MonitorHashes("old-", 10)
 			hashAt := func(height int64) (string, error) { return hashes[int(height)], nil }
 			prior := RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}
 			if err := m.handleL1MonitorTick(ctx, prior, hashAt, nil); err != nil {
@@ -361,10 +433,19 @@ func TestRGBForkKeepsCommonSpend(t *testing.T) {
 			}
 			hashes[10] = "new-10"
 			other := allocationOutpointTxID(f.bPoint)
-			f.evidence.setStatus(other, rgb11wallet.BitcoinTxStatus{TxID: other, Confirmed: true,
-				Confirmations: 1, BlockHeight: 10, BlockHash: hashes[10]})
+			if chain != nil {
+				// Replace B's previous block above the common ancestor as well as the tip.
+				hashes[9] = "new-9"
+				setRGBFaultForkPlacement(t, f.evidence, f.rpc, chain, f.bPoint, 10)
+			} else {
+				f.evidence.setStatus(other, rgb11wallet.BitcoinTxStatus{TxID: other, Confirmed: true,
+					Confirmations: 1, BlockHeight: 10, BlockHash: hashes[10]})
+			}
 			probe := &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: f.evidence}
 			m.evidence = probe
+			if chain != nil {
+				m.evidence = &rgbHistForkEvidence{rgb11L1MonitorEvidence: probe, chain: chain}
+			}
 			replacement := RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}
 			err := m.handleL1MonitorTick(ctx, replacement, hashAt, nil)
 			if (tc.stable && err != nil) || (!tc.stable && !errors.Is(err, errL1BranchRecoveryInProgress)) {
@@ -384,6 +465,9 @@ func TestRGBForkKeepsCommonSpend(t *testing.T) {
 					if err != nil || proof == nil || proof.Confirmations != 1 || m.requireRGB11CurrentL1Branch() != nil {
 						t.Fatalf("damaged common-chain history blocked healthy proof: %+v %v", proof, err)
 					}
+					if chain != nil && probe.pairs[other] == 0 {
+						t.Fatal("healthy B was not paired during fork reconciliation")
+					}
 				}
 			}
 		})
@@ -392,7 +476,8 @@ func TestRGBForkKeepsCommonSpend(t *testing.T) {
 
 func TestRGBFaultSharedCarrier(t *testing.T) {
 	f := newRGBFaultFixture(t, true)
-	key, _, damaged := f.breakB(t, "decode")
+	key, original, damaged := f.breakB(t, "decode")
+	f.observeProofFault(t, key, original, damaged)
 	if _, err := f.sender.RefreshRGB11State(context.Background()); err == nil {
 		t.Fatal("shared carrier damage was not reported")
 	}
@@ -448,10 +533,30 @@ func TestRGBFaultReadFailureRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { owner.db, owner.rgbManager = database, runtime })
+	faultRuntime := owner.rgbManager
+	published, err := faultRuntime.publishedView()
+	if err != nil || published == nil {
+		t.Fatalf("the switched store must start with the previously published RGB scope: %v", err)
+	}
+	// Check the post-retry publication before cleanup restores the original manager.
+	defer func() {
+		if t.Failed() {
+			return
+		}
+		view, err := faultRuntime.publishedView()
+		if owner.rgbManager != faultRuntime || err != nil || view == nil || view == published {
+			t.Errorf("retry did not publish a fresh view in the same runtime: %v", err)
+		}
+	}()
 	fault.armed = true
+	// Retire the existing publication so Refresh reads through the armed store.
+	owner.rgbManager.invalidateL1AssetScope(scope)
 	_, refreshErr := owner.RefreshRGB11State(context.Background())
 	if fault.hits == 0 || !errors.Is(refreshErr, want) {
 		t.Fatalf("unlocatable DB failure did not fire with its cause: hits=%d err=%v", fault.hits, refreshErr)
+	}
+	if _, err := faultRuntime.publishedView(); !errors.Is(err, errL1ViewUnpublished) {
+		t.Fatalf("replacement store published an index while unreadable: %v", err)
 	}
 	refreshHits := fault.hits
 	state, err := owner.GetRGB11State()

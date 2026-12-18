@@ -857,13 +857,13 @@ func TestL1InvokeReconfirmation(t *testing.T) {
 		if err := p.HandleReorg(8, 8); err != nil {
 			t.Fatal(err)
 		}
-		if len(p.genDepositInfo(8).ItemIDs) != 0 {
+		if len(p.genDepositInfo(8).SendInfo) != 0 {
 			t.Fatal("orphaned deposit was eligible for an anchor")
 		}
 		if err := p.InitFromDB(manager, resv); err != nil {
 			t.Fatal(err)
 		}
-		if len(p.genDepositInfo(8).ItemIDs) != 0 {
+		if len(p.genDepositInfo(8).SendInfo) != 0 {
 			t.Fatal("restart made the orphan eligible for an anchor")
 		}
 		if err := p.InvokeWithBlock(&InvokeDataInBlock{Height: 8}); err != nil {
@@ -875,8 +875,9 @@ func TestL1InvokeReconfirmation(t *testing.T) {
 			t.Fatal(err)
 		}
 		info := p.genDepositInfo(9)
-		if len(p.genDepositInfo(8).ItemIDs) != 0 || len(info.ItemIDs) != 1 ||
-			info.ItemIDs[0] != item.Id || info.TotalAmt.String() != "100" || p.InvokeCount != 1 {
+		if len(p.genDepositInfo(8).SendInfo) != 0 || len(info.SendInfo) != 1 ||
+			info.SendInfo[item.InUtxo] == nil || len(info.ItemIDs) != 0 || item.Id != -1 ||
+			info.TotalAmt.String() != "100" || p.InvokeCount != 0 {
 			t.Fatal("replacement block did not restore the original deposit exactly once")
 		}
 	})
