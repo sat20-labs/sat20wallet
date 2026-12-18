@@ -113,8 +113,8 @@ type Manager struct {
 	settingsUTXOMu     sync.Mutex
 	settingsUTXOIntent *settingsUTXOReleaseIntent
 	channelIdentityMu  sync.RWMutex
-	// Exact returned FundingCreated results, scoped to live recovery owners only.
-	closedFundingCreatedReturns sync.Map
+	// Serialize user actions that can spend the same closed channel outputs.
+	closedSpendMu sync.Mutex
 	// Serializes L1 wallet coin selection through broadcast or input reservation.
 	// UtxoLocker protects recorded inputs, but cannot cover concurrent selectors.
 	l1SendMu sync.Mutex
@@ -254,7 +254,6 @@ type Manager struct {
 	channelHeartbeatCancel         context.CancelFunc
 	channelHeartbeatWG             sync.WaitGroup
 	channelHeartbeatRunning        bool
-	channelRebuildNotices          map[string]string
 	statusBootstrapMu              sync.Mutex
 	statusBootstrapGeneration      uint64
 
@@ -577,7 +576,6 @@ func (p *Manager) ResetResvMaps() {
 }
 
 func (p *Manager) resetResvMapsLocked() {
-	p.closedFundingCreatedReturns.Clear()
 	p.inscibeMap = make(map[int64]*InscribeResv)
 	p.paymentChannelMap = make(map[int64]*PaymentReservation)
 	p.fundingChannelMap = make(map[int64]*FundingReservation)

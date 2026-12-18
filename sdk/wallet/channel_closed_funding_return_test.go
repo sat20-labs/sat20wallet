@@ -1,10 +1,7 @@
 package wallet
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,14 +50,13 @@ type closedFundingReturnIndexer struct{ IndexerRPCClient }
 
 func (*closedFundingReturnIndexer) GetBestHeight() int64 { return 1000 }
 
-// These funding replay fixtures use an ordinary, unstaked channel.
+// These fixtures use an ordinary, unstaked channel.
 func (*closedFundingReturnIndexer) IsMinerNode([]byte) (bool, error) { return false, nil }
 
 type closedFundingReturnClient struct {
 	NodeRPCClient
 	manager                                 *Manager
 	old                                     *Channel
-	database                                *closedFundingReturnDB
 	openCalls, createdCalls, broadcastCalls atomic.Int32
 	created                                 func(*FundingReservation, int) error
 }
@@ -102,11 +98,8 @@ func (c *closedFundingReturnClient) SendFundingBroadcastedReq(*FundingReservatio
 	return nil
 }
 func closedFundingReturnSigned(c *closedFundingReturnClient, f *FundingReservation) error {
-	return signTestCommitAt(c, f, uint32(f.Channel.CommitHeight))
-}
-func signTestCommitAt(c *closedFundingReturnClient, f *FundingReservation, height uint32) error {
 	server := NewInternalWalletWithMnemonic("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", "", GetChainParam())
-	point := f.LocalWallet().GetCommitSecret(f.Channel.PeerNodeId, height)
+	point := f.LocalWallet().GetCommitSecret(f.Channel.PeerNodeId, uint32(f.Channel.CommitHeight))
 	bootstrap := c.manager.GetBootstrapNodePaymentPubKey()
 	keys := DeriveCommitmentKeys(point.PubKey(), 0, bootstrap, nil, f.Channel)
 	tx, _, _, err := c.manager.CreateCommitTx(0, f.Channel, keys, bootstrap, f.Req.FeeRate)
@@ -144,7 +137,7 @@ func newClosedFundingReturnFixture(t *testing.T) (*Manager, *Channel, *closedFun
 	}
 	manager.bootstrapNode = []*Node{manager.serverNode}
 	manager.l2IndexerClient = &IndexerRPCClientMgr{active: &closedFundingReturnIndexer{}}
-	client := &closedFundingReturnClient{manager: manager, old: old, database: database}
+	client := &closedFundingReturnClient{NodeRPCClient: manager.serverNode.client, manager: manager, old: old}
 	manager.serverNode.SetRPCClient(client)
 	prepareLocalAccountGroup(t, manager)
 	return manager, old, client, database, directory
@@ -153,124 +146,41 @@ func callClosedFundingReturn(m *Manager, old *Channel) error {
 	_, err := m.FunderInitReOpenProcess(old.ChanPoint.Value(), old.ChanPoint, "reopen", false, false, nil, "")
 	return err
 }
-func durableClosedFundingReturn(t *testing.T, d *closedFundingReturnDB, owner *LocalActionPerformData) *closedChannelIntent {
-	t.Helper()
-	raw, err := d.Read([]byte(GetResvKey(RESV_TYPE_LOCALACTION, owner.Id)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stored LocalActionPerformData
-	if err := DecodeFromBytes(raw, &stored); err != nil {
-		t.Fatal(err)
-	}
-	intent, err := loadClosedChannelIntent(&stored)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return intent
-}
-func closedFundingReturnJSON(t *testing.T, value any) []byte {
-	t.Helper()
-	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
-}
-func assertClosedFundingReturnIdentity(t *testing.T, original, next *closedChannelIntent) {
-	t.Helper()
-	if original.ChannelID != next.ChannelID || original.OldParentID != next.OldParentID ||
-		!bytes.Equal(closedFundingReturnJSON(t, original.Request), closedFundingReturnJSON(t, next.Request)) ||
-		!bytes.Equal(original.RequestSignature, next.RequestSignature) ||
-		!bytes.Equal(closedFundingReturnJSON(t, original.FundingCreated), closedFundingReturnJSON(t, next.FundingCreated)) ||
-		!bytes.Equal(closedFundingReturnJSON(t, original.Accept), closedFundingReturnJSON(t, next.Accept)) ||
-		!bytes.Equal(original.FundingInputsSnapshot, next.FundingInputsSnapshot) {
-		t.Fatal("returned retry replaced original Open, child, signed FundingCreated or funding inputs")
-	}
-}
-
-func TestClosedFundingCreatedReturnedSuccessWriteFailureResumesWithoutRPC(t *testing.T) {
+func TestClosedFundingWriteFailureAfterHandoff(t *testing.T) {
 	m, old, client, database, _ := newClosedFundingReturnFixture(t)
-	var response []byte
 	client.created = func(f *FundingReservation, call int) error {
-		if call != 1 {
-			return errors.New("success receipt replayed FundingCreated")
-		}
-		if err := closedFundingReturnSigned(client, f); err != nil {
-			return err
-		}
-		response = closedFundingReturnJSON(t, f.FundingSigned)
-		database.failBatch.Store(true)
-		return nil
+		database.failBatch.Store(call == 1)
+		return closedFundingReturnSigned(client, f)
 	}
 	if err := callClosedFundingReturn(m, old); !errors.Is(err, errClosedFundingReturnWrite) {
-		t.Fatalf("success did not reach returned-result atomic batch fault: %v", err)
-	}
-	owner, before := onlyClosedOpenOwner(t, m)
-	if before.Step != "created_inflight" || before.FundingSigned != nil || len(owner.ActionResvs) != 1 {
-		t.Fatal("failed write published result or lost exact child")
-	}
-	if disk := durableClosedFundingReturn(t, database, owner); disk.source != before.source {
-		t.Fatal("failed batch changed durable owner")
-	}
-	childBefore, err := database.Read([]byte(GetResvKey(RESV_TYPE_OPEN, before.Accept.Id)))
-	if err != nil {
 		t.Fatal(err)
+	}
+	if len(m.GetFundingReservations()) != 1 || client.broadcastCalls.Load() != 1 {
+		t.Fatal("local write failure lost the funding already accepted by Core")
+	}
+	if _, err := LoadReservation(database, nil, RESV_TYPE_OPEN, 7002); !errors.Is(err, indexer.ErrKeyNotFound) {
+		t.Fatalf("unexpected stored negotiation: %v", err)
 	}
 	database.failBatch.Store(false)
-	if err := callClosedFundingReturn(m, old); err != nil {
-		t.Fatalf("same-process returned FundingSigned stayed blocked: %v", err)
+	if err := callClosedFundingReturn(m, old); err == nil {
+		t.Fatal("a second Open started after Core accepted the first one")
 	}
-	nextOwner, after := onlyClosedOpenOwner(t, m)
-	if nextOwner != owner || after.Step != "funding_monitor" || client.createdCalls.Load() != 1 || client.openCalls.Load() != 1 || client.broadcastCalls.Load() != 1 {
-		t.Fatalf("known success did not resume locally: step=%s Open=%d Created=%d", after.Step, client.openCalls.Load(), client.createdCalls.Load())
-	}
-	assertClosedFundingReturnIdentity(t, before, after)
-	if !bytes.Equal(response, closedFundingReturnJSON(t, after.FundingSigned)) {
-		t.Fatal("retry replaced exact returned FundingSigned bytes")
-	}
-	var beforeFunding, afterFunding FundingDataInDB
-	if err := DecodeFromBytes(childBefore, &beforeFunding); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := database.Read([]byte(GetResvKey(RESV_TYPE_OPEN, before.Accept.Id)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := DecodeFromBytes(raw, &afterFunding); err != nil {
-		t.Fatal(err)
-	}
-	if beforeFunding.Id != afterFunding.Id || beforeFunding.FundingTx != nil || afterFunding.FundingTx != nil || afterFunding.NeedSendFundingTx {
-		t.Fatal("retry created a new payment or funding transaction")
+	if client.openCalls.Load() != 1 || client.createdCalls.Load() != 1 || client.broadcastCalls.Load() != 1 {
+		t.Fatal("a local write error repeated the handoff")
 	}
 }
 
-func TestClosedFundingCreatedReturnedErrorWriteFailureKeepsExactRetry(t *testing.T) {
-	m, old, client, database, _ := newClosedFundingReturnFixture(t)
-	var exact []byte
-	client.created = func(f *FundingReservation, call int) error {
-		raw := closedFundingReturnJSON(t, f.FundingCreated)
-		if call == 1 {
-			exact = raw
-			database.failWrite.Store(true)
-		} else if !bytes.Equal(exact, raw) {
-			return errors.New("error retry changed exact FundingCreated")
+func TestClosedFundingCreatedErrorDiscardsAttempt(t *testing.T) {
+	m, old, client, _, _ := newClosedFundingReturnFixture(t)
+	client.created = func(*FundingReservation, int) error { return errClosedFundingReturnRPC }
+	for i := 0; i < 2; i++ {
+		if err := callClosedFundingReturn(m, old); !errors.Is(err, errClosedFundingReturnRPC) {
+			t.Fatal(err)
 		}
-		return errClosedFundingReturnRPC
 	}
-	if err := callClosedFundingReturn(m, old); !errors.Is(err, errClosedFundingReturnWrite) || !errors.Is(err, errClosedFundingReturnRPC) {
-		t.Fatalf("returned error/write failure missing: %v", err)
+	if client.createdCalls.Load() != 2 || client.openCalls.Load() != 2 || len(m.GetFundingReservations()) != 0 {
+		t.Fatal("failed funding left a negotiation to replay")
 	}
-	owner, before := onlyClosedOpenOwner(t, m)
-	database.failWrite.Store(false)
-	if err := callClosedFundingReturn(m, old); !errors.Is(err, errClosedFundingReturnRPC) {
-		t.Fatalf("known returned error remained inflight: %v", err)
-	}
-	next, after := onlyClosedOpenOwner(t, m)
-	if next != owner || after.Step != "created_retry" || client.createdCalls.Load() != 2 || client.openCalls.Load() != 1 {
-		t.Fatalf("error retry did not reuse exact child: step=%s calls=%d", after.Step, client.createdCalls.Load())
-	}
-	assertClosedFundingReturnIdentity(t, before, after)
 }
 
 func TestClosedFundingCreatedLiveConcurrentCallStaysPending(t *testing.T) {
@@ -293,24 +203,22 @@ func TestClosedFundingCreatedLiveConcurrentCallStaysPending(t *testing.T) {
 		t.Fatal("concurrent call released live FundingCreated dispatcher")
 	}
 	close(release)
-	if err := <-done; !errors.Is(err, errClosedFundingReturnWrite) {
+	if err := <-done; !errors.Is(err, errClosedFundingReturnRPC) {
 		t.Fatal(err)
 	}
 }
 
-func TestClosedFundingCreatedUnknownDiskRestartRemainsPending(t *testing.T) {
+func TestClosedFundingCreatedRestartStartsFresh(t *testing.T) {
 	m, old, client, database, directory := newClosedFundingReturnFixture(t)
-	client.created = func(f *FundingReservation, _ int) error {
-		if err := closedFundingReturnSigned(client, f); err != nil {
-			return err
+	client.created = func(f *FundingReservation, call int) error {
+		if call == 1 {
+			return errClosedFundingReturnRPC
 		}
-		database.failBatch.Store(true)
-		return nil
+		return closedFundingReturnSigned(client, f)
 	}
-	if err := callClosedFundingReturn(m, old); !errors.Is(err, errClosedFundingReturnWrite) {
+	if err := callClosedFundingReturn(m, old); !errors.Is(err, errClosedFundingReturnRPC) {
 		t.Fatal(err)
 	}
-	owner, before := onlyClosedOpenOwner(t, m)
 	if err := database.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -318,31 +226,15 @@ func TestClosedFundingCreatedUnknownDiskRestartRemainsPending(t *testing.T) {
 	if database.KVDB == nil {
 		t.Fatal("reopen real database")
 	}
-	database.failBatch.Store(false)
-	// A new Manager and decoded owner have no trustworthy returned receipt.
-	peer := &channelHeartbeatTestClient{}
-	restarted := newChannelHeartbeatTestManager(t, peer)
-	restarted.db, restarted.status, restarted.walletInfoMap = database, m.status, m.walletInfoMap
-	restarted.wallet = m.wallet.Clone()
-	restarted.serverNode = NewNode(client, "test", SERVER_NODE, m.serverNode.Pubkey, m.serverNode.NodeId)
-	restarted.ResetResvMaps()
-	raw, err := database.Read([]byte(GetResvKey(RESV_TYPE_LOCALACTION, owner.Id)))
-	if err != nil {
+	m.ResetResvMaps()
+	reservations, err := LoadAllResvFromDB(database, m)
+	if err != nil || len(reservations) != 0 {
+		t.Fatalf("negotiation survived restart: %v %v", reservations, err)
+	}
+	if err := callClosedFundingReturn(m, old); err != nil {
 		t.Fatal(err)
 	}
-	var decoded LocalActionPerformData
-	if err := DecodeFromBytes(raw, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	restarted.AddResv(&decoded)
-	if err := restarted.rehydrateClosedChannelIntents(); err != nil {
-		t.Fatal(err)
-	}
-	if err := callClosedFundingReturn(restarted, old); err == nil || !strings.Contains(err.Error(), "created_inflight") {
-		t.Fatalf("cold unknown dispatch did not stay explicitly pending: %v", err)
-	}
-	_, after := onlyClosedOpenOwner(t, restarted)
-	if after.source != before.source || client.createdCalls.Load() != 1 || client.openCalls.Load() != 1 {
-		t.Fatal("cold restart replayed unknown FundingCreated or replaced source")
+	if client.openCalls.Load() != 2 || client.createdCalls.Load() != 2 || client.broadcastCalls.Load() != 1 {
+		t.Fatal("restart did not negotiate a fresh Open")
 	}
 }

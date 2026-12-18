@@ -8,13 +8,13 @@
       <dl class="space-y-4 text-sm">
         <div>
           <dt class="text-muted-foreground">{{ t('rgb11Transfer.contractId') }}</dt>
-          <dd class="mt-1 break-all font-mono text-xs">{{ asset.contract_id }}</dd>
+          <dd class="mt-1 break-all font-mono text-xs">{{ info?.contract_id || asset.contract_id }}</dd>
         </div>
         <div v-if="asset.canonical_name">
           <dt class="text-muted-foreground">{{ t('rgb11Transfer.assetId') }}</dt>
           <dd class="mt-1 break-all font-mono text-xs">{{ asset.canonical_name }}</dd>
         </div>
-        <div class="grid grid-cols-2 gap-3 rounded-lg border border-border p-3">
+        <div v-if="issueFields.length" class="grid grid-cols-2 gap-3 rounded-lg border border-border p-3">
           <div v-for="field in issueFields" :key="field.label" class="min-w-0">
             <dt class="text-xs text-muted-foreground">{{ field.label }}</dt>
             <dd class="mt-1 break-words font-medium tabular-nums">{{ field.value }}</dd>
@@ -61,76 +61,45 @@ import { useWalletStore } from '@/store/wallet'
 import { Chain } from '@/types/index'
 import { generateMempoolUrl } from '@/utils'
 import { exportFileText } from '@/utils/accountManagement'
+import { formatExactAmount } from '@/utils/assetAmount'
 import { downloadRGB11ContractFile } from '@/utils/rgb11ContractFile'
 import walletManager from '@/utils/sat20'
-import type { RGBAssetView } from '@/utils/walletViews'
-
-interface IssueInfo {
-  name: { Protocol: string; Type: string; Ticker: string }
-  totalMinted?: string
-  maxSupply?: string
-  description?: string
-  content: string
-}
-
-interface GenesisInfo {
-  contract_id: string
-  ticker?: string
-  genesis_outpoint?: string
-}
+import type { RGBAssetView, RGBTickerDetails } from '@/utils/walletViews'
 
 const props = defineProps<{ asset: RGBAssetView }>()
 const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const wallet = useWalletStore()
-const info = ref<IssueInfo>()
-const genesis = ref<GenesisInfo>()
+const info = ref<RGBTickerDetails>()
 const loading = ref(true)
 const loadFailed = ref(false)
 const exporting = ref(false)
 const notice = ref<{ success: boolean; text: string }>()
 
-const supplyText = (raw?: string) => {
-  if (props.asset.kind === 'UDA') return '1'
-  if (!raw || !/^\d+$/.test(raw)) return ''
-  const precision = props.asset.precision
-  const digits = raw.padStart(precision + 1, '0')
-  const split = digits.length - precision
-  const whole = digits.slice(0, split).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
-  const fraction = digits.slice(split).replace(/0+$/, '')
-  return fraction ? `${whole}.${fraction}` : whole
-}
+const supplyText = (amount?: string) => amount === undefined ? '' : formatExactAmount(amount)
 const issueFields = computed(() => [
-  { label: t('rgb11Contract.ticker'), value: genesis.value?.ticker },
-  { label: t('rgb11Transfer.schema'), value: props.asset.kind },
-  { label: t('rgb11Contract.precision'), value: String(props.asset.precision) },
-  { label: t('rgb11Transfer.initialSupply'), value: supplyText(info.value?.totalMinted) },
-  { label: t('rgb11Transfer.fixedSupply'), value: supplyText(info.value?.maxSupply) },
+  { label: t('rgb11Contract.ticker'), value: info.value?.ticker },
+  { label: t('rgb11Transfer.schema'), value: info.value?.schema ?? props.asset.kind },
+  { label: t('rgb11Contract.precision'), value: (info.value?.precision ?? props.asset.precision)?.toString() },
+  { label: t('rgb11Transfer.initialSupply'), value: supplyText(info.value?.issued_supply) },
+  { label: t('rgb11Transfer.fixedSupply'), value: supplyText(info.value?.max_supply) },
 ].filter(field => field.value))
-// DeployTx in the generic ticker record can refer to another allocation.
-// The naming origin is resolved specifically from the contract genesis.
-const outpoint = computed(() => /^[0-9a-f]{64}:\d+$/i.exec(genesis.value?.genesis_outpoint || '')?.[0] || '')
-const txUrl = computed(() => outpoint.value ? generateMempoolUrl({
+const outpoint = computed(() => info.value?.genesis_outpoint || '')
+const txUrl = computed(() => outpoint.value && info.value?.genesis_txid ? generateMempoolUrl({
   network: wallet.network,
   chain: Chain.BTC,
-  path: `tx/${outpoint.value.split(':')[0]}`,
+  path: `tx/${info.value.genesis_txid}`,
 }) : '')
 
 onMounted(async () => {
   try {
-    const [error, result] = await walletManager.getTickerInfo(props.asset.asset)
-    if (error || typeof result?.ticker !== 'string') {
+    const [error, result] = await walletManager.getTickerInfo(props.asset.asset, false, true)
+    const details = result?.rgb_details
+    if (error || !details || details.asset_name !== props.asset.asset || details.contract_id !== props.asset.contract_id) {
       loadFailed.value = true
       return
     }
-    const record = JSON.parse(result.ticker) as IssueInfo
-    const name = record.name
-    if (!name || `${name.Protocol}:${name.Type}:${name.Ticker}` !== props.asset.asset) throw new Error('RGB asset name mismatch')
-    const bytes = Uint8Array.from(atob(record.content), value => value.charCodeAt(0))
-    const origin = JSON.parse(new TextDecoder().decode(bytes)) as GenesisInfo
-    if (origin.contract_id !== props.asset.contract_id) throw new Error('RGB contract mismatch')
-    info.value = record
-    genesis.value = origin
+    info.value = details
   } catch {
     loadFailed.value = true
   } finally {

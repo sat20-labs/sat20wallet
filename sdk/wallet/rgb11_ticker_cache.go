@@ -28,12 +28,10 @@ func tickerInfoStorageKey(info *indexer.TickerInfo) (string, error) {
 			return "", ErrRGB11PublicIdentityMismatch
 		}
 		idHex := hex.EncodeToString(id[:])
-		short, err := dkvs.RGB11NameTicker(ext.Ticker, idHex)
-		if err != nil || name.Ticker != short || (info.ContractID != "" && info.ContractID != idHex) ||
+		if !rgb11wallet.ContractAssetKeyMatches(name, idHex, ext.Ticker) || (info.ContractID != "" && info.ContractID != idHex) ||
 			(ext.AssetName != (indexer.AssetName{}) && ext.AssetName != name) {
 			return "", ErrRGB11PublicIdentityMismatch
 		}
-		name.Ticker = short
 	}
 	return GetTickerInfoKey(name.String()), nil
 }

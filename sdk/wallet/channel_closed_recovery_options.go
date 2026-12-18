@@ -3,31 +3,15 @@ package wallet
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/txscript"
-	"github.com/sat20-labs/sat20wallet/sdk/common"
+	indexer "github.com/sat20-labs/indexer/common"
 )
 
-func (p *Manager) closedWithdrawalComplete(w common.Wallet, channelID, parentID string) bool {
-	for _, item := range p.GetLocalActionReservations() {
-		owner, ok := item.(*LocalActionPerformData)
-		if !ok || owner.Action != localActionClosedChannelRecovery || !closedIntentWalletMatches(owner, w) {
-			continue
-		}
-		owner.RLock()
-		intent, err := loadClosedChannelIntent(owner)
-		status := owner.Status
-		owner.RUnlock()
-		if err == nil && status == closedIntentWithdrawn && intent.ChannelID == channelID && intent.OldParentID == parentID {
-			return true
-		}
-	}
-	return false
-}
-
 // A transient UI preview only. Nothing here creates a recovery choice,
-// reserves coins, signs, or broadcasts. C2 revalidates again on explicit action.
+// reserves coins, signs a transaction, or broadcasts. C2 revalidates again on explicit action.
 type closedChannelRecoveryOptions struct {
 	WalletID            int64    `json:"walletId"`
 	AccountIndex        uint32   `json:"accountIndex"`
@@ -65,8 +49,45 @@ func (p *Manager) PreviewClosedChannelRecovery(channelID string) (string, error)
 	}
 	active := p.GetActiveChannelWithId(channelID)
 	stored, err := p.LoadChannelInDB(channelID)
+	missing := errors.Is(err, indexer.ErrKeyNotFound)
+	if review && active == nil && (missing || err == nil && stored.Status == CS_CLOSED_FORCELY) {
+		if saved := p.pendingReopen(w, channelID); saved != nil {
+			if !missing && (stored.RemoteCommitment == nil || stored.RemoteCommitment.CommitTx == nil || stored.RemoteCommitment.CommitTx.TxID() != saved.Reopen.ParentID) {
+				return "", fmt.Errorf("pending reopen belongs to a different closing parent")
+			}
+			if err := p.checkReopen(w, channelID, saved); err != nil {
+				return "", err
+			}
+			if _, err := p.checkClosedTopup(w, saved); err != nil {
+				return "", err
+			}
+			options.HasLocalClosedState = !missing
+			options.OldParentID, options.CanReopenExisting = saved.Reopen.ParentID, true
+			return result()
+		}
+	}
+	if review && active == nil && missing {
+		if err := p.rejectUnfinishedChannelLifecycleForWallet(channelID, w); err != nil {
+			return "", err
+		}
+		info, err := p.peerReopen(w, channelID, "")
+		if err != nil {
+			return "", err
+		}
+		options.OldParentID = info.ParentID
+		_, _, err = p.prepareClosedReopenFunding(channelID, NewFromOpenChannelFee(info.Fee), closedReopenExistingFundingOnly)
+		if err != nil && !errors.Is(err, errClosedChannelFundingApprovalRequired) {
+			return "", err
+		}
+		options.CanReopenExisting = err == nil
+		return result()
+	}
 	if err != nil {
 		options.WithdrawReason = "The local closed-channel state is unavailable; connect online to rebuild or restore the required local recovery material."
+		return result()
+	}
+	if stored.Status == CS_CLOSED {
+		options.WithdrawReason = "Channel closed cooperatively. Use normal open."
 		return result()
 	}
 	remote := stored.RemoteCommitment
@@ -77,40 +98,12 @@ func (p *Manager) PreviewClosedChannelRecovery(channelID string) (string, error)
 	}
 	options.OldParentID = remote.CommitTx.TxID()
 	options.HasLocalClosedState = stored.Status <= CS_CLOSED && active == nil
-	var recoveryContext *closedChannelIntent
-	for _, item := range p.GetLocalActionReservations() {
-		owner, ok := item.(*LocalActionPerformData)
-		if !ok || owner.Action != localActionClosedChannelRecovery || !closedIntentWalletMatches(owner, w) {
-			continue
-		}
-		owner.RLock()
-		intent, parseErr := loadClosedChannelIntent(owner)
-		status := owner.Status
-		owner.RUnlock()
-		if parseErr != nil {
-			return "", parseErr
-		}
-		if intent.ChannelID != channelID {
-			continue
-		}
-		terminal := status == closedIntentWithdrawn || status == closedIntentReopened
-		if terminal && intent.OldParentID != options.OldParentID {
-			continue
-		}
-		if status == closedIntentWithdrawn && intent.OldParentID == options.OldParentID {
-			options.WithdrawComplete = true
-			options.WithdrawReason = "The original withdrawal is already complete."
-			return result()
-		}
-		if !terminal && (intent.OldParentID != options.OldParentID || intent.Choice != "withdraw") {
-			options.WithdrawReason = "The original rebuild or another recovery is pending; its new funds are not protected by old Others."
-			return result()
-		}
-		if !terminal && intent.Choice == "withdraw" {
-			options.WithdrawPending = true
-			recoveryContext = intent
-		}
+	recoveryContext, err := p.storedWithdrawal(stored)
+	if err != nil {
+		return "", err
 	}
+	options.WithdrawComplete = recoveryContext != nil && recoveryContext.Status == RS_CLOSED
+	options.WithdrawPending = recoveryContext != nil && !options.WithdrawComplete
 	if (stored.Status > CS_CLOSED || active != nil) && !options.WithdrawPending {
 		options.WithdrawReason = "The channel is still active; an offline peer alone does not permit withdrawal."
 		return result()
@@ -125,8 +118,15 @@ func (p *Manager) PreviewClosedChannelRecovery(channelID string) (string, error)
 	}
 	options.HasLocalClosedState = true
 	if review && !options.WithdrawPending {
-		_, _, err := p.prepareClosedReopenFunding(w, channelID, stored, closedReopenExistingFundingOnly)
+		_, _, err := p.prepareClosedReopenFunding(channelID, reopenFeeConfig(&Channel{ChannelInDB: *stored}), closedReopenExistingFundingOnly)
+		if err != nil && !errors.Is(err, errClosedChannelFundingApprovalRequired) {
+			return "", err
+		}
 		options.CanReopenExisting = err == nil
+	}
+	if options.WithdrawComplete {
+		options.WithdrawReason = "The original withdrawal is already complete."
+		return result()
 	}
 	plan, err := inspectClosedWithdrawal(stored)
 	if err != nil {

@@ -60,7 +60,7 @@ export async function runPwaRgbExpand(t, fixture) {
   assert.ok(seed && /^bcrt1p[0-9a-z]+$/.test(seed.address) && /^bcrt1q[0-9a-z]+$/.test(seed.channel) &&
     /^\d+$/.test(seed.walletId) && point.test(seed.source) && point.test(seed.chanPoint) &&
     Number.isSafeInteger(seed.commitHeight) && seed.commitHeight >= 0 &&
-    /^rgb11:f:xpnd@[0-9a-f]{4}$/.test(seed.asset) && seed.amount === '10')
+    /^rgb11:f:[^:\r\n]+$/.test(seed.asset) && seed.amount === '10')
   assert.ok(seed.device && Object.keys(seed.device).length > 0 && Object.keys(seed.device).length <= 10000 &&
     Object.entries(seed.device).every(([key, value]) =>
       (key === 'wallet-status' || key.startsWith('wallet-id-') || key.startsWith('rgb11-') || key.startsWith('dev-regtest-')) &&

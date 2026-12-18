@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -15,12 +14,11 @@ import (
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
-	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 )
 
 // Ordinary deterministic local Bitcoin fixtures exercise the public API and
-// actual P2TR signing, durable-before-send order and restart-safe raw identity.
+// actual P2TR signing, broadcast-before-save order and restart-safe raw identity.
 // The indexer is a transport/evidence fixture, not a Bitcoin consensus claim.
 type singleUTXOCountingWallet struct {
 	common.Wallet
@@ -111,52 +109,20 @@ func (r *singleUTXOExecutionRPC) TestRawTx_Bitcoin(raw []string) error {
 }
 func (r *singleUTXOExecutionRPC) BroadCastTx(tx *wire.MsgTx) (string, error) {
 	exact, _ := EncodeMsgTx(tx)
-	found := false
-	for _, item := range r.manager.GetLocalActionReservations() {
-		owner, ok := item.(*LocalActionPerformData)
-		if !ok || owner.Action != "closedchannelrecovery" {
-			continue
+	if len(r.broadcasts) == 0 {
+		if len(r.manager.GetFundingReservations()) != 0 {
+			r.durableError = errors.New("reservation published before top-up dispatch")
 		}
-		saved, err := r.manager.db.Read([]byte(GetResvKey(RESV_TYPE_LOCALACTION, owner.Id)))
-		if err != nil {
-			continue
-		}
-		var durable LocalActionPerformData
-		if DecodeFromBytes(saved, &durable) != nil {
-			continue
-		}
-		raw, ok := durable.ActionParam.(string)
-		if !ok {
-			continue
-		}
-		var intent struct{ ChannelID, OldParentID, Choice, TopupJSON string }
-		if json.Unmarshal([]byte(raw), &intent) != nil {
-			continue
-		}
-		var record struct {
-			Quote, SignedRaw, TxID, Phase string
-			Vout                          uint32
-		}
-		if json.Unmarshal([]byte(intent.TopupJSON), &record) != nil {
-			continue
-		}
-		if intent.ChannelID == r.channelID && intent.OldParentID == r.parent.TxID() && intent.Choice == "reopen" && record.SignedRaw == exact && record.TxID == tx.TxID() && record.Vout == 0 && record.Phase == "broadcast_inflight" && record.Quote != "" {
-			found = true
-		}
-	}
-	if !found {
-		r.durableError = errors.New("broadcast preceded exact durable owner raw/txid/vout/quote/phase")
-	}
-	for _, input := range tx.TxIn {
-		lock := r.manager.utxoLockerL1.GetLockedUtxoList()[input.PreviousOutPoint.String()]
-		if lock == nil || lock.ReservationID == "" {
-			r.durableError = errors.New("broadcast preceded owned input reservation")
+		for _, input := range tx.TxIn {
+			if r.manager.utxoLockerL1.IsLocked(input.PreviousOutPoint.String()) {
+				r.durableError = errors.New("wallet input reserved before top-up dispatch")
+			}
 		}
 	}
 	r.broadcasts = append(r.broadcasts, tx.Copy())
 	if r.rejectBeforeAccept > 0 {
 		r.rejectBeforeAccept--
-		return "", errors.New("ordinary transport failed before submission")
+		return "", errors.New("timeout waiting for submission result")
 	}
 	r.raw[tx.TxID()] = exact
 	for i := range tx.TxOut {
@@ -164,7 +130,7 @@ func (r *singleUTXOExecutionRPC) BroadCastTx(tx *wire.MsgTx) (string, error) {
 		r.outputs[out.OutPointStr] = out
 	}
 	if !r.acknowledged {
-		return "", errors.New("ordinary transport lost acknowledgement")
+		return "", errors.New("timeout waiting for acknowledgement")
 	}
 	return tx.TxID(), nil
 }
@@ -192,10 +158,6 @@ func newSingleUTXOExecutionFixture(t *testing.T) *singleUTXOExecutionFixture {
 	m.status = &Status{SyncHeight: 1000}
 	signatures := new(int)
 	m.wallet = &singleUTXOCountingWallet{Wallet: m.wallet, signatures: signatures}
-	channelID, err := m.GetChannelAddress()
-	if err != nil {
-		t.Fatal(err)
-	}
 	script, err := GetPkScriptFromAddress(m.wallet.GetAddress())
 	if err != nil {
 		t.Fatal(err)
@@ -209,8 +171,9 @@ func newSingleUTXOExecutionFixture(t *testing.T) *singleUTXOExecutionFixture {
 		return tx
 	}
 	parent, source := makeTx(111, NewFeeConfig().MinCapacity()-1), makeTx(112, 200000)
+	channelID, gate := setupTopupPeer(t, m, parent.TxID())
 	stored := NewChannelInDB()
-	stored.ChannelId, stored.Status = channelID, CS_CLOSED
+	stored.ChannelId, stored.Status = channelID, CS_CLOSED_FORCELY
 	stored.IsInitiator = true
 	stored.LocalWalletId = m.wallet.GetId()
 	stored.LocalChanCfg.WalletId = m.wallet.GetSubAccount()
@@ -233,8 +196,6 @@ func newSingleUTXOExecutionFixture(t *testing.T) *singleUTXOExecutionFixture {
 	m.l2IndexerClient = &IndexerRPCClientMgr{active: rpc}
 	m.utxoLockerL1 = NewUtxoLocker(db, rpc, L1_NETWORK_BITCOIN)
 	m.utxoLockerL1.Init()
-	gate := &singleUTXOTopupGateClient{response: &wwire.PingResp{BaseResp: wwire.BaseResp{Code: 0}, PingResponse: &wwire.PingResponse{NextAction: "rebuild", ActionParam: channelID}}}
-	m.serverNode.client = gate
 	return &singleUTXOExecutionFixture{m, rpc, gate, signatures, channelID, stored}
 }
 func (f *singleUTXOExecutionFixture) quote(t *testing.T) string {
@@ -293,7 +254,9 @@ func TestSTPSingleUTXOTopupLostAckNeverPaysAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first != again || len(f.rpc.broadcasts) != 1 || *f.signatures != 1 || f.rpc.durableError != nil {
+	if len(f.rpc.broadcasts) != 1 || *f.signatures != 1 || f.rpc.durableError != nil ||
+		first != fmt.Sprintf(`{"txId":"%s","phase":"broadcast_inflight"}`, f.rpc.broadcasts[0].TxID()) ||
+		again != fmt.Sprintf(`{"txId":"%s","phase":"broadcast"}`, f.rpc.broadcasts[0].TxID()) {
 		t.Fatalf("uncertain send replaced original transaction: %q/%q sends=%d signs=%d durable=%v", first, again, len(f.rpc.broadcasts), *f.signatures, f.rpc.durableError)
 	}
 	if resumed, quoteErr := api.QuoteClosedChannelSingleUTXOTopup(5); quoteErr == nil && resumed != quote {
@@ -307,26 +270,12 @@ func TestSTPSingleUTXOTopupConfirmedHookPinsExactOutput(t *testing.T) {
 	if _, err := api.ConfirmClosedChannelSingleUTXOTopup(quote); err != nil {
 		t.Fatal(err)
 	}
-	hook, ok := interface{}(f.manager).(interface {
-		closedChannelSingleUTXOTopupFunding(common.Wallet, *LocalActionPerformData, *closedChannelIntent) (*TxOutput, error)
-	})
-	if !ok {
-		t.Fatal("confirmed exact-root hook is missing")
-	}
-	for _, item := range f.manager.GetLocalActionReservations() {
-		owner, ok := item.(*LocalActionPerformData)
-		if !ok || owner.Action != "closedchannelrecovery" {
-			continue
-		}
-		intent, err := loadClosedChannelIntent(owner)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if output, err := hook.closedChannelSingleUTXOTopupFunding(f.manager.wallet.Clone(), owner, intent); err == nil || output != nil {
+	if saved := f.manager.pendingReopen(f.manager.wallet, f.channelID); saved != nil {
+		if output, err := f.manager.checkClosedTopup(f.manager.wallet.Clone(), saved); err == nil || output != nil {
 			t.Fatal("unconfirmed top-up was admitted as funding")
 		}
 		f.rpc.confirmed = true
-		output, err := hook.closedChannelSingleUTXOTopupFunding(f.manager.wallet.Clone(), owner, intent)
+		output, err := f.manager.checkClosedTopup(f.manager.wallet.Clone(), saved)
 		if err != nil {
 			t.Fatal(err)
 		}

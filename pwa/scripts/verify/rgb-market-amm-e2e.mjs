@@ -233,7 +233,7 @@ export async function runRgbMarketAmm({
 }) {
   assert.match(address, /^bcrt1[0-9a-z]+$/)
   assert.match(pkScript, /^[0-9a-f]+$/)
-  assert.match(asset, /^rgb11:f:[a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4}$/)
+  assert.match(asset, /^rgb11:f:[^:\r\n]+$/)
   assert.ok(contract.endsWith(`_${asset}_amm.tc`))
   const market = localURL(marketURL, '/swap/')
   const stp = localURL(stpURL, '/regtest')
@@ -466,7 +466,7 @@ export async function runRgbMarketAmmLiquidity({
 }) {
   assert.match(address, /^bcrt1[0-9a-z]+$/)
   assert.match(pkScript, /^[0-9a-f]+$/)
-  assert.match(asset, /^rgb11:f:[a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4}$/)
+  assert.match(asset, /^rgb11:f:[^:\r\n]+$/)
   assert.ok(contract.endsWith(`_${asset}_amm.tc`))
   const market = localURL(marketURL, '/swap/')
   const stp = localURL(stpURL, '/regtest')

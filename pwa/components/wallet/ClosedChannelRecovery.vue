@@ -151,6 +151,9 @@ const requestClosedTopup = async () => {
     if (!options || wireWalletIdToStoreId(options.walletId) !== walletId.value || options.accountIndex !== accountIndex.value || options.channelId !== channelId || typeof options.canWithdraw !== 'boolean') throw new Error(t('walletComponents.invalidRecovery'))
     if (options.canWithdraw && (!options.oldParentId || !Number.isSafeInteger(options.withdrawFeeSats) || options.withdrawFeeSats < 0 || !Number.isSafeInteger(options.withdrawTxCount) || options.withdrawTxCount <= 0)) throw new Error(t('walletComponents.incompleteWithdrawal'))
     optionsReview.value = Object.freeze({ ...reviewContext, options: Object.freeze(options) })
+    if (options.canReopenExisting && (statusMessage.value?.key === 'walletComponents.fundingBroadcast' || statusMessage.value?.key === 'walletComponents.fundingPending')) {
+      statusMessage.value = null
+    }
     if (options.withdrawComplete || options.withdrawPending || options.canReopenExisting || props.publicChannel) {
       if (options.withdrawComplete || options.withdrawPending) recoveryError.value = options.withdrawReason
       showDialog.value = true

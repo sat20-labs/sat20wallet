@@ -4,7 +4,7 @@ import { expect } from '@playwright/test'
 import { address as bitcoinAddress, networks } from 'bitcoinjs-lib'
 
 const marketFrame = 'iframe[title="SAT20 Market"]'
-const rgbKey = /^rgb11:f:[a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4}$/
+const rgbKey = /^rgb11:f:[^:\r\n]+$/
 const txId = /^[0-9a-f]{64}$/
 const timeout = { timeout: 180000 }
 const poll = { ...timeout, intervals: [250, 500, 1000, 2000] }

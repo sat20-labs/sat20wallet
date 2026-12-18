@@ -232,6 +232,11 @@ func (p *Manager) buildChannelL2DrainDeAnchorTx(channelAddr string) (*swire.MsgT
 
 // Use an exact locally retained settlement, never an address-wide balance or
 // an unverified event. Missing material requires recovery, not a synthetic burn.
+func (p *Manager) ConfirmedCloseID(channel string) (string, error) {
+	id, _, err := p.channelL2DrainEvidence(channel)
+	return id, err
+}
+
 func (p *Manager) channelL2DrainEvidence(channel string) (string, map[string]bool, error) {
 	if p.db == nil || p.l1IndexerClient == nil {
 		return "", nil, fmt.Errorf("closing evidence unavailable")

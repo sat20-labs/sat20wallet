@@ -40,6 +40,69 @@ func parseRGB11SendAmount(raw string) (uint64, error) {
 	return amount, nil
 }
 
+func (p *Manager) rgb11SendAmount(name *indexer.AssetName, raw, inputName string) (*indexer.AssetName, *indexer.Decimal, error) {
+	local, err := p.rgb11WalletAsset(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	info := p.GetTickerInfo(local)
+	if info == nil {
+		if inputName == "" {
+			inputName = local.String()
+		}
+		return nil, nil, fmt.Errorf("can't get ticker %s info", inputName)
+	}
+	amount, err := indexer.NewDecimalFromString(raw, info.Divisibility)
+	return local, amount, err
+}
+
+func (p *Manager) sendRGB11Split(localWallet common.Wallet, address string, name *indexer.AssetName,
+	inputName, raw string, n int, feeRate int64, memo []byte) (*wire.MsgTx, int64, error) {
+	local, amount, err := p.rgb11SendAmount(name, raw, inputName)
+	if err != nil {
+		return nil, 0, err
+	}
+	if amount.Sign() <= 0 {
+		return nil, 0, fmt.Errorf("invalid amt")
+	}
+	if !IsValidNullData(memo) {
+		return nil, 0, fmt.Errorf("invalid length of null data %d", len(memo))
+	}
+	if feeRate == 0 {
+		feeRate = p.GetFeeRate()
+	}
+	if n <= 0 || n > 32 {
+		return nil, 0, fmt.Errorf("RGB11 send requires 1 to 32 outputs")
+	}
+	dest := make([]*SendAssetInfo, n)
+	for i := range dest {
+		dest[i] = &SendAssetInfo{Address: address, AssetName: local, AssetAmt: amount.Clone()}
+	}
+	return p.sendRGB11Assets(localWallet, dest, local, feeRate, memo)
+}
+
+func (p *Manager) sendRGB11Single(address string, name *indexer.AssetName, raw string, feeRate int64, memo []byte) (string, error) {
+	local, amount, err := p.rgb11SendAmount(name, raw, "")
+	if err != nil {
+		return "", err
+	}
+	if amount.Sign() <= 0 {
+		return "", fmt.Errorf("invalid amount %s", raw)
+	}
+	dest := &SendAssetInfo{Address: address, AssetName: local, AssetAmt: amount}
+	txID, _, err := p.BatchSendAssetsV3([]*SendAssetInfo{dest}, local.String(), feeRate, memo, "", false)
+	return txID, err
+}
+
+func (p *Manager) sendRGB11BatchTxID(localWallet common.Wallet, dest []*SendAssetInfo, name *indexer.AssetName,
+	feeRate int64, memo []byte) (string, int64, error) {
+	tx, fee, err := p.sendRGB11Assets(localWallet, dest, name, feeRate, memo)
+	if tx == nil {
+		return "", fee, err
+	}
+	return tx.TxID(), fee, err
+}
+
 func (p *Manager) sendRGB11Assets(localWallet common.Wallet, dest []*SendAssetInfo, name *indexer.AssetName,
 	feeRate int64, memo []byte) (*wire.MsgTx, int64, error) {
 	return p.sendRGB11AssetsWithChannel(localWallet, dest, name, feeRate, memo, nil)

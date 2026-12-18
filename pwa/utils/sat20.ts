@@ -1,4 +1,4 @@
-import type { RGBView, RGBSendRequest, RGBTransferView, RGBInvoiceRequest, RGBReceiveView, RGBIssueRequest, RGBAssetView, RGBTransferFile, ExportFile } from './walletViews'
+import type { RGBView, RGBSendRequest, RGBTransferView, RGBInvoiceRequest, RGBReceiveView, RGBIssueRequest, RGBAssetView, RGBTransferFile, ExportFile, TickerInfoResult } from './walletViews'
 import { beginWalletAwaitTrace } from '@/utils/walletAwaitTrace'
 import { beginVersionDispatch } from '@/utils/pwaVersionPolicy'
 import { tryit } from 'radash'
@@ -971,8 +971,11 @@ class WalletManager {
   }
 
   async getTickerInfo(
-    asset: string, refreshMint = false
-  ): Promise<[Error | undefined, any | undefined]> {
+    asset: string, refreshMint = false, includeRgbDetails = false
+  ): Promise<[Error | undefined, TickerInfoResult | undefined]> {
+    if (includeRgbDetails) {
+      return this._handleRequest('getTickerInfo', asset, refreshMint, true)
+    }
     return refreshMint
       ? this._handleRequest('getTickerInfo', asset, true)
       : this._handleRequest('getTickerInfo', asset)

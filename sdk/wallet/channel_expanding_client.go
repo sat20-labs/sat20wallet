@@ -617,7 +617,7 @@ func (p *Manager) expandAssetInChannelForWallet(channel *Channel, assetName *swi
 		var id int64
 		if err == nil && len(channel.InControl([]string{output})) == 0 {
 			txid, amt, id, err = p.funderInitExpandWithPolicy(
-				channel, assetName, output, "", nil, evidence, nil, tickerInfo, true, observation)
+				channel, assetName, output, "", nil, evidence, tickerInfo, true, observation)
 		}
 		ready = p.GetChannel(channel.ChannelId) == channel && channel.Status == CS_READY
 		channel.Mutex.Unlock()
@@ -658,18 +658,13 @@ func (p *Manager) FunderInitExpandingProcess(channel *Channel, assetName *swire.
 func (p *Manager) funderInitExpandWithEvidence(channel *Channel, assetName *swire.AssetName, utxo string,
 	reason string, memo []byte, evidence *ChannelReservationEvidence, tickerInfo *indexer.TickerInfo,
 	observation ...*ChannelExpansionObservation) (string, *Decimal, int64, error) {
-	return p.funderInitExpandWithPolicy(channel, assetName, utxo, reason, memo, evidence, nil, tickerInfo, false, observation...)
+	return p.funderInitExpandWithPolicy(channel, assetName, utxo, reason, memo, evidence, tickerInfo, false, observation...)
 }
 
-// A non-nil policy is private to closed-channel restoration. Explicit expansion
-// keeps its former funding, locking, RPC order and cleanup behavior.
 func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.AssetName, utxo string,
-	reason string, memo []byte, evidence *ChannelReservationEvidence, policy *closedChannelAssetRestorePolicy,
+	reason string, memo []byte, evidence *ChannelReservationEvidence,
 	tickerInfo *indexer.TickerInfo, batch bool, observations ...*ChannelExpansionObservation) (string, *Decimal, int64, error) {
 	if err := ValidateSTPAssetForChannel(channel, assetName, STPOpExpand); err != nil {
-		return "", nil, 0, err
-	}
-	if err := p.rejectClosedChannelAssetRestoreOverlap(channel, assetName.String(), utxo, policy); err != nil {
 		return "", nil, 0, err
 	}
 
@@ -748,11 +743,6 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 		Log.Errorf("AllowExpand failed. %v", err)
 		return "", nil, 0, err
 	}
-	if policy != nil {
-		if err := policy.validateSource(p, &resv, utxo); err != nil {
-			return "", nil, 0, err
-		}
-	}
 	// This handoff's existing bc- snapshot is the sole exact old signed
 	// obligation. The fresh pre-expansion channel must not overwrite it.
 	if view == nil || !view.retainsClosedFunding() {
@@ -766,9 +756,6 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 	if c, v := resv.Channel.NeedStubUtxo(resv.AssetName); c > 0 {
 		stubUtxos, err = p.getUtxosWithChannelAddress(resv.Channel, v, c)
 		if err != nil {
-			if policy != nil {
-				return "", nil, 0, fmt.Errorf("%w: channel READY; asset restoration paused; existing channel stubs are insufficient; additional stub funding requires approval: %v", errClosedChannelFundingApprovalRequired, err)
-			}
 			txid, _, err := p.BatchSendPlainSats(resv.Channel.Address, v, c, resv.FeeRate, nil)
 			if err != nil {
 				return "", nil, 0, err
@@ -781,9 +768,6 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 		for _, outpoint := range stubUtxos {
 			info, err := p.GetIndexerClient().GetTxOutput(outpoint)
 			if err != nil {
-				if policy != nil {
-					return "", nil, 0, fmt.Errorf("cannot revalidate existing channel stub %s: %w", outpoint, err)
-				}
 				info = indexer.NewTxOutput(v)
 				info.OutPointStr = outpoint
 				info.OutValue.PkScript = resv.Channel.GetChannelPkScript()
@@ -791,11 +775,6 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 			stubs = append(stubs, info)
 		}
 		resv.Fees = stubs
-	}
-	if policy != nil {
-		if err := policy.validateExistingStubs(p, &resv); err != nil {
-			return "", nil, 0, err
-		}
 	}
 
 	fundingWire, err := encodeSTPSpliceFunding(resv.AssetName, resv.AssetFunding, resv.AssetEntropy)
@@ -833,11 +812,6 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 
 	for {
 		channelID := resv.Channel.ChannelId
-		if policy != nil {
-			if err = policy.beforeRequest(p, &resv); err != nil {
-				break
-			}
-		}
 		if channel.PeerRPC == nil {
 			err = fmt.Errorf("peer rpc is not initialized")
 			break
@@ -849,11 +823,6 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 		if err != nil {
 			Log.Errorf("SendSplicingInReq failed. %v", err)
 			break
-		}
-		if policy != nil {
-			if err = policy.accepted(p, &resv); err != nil {
-				break
-			}
 		}
 		channel.ResvId = resv.Id
 		p.bindOperationLogReservationBestEffort(logID, RESV_TYPE_SPLICING, resv.Id)
@@ -869,50 +838,30 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 			break
 		}
 
-		if policy != nil && policy.ctx.Err() != nil {
-			err = policy.ctx.Err()
-			break
-		}
 		err = channel.PeerRPC.SendSplicingInCommitSigReq(&resv)
 		if err != nil {
 			Log.Errorf("SendSplicingInCommitSigReq failed. %v", err)
 			break
 		}
 
-		if policy != nil && policy.ctx.Err() != nil {
-			err = policy.ctx.Err()
-			break
-		}
 		err = p.ReceiveRevocation(&resv.RevocationInfo, resv.RemoteRev)
 		if err != nil {
 			Log.Errorf("ReceiveRevocation %s failed. %v", channelID, err)
 			break
 		}
 
-		if policy == nil {
-			err = p.ReceiveNewCommitment(&resv.RevocationInfo, &resv.LocalCommitInfo.CommitSigInfo, nil)
-		} else {
-			err = p.receiveNewCommitmentForWallet(&resv.RevocationInfo, &resv.LocalCommitInfo.CommitSigInfo, nil, policy.wallet)
-		}
+		err = p.ReceiveNewCommitment(&resv.RevocationInfo, &resv.LocalCommitInfo.CommitSigInfo, nil)
 		if err != nil {
 			Log.Errorf("ReceiveNewCommitment %s failed. %v", channelID, err)
 			break
 		}
 
-		if policy == nil {
-			resv.LocalRev, err = p.RevokeCurrentCommitment(&resv.RevocationInfo)
-		} else {
-			resv.LocalRev, err = p.revokeCurrentCommitmentForWallet(&resv.RevocationInfo, policy.wallet)
-		}
+		resv.LocalRev, err = p.RevokeCurrentCommitment(&resv.RevocationInfo)
 		if err != nil {
 			Log.Errorf("RevokeCurrentCommitment %s failed. %v", channelID, err)
 			break
 		}
 
-		if policy != nil && policy.ctx.Err() != nil {
-			err = policy.ctx.Err()
-			break
-		}
 		err = channel.PeerRPC.SendSplicingInRevokeAndAckReq(&resv)
 		if err != nil {
 			if !isBroadcastResultUnknown(err) {
@@ -950,11 +899,7 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 		break
 	}
 
-	// A private error can still own an accepted durable child. Preserve that
-	// busy marker; explicit callers retain their original unconditional cleanup.
-	if policy == nil || err == nil {
-		channel.ResvId = 0
-	}
+	channel.ResvId = 0
 	anchorTxID := ""
 	if err == nil {
 		anchorTxID = resv.AnchorTxId()
@@ -965,11 +910,6 @@ func (p *Manager) funderInitExpandWithPolicy(channel *Channel, assetName *swire.
 			TxID:    anchorTxID,
 			Details: map[string]string{"txid": anchorTxID},
 		})
-	} else if policy != nil {
-		// An automatic caller cannot erase a possibly accepted peer obligation
-		// or roll a revoked commitment back. The durable owner retains the exact
-		// request/child for reconciliation, including an unknown RPC result.
-		return "", resv.Amt.Clone(), resv.Id, err
 	} else {
 		p.updateOperationLogBestEffort(logID, OperationLogUpdate{
 			Status: OperationLogFailed, Message: err.Error(), Details: map[string]string{"error": err.Error()},

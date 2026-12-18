@@ -34,8 +34,26 @@ func singleUTXOTopupAPIForTest(t *testing.T, manager *Manager) singleUTXOTopupAP
 type singleUTXOTopupGateClient struct {
 	NodeRPCClient
 	response *wwire.PingResp
+	sign     func([]byte) ([]byte, error)
 	err      error
 	calls    int
+}
+
+func setupTopupPeer(t *testing.T, m *Manager, parent string) (string, *singleUTXOTopupGateClient) {
+	t.Helper()
+	peer := m.wallet.Clone()
+	peer.SetSubAccount(m.wallet.GetSubAccount() + 1)
+	m.serverNode.Pubkey = peer.GetPaymentPubKey()
+	id, err := m.GetChannelAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := &singleUTXOTopupGateClient{sign: peer.SignMessage, response: &wwire.PingResp{PingResponse: &wwire.PingResponse{
+		NextAction: wwire.STP_ACTION_REOPEN, ActionParam: id,
+		Reopen: &wwire.ReopenInfo{ParentID: parent, CloseID: parent, Fee: NewFeeConfig().ToOpenChannelFee()},
+	}}}
+	m.serverNode.client = gate
+	return id, gate
 }
 
 func (c *singleUTXOTopupGateClient) SendPingReq(req *wwire.PingReq) (*wwire.PingResp, error) {
@@ -46,6 +64,14 @@ func (c *singleUTXOTopupGateClient) SendPingReq(req *wwire.PingReq) (*wwire.Ping
 	}
 	if err := VerifySignOfMessage(raw, req.Sig, req.NodeId); err != nil {
 		return nil, err
+	}
+	if req.ReviewChannel && c.err == nil {
+		msg, err := c.response.ReviewMessage(req.Sig)
+		if err != nil {
+			return nil, err
+		}
+		c.response.Sig, err = c.sign(msg)
+		return c.response, err
 	}
 	return c.response, c.err
 }
@@ -69,7 +95,7 @@ func TestSTPSingleUTXOTopupMissingLocalPackageDoesNotSuggestOthers(t *testing.T)
 }
 func TestSTPSingleUTXOTopupRejectsDifferentAccountResponse(t *testing.T) {
 	f := newSingleUTXOExecutionFixture(t)
-	f.gate.response = &wwire.PingResp{BaseResp: wwire.BaseResp{Code: 0}, PingResponse: &wwire.PingResponse{NextAction: "rebuild", ActionParam: "different-account-channel"}}
+	f.gate.response = &wwire.PingResp{BaseResp: wwire.BaseResp{Code: 0}, PingResponse: &wwire.PingResponse{NextAction: wwire.STP_ACTION_REOPEN, ActionParam: "different-account-channel"}}
 	api := singleUTXOTopupAPIForTest(t, f.manager)
 	quote, err := api.QuoteClosedChannelSingleUTXOTopup(5)
 	if err == nil || quote != "" {
@@ -99,6 +125,10 @@ type singleUTXOTopupQuoteIndexer struct {
 	parent  *wire.MsgTx
 }
 
+func (c *singleUTXOTopupQuoteIndexer) GetCompleteL1PlainOutputs(address string) ([]*indexerwire.TxOutputInfo, error) {
+	return append([]*indexerwire.TxOutputInfo{}, c.GetUtxoListWithTicker(address, &ASSET_PLAIN_SAT)...), nil
+}
+
 func (c *singleUTXOTopupQuoteIndexer) GetUtxoListWithTicker(address string, _ *swire.AssetName) []*indexerwire.TxOutputInfo {
 	if address != c.address {
 		return nil
@@ -116,10 +146,6 @@ func TestSTPSingleUTXOTopupQuotesFullOutputNotOldBalanceDeficit(t *testing.T) {
 	defer database.Close()
 	manager.db = database
 	manager.status = &Status{SyncHeight: 1000}
-	channelID, err := manager.GetChannelAddress()
-	if err != nil {
-		t.Fatal(err)
-	}
 	parent := wire.NewMsgTx(wire.TxVersion)
 	var hash chainhash.Hash
 	hash[0] = 98
@@ -127,8 +153,9 @@ func TestSTPSingleUTXOTopupQuotesFullOutputNotOldBalanceDeficit(t *testing.T) {
 	// Old residual is only one sat below the minimum. The quote must NOT ask
 	// the account wallet for merely that one-sat deficit.
 	parent.AddTxOut(wire.NewTxOut(NewFeeConfig().MinCapacity()-1, []byte{0x51}))
+	channelID, _ := setupTopupPeer(t, manager, parent.TxID())
 	stored := NewChannelInDB()
-	stored.ChannelId, stored.Status = channelID, CS_CLOSED
+	stored.ChannelId, stored.Status = channelID, CS_CLOSED_FORCELY
 	stored.IsInitiator = true
 	stored.LocalWalletId = manager.wallet.GetId()
 	stored.LocalChanCfg.WalletId = manager.wallet.GetSubAccount()
@@ -159,8 +186,6 @@ func TestSTPSingleUTXOTopupQuotesFullOutputNotOldBalanceDeficit(t *testing.T) {
 	manager.l1IndexerClient.SetMaster(probe)
 	manager.utxoLockerL1 = NewUtxoLocker(database, probe, L1_NETWORK_BITCOIN)
 	manager.utxoLockerL1.Init()
-	gate := &singleUTXOTopupGateClient{response: &wwire.PingResp{BaseResp: wwire.BaseResp{Code: 0}, PingResponse: &wwire.PingResponse{NextAction: "rebuild", ActionParam: channelID}}}
-	manager.serverNode.client = gate
 	api := singleUTXOTopupAPIForTest(t, manager)
 	quoted, err := api.QuoteClosedChannelSingleUTXOTopup(5)
 	if err != nil {

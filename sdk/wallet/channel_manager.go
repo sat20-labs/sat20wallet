@@ -89,7 +89,7 @@ func (p *Manager) installChannelLocked(channel *Channel) {
 
 func (p *Manager) rebindReservationChannelsLocked(channel *Channel) {
 	for _, resv := range p.fundingChannelMap {
-		if resv != nil && resv.ChannelId == channel.ChannelId {
+		if resv != nil && resv.Reopen == nil && resv.ChannelId == channel.ChannelId {
 			resv.Channel = channel
 		}
 	}
@@ -377,8 +377,11 @@ func (p *Manager) rejectUnfinishedChannelLifecycle(channelID string) error {
 }
 
 func (p *Manager) rejectUnfinishedChannelLifecycleLocked(channelID string, walletID common.WalletId,
-	paymentPubKey []byte) error {
+	paymentPubKey []byte, resume ...*FundingReservation) error {
 	for _, resv := range p.fundingChannelMap {
+		if len(resume) == 1 && resv == resume[0] {
+			continue
+		}
 		if reservationMatchesChannelContext(resv, channelID, walletID) {
 			return fmt.Errorf("channel open is already in progress")
 		}
@@ -396,24 +399,6 @@ func (p *Manager) rejectUnfinishedChannelLifecycleLocked(channelID string, walle
 	for _, resv := range p.splicingChannelMap {
 		if reservationMatchesChannelContext(resv, channelID, walletID) {
 			return fmt.Errorf("channel splicing is already in progress")
-		}
-	}
-	for _, reservation := range p.localActionPerformMap {
-		owner, ok := reservation.(*LocalActionPerformData)
-		if !ok || owner == nil || owner.Action != localActionClosedChannelRecovery || owner.WalletId != walletID || !bytes.Equal(owner.ReqPubKey, paymentPubKey) {
-			continue
-		}
-		owner.RLock()
-		intent, err := loadClosedChannelIntent(owner)
-		pending := owner.Status != closedIntentReopened && owner.Status != closedIntentWithdrawn && owner.Status > RS_CLOSED
-		pending = pending || err == nil && intent.AssetRestore != nil &&
-			(intent.AssetRestore.Step == "request_prepared" || intent.AssetRestore.Step == "child_accepted")
-		owner.RUnlock()
-		if err != nil {
-			return err
-		}
-		if pending && intent.ChannelID == channelID {
-			return fmt.Errorf("closed-channel recovery is already in progress")
 		}
 	}
 	for _, reservation := range p.localActionPerformMap {

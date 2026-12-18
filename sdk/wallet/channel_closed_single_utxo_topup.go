@@ -13,7 +13,6 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
-	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
 )
 
 // This quote is a reviewable unsigned ordinary wallet transfer, not a funding
@@ -35,14 +34,12 @@ type closedSingleUTXOTopupQuote struct {
 	UnsignedTx    string            `json:"unsignedTx"`
 }
 
-// Only this JSON string is nested in the existing recovery owner's ActionParam.
-// No new database key, gob type, signer or transaction owner is introduced.
+// Track only a transfer already sent or awaiting a definitive broadcast result.
 type closedSingleUTXOTopupRecord struct {
 	Quote     string `json:"quote"`
 	SignedRaw string `json:"signedRaw"`
 	TxID      string `json:"txId"`
 	Vout      uint32 `json:"vout"`
-	Phase     string `json:"phase"`
 }
 
 type closedSingleUTXOTopupContext struct {
@@ -108,34 +105,6 @@ func (p *Manager) closedSingleUTXOIdentityMatches(c *closedSingleUTXOTopupContex
 		bytes.Equal(p.serverNode.Pubkey.SerializeCompressed(), c.peer) && network == c.network && p.utxoLockerL1 == c.locker
 }
 
-func (p *Manager) probeClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext, channelID, offlineHint string) error {
-	req := &wwire.PingReq{PingRequest: wwire.PingRequest{MsgHeader: wwire.NewMsgHeader(), PubKey: c.wallet.GetPaymentPubKey().SerializeCompressed(), NodeId: c.wallet.GetNodePubKey().SerializeCompressed()}}
-	req.Mode = c.mode
-	raw, err := json.Marshal(req.PingRequest)
-	if err != nil {
-		return err
-	}
-	// Authentication only. A quote never signs a funding or transfer transaction.
-	req.Sig, err = c.wallet.SignMessageWithIndex(raw, 0)
-	if err != nil {
-		return err
-	}
-	response, err := c.client.SendPingReq(req)
-	if err != nil || response == nil || response.Code < 0 || response.PingResponse == nil {
-		return fmt.Errorf("%s", offlineHint)
-	}
-	if response.NextAction != "pong" && (response.NextAction != "rebuild" || response.ActionParam != channelID) {
-		return fmt.Errorf("server response does not authorize recovery for this exact payment account")
-	}
-	p.channelIdentityMu.RLock()
-	matches := p.closedSingleUTXOIdentityMatches(c)
-	p.channelIdentityMu.RUnlock()
-	if !matches {
-		return fmt.Errorf("wallet, account, peer or network changed; request a new quote")
-	}
-	return nil
-}
-
 func (p *Manager) closedSingleUTXOQuoteChannel(c *closedSingleUTXOTopupContext, channelID string) (*ChannelInDB, error) {
 	if p.db == nil {
 		return nil, fmt.Errorf("local closed-channel state is unavailable; a seed cannot recreate it")
@@ -147,23 +116,32 @@ func (p *Manager) closedSingleUTXOQuoteChannel(c *closedSingleUTXOTopupContext, 
 	if err != nil {
 		return nil, err
 	}
-	if stored.ChannelId != channelID || stored.Status > CS_CLOSED || stored.CommitHeight < 0 || len(stored.Contract) != 0 || !stored.IsInitiator ||
+	if stored.ChannelId != channelID || stored.Status != CS_CLOSED_FORCELY || stored.CommitHeight < 0 || len(stored.Contract) != 0 || !stored.IsInitiator ||
 		stored.LocalWalletId != c.wallet.GetId() || stored.LocalChanCfg.WalletId != c.wallet.GetSubAccount() || stored.LocalChanCfg.PaymentKey == nil ||
 		!stored.LocalChanCfg.PaymentKey.IsEqual(c.wallet.GetPaymentPubKey()) || stored.RemoteChanCfg.PaymentKey == nil ||
 		!bytes.Equal(stored.RemoteChanCfg.PaymentKey.SerializeCompressed(), c.peer) || stored.RemoteCommitment == nil || stored.RemoteCommitment.CommitTx == nil {
 		return nil, fmt.Errorf("exact local closed channel and old parent are required; a seed cannot recreate them")
 	}
-	if record, err := p.loadSTPRevocationRecovery(stored); err != nil {
+	if withdrawal, err := p.storedWithdrawal(stored); err != nil {
 		return nil, err
+	} else if withdrawal != nil && withdrawal.Status != RS_CLOSED {
+		return nil, fmt.Errorf("closed channel withdrawal is pending")
+	}
+	return stored, p.checkClosedCommitments(stored)
+}
+
+func (p *Manager) checkClosedCommitments(stored *ChannelInDB) error {
+	if record, err := p.loadSTPRevocationRecovery(stored); err != nil {
+		return err
 	} else if record != nil {
-		return nil, fmt.Errorf("revoked commitment recovery is pending")
+		return fmt.Errorf("revoked commitment recovery is pending")
 	}
 	if record, err := p.readSTPPreparedRecovery(&Channel{ChannelInDB: *stored}); err != nil {
-		return nil, err
+		return err
 	} else if record != nil {
-		return nil, fmt.Errorf("prepared commitment recovery is pending")
+		return fmt.Errorf("prepared commitment recovery is pending")
 	}
-	return stored, nil
+	return nil
 }
 
 func closedSingleUTXOQuoteID(q closedSingleUTXOTopupQuote) string {
@@ -189,89 +167,60 @@ func (p *Manager) quoteClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext, fe
 		return nil, nil, nil, err
 	}
 	stored, err := p.closedSingleUTXOQuoteChannel(c, channelID)
-	if err != nil {
+	if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 		return nil, nil, nil, err
 	}
-	hasOwner := false
-	var savedOwner *LocalActionPerformData
+	saved := p.pendingReopen(c.wallet, channelID)
+	if err := p.checkReopen(c.wallet, channelID, saved); err != nil {
+		return nil, nil, nil, err
+	}
+	var expected string
+	if stored != nil {
+		expected = stored.RemoteCommitment.CommitTx.TxID()
+	}
+	// Online approval verifies the actual closing transaction. The server's
+	// commitment is only required for an offline withdrawal suggestion.
+	info, err := p.peerReopen(c.wallet, channelID, expected)
+	if err != nil {
+		if errors.Is(err, errPeerReviewUnavailable) {
+			if saved != nil {
+				return nil, nil, nil, fmt.Errorf("server is offline; the original top-up remains pending; no alternative withdrawal was chosen")
+			}
+			if stored != nil {
+				hint, hintErr := p.closedSingleUTXOOfflineHint(c, stored)
+				if hintErr != nil {
+					return nil, nil, nil, hintErr
+				}
+				return nil, nil, nil, errors.New(hint)
+			}
+		}
+		return nil, nil, nil, err
+	}
+	p.channelIdentityMu.RLock()
+	current := p.closedSingleUTXOIdentityMatches(c)
+	p.channelIdentityMu.RUnlock()
+	if !current {
+		return nil, nil, nil, fmt.Errorf("wallet, account, peer or network changed; request a new quote")
+	}
+	parentID := info.ParentID
 	var savedQuote *closedSingleUTXOTopupQuote
 	var savedRecord *closedSingleUTXOTopupRecord
-	for _, item := range p.GetLocalActionReservations() {
-		owner, ok := item.(*LocalActionPerformData)
-		if !ok || owner.Action != localActionClosedChannelRecovery || !closedIntentWalletMatches(owner, c.wallet) {
-			continue
+	if saved != nil {
+		savedRecord = saved.Reopen.Topup
+		original, err := parseClosedSingleUTXOQuote(savedRecord.Quote)
+		if err != nil || original.ChannelID != channelID || original.OldParentID != parentID || original.WalletID != c.wallet.GetId() || original.AccountIndex != c.wallet.GetSubAccount() || original.Network != c.network ||
+			original.PaymentKey != hex.EncodeToString(c.wallet.GetPaymentPubKey().SerializeCompressed()) || original.PeerKey != hex.EncodeToString(c.peer) || original.FeeRate != feeRate {
+			return nil, nil, nil, fmt.Errorf("prepared top-up identity or approved fee rate changed; retain its original transaction")
 		}
-		owner.RLock()
-		intent, parseErr := loadClosedChannelIntent(owner)
-		terminal := owner.Status == closedIntentReopened || owner.Status == closedIntentWithdrawn
-		owner.RUnlock()
-		if parseErr != nil {
-			return nil, nil, nil, parseErr
+		savedQuote = original
+	} else {
+		_, _, err := p.prepareClosedReopenFunding(channelID, NewFromOpenChannelFee(info.Fee), closedReopenExistingFundingOnly)
+		if err == nil {
+			return nil, nil, nil, fmt.Errorf("existing channel funding is available; reopen without adding Bitcoin")
 		}
-		if intent.ChannelID != channelID || terminal {
-			continue
-		}
-		hasOwner = true
-		if intent.TopupJSON != "" {
-			var record closedSingleUTXOTopupRecord
-			if json.Unmarshal([]byte(intent.TopupJSON), &record) != nil {
-				return nil, nil, nil, fmt.Errorf("invalid original top-up record")
-			}
-			if record.Phase != "approved" && record.Phase != "signed" && record.Phase != "broadcast_inflight" && record.Phase != "broadcast" {
-				return nil, nil, nil, closedChannelRecoveryPending(owner, "existing_topup:"+record.TxID, nil)
-			}
-			original, parseErr := parseClosedSingleUTXOQuote(record.Quote)
-			if parseErr != nil || original.ChannelID != channelID || original.OldParentID != stored.RemoteCommitment.CommitTx.TxID() ||
-				original.WalletID != c.wallet.GetId() || original.AccountIndex != c.wallet.GetSubAccount() || original.Network != c.network ||
-				original.PaymentKey != hex.EncodeToString(c.wallet.GetPaymentPubKey().SerializeCompressed()) || original.PeerKey != hex.EncodeToString(c.peer) || original.FeeRate != feeRate {
-				return nil, nil, nil, fmt.Errorf("prepared top-up identity or approved fee rate changed; retain its original transaction")
-			}
-			transactionRaw := record.SignedRaw
-			if record.Phase == "approved" {
-				transactionRaw = original.UnsignedTx
-			}
-			signed, decodeErr := DecodeMsgTx(transactionRaw)
-			if decodeErr != nil {
-				return nil, nil, nil, decodeErr
-			}
-			if err := validateClosedSingleUTXOTopupRaw(original, &record, signed); err != nil {
-				return nil, nil, nil, err
-			}
-			savedOwner, savedQuote, savedRecord = owner, original, &record
-		} else if closedSingleUTXOPreparedOwnerMayAdopt(owner, intent) {
-			savedOwner = owner
-		}
-		if intent.OldParentID != stored.RemoteCommitment.CommitTx.TxID() || intent.Choice != "reopen" || intent.Request != nil ||
-			(intent.Step != "prepared" && intent.Step != "open_rejected") {
-			return nil, nil, nil, closedChannelRecoveryPending(owner, intent.Step, nil)
-		}
-	}
-
-	// Only this exact account-bound top-up or definitely never-dispatched
-	// prepared owner may exclude itself. Other unresolved lifecycles still block.
-	if savedOwner != nil {
-		p.channelIdentityMu.RLock()
-		matches := p.closedSingleUTXOIdentityMatches(c)
-		lockPending := matches && p.hasPendingLockWithExpand(channelID)
-		p.channelIdentityMu.RUnlock()
-		if !matches || lockPending {
-			return nil, nil, nil, fmt.Errorf("account changed or channel lock-with-expand is already in progress")
-		}
-		if err := p.rejectClosedChannelIntentConflicts(savedOwner, c.wallet); err != nil {
+		if !errors.Is(err, errClosedChannelFundingApprovalRequired) {
 			return nil, nil, nil, err
 		}
-	} else if err := p.rejectUnfinishedChannelLifecycleForWallet(channelID, c.wallet); err != nil {
-		return nil, nil, nil, err
-	}
-	offlineHint, err := p.closedSingleUTXOOfflineHint(c, stored)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if hasOwner {
-		offlineHint = "server is offline; the original reopen intent or prepared top-up remains pending; no alternative withdrawal was chosen"
-	}
-	if err = p.probeClosedSingleUTXOTopup(c, channelID, offlineHint); err != nil {
-		return nil, nil, nil, err
 	}
 
 	if feeRate <= 0 {
@@ -304,11 +253,7 @@ func (p *Manager) quoteClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext, fe
 		if savedQuote.Amount < amount {
 			return nil, nil, nil, fmt.Errorf("server now requires a larger output; retain the original prepared transaction pending review")
 		}
-		transactionRaw := savedRecord.SignedRaw
-		if savedRecord.Phase == "approved" {
-			transactionRaw = savedQuote.UnsignedTx
-		}
-		tx, err := DecodeMsgTx(transactionRaw)
+		tx, err := DecodeMsgTx(savedRecord.SignedRaw)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -326,10 +271,8 @@ func (p *Manager) quoteClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext, fe
 		if err = p.revalidateClosedSingleUTXOInputs(c, tx, fetcher); err != nil {
 			return nil, nil, nil, err
 		}
-		if savedRecord.Phase != "approved" {
-			if err = VerifySignedTx(tx, fetcher); err != nil {
-				return nil, nil, nil, err
-			}
+		if err = VerifySignedTx(tx, fetcher); err != nil {
+			return nil, nil, nil, err
 		}
 		p.channelIdentityMu.RLock()
 		matches := p.closedSingleUTXOIdentityMatches(c)
@@ -358,7 +301,7 @@ func (p *Manager) quoteClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext, fe
 		return nil, nil, nil, err
 	}
 	id := c.wallet.GetWalletId()
-	q := &closedSingleUTXOTopupQuote{WalletID: id.Id, AccountIndex: id.SubAccountId, Network: c.network, PaymentKey: hex.EncodeToString(c.wallet.GetPaymentPubKey().SerializeCompressed()), PeerKey: hex.EncodeToString(c.peer), ChannelID: channelID, OldParentID: stored.RemoteCommitment.CommitTx.TxID(), Amount: amount, WalletFee: fee, RequiredInput: amount + fee, FeeRate: feeRate, FeeConfig: feeCfg, UnsignedTx: unsigned}
+	q := &closedSingleUTXOTopupQuote{WalletID: id.Id, AccountIndex: id.SubAccountId, Network: c.network, PaymentKey: hex.EncodeToString(c.wallet.GetPaymentPubKey().SerializeCompressed()), PeerKey: hex.EncodeToString(c.peer), ChannelID: channelID, OldParentID: parentID, Amount: amount, WalletFee: fee, RequiredInput: amount + fee, FeeRate: feeRate, FeeConfig: feeCfg, UnsignedTx: unsigned}
 	q.QuoteID = closedSingleUTXOQuoteID(*q)
 	p.channelIdentityMu.RLock()
 	matches := p.closedSingleUTXOIdentityMatches(c)
@@ -367,21 +310,6 @@ func (p *Manager) quoteClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext, fe
 		return nil, nil, nil, fmt.Errorf("wallet, account, peer or network changed; request a new quote")
 	}
 	return q, tx, fetcher, nil
-}
-
-// A failed ordinary pre-Open read may leave this original owner. This is
-// not an exception for unknown/rejected requests, drain or funding children.
-func closedSingleUTXOPreparedOwnerMayAdopt(owner *LocalActionPerformData, intent *closedChannelIntent) bool {
-	if owner == nil || intent == nil {
-		return false
-	}
-	owner.RLock()
-	defer owner.RUnlock()
-	current, err := loadClosedChannelIntent(owner)
-	return err == nil && current.source == intent.source && owner.Status == RS_PERFORM_ACTION_STARTED && len(owner.ActionResvs) == 0 &&
-		intent.Choice == "reopen" && intent.Step == "prepared" && intent.TopupJSON == "" &&
-		intent.Request == nil && len(intent.RequestSignature) == 0 && intent.Accept == nil && intent.FundingCreated == nil && intent.FundingSigned == nil && intent.FundingBroadcasted == nil &&
-		len(intent.FundingSnapshot) == 0 && len(intent.FundingInputsSnapshot) == 0 && len(intent.ChannelSnapshot) == 0 && len(intent.DrainSnapshot) == 0 && intent.L2DrainTxID == ""
 }
 
 func (p *Manager) QuoteClosedChannelSingleUTXOTopup(feeRate int64) (string, error) {
@@ -397,11 +325,11 @@ func (p *Manager) QuoteClosedChannelSingleUTXOTopup(feeRate int64) (string, erro
 	return string(raw), err
 }
 
-func closedSingleUTXOTopupResult(record *closedSingleUTXOTopupRecord) string {
+func closedSingleUTXOTopupResult(record *closedSingleUTXOTopupRecord, phase string) string {
 	raw, _ := json.Marshal(struct {
 		TxID  string `json:"txId"`
 		Phase string `json:"phase"`
-	}{record.TxID, record.Phase})
+	}{record.TxID, phase})
 	return string(raw)
 }
 
@@ -419,6 +347,10 @@ func (p *Manager) ConfirmClosedChannelSingleUTXOTopup(rawQuote string) (string, 
 	if err != nil {
 		return "", err
 	}
+	if !p.closedSpendMu.TryLock() {
+		return "", fmt.Errorf("closed channel operation in progress")
+	}
+	defer p.closedSpendMu.Unlock()
 	p.l1SendMu.Lock()
 	defer p.l1SendMu.Unlock()
 	c, err := p.captureClosedSingleUTXOTopup()
@@ -431,50 +363,26 @@ func (p *Manager) ConfirmClosedChannelSingleUTXOTopup(rawQuote string) (string, 
 		return "", fmt.Errorf("funding approval belongs to a different wallet, account, peer or network")
 	}
 	// Repeated confirmation resumes only the exact already-approved signed raw.
-	for _, item := range p.GetLocalActionReservations() {
-		owner, ok := item.(*LocalActionPerformData)
-		if !ok || owner.Action != localActionClosedChannelRecovery || !closedIntentWalletMatches(owner, c.wallet) {
-			continue
-		}
-		owner.RLock()
-		intent, loadErr := loadClosedChannelIntent(owner)
-		owner.RUnlock()
-		if loadErr != nil {
-			return "", loadErr
-		}
-		if intent.ChannelID != approved.ChannelID || intent.OldParentID != approved.OldParentID || intent.TopupJSON == "" {
-			continue
-		}
-		var record closedSingleUTXOTopupRecord
-		if json.Unmarshal([]byte(intent.TopupJSON), &record) != nil || record.Quote != rawQuote {
+	if saved := p.pendingReopen(c.wallet, approved.ChannelID); saved != nil {
+		record := saved.Reopen.Topup
+		if saved.Reopen.ParentID != approved.OldParentID || record == nil || record.Quote != rawQuote {
 			return "", fmt.Errorf("another exact top-up is already pending; do not add BTC again")
-		}
-		if record.Phase == "confirmed" {
-			return closedSingleUTXOTopupResult(&record), nil
-		}
-		if record.Phase == "approved" {
-			// No signed bytes have ever been durably published or sent. The
-			// common path revalidates this exact stored unsigned plan only.
-			break
-		}
-		if intent.Choice != "reopen" || (record.Phase != "signed" && record.Phase != "broadcast_inflight" && record.Phase != "broadcast") {
-			return "", fmt.Errorf("original top-up choice or phase is invalid")
 		}
 		signed, decodeErr := DecodeMsgTx(record.SignedRaw)
 		if decodeErr != nil {
 			return "", decodeErr
 		}
-		if err := validateClosedSingleUTXOTopupRaw(approved, &record, signed); err != nil {
+		if err := validateClosedSingleUTXOTopupRaw(approved, record, signed); err != nil {
 			return "", err
 		}
 		if c.l1 == nil {
-			return "", closedChannelRecoveryPending(owner, "topup_evidence", nil)
+			return "", fmt.Errorf("Bitcoin evidence is unavailable")
 		}
 		if observed, lookupErr := c.l1.GetRawTx(record.TxID); lookupErr == nil {
 			if observed != record.SignedRaw {
-				return "", closedChannelRecoveryPending(owner, "topup_exact_raw", fmt.Errorf("observed transaction differs from the approved signed bytes"))
+				return "", fmt.Errorf("observed transaction differs from the approved signed bytes")
 			}
-			return closedSingleUTXOTopupResult(&record), nil
+			return closedSingleUTXOTopupResult(record, "broadcast"), nil
 		}
 		// Missing/uncertain delivery may be retried only by explicit confirmation
 		// of these same bytes, after fresh account, chain and online revalidation.
@@ -486,7 +394,7 @@ func (p *Manager) ConfirmClosedChannelSingleUTXOTopup(rawQuote string) (string, 
 		if string(current) != rawQuote {
 			return "", fmt.Errorf("original prepared quote changed; no transaction was sent")
 		}
-		return p.broadcastClosedSingleUTXOTopup(c, owner, intent, &record)
+		return p.broadcastClosedSingleUTXOTopup(c, saved, record)
 	}
 	q, tx, fetcher, err := p.quoteClosedSingleUTXOTopup(c, approved.FeeRate)
 	if err != nil {
@@ -496,16 +404,13 @@ func (p *Manager) ConfirmClosedChannelSingleUTXOTopup(rawQuote string) (string, 
 	if string(current) != rawQuote {
 		return "", fmt.Errorf("quote, selected inputs, amount or fees changed; review and confirm a new quote")
 	}
-	approvedRecord, _ := json.Marshal(&closedSingleUTXOTopupRecord{Quote: rawQuote, Phase: "approved"})
-	owner, intent, err := p.closedReopenIntentForWalletWithInitialTopup(c.wallet, q.ChannelID, q.OldParentID, string(approvedRecord))
-	if err != nil {
-		return "", err
-	}
-	if err = p.rejectClosedChannelIntentConflicts(owner, c.wallet); err != nil {
-		return "", err
-	}
-	if intent.OldParentID != q.OldParentID || intent.Request != nil || intent.TopupJSON != string(approvedRecord) || (intent.Step != "prepared" && intent.Step != "open_rejected") {
-		return "", closedChannelRecoveryPending(owner, intent.Step, nil)
+	// The channel can change while refreshing the quote and input evidence.
+	if current, readErr := p.LoadChannelInDB(q.ChannelID); readErr == nil {
+		if current.Status != CS_CLOSED_FORCELY || current.RemoteCommitment == nil || current.RemoteCommitment.CommitTx == nil || current.RemoteCommitment.CommitTx.TxID() != q.OldParentID {
+			return "", fmt.Errorf("reviewed closing parent changed before signing")
+		}
+	} else if !errors.Is(readErr, indexer.ErrKeyNotFound) {
+		return "", readErr
 	}
 	if err = p.revalidateClosedSingleUTXOInputs(c, tx, fetcher); err != nil {
 		return "", err
@@ -533,13 +438,8 @@ func (p *Manager) ConfirmClosedChannelSingleUTXOTopup(rawQuote string) (string, 
 	if err != nil {
 		return "", err
 	}
-	record := &closedSingleUTXOTopupRecord{Quote: rawQuote, SignedRaw: signedRaw, TxID: signed.TxID(), Vout: 0, Phase: "signed"}
-	encoded, _ := json.Marshal(record)
-	intent.TopupJSON = string(encoded)
-	if err = p.persistClosedChannelIntent(owner, intent, owner.Status); err != nil {
-		return "", err
-	}
-	return p.broadcastClosedSingleUTXOTopup(c, owner, intent, record)
+	record := &closedSingleUTXOTopupRecord{Quote: rawQuote, SignedRaw: signedRaw, TxID: signed.TxID(), Vout: 0}
+	return p.broadcastClosedSingleUTXOTopup(c, nil, record)
 }
 
 func (p *Manager) revalidateClosedSingleUTXOInputs(c *closedSingleUTXOTopupContext, tx *wire.MsgTx, fetcher *txscript.MultiPrevOutFetcher) error {
@@ -582,7 +482,7 @@ func (p *Manager) revalidateClosedSingleUTXOInputs(c *closedSingleUTXOTopupConte
 	return nil
 }
 
-func (p *Manager) broadcastClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext, owner *LocalActionPerformData, intent *closedChannelIntent, record *closedSingleUTXOTopupRecord) (string, error) {
+func (p *Manager) broadcastClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext, saved *FundingReservation, record *closedSingleUTXOTopupRecord) (string, error) {
 	tx, err := DecodeMsgTx(record.SignedRaw)
 	if err != nil || tx == nil || tx.TxID() != record.TxID {
 		return "", fmt.Errorf("persisted top-up transaction is invalid")
@@ -594,16 +494,8 @@ func (p *Manager) broadcastClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext
 	if err = validateClosedSingleUTXOTopupRaw(q, record, tx); err != nil {
 		return "", err
 	}
-	inputs := make([]string, 0, len(tx.TxIn))
-	for _, input := range tx.TxIn {
-		inputs = append(inputs, input.PreviousOutPoint.String())
-	}
-	reservationID := fmt.Sprintf("closedchannelrecovery:%d:topup", owner.Id)
-	if err = c.locker.TryReserve(inputs, common.UtxoLockClosedTopup, reservationID); err != nil {
-		return "", err
-	}
 	if err = c.l1.TestRawTx_Bitcoin([]string{record.SignedRaw}); err != nil {
-		return "", closedChannelRecoveryPending(owner, "topup_signed", err)
+		return "", err
 	}
 	p.channelIdentityMu.RLock()
 	matches := p.closedSingleUTXOIdentityMatches(c) && !p.hasPendingLockWithExpand(q.ChannelID)
@@ -616,35 +508,38 @@ func (p *Manager) broadcastClosedSingleUTXOTopup(c *closedSingleUTXOTopupContext
 	}
 	p.channelIdentityMu.RUnlock()
 	if !matches {
-		return "", closedChannelRecoveryPending(owner, "topup_signed", fmt.Errorf("account, pending lifecycle or asset protection changed; the same signed transaction is retained"))
+		return "", fmt.Errorf("account, pending lifecycle or asset protection changed")
 	}
-	record.Phase = "broadcast_inflight"
-	encoded, _ := json.Marshal(record)
-	intent.TopupJSON = string(encoded)
-	if err = p.persistClosedChannelIntent(owner, intent, owner.Status); err != nil {
+	if err := p.checkReopen(c.wallet, q.ChannelID, saved); err != nil {
 		return "", err
 	}
 	txid, broadcastErr := c.l1.BroadCastTx(tx)
-	if broadcastErr != nil || txid != record.TxID {
-		// An uncertain send is not permission to pick new coins or construct a
-		// second top-up. The exact signed raw and owned inputs remain durable.
-		return closedSingleUTXOTopupResult(record), nil
+	if broadcastErr != nil && !isBroadcastResultUnknown(broadcastErr) {
+		return "", broadcastErr
 	}
-	record.Phase = "broadcast"
-	encoded, _ = json.Marshal(record)
-	intent.TopupJSON = string(encoded)
-	if err = p.persistClosedChannelIntent(owner, intent, owner.Status); err != nil {
-		return closedSingleUTXOTopupResult(record), nil
+	phase := "broadcast_inflight"
+	if broadcastErr == nil && txid == record.TxID {
+		phase = "broadcast"
+		err = c.locker.recordAcceptedBitcoinBroadcast(tx)
+	} else {
+		err = c.locker.LockUtxosWithTx(tx)
 	}
-	p.wakeChannelHeartbeat()
-	return closedSingleUTXOTopupResult(record), nil
+	if saved == nil {
+		r := &FundingReservation{FundingDataInDB: FundingDataInDB{
+			ReservationBase: NewReservationBase(p.GenerateNewResvId(), true, RS_INIT, c.wallet),
+			ChannelId:       q.ChannelID, Reopen: &reopenFunding{ParentID: q.OldParentID, Topup: record},
+		}}
+		err = errors.Join(err, p.SaveWalletReservation(r))
+		p.AddResv(r)
+	}
+	if phase == "broadcast" {
+		p.wakeChannelHeartbeat()
+	}
+	return closedSingleUTXOTopupResult(record, phase), err
 }
 
 func validateClosedSingleUTXOTopupRaw(q *closedSingleUTXOTopupQuote, record *closedSingleUTXOTopupRecord, tx *wire.MsgTx) error {
-	if record.Phase == "approved" && (record.SignedRaw != "" || record.TxID != "") {
-		return fmt.Errorf("unsigned approval unexpectedly contains signed or broadcast material")
-	}
-	if tx == nil || record.Vout != 0 || len(tx.TxOut) == 0 || tx.TxOut[0].Value != q.Amount || (record.Phase != "approved" && tx.TxID() != record.TxID) {
+	if tx == nil || record.Vout != 0 || len(tx.TxOut) == 0 || tx.TxOut[0].Value != q.Amount || tx.TxID() != record.TxID {
 		return fmt.Errorf("persisted top-up output does not match its approved quote")
 	}
 	script, err := GetPkScriptFromAddress(q.ChannelID)
@@ -665,35 +560,24 @@ func validateClosedSingleUTXOTopupRaw(q *closedSingleUTXOTopupQuote, record *clo
 	return nil
 }
 
-// The existing C1 fresh-funding hooks call this before any drain and again
-// before making a fresh Open request. No top-up is ever mixed with old inputs.
-func (p *Manager) closedChannelSingleUTXOTopupFunding(w common.Wallet, owner *LocalActionPerformData, intent *closedChannelIntent) (*TxOutput, error) {
-	if intent.TopupJSON == "" {
-		return nil, nil
-	}
-	if !closedIntentWalletMatches(owner, w) || intent.Choice != "reopen" {
-		return nil, fmt.Errorf("top-up recovery account or choice mismatch")
-	}
-	var record closedSingleUTXOTopupRecord
-	if json.Unmarshal([]byte(intent.TopupJSON), &record) != nil {
-		return nil, fmt.Errorf("invalid persisted top-up record")
+func (p *Manager) checkClosedTopup(w common.Wallet, saved *FundingReservation) (*TxOutput, error) {
+	record := saved.Reopen.Topup
+	if record == nil || saved.WalletId != w.GetWalletId() {
+		return nil, fmt.Errorf("missing top-up or incorrect wallet")
 	}
 	q, err := parseClosedSingleUTXOQuote(record.Quote)
 	if err != nil {
 		return nil, err
 	}
 	id := w.GetWalletId()
-	if q.WalletID != id.Id || q.AccountIndex != id.SubAccountId || q.ChannelID != intent.ChannelID || q.OldParentID != intent.OldParentID || q.PaymentKey != hex.EncodeToString(w.GetPaymentPubKey().SerializeCompressed()) {
+	if q.WalletID != id.Id || q.AccountIndex != id.SubAccountId || q.ChannelID != saved.ChannelId || q.OldParentID != saved.Reopen.ParentID || q.PaymentKey != hex.EncodeToString(w.GetPaymentPubKey().SerializeCompressed()) {
 		return nil, fmt.Errorf("persisted top-up identity does not match its original owner")
-	}
-	if record.Phase == "approved" {
-		return nil, closedChannelRecoveryPending(owner, "topup_approved", nil)
 	}
 	tx, err := DecodeMsgTx(record.SignedRaw)
 	if err != nil {
 		return nil, err
 	}
-	if err = validateClosedSingleUTXOTopupRaw(q, &record, tx); err != nil {
+	if err = validateClosedSingleUTXOTopupRaw(q, record, tx); err != nil {
 		return nil, err
 	}
 	c, err := p.captureClosedSingleUTXOTopup()
@@ -702,43 +586,35 @@ func (p *Manager) closedChannelSingleUTXOTopupFunding(w common.Wallet, owner *Lo
 	}
 	if c.wallet.GetWalletId() != w.GetWalletId() || !c.wallet.GetPaymentPubKey().IsEqual(w.GetPaymentPubKey()) ||
 		q.PeerKey != hex.EncodeToString(c.peer) || q.Network != c.network || c.l1 == nil || c.l2 == nil {
-		return nil, closedChannelRecoveryPending(owner, "topup_confirmation", fmt.Errorf("captured account, peer or network changed"))
+		return nil, fmt.Errorf("captured account, peer or network changed")
 	}
 	height, err := c.l1.GetTxHeight(record.TxID)
 	if err != nil || height <= 0 {
-		return nil, closedChannelRecoveryPending(owner, "topup_confirmation", err)
+		return nil, fmt.Errorf("top-up confirmation pending: %v", err)
 	}
 	raw, err := c.l1.GetRawTx(record.TxID)
 	if err != nil || raw != record.SignedRaw {
-		return nil, closedChannelRecoveryPending(owner, "topup_exact_raw", err)
+		return nil, fmt.Errorf("top-up exact raw pending: %v", err)
 	}
 	outpoint := fmt.Sprintf("%s:%d", record.TxID, record.Vout)
 	existing, err := c.l1.GetExistingUtxos([]string{outpoint})
 	if err != nil || len(existing) != 1 || existing[0] != outpoint {
-		return nil, closedChannelRecoveryPending(owner, "topup_unspent", err)
+		return nil, fmt.Errorf("top-up unspent pending: %v", err)
 	}
 	output, err := c.l1.GetTxOutput(outpoint)
 	if err != nil || output == nil || output.OutPointStr != outpoint || output.HasAsset() || output.Value() != q.Amount || !bytes.Equal(output.OutValue.PkScript, tx.TxOut[0].PkScript) {
-		return nil, closedChannelRecoveryPending(owner, "topup_exact_output", err)
+		return nil, fmt.Errorf("top-up exact output pending: %v", err)
 	}
 	if _, err = c.l2.GetAscendData(outpoint); err == nil {
 		return nil, fmt.Errorf("approved top-up output is already ascended")
 	} else if !errors.Is(err, indexer.ErrKeyNotFound) && err.Error() != "not found" && err.Error() != fmt.Sprintf("GetAscendData %s not found", outpoint) {
-		return nil, closedChannelRecoveryPending(owner, "topup_ascend_state", err)
+		return nil, fmt.Errorf("top-up ascend state pending: %v", err)
 	}
 	p.channelIdentityMu.RLock()
 	matches := p.closedSingleUTXOIdentityMatches(c) && !p.isL1ManagedInputProtected(outpoint)
 	p.channelIdentityMu.RUnlock()
 	if !matches {
-		return nil, closedChannelRecoveryPending(owner, "topup_account_or_asset_state", nil)
-	}
-	if record.Phase != "confirmed" {
-		record.Phase = "confirmed"
-		encoded, _ := json.Marshal(record)
-		intent.TopupJSON = string(encoded)
-		if err = p.persistClosedChannelIntent(owner, intent, owner.Status); err != nil {
-			return nil, err
-		}
+		return nil, fmt.Errorf("top-up account or asset state pending")
 	}
 	return output, nil
 }
@@ -786,16 +662,4 @@ func (p *Manager) closedSingleUTXOOfflineHint(c *closedSingleUTXOTopupContext, s
 		AddTxOutputsToPrevFetcher(fetcher, tx)
 	}
 	return "server is offline; do not add BTC; you may explicitly broadcast your local Others to retrieve the previously closed channel funds", nil
-}
-
-func closedChannelSingleUTXOTopupFeeRate(intent *closedChannelIntent) (int64, error) {
-	var record closedSingleUTXOTopupRecord
-	if intent == nil || json.Unmarshal([]byte(intent.TopupJSON), &record) != nil {
-		return 0, fmt.Errorf("invalid original top-up fee approval")
-	}
-	quote, err := parseClosedSingleUTXOQuote(record.Quote)
-	if err != nil {
-		return 0, err
-	}
-	return quote.FeeRate, nil
 }

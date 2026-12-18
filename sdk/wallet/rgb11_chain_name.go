@@ -46,7 +46,7 @@ func (p *Manager) resolveRGB11ChainAsset(asset *swire.AssetName, register bool) 
 	} else if !errors.Is(err, indexer.ErrKeyNotFound) {
 		return nil, err
 	}
-	binding, err := p.verifyRGB11ChainAssetBinding(asset.Ticker, expected)
+	binding, err := p.verifyRGB11ChainAssetBinding(*asset, expected)
 	if err == nil || !register || !errors.Is(err, dkvs.ErrRecordNotFound) {
 		return binding, err
 	}
@@ -66,8 +66,8 @@ func (p *Manager) resolveRGB11ChainAsset(asset *swire.AssetName, register bool) 
 	if err != nil || registration.ContractID != expected || registration.AssetType != asset.Type {
 		return nil, ErrRGB11PublicIdentityMismatch
 	}
-	ticker, err := dkvs.RGB11NameTicker(registration.BaseTicker, registration.ContractID)
-	if err != nil || ticker != asset.Ticker {
+	name, err := rgb11wallet.NewContractAssetKey(registration.ContractID, registration.AssetType, registration.BaseTicker)
+	if err != nil || name != *asset {
 		return nil, ErrRGB11PublicIdentityMismatch
 	}
 	p.mutex.RLock()
@@ -81,7 +81,7 @@ func (p *Manager) resolveRGB11ChainAsset(asset *swire.AssetName, register bool) 
 		return nil, ErrRGB11PublicDataUnavailable
 	}
 	submitErr := registrar.RegisterRGB11Name(public)
-	binding, err = p.verifyRGB11ChainAssetBinding(ticker, registration.ContractID)
+	binding, err = p.verifyRGB11ChainAssetBinding(name, registration.ContractID)
 	if err != nil {
 		return nil, errors.Join(submitErr, err)
 	}
@@ -152,11 +152,11 @@ func (p *Manager) checkRGB11RegisteredIssueTicker(ctx context.Context, info *ind
 		if record.Seq != dkvs.RGB11NameProofSeq {
 			continue // A claim alone is not a registered chain asset.
 		}
-		name, ok := dkvs.RGB11NameFromKey(record.Key)
+		name, ok := dkvs.StoredRGB11NameFromKey(record.Key)
 		if !ok {
 			return dkvs.ErrInvalidRecord
 		}
-		if _, err := dkvs.VerifyRGB11Name(record, name); err != nil {
+		if _, err := dkvs.VerifyStoredRGB11Name(record, name); err != nil {
 			return err
 		}
 		base, _, _ := strings.Cut(name, "@")
@@ -165,16 +165,8 @@ func (p *Manager) checkRGB11RegisteredIssueTicker(ctx context.Context, info *ind
 	return nil
 }
 
-func (p *Manager) verifyRGB11ChainAsset(ticker, expectedID string) (*swire.AssetName, error) {
-	binding, err := p.verifyRGB11ChainAssetBinding(ticker, expectedID)
-	if err != nil {
-		return nil, err
-	}
-	return &binding.name, nil
-}
-
-func (p *Manager) verifyRGB11ChainAssetBinding(ticker, expectedID string) (*rgb11VerifiedChainAsset, error) {
-	_, id, err := p.readRGB11Name(ticker)
+func (p *Manager) verifyRGB11ChainAssetBinding(name swire.AssetName, expectedID string) (*rgb11VerifiedChainAsset, error) {
+	_, id, err := p.readRGB11Name(name.Ticker)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +174,7 @@ func (p *Manager) verifyRGB11ChainAssetBinding(ticker, expectedID string) (*rgb1
 		return nil, dkvs.ErrWriteConflict
 	}
 	return &rgb11VerifiedChainAsset{
-		name:       swire.AssetName{Protocol: rgb11wallet.Protocol, Type: indexer.ASSET_TYPE_FT, Ticker: ticker},
+		name:       name,
 		contractID: id,
 	}, nil
 }

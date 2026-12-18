@@ -36,12 +36,17 @@ func DescribeUtxoLock(lock *LockedUtxo) UtxoLockView {
 }
 
 func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockView, error) {
+	state, scope, locks, _, err := p.captureRGBViewState()
+	return state, scope, locks, err
+}
+
+func (p *Manager) captureRGBViewState() (*RGB11State, RGBLockScope, []RGBLockView, bool, error) {
 	var scope RGBLockScope
 	releaseObservation := p.beginRGB11ReadObservation()
 	defer releaseObservation()
 	runtime, err := p.synchronizedRGB11Manager()
 	if err != nil {
-		return nil, scope, nil, err
+		return nil, scope, nil, false, err
 	}
 	p.mutex.RLock()
 	account, err := runtime.fixedRGB11ScopeAccount()
@@ -50,21 +55,24 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 	}
 	p.mutex.RUnlock()
 	if err != nil {
-		return nil, scope, nil, err
+		return nil, scope, nil, false, err
 	}
 	if runtime.projectionStore == nil || runtime.Manager.utxoLockerL1 == nil {
-		return nil, scope, nil, ErrRGB11Inconsistent
+		return nil, scope, nil, false, ErrRGB11Inconsistent
 	}
 	releaseReservations := runtime.beginRGB11ReservationRead()
 	defer releaseReservations()
 	reservations, err := runtime.loadRGB11Reservations()
 	if err != nil {
-		return nil, scope, nil, err
+		return nil, scope, nil, false, err
 	}
 	carrierLocks := runtime.Manager.utxoLockerL1.GetLockedUtxoList()
+	// The detailed snapshot can fall back to an unpublished projection.
+	// Prove that the same publication was present throughout this read.
+	published, _ := runtime.publishedView()
 	state, err := runtime.rgb11StateSnapshot(reservations, carrierLocks)
 	if err != nil {
-		return nil, scope, nil, err
+		return nil, scope, nil, false, err
 	}
 
 	damaged := make(map[string]bool)
@@ -172,13 +180,13 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 	}
 	visible, err := runtime.Manager.utxoLockerL1.lockedUtxoView(true, true)
 	if err != nil {
-		return nil, scope, nil, err
+		return nil, scope, nil, false, err
 	}
 	appendLocks("btc", visible)
 	if runtime.Manager.utxoLockerL2 != nil {
 		visible, err := runtime.Manager.utxoLockerL2.lockedUtxoView(true, true)
 		if err != nil {
-			return nil, scope, nil, err
+			return nil, scope, nil, false, err
 		}
 		appendLocks("satsnet", visible)
 	}
@@ -188,5 +196,30 @@ func (p *Manager) captureRGBLockState() (*RGB11State, RGBLockScope, []RGBLockVie
 		}
 		return rows[i].Outpoint < rows[j].Outpoint
 	})
-	return state, scope, rows, nil
+	key := rgb11StorageScope(scope.WalletID, scope.AccountIndex)
+	complete := runtime.rgbAssetListComplete(key, state, published, rows)
+	return state, scope, rows, complete, nil
+}
+
+func (p *rgb11Manager) rgbAssetListComplete(key string, state *RGB11State, published *l1AssetView, locks []RGBLockView) bool {
+	if published == nil || published.index == nil || len(published.faults) != 0 ||
+		!state.Initialized || state.ConsistencyStatus != "ok" || state.SyncStatus != "idle" {
+		return false
+	}
+	registry := p.scopeStates
+	registry.mu.RLock()
+	current := !registry.stopping && registry.assetViews[key] == published
+	health := registry.states[key]
+	registry.mu.RUnlock()
+	if !current || health.coldStartup != 0 || health.coldAligned != nil || health.ColdCarrierCheck != "" ||
+		(health.ReconciliationState != "" && health.ReconciliationState != "idle") ||
+		len(health.ProofFaults) != 0 || len(health.ReservationConflicts) != 0 {
+		return false
+	}
+	for _, lock := range locks {
+		if lock.Scope == "current" && (lock.VerificationPending || lock.Damaged) {
+			return false
+		}
+	}
+	return true
 }

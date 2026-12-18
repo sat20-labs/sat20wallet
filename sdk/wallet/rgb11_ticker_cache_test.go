@@ -14,7 +14,7 @@ func TestRGB11TickerCacheUsesShortAssetName(t *testing.T) {
 	db := NewKVDB(t.TempDir())
 	t.Cleanup(func() { db.Close() })
 	makeTicker := func(id string) *indexer.TickerInfo {
-		name := indexer.AssetName{Protocol: rgb11wallet.Protocol, Type: "f", Ticker: "trgb241@0e8a"}
+		name := indexer.AssetName{Protocol: rgb11wallet.Protocol, Type: "f", Ticker: "trgb241@UDoo"}
 		content, err := json.Marshal(rgb11wallet.TickerExt{ContractID: id, Ticker: "TRGB241"})
 		require.NoError(t, err)
 		return &indexer.TickerInfo{AssetName: name, Content: content, Divisibility: 2, ContractID: id}

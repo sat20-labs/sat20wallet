@@ -17,12 +17,21 @@ type closedChoicesOwnerWriteProbe struct {
 	attempts int
 }
 
-func (d *closedChoicesOwnerWriteProbe) Write(key, value []byte) error {
-	if bytes.HasPrefix(key, []byte(GetDBKeyPrefix()+DB_KEY_RESV+RESV_TYPE_LOCALACTION+"-")) {
-		d.attempts++
+func (d *closedChoicesOwnerWriteProbe) NewAtomicWriteBatch() indexer.WriteBatch {
+	return &closedChoiceBatch{WriteBatch: d.KVDB.NewWriteBatch(), db: d}
+}
+
+type closedChoiceBatch struct {
+	indexer.WriteBatch
+	db *closedChoicesOwnerWriteProbe
+}
+
+func (b *closedChoiceBatch) Put(key, value []byte) error {
+	if bytes.HasPrefix(key, []byte(GetDBKeyPrefix()+DB_KEY_RESV+RESV_TYPE_CLOSE+"-")) {
+		b.db.attempts++
 		return errClosedChoicesProbeBeforeOwner
 	}
-	return d.KVDB.Write(key, value)
+	return b.WriteBatch.Put(key, value)
 }
 func assertClosedChoicesSignedFixture(t *testing.T, f *singleUTXOExecutionFixture) {
 	t.Helper()

@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 	dkvsindexer "github.com/sat20-labs/satoshinet/indexer/indexer/dkvs"
 )
 
@@ -34,11 +33,7 @@ func coreRGB11NamingE2E(t *testing.T, cfg coreE2EConfig, chain *coreE2EChain,
 		"issued RGB11 asset did not resolve genesis address")
 	coreAssert(t, strings.HasPrefix(before.DisplayTicker, "e2en@"),
 		"default local RGB11 name is not ticker@address-suffix")
-	id, err := rgb11wallet.RGB11ContractIDHex(issued.ContractID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonical := "rgb11:f:e2en@" + id[len(id)-4:]
+	canonical := issued.AssetName.String()
 	coreAssert(t, before.CanonicalName == canonical && !before.Verified,
 		"issued RGB11 asset must show its computed name as unverified")
 

@@ -142,7 +142,7 @@ const rows = computed(() => records.value.map(record => ({
   chain: operationTxChain(record),
 })))
 const canResumeRgb = (transfer: RGBTransferView) =>
-  transfer.can_confirm && !transfer.needs_receipts && transfer.status !== 'prepared'
+  transfer.can_confirm && transfer.next_action === 'resume_same_transfer'
 const rgbInFlight = computed(() => {
   // Direct sends can advance before the SDK creates their broadcast log.
   const logged = new Set(records.value.map(record => record.rgb_transfer_id))
@@ -196,10 +196,10 @@ const canOpenRgb = (transfer: RGBTransferView) =>
 const canOpenLogRgb = (record: OperationView, transfer: RGBTransferView) =>
   canOpenRgb(transfer) || (
     record.kind === 'send_asset_l1' && !!transfer.id && record.rgb_transfer_id === transfer.id &&
-    transfer.status === 'prepared' && transfer.can_confirm && !transfer.needs_receipts
+    transfer.can_confirm && transfer.next_action === 'confirm'
   )
 const rgbStatus = (transfer: RGBTransferView) => {
-  if (transfer.status === 'awaiting_receipts' && !transfer.needs_receipts) return t('rgb11Transfer.broadcastUnknown')
+  if (transfer.broadcast_result_unknown === true) return t('rgb11Transfer.broadcastUnknown')
   const key = `walletComponents.states_${transfer.status.replace(/-/g, '_')}`
   return te(key) ? t(key) : transfer.status
 }

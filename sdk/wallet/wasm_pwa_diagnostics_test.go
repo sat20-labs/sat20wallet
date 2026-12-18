@@ -203,13 +203,52 @@ func TestRGB11DirectLifecycleAuthorityIsSDKOwned(t *testing.T) {
 		}
 	}
 	requireSteps("task list", tabs, `@click="resumeRGB11Task(task)"`, "resumeTaskId.value = task.id", "walletManager.refreshRGB11State()")
-	requireSteps("send dialog", dialog, `v-if="transfer.can_confirm"`, `@click="confirm"`, "const confirm =", "const id = transfer.value.id", "walletManager.confirmRGB11Transfer(id, receipts.value)")
+	dialogSection := func(start, end string) string {
+		t.Helper()
+		_, tail, foundStart := strings.Cut(dialog, start)
+		body, _, foundEnd := strings.Cut(tail, end)
+		if !foundStart || !foundEnd {
+			t.Fatalf("send dialog section missing: %q", start)
+		}
+		return body
+	}
+	requireSteps("confirm button", dialogSection(`<Button v-if="canConfirmTransfer"`, ">"),
+		`:disabled="loading || receiptsMissing"`, `@click="confirm"`)
+	requireSteps("SDK confirmation availability", dialog,
+		"const nextAction = computed(() => transfer.value?.next_action)",
+		"const needsReceipts = computed(() => nextAction.value === 'provide_receipts')",
+		`const canConfirmTransfer = computed(() => !!transfer.value?.can_confirm && (
+  nextAction.value === 'confirm' || needsReceipts.value || nextAction.value === 'resume_same_transfer'
+))`)
+	requireSteps("explicit confirmation handler", dialogSection("const confirm = () => run(async () => {", "\n})"),
+		"if (!transfer.value || !canConfirmTransfer.value || receiptsMissing.value) return",
+		"const id = transfer.value.id", "trackTransferWrite(id, () => walletManager.confirmRGB11Transfer(id, receipts.value))")
+	write := dialogSection("const trackTransferWrite = ", "\n}\n")
+	requireSteps("tracked confirmation dispatch", write, "const pending = write()", "return await pending")
+	if strings.Count(write, "write()") != 1 {
+		t.Fatal("the tracked action must dispatch exactly once")
+	}
 	// Reopening a saved task reads its SDK view. Only the explicit confirmation may dispatch it.
-	_, onOpen, _ := strings.Cut(dialog, "watch([isOpen, assetKey]")
-	onOpen, _, _ = strings.Cut(onOpen, "\n},")
-	requireSteps("reopened task", onOpen, "if (props.resumeTransferId)", "walletManager.getRGB11View()", "item.id === props.resumeTransferId")
-	if strings.Contains(onOpen, "confirm(") || strings.Count(tabs+store+dialog, ".confirmRGB11Transfer(") != 1 {
+	onOpen := dialogSection("watch([isOpen, assetKey, () => props.resumeTransferId], ([open]) => {", "\n},")
+	requireSteps("reopened task", onOpen, "generation++", "if (!open) {", "discardPreview(transfer.value)", "return",
+		"const id = props.resumeTransferId", "if (id) void readResume(id, generation)")
+	requireSteps("unsubmitted preview release", dialogSection("const discardPreview = ", "\n}\n"),
+		"if (value?.status === 'preview' && !confirming.has(value.id)) {", "walletManager.cancelRGB11Transfer(value.id)")
+	requireSteps("resume wallet scope", dialogSection("const transferScopeKey = ", "\n])"),
+		"getWalletIdentityState().generation, wallet.network, wallet.walletId, wallet.accountIndex, id")
+	resume := dialogSection("const readResume = async (id: string, readGeneration: number) => {", "\n}\n")
+	requireSteps("resumed view", resume, "const key = transferScopeKey(id)",
+		"readGeneration === generation && isOpen.value &&", "props.resumeTransferId === id && transferScopeKey(id) === key",
+		"pendingTransferWrites.get(key)", "if (pending) await pending.catch(", "if (!isCurrent()) return",
+		"walletManager.getRGB11View()", "if (!isCurrent()) return", "if (error) throw error",
+		"item.id === id", "if (!saved) throw", "transfer.value = saved")
+	reopen := onOpen + resume
+	if strings.Contains(reopen, "confirm(") || strings.Count(tabs+store+dialog, ".confirmRGB11Transfer(") != 1 {
 		t.Fatal("the PWA must not confirm a Direct transfer when reopening or refreshing it")
+	}
+	if strings.Count(onOpen, "readResume(") != 1 || strings.Count(reopen, "walletManager.") != 1 ||
+		strings.Contains(reopen, "prepare(") || strings.Contains(reopen, "trackTransferWrite(") {
+		t.Fatal("reopening a Direct transfer must only request its SDK view")
 	}
 	wasm := readRepoTextForTest(t, "../wasm/rgb_ui.go")
 	view := readRepoTextForTest(t, "rgb_ui.go")

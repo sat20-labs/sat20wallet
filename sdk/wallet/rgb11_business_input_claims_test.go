@@ -12,6 +12,27 @@ import (
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 )
 
+func TestRGB11ContractPathKeepsOfficialSuffix(t *testing.T) {
+	for _, asset := range []string{"rgb11:f:qan17t9@xDlM", "rgb11:f:pad@A1bE", "ordx:f:ordinary"} {
+		const channel = "pool-channel"
+		kind := TEMPLATE_CONTRACT_TRANSCEND
+		url := GenerateContractURl(channel, asset, kind)
+		relative := GenerateContractRelativePath(asset, kind)
+		gotChannel, gotAsset, gotKind, err := ParseContractURL(url)
+		if err != nil || gotChannel != channel || gotAsset != asset || gotKind != kind {
+			t.Fatalf("parse %q got %q, %q, %q, %v", url, gotChannel, gotAsset, gotKind, err)
+		}
+		if !IsValidContractURL(url) || ExtractChannelId(url) != channel || ExtractAssetName(url) != asset ||
+			ExtractContractType(url) != kind || ExtractRelativePath(url) != relative {
+			t.Fatalf("contract path helpers disagree for %q", url)
+		}
+		gotChannel, gotAsset, gotKind, err = ParseContractURL(relative)
+		if err != nil || gotChannel != "" || gotAsset != asset || gotKind != kind || IsValidContractURL(relative) {
+			t.Fatalf("parse relative %q got %q, %q, %q, %v", relative, gotChannel, gotAsset, gotKind, err)
+		}
+	}
+}
+
 func TestRGB11PublicPayoutUsesOnlyItsDepositClaim(t *testing.T) {
 	const channel, point = "pool-channel", "deposit:0"
 	poolURL := channel + URL_SEPARATOR + "rgb11:f:asset@name" + URL_SEPARATOR + TEMPLATE_CONTRACT_TRANSCEND

@@ -209,10 +209,9 @@ func (r *rgb11LaunchPoolGenesis) validate() error {
 	if err != nil {
 		return err
 	}
-	ticker, err := dkvs.RGB11NameTicker(registration.BaseTicker, registration.ContractID)
+	name, err := rgb11wallet.NewContractAssetKey(registration.ContractID, registration.AssetType, registration.BaseTicker)
 	source := r.Source.Assets[0].Name
-	if err != nil || ticker != r.Contract.AssetName.Ticker || registration.AssetType != r.Contract.AssetName.Type ||
-		source.Protocol != r.Contract.AssetName.Protocol || source.Type != registration.AssetType || source.Ticker != ticker ||
+	if err != nil || name != r.Contract.AssetName || source != name ||
 		container.GenesisReport.Kind != schemas.NIA ||
 		container.GenesisReport.FungibleAmounts[4000] != r.Contract.launchAssetAmount(r.Contract.MaxSupply).Value.Uint64() {
 		return fmt.Errorf("RGB11 launchpool requires its exact fixed-supply NIA genesis")
@@ -317,31 +316,36 @@ func (p *Manager) prepareRGB11LaunchPoolForOwner(ctx context.Context, requestedO
 	digest := sha256.Sum256(fingerprint)
 	return runRGB11ManagedOperationWithManager(p, ctx, rgb11ManagedOperationNew,
 		func() (*rgb11Manager, error) { return p.stpRGB11Scope(requestedOwner) }, func(rgb *rgb11Manager) (*LaunchPoolContract, error) {
-			owner := hex.EncodeToString(rgb.scopeAccount().Wallet.GetPaymentPubKey().SerializeCompressed())
-			key := rgb11LaunchPoolKey("request", owner+"/"+requestID)
-			requestHash := hex.EncodeToString(digest[:])
-			raw, err := p.GetDB().Read(key)
-			if errors.Is(err, indexer.ErrKeyNotFound) {
-				candidate, prepareErr := rgb.makeRGB11LaunchGenesis(static, request, supply, owner, requestHash)
-				raw, err = p.reserveRGB11LaunchGenesis(rgb, key, candidate, prepareErr)
-			}
-			if err != nil {
-				return nil, err
-			}
-			var record rgb11LaunchPoolGenesis
-			if json.Unmarshal(raw, &record) != nil || record.Version != 1 || record.Owner != owner ||
-				record.RequestHash != requestHash || record.Source == nil {
-				return nil, fmt.Errorf("RGB11 launchpool request ID is immutable")
-			}
-			if err := record.validate(); err != nil {
-				return nil, err
-			}
-			if _, err := rgb.ImportRGB11Contract(ctx, record.Genesis); err != nil {
-				return nil, err
-			}
-			result := record.Contract
-			return &result, nil
+			return rgb.prepareRGB11LaunchPoolGenesis(ctx, requestID, static, request, supply, digest)
 		})
+}
+
+func (rgb *rgb11Manager) prepareRGB11LaunchPoolGenesis(ctx context.Context, requestID string, static LaunchPoolContract,
+	request RGB11IssueRequest, supply *Decimal, digest [32]byte) (*LaunchPoolContract, error) {
+	owner := hex.EncodeToString(rgb.scopeAccount().Wallet.GetPaymentPubKey().SerializeCompressed())
+	key := rgb11LaunchPoolKey("request", owner+"/"+requestID)
+	requestHash := hex.EncodeToString(digest[:])
+	raw, err := rgb.Manager.GetDB().Read(key)
+	if errors.Is(err, indexer.ErrKeyNotFound) {
+		candidate, prepareErr := rgb.makeRGB11LaunchGenesis(static, request, supply, owner, requestHash)
+		raw, err = rgb.reserveRGB11LaunchGenesis(key, candidate, prepareErr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var record rgb11LaunchPoolGenesis
+	if json.Unmarshal(raw, &record) != nil || record.Version != 1 || record.Owner != owner ||
+		record.RequestHash != requestHash || record.Source == nil {
+		return nil, fmt.Errorf("RGB11 launchpool request ID is immutable")
+	}
+	if err := record.validate(); err != nil {
+		return nil, err
+	}
+	if _, err := rgb.ImportRGB11Contract(ctx, record.Genesis); err != nil {
+		return nil, err
+	}
+	result := record.Contract
+	return &result, nil
 }
 
 func (rgb *rgb11Manager) makeRGB11LaunchGenesis(static LaunchPoolContract, request RGB11IssueRequest,
@@ -399,8 +403,9 @@ func (rgb *rgb11Manager) makeRGB11LaunchGenesis(static LaunchPoolContract, reque
 	return record, nil
 }
 
-func (p *Manager) reserveRGB11LaunchGenesis(rgb *rgb11Manager, key []byte, record rgb11LaunchPoolGenesis,
+func (rgb *rgb11Manager) reserveRGB11LaunchGenesis(key []byte, record rgb11LaunchPoolGenesis,
 	prepareErr error) ([]byte, error) {
+	p := rgb.Manager
 	p.l1SendMu.Lock()
 	defer p.l1SendMu.Unlock()
 

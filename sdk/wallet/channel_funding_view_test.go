@@ -4,6 +4,9 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/sat20-labs/sat20wallet/sdk/common"
+	wwire "github.com/sat20-labs/sat20wallet/sdk/wire"
+
 	"github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
@@ -41,13 +44,34 @@ func (r *channelFundingDisplayRPC) IsMinerNode([]byte) (bool, error) {
 	return false, nil
 }
 
+type fundingReviewPeer struct {
+	*channelHeartbeatTestClient
+	signer common.Wallet
+	id     string
+}
+
+func (c *fundingReviewPeer) SendPingReq(req *wwire.PingReq) (*wwire.PingResp, error) {
+	resp := &wwire.PingResp{PingResponse: &wwire.PingResponse{NextAction: "open", ActionParam: c.id}}
+	raw, err := resp.ReviewMessage(req.Sig)
+	if err != nil {
+		return nil, err
+	}
+	resp.Sig, err = c.signer.SignMessage(raw)
+	return resp, err
+}
+
 func TestChannelFundingOverviewOnlyOffersReviewBeforeEligibilityCheck(t *testing.T) {
-	m := newChannelHeartbeatTestManager(t, &channelHeartbeatTestClient{})
+	client := &channelHeartbeatTestClient{}
+	m := newChannelHeartbeatTestManager(t, client)
+	peer := m.wallet.Clone()
+	peer.SetSubAccount(1)
+	m.serverNode.Pubkey = peer.GetPaymentPubKey()
 	m.status = &Status{}
 	m.db = NewKVDB(t.TempDir())
 	t.Cleanup(func() { _ = m.db.Close() })
 	address, err := m.channelIDForWallet(m.wallet)
 	require.NoError(t, err)
+	m.serverNode.client = &fundingReviewPeer{client, peer, address}
 	l1 := &channelFundingDisplayRPC{summary: &indexerwire.AssetSummary{}}
 	l2 := &channelFundingDisplayRPC{infoErr: errMinerInfoNotFound}
 	m.l1IndexerClient = &IndexerRPCClientMgr{active: l1}
@@ -70,7 +94,7 @@ func TestChannelFundingOverviewOnlyOffersReviewBeforeEligibilityCheck(t *testing
 	}}
 	view, err = m.GetChannelOverview()
 	require.NoError(t, err)
-	require.Equal(t, channelFundingReviewRebuild, view.FundingAction)
+	require.Equal(t, channelFundingReviewOpen, view.FundingAction)
 	require.Len(t, view.AddressAssets, 1)
 	require.Equal(t, "660", view.AddressAssets[0].Amount, "address total must not be counted twice")
 	require.Zero(t, l1.utxoReads, "positive display totals do not invoke outpoint selection")

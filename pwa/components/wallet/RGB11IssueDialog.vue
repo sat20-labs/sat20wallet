@@ -73,6 +73,7 @@
           {{ t('accountManagement.readiness.moduleBlocked') }}
         </p>
         <div v-if="issuedSummary" class="space-y-2 rounded-md border border-zinc-800 bg-zinc-950 p-3">
+          <p class="text-xs text-emerald-400" role="status">{{ $t('rgb11Transfer.issued', armor ? 2 : 1) }}</p>
           <div>
             <p class="text-xs text-zinc-500">{{ $t('rgb11Transfer.issuedTicker') }}</p>
             <p class="break-all text-sm text-zinc-200">{{ issuedSummary.ticker }}</p>
@@ -108,12 +109,12 @@
         </p>
         <Button class="w-full" :disabled="loading || (!issuedSummary && !rgb11WriteAllowed)" @click="handlePrimaryAction">
           {{ loading
-            ? $t('rgb11Transfer.issuing')
+            ? $t(issuedSummary ? 'loading' : 'rgb11Transfer.issuing')
             : issuedSummary
               ? $t('rgb11Transfer.close')
               : $t('rgb11Transfer.issue') }}
         </Button>
-        <p v-if="loading" class="text-center text-xs text-zinc-500">
+        <p v-if="loading && !issuedSummary" class="text-center text-xs text-zinc-500">
           {{ $t('rgb11Transfer.issuingHelp') }}
         </p>
       </div>
@@ -274,6 +275,7 @@ const setAdvancedAllocations = (enabled: boolean) => {
 }
 
 const runIssue = async () => {
+  if (loading.value || issuedSummary.value) return
   if (!rgb11WriteAllowed.value) {
     message.value = t('accountManagement.readiness.moduleBlocked')
     success.value = false
@@ -316,16 +318,18 @@ const runIssue = async () => {
     })
     if (err || !result) throw err || new Error(t('rgb11Transfer.issueFailed'))
     issuedSummary.value = { ticker: normalizedTicker, displayName: result.name, contractId: result.contract_id, assetName: result.asset }
+    emit('completed')
     const [exportError, files] = await walletManager.exportRGB11Contract(result.contract_id)
     if (exportError) throw exportError
     const armored = files?.find(file => file.name.endsWith('.asc'))
-    armor.value = armored ? exportFileText(armored) : ''
-    contractConsignmentBase64.value = files?.find(file => file.name.endsWith('.rgb'))?.data || ''
-    success.value = true
-    message.value = t('rgb11Transfer.issued')
-    emit('completed')
+    const text = armored ? exportFileText(armored) : ''
+    if (!text) throw new Error(t('rgb11Transfer.exportContractFailed'))
+    const consignment = files?.find(file => file.name.endsWith('.rgb'))?.data || ''
+    armor.value = text
+    contractConsignmentBase64.value = consignment
   } catch (error: any) {
-    message.value = displayOperationError(error, 'rgb11Transfer.issueFailed')
+    warning.value = Boolean(issuedSummary.value)
+    message.value = displayOperationError(error, warning.value ? 'rgb11Transfer.exportContractFailed' : 'rgb11Transfer.issueFailed')
   } finally {
     loading.value = false
   }

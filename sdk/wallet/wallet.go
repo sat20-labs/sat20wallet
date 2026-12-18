@@ -1288,25 +1288,13 @@ func (p *InternalWallet) SignPsbtWithTaprootMerkleRootsAtIndex(packet *psbt.Pack
 		if index < 0 || index >= len(packet.Inputs) || len(root) != sha256.Size {
 			return fmt.Errorf("invalid RGB11 Tapret signing root for input %d", index)
 		}
-		input := &packet.Inputs[index]
-		if input.WitnessUtxo == nil {
-			return fmt.Errorf("RGB11 Tapret input %d has no witness UTXO", index)
-		}
-		expectedKey := txscript.ComputeTaprootOutputKey(privKey.PubKey(), root)
-		expectedScript, err := txscript.PayToTaprootScript(expectedKey)
-		if err != nil || !bytes.Equal(expectedScript, input.WitnessUtxo.PkScript) {
+		err := signTapretInput(tx, sigHashes, index, &packet.Inputs[index], root, privKey)
+		if err == errTapretScriptMismatch {
 			return fmt.Errorf("RGB11 Tapret input %d is not controlled by BIP86 derivation index %d", index, derivationIndex)
 		}
-		signature, err := txscript.RawTxInTaprootSignature(
-			tx, sigHashes, index, input.WitnessUtxo.Value,
-			input.WitnessUtxo.PkScript, root, input.SighashType, privKey,
-		)
 		if err != nil {
-			return fmt.Errorf("sign RGB11 Tapret input %d: %w", index, err)
+			return err
 		}
-		input.TaprootInternalKey = schnorr.SerializePubKey(privKey.PubKey())
-		input.TaprootMerkleRoot = append([]byte(nil), root...)
-		input.TaprootKeySpendSig = signature
 	}
 	return nil
 }
@@ -1357,29 +1345,40 @@ func (p *InternalWallet) SignRGB11Psbt(packet *psbt.Packet, keys map[int]RGB11In
 			len(key.TaprootMerkleRoot) != sha256.Size {
 			return fmt.Errorf("invalid RGB11 Tapret signing root for input %d", inputIndex)
 		}
-		input := &packet.Inputs[inputIndex]
-		if input.WitnessUtxo == nil {
-			return fmt.Errorf("RGB11 Tapret input %d has no witness UTXO", inputIndex)
-		}
 		privKey := paths[uint64(key.Change)<<32|uint64(key.Index)]
-		expectedKey := txscript.ComputeTaprootOutputKey(privKey.PubKey(), key.TaprootMerkleRoot)
-		expectedScript, err := txscript.PayToTaprootScript(expectedKey)
-		if err != nil || !bytes.Equal(expectedScript, input.WitnessUtxo.PkScript) {
+		err := signTapretInput(tx, sigHashes, inputIndex, &packet.Inputs[inputIndex], key.TaprootMerkleRoot, privKey)
+		if err == errTapretScriptMismatch {
 			return fmt.Errorf("RGB11 Tapret input %d is not controlled by BIP86 path change=%d index=%d",
 				inputIndex, key.Change, key.Index)
 		}
-		signature, err := txscript.RawTxInTaprootSignature(
-			tx, sigHashes, inputIndex, input.WitnessUtxo.Value,
-			input.WitnessUtxo.PkScript, key.TaprootMerkleRoot,
-			input.SighashType, privKey,
-		)
 		if err != nil {
-			return fmt.Errorf("sign RGB11 Tapret input %d: %w", inputIndex, err)
+			return err
 		}
-		input.TaprootInternalKey = schnorr.SerializePubKey(privKey.PubKey())
-		input.TaprootMerkleRoot = append([]byte(nil), key.TaprootMerkleRoot...)
-		input.TaprootKeySpendSig = signature
 	}
+	return nil
+}
+
+var errTapretScriptMismatch = errors.New("RGB11 Tapret output script mismatch")
+
+func signTapretInput(tx *wire.MsgTx, sigHashes *txscript.TxSigHashes, index int, input *psbt.PInput,
+	root []byte, privKey *secp256k1.PrivateKey) error {
+	prev := input.WitnessUtxo
+	if prev == nil {
+		return fmt.Errorf("RGB11 Tapret input %d has no witness UTXO", index)
+	}
+	pubKey := privKey.PubKey()
+	expectedKey := txscript.ComputeTaprootOutputKey(pubKey, root)
+	pkScript, err := txscript.PayToTaprootScript(expectedKey)
+	if err != nil || !bytes.Equal(pkScript, prev.PkScript) {
+		return errTapretScriptMismatch
+	}
+	signature, err := txscript.RawTxInTaprootSignature(tx, sigHashes, index, prev.Value, prev.PkScript, root, input.SighashType, privKey)
+	if err != nil {
+		return fmt.Errorf("sign RGB11 Tapret input %d: %w", index, err)
+	}
+	input.TaprootInternalKey = schnorr.SerializePubKey(pubKey)
+	input.TaprootMerkleRoot = append([]byte(nil), root...)
+	input.TaprootKeySpendSig = signature
 	return nil
 }
 

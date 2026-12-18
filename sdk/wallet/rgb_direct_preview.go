@@ -71,7 +71,7 @@ func (p *Manager) previewBoundRGBDirectTransfer(ctx context.Context, request RGB
 			})
 			p.rgbDirectPreviews.Store(prepared.State.TransferID, preview)
 			return &RGBTransferView{ID: prepared.State.TransferID, Status: "preview", TxID: prepared.TxID,
-				FeeSats: int64(fee), CanConfirm: true, CanCancel: true,
+				FeeSats: int64(fee), CanConfirm: true, CanCancel: true, NextAction: rgbActionConfirm,
 				Recipients:   []RGBRecipientView{{Destination: request.ReceiverAddress, Amount: rgbDisplayAmount(prepared.State.Asset)}},
 				WarningCodes: []string{"rgb_address_carrier"}}, nil
 		})

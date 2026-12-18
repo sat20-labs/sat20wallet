@@ -77,10 +77,14 @@ func (p *rgb11Manager) checkRGB11CatalogIDLocked(owner *Manager) error {
 }
 
 func (p *rgb11Manager) checkRGB11Write() error {
+	return p.checkRGB11OperationAccess(rgb11ManagedOperationNew)
+}
+
+func (p *rgb11Manager) checkRGB11OperationAccess(mode rgb11ManagedOperationMode) error {
 	if err := p.checkRGB11OperationSource(); err != nil {
 		return err
 	}
-	return p.checkRGB11Account(rgb11ManagedOperationNew)
+	return p.checkRGB11Account(mode)
 }
 
 // Public RGB operations use a captured scope and existing local candidate
@@ -122,10 +126,7 @@ func runRGB11ManagedOperationWithManager[T any](p *Manager, ctx context.Context,
 	if manager == nil {
 		return zero, ErrRGB11Inconsistent
 	}
-	if err := manager.checkRGB11OperationSource(); err != nil {
-		return zero, err
-	}
-	if err := manager.checkRGB11Account(mode); err != nil {
+	if err := manager.checkRGB11OperationAccess(mode); err != nil {
 		return zero, err
 	}
 	defer manager.publishRGB11ConsistencyStatus()

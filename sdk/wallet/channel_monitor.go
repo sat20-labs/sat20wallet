@@ -544,9 +544,6 @@ func (p *Manager) finalizeOpenChannelReady(resv *FundingReservation) error {
 	if err := p.SaveChannelToDB(channel); err != nil {
 		return err
 	}
-	if err := p.completeClosedReopenIntent(resv); err != nil {
-		return err
-	}
 	if err := p.EnableChannel(channel); err != nil {
 		return err
 	}
@@ -555,7 +552,7 @@ func (p *Manager) finalizeOpenChannelReady(resv *FundingReservation) error {
 		_ = p.serverNode.RPCClient().SendActionResultNfty(resv.LocalWallet(), resv.Id, RESV_TYPE_OPEN, 0, "")
 	}
 	resv.Status = RS_CLOSED
-	if err := p.saveReadyFunding(resv); err != nil {
+	if err := p.SaveWalletReservation(resv); err != nil {
 		return err
 	}
 	p.notifyChannelStatus(&ActionStatusEvent{
@@ -566,18 +563,6 @@ func (p *Manager) finalizeOpenChannelReady(resv *FundingReservation) error {
 	})
 	p.DelResvWithId(resv.Id)
 	return nil
-}
-
-func (p *Manager) saveReadyFunding(resv *FundingReservation) error {
-	if !savedFirstFunding(resv) {
-		return p.SaveWalletReservation(resv)
-	}
-	raw, err := EncodeToBytes(&resv.FundingDataInDB)
-	if err != nil {
-		return err
-	}
-	key := []byte(GetResvKey(RESV_TYPE_OPEN, resv.Id))
-	return p.utxoLockerL1.putWithProtectedInputs(key, raw, nil)
 }
 
 func (p *Manager) HandlePaymentStarted(resv *PaymentReservation) error {

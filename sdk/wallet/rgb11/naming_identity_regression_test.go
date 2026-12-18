@@ -1,7 +1,6 @@
 package rgb11wallet
 
 import (
-	"encoding/hex"
 	"testing"
 
 	indexer "github.com/sat20-labs/indexer/common"
@@ -29,12 +28,11 @@ func TestRGB11NamingIdentitySurvivesLocalRename(t *testing.T) {
 	if before != after {
 		t.Fatalf("local rename changed contract identity: %s -> %s", before.String(), after.String())
 	}
-	contract, err := consensus.ParseContractID(id)
-	if err != nil {
+	if _, err := consensus.ParseContractID(id); err != nil {
 		t.Fatal(err)
 	}
-	idHex := hex.EncodeToString(contract[:])
-	if before.Ticker != "test@"+idHex[len(idHex)-4:] {
-		t.Fatalf("allocation name must use the committed short ticker: %s", before.Ticker)
+	const wantTicker = "test@Bo7E"
+	if before.Ticker != wantTicker {
+		t.Fatalf("allocation ticker = %q, want %q", before.Ticker, wantTicker)
 	}
 }

@@ -20,9 +20,8 @@ func verifyRGB11ObservedSpend(evidence rgb11wallet.BitcoinEvidenceProvider,
 		return nil, false
 	}
 	status, err := evidence.GetTxStatus(expectedTxID)
-	if err != nil || status == nil || status.TxID != expectedTxID || status.Confirmed != confirmed ||
-		(confirmed && (status.Confirmations < 1 || status.InMempool)) ||
-		(!confirmed && (!status.InMempool || status.Confirmations != 0)) {
+	if err != nil || !validRGB11ObservedTxStatus(status, expectedTxID) || status.Confirmed != confirmed ||
+		(!confirmed && !status.InMempool) {
 		return nil, false
 	}
 	raw, err := evidence.GetRawTx(expectedTxID)

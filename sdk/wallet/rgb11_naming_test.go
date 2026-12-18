@@ -104,7 +104,7 @@ func TestRGB11NamingIssueRenameAndReceiverOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	canonical := "rgb11:f:naming@" + id[len(id)-4:]
+	canonical := issued.AssetName.String()
 	if info.DisplayTicker != want || info.AssetKey != issued.AssetName.String() || info.ContractID != issued.ContractID ||
 		info.GenesisAddress != address || info.CanonicalName != canonical || info.Verified {
 		t.Fatalf("wrong naming view: ticker=%q canonical=%q verified=%t, want ticker=%q canonical=%q and unverified",

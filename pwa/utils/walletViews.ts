@@ -52,8 +52,9 @@ export interface RGBAssetView {
 
 export function parseRGB11AssetName(name: unknown) {
   if (typeof name !== 'string') return null
-  const match = /^rgb11:(f|o|control):([a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4})$/.exec(name)
-  return match?.[0] === name ? { protocol: 'rgb11', type: match[1], ticker: match[2] } : null
+  const [protocol, type, ticker, ...rest] = name.split(':')
+  if (protocol !== 'rgb11' || (type !== 'f' && type !== 'o' && type !== 'control') || !ticker || rest.length) return null
+  return { protocol, type, ticker }
 }
 
 export function assetNameLabel(key: string, _assets: readonly RGBAssetView[] = []): string {
@@ -83,6 +84,8 @@ export interface RGBTransferView {
   can_confirm: boolean
   can_cancel: boolean
   can_export: boolean
+  next_action: 'confirm' | 'provide_receipts' | 'resume_same_transfer' | 'none'
+  broadcast_result_unknown: boolean
 }
 
 export interface RGBReceiveView {
@@ -122,6 +125,25 @@ export interface RGBView {
   syncing: boolean
   can_write: boolean
   error_code: string
+  asset_list_state?: 'unknown' | 'complete'
+}
+
+export interface RGBTickerDetails {
+  asset_name: string
+  contract_id: string
+  ticker: string
+  schema: string
+  precision: number
+  issued_supply?: string
+  max_supply?: string
+  description?: string
+  genesis_outpoint?: string
+  genesis_txid?: string
+}
+
+export interface TickerInfoResult {
+  ticker: string
+  rgb_details?: RGBTickerDetails
 }
 
 export interface ExportFile {

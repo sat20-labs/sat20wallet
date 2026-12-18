@@ -1,5 +1,25 @@
 package wire
 
+import "encoding/json"
+
+const STP_ACTION_REOPEN = "reopen"
+
+// ReopenInfo identifies the closed generation, never a spendable peer snapshot.
+type ReopenInfo struct {
+	ParentID string          `json:"parentId"`
+	CloseID  string          `json:"closeId"`
+	Fee      *OpenChannelFee `json:"fee"`
+}
+
+// Bind the server's read-only review to the signed account request.
+func (r PingResponse) ReviewMessage(requestSig []byte) ([]byte, error) {
+	r.Sig = nil
+	return json.Marshal(struct {
+		Request []byte
+		Review  PingResponse
+	}{requestSig, r})
+}
+
 type AbbrChannelInfo struct {
 	Version               int    `json:"version"`
 	ChannelId             string `json:"channelId"`
@@ -11,10 +31,11 @@ type AbbrChannelInfo struct {
 
 type PingRequest struct {
 	MsgHeader
-	PubKey  []byte           `json:"pubKey"`
-	Mode    string           `json:"mode"`
-	Channel *AbbrChannelInfo `json:"info"`
-	NodeId  []byte           `json:"nodeId,omitempty"`
+	ReviewChannel bool             `json:"reviewChannel,omitempty"`
+	PubKey        []byte           `json:"pubKey"`
+	Mode          string           `json:"mode"`
+	Channel       *AbbrChannelInfo `json:"info"`
+	NodeId        []byte           `json:"nodeId,omitempty"`
 }
 
 type PingReq struct {
@@ -23,10 +44,11 @@ type PingReq struct {
 }
 
 type PingResponse struct {
-	CommitHeight int    `json:"commitHeight"`
-	NextAction   string `json:"action"`
-	ActionParam  string `json:"param"`
-	Sig          []byte `json:"paramSig"`
+	Reopen       *ReopenInfo `json:"reopen,omitempty"`
+	CommitHeight int         `json:"commitHeight"`
+	NextAction   string      `json:"action"`
+	ActionParam  string      `json:"param"`
+	Sig          []byte      `json:"paramSig"`
 }
 
 type PingResp struct {

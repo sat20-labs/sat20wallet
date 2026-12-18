@@ -24,6 +24,19 @@ assert.equal(typeof decorate, 'function')
 const keyA = 'rgb11:f:usdt@0101'
 const keyB = 'rgb11:f:usdt@0202'
 const item = (asset, ticker = '', name = '', metadata = {}) => ({asset, ticker, name, available:'42', pending:'3', precision:0, ...metadata})
+test('the SDK ticker is opaque to display and selection', () => {
+  for (const ticker of ['qan17t9@xDlM', 'pad@A1bE', 'pad@A1Be', 'opaque-sdk-ticker']) {
+    const key = `rgb11:f:${ticker}`
+    const result = decorate([item(key)])[0]
+    assert.equal(result.label, ticker)
+    assert.equal(result.key, key)
+    assert.equal(walletViews.parseRGB11AssetName(key).ticker, ticker)
+  }
+  for (const key of ['ordx:f:other', 'rgb11:unknown:pad', 'rgb11:f:', 'rgb11:f:pad:extra']) {
+    assert.equal(walletViews.parseRGB11AssetName(key), null)
+    assert.equal(decorate([item(key)]).length, 0)
+  }
+})
 // The SDK owns verification/canonical naming policy. This adapter only decorates
 // its RGBAssetView for display and must never change selection/transfer identity.
 test('the canonical ticker replaces old display aliases while the full asset name remains the transfer key', () => {
@@ -50,7 +63,7 @@ test('the validated asset key supplies the label when naming metadata is absent'
   assert.equal(result.label,'usdt@0101')
   assert.equal(result.ticker,'usdt@0101')
   assert.equal(result.protocol,'rgb11'); assert.equal(result.type,'f')
-  assert.equal(decorate([item(`rgb11:f:${'01'.repeat(32)}`)]).length, 0)
+  assert.equal(decorate([item('rgb11:f:')]).length, 0)
 })
 
 test('SDK local and registered naming metadata is preserved without PWA policy', () => {

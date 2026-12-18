@@ -3297,6 +3297,7 @@ func getTickerInfo(this js.Value, p []js.Value) any {
 	}
 	// Optional second argument: explicitly refresh mint totals.
 	refresh := len(p) > 1 && p[1].Type() == js.TypeBoolean && p[1].Bool()
+	includeRGBDetails := len(p) > 2 && p[2].Type() == js.TypeBoolean && p[2].Bool()
 	jsHandler := createAsyncJsHandler(func() (interface{}, int, string) {
 		var tickerInfo *indexer.TickerInfo
 		if refresh {
@@ -3314,9 +3315,13 @@ func getTickerInfo(this js.Value, p []js.Value) any {
 			return nil, -1, err.Error()
 		}
 
-		return map[string]interface{}{
-			"ticker": string(jsonStr),
-		}, 0, "ok"
+		result := map[string]any{"ticker": string(jsonStr)}
+		if includeRGBDetails {
+			if details := wallet.RGBTickerDetails(name, tickerInfo); details != nil {
+				result["rgb_details"] = details
+			}
+		}
+		return result, 0, "ok"
 	})
 	return js.Global().Get("Promise").New(jsHandler)
 }

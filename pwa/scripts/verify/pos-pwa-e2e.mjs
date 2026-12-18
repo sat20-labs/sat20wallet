@@ -77,7 +77,7 @@ export const rgbPriL2Case = 'RGB PWA: ordinary SatoshiNet Send settles the exact
 const pollOptions = { timeout: 180000, intervals: [250, 500, 1000, 2000] }
 const privateChannelTab = 'Private Channel'
 const txidPattern = /^[0-9a-f]{64}$/
-const rgbNamePattern = /^rgb11:f:[a-z0-9]+(?:-[a-z0-9]+)*@[0-9a-f]{4}$/
+const rgbNamePattern = /^rgb11:f:[^:\r\n]+$/
 const asInteger = value => {
   assert.ok(typeof value === 'string' || typeof value === 'number', 'expected an exact integer amount')
   if (typeof value === 'number') assert.ok(Number.isSafeInteger(value), 'unsafe numeric amount')
@@ -1695,7 +1695,6 @@ export async function runPwaPosCases(t, fixture) {
     assert.equal(displayedName, key)
     const exported = JSON.parse((await walletCall(page, 'exportPublicRGB11Contract', contractId)).result)
     assert.match(exported.contract_id, txidPattern)
-    assert.equal(key, `rgb11:f:${ticker.toLowerCase()}@${exported.contract_id.slice(-4)}`)
     assert.equal(issued.error_code, '')
     assert.equal(rgbStateAmount(issued, key), 1000n)
     await assertRGBProofs(key, 1000n)

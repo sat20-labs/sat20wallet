@@ -259,24 +259,36 @@ func (p *Manager) FunderProcessFundingSigned(resv *FundingReservation) error {
 	return p.funderProcessFundingSigned(resv)
 }
 
-// Save the same reservation the funding monitor can resume, together with
-// the exact channel and its operation-owned wallet inputs.
-func (p *Manager) saveFirstFunding(resv *FundingReservation) error {
-	locker := p.utxoLockerL1
-	if locker == nil {
-		return fmt.Errorf("first funding input protection is unavailable")
+// Check the selected inputs again under the same guard used by ordinary L1
+// sends. The broadcast path records the spend or an uncertain delivery.
+func (p *Manager) broadcastOpen(r *FundingReservation) (bool, error) {
+	p.l1SendMu.Lock()
+	defer p.l1SendMu.Unlock()
+	if firstFundingSweep(r) {
+		if _, err := p.db.Read([]byte(GetChannelKey(r.ChannelId))); !errors.Is(err, indexer.ErrKeyNotFound) {
+			if err != nil {
+				return false, err
+			}
+			return false, fmt.Errorf("first funding already has a stored channel")
+		}
 	}
-	channelKey := []byte(GetChannelKey(resv.ChannelId))
-	resvKey := GetResvKey(RESV_TYPE_OPEN, resv.Id)
-	channel := &resv.Channel.ChannelInDB
-	if err := channel.PrepareForSave(); err != nil {
+	if point := p.utxoLockerL1.CheckUtxos(bitcoinTxInputPoints(r.FundingTx)); point != "" {
+		return false, fmt.Errorf("funding input %s is already protected", point)
+	}
+	return p.BroadcastTxsIrreversibleL1([]*wire.MsgTx{r.FundingTx}, "open funding")
+}
+
+// Funding and its channel must describe the same generation on restart.
+func (p *Manager) saveOpen(r *FundingReservation) error {
+	ch := &r.Channel.ChannelInDB
+	if err := ch.PrepareForSave(); err != nil {
 		return err
 	}
-	channelRaw, err := EncodeToBytes(channel)
+	raw, err := EncodeToBytes(ch)
 	if err != nil {
 		return err
 	}
-	resvRaw, err := EncodeToBytes(&resv.FundingDataInDB)
+	data, err := EncodeToBytes(&r.FundingDataInDB)
 	if err != nil {
 		return err
 	}
@@ -285,36 +297,28 @@ func (p *Manager) saveFirstFunding(resv *FundingReservation) error {
 		return err
 	}
 	defer batch.Close()
-	if err := batch.Put(channelKey, channelRaw); err != nil {
+	key := GetChannelKey(r.ChannelId)
+	if err := batch.Put([]byte(key), raw); err != nil {
 		return err
 	}
-	if err := batch.Put([]byte(resvKey), resvRaw); err != nil {
+	if err := batch.Put([]byte(GetResvKey(RESV_TYPE_OPEN, r.Id)), data); err != nil {
 		return err
 	}
-	locker.mutex.Lock()
-	defer locker.mutex.Unlock()
-	if err := locker.reload(); err != nil {
-		return err
-	}
-	if _, err := p.db.Read(channelKey); !errors.Is(err, indexer.ErrKeyNotFound) {
+	return p.flushChannelInputClaims(batch, key, ch)
+}
+
+func (p *Manager) prepareFundingCreated(resv *FundingReservation) error {
+	resv.Channel.FeeCfg = NewFromOpenChannelFee(resv.Accept.OpenFee)
+	if resv.NeedSendFundingTx {
+		req := resv.Req
+		resv.Channel.Capacity = req.LocalFundingAmount - resv.Channel.FeeCfg.FeeToDAO()
+		var err error
+		resv.FundingUtxos, err = p.AllowOpen(req.FeeRate, req.LocalFundingAmount, req.Outpoints, resv.Channel.FeeCfg)
 		if err != nil {
 			return err
 		}
-		return fmt.Errorf("first funding already has a stored channel")
 	}
-	points := make(map[string]struct{}, len(resv.FundingTx.TxIn))
-	for _, point := range bitcoinTxInputPoints(resv.FundingTx) {
-		if locker.inputLocked(point) {
-			return fmt.Errorf("first funding input %s is already protected", point)
-		}
-		points[point] = struct{}{}
-	}
-	return locker.persistProtectedInputsLocked(batch, protectedInputSources{resvKey: points})
-}
-
-func savedFirstFunding(resv *FundingReservation) bool {
-	return resv.IsInitiator && resv.NeedSendFundingTx && !resv.SkipOpeningAnchorTx && resv.FundingTx != nil &&
-		resv.Channel.CommitHeight == 0 && resv.Channel.RemoteCommitment != nil && len(resv.Channel.RemoteCommitment.Others) == 1
+	return p.funderProcessAcceptChannel(resv)
 }
 
 func (p *Manager) FunderInitFundingProcess(feeRate, amt int64, utxos []string, memo string, l2DrainTxId string) (string, error) {
@@ -371,116 +375,101 @@ func (p *Manager) FunderInitFundingProcess(feeRate, amt int64, utxos []string, m
 		return "", err
 	}
 
-	for {
-		if err = p.serverNode.client.SendOpenChannelReq(resv); err != nil {
-			break
-		}
-		p.bindOperationLogReservationBestEffort(logID, RESV_TYPE_OPEN, resv.Id)
-		p.updateOperationLogBestEffort(logID, OperationLogUpdate{
-			Status:  OperationLogRunning,
-			Message: "Peer accepted channel request",
-			Details: map[string]string{"reservation_id": strconv.FormatInt(resv.Id, 10)},
-		})
-		resv.Channel.FeeCfg = NewFromOpenChannelFee(resv.Accept.OpenFee)
-		resv.Channel.Capacity = amt - resv.Channel.FeeCfg.FeeToDAO()
-		resv.FundingUtxos, err = p.AllowOpen(feeRate, amt, utxos, resv.Channel.FeeCfg)
-		if err != nil {
-			break
-		}
-		if err = p.funderProcessAcceptChannel(resv); err != nil {
-			break
-		}
-		if err = p.serverNode.client.SendFundingCreatedReq(resv); err != nil {
-			break
-		}
-		if err = p.funderProcessFundingSigned(resv); err != nil {
-			break
-		}
-		first := firstFundingSweep(resv)
-		if !first {
-			if _, err = p.BroadcastTxsIrreversibleL1([]*wire.MsgTx{resv.FundingTx}, "open funding"); err != nil {
-				break
-			}
-		}
-		fundingTxID := resv.FundingTx.TxID()
-		resv.Channel.Status = CS_FUNDING_BROADCASTED
-		resv.Status = ResvStatus(resv.Channel.Status)
-		resv.Channel.ResvId = 0
-		resv.FundingBroadcasted = &wwire.FundingBroadcasted{
-			Id:          resv.Id,
-			FundingTxId: fundingTxID,
-		}
-		resv.Channel.StaticMerkleRoot = resv.Channel.CalcStaticMerkleRoot()
-		resv.Channel.UpdateTime = resv.Id
+	return p.runOpen(p.serverNode.client, resv, logID)
+}
 
-		if first {
-			if err = p.saveFirstFunding(resv); err != nil {
-				break
+// Open and Reopen negotiate entirely in memory. Before the handoff a failed
+// attempt can be discarded. Afterwards only the ordinary monitor owns it.
+func (p *Manager) runOpen(client NodeRPCClient, resv *FundingReservation, logID string) (id string, err error) {
+	defer func() {
+		if err != nil && id == "" {
+			p.updateOperationLogBestEffort(logID, OperationLogUpdate{Status: OperationLogFailed, Message: err.Error(), Details: map[string]string{"error": err.Error()}})
+			if resv.Id != 0 {
+				_ = client.SendActionResultNfty(resv.LocalWallet(), resv.Id, RESV_TYPE_OPEN, -1, err.Error())
 			}
-			sent, sendErr := p.BroadcastTxsIrreversibleL1([]*wire.MsgTx{resv.FundingTx}, "open funding")
-			if sendErr == nil {
-				p.SendFundingBroadcastedReq(resv)
-			}
-			p.AddResv(resv)
-			p.AddChannelToNode(resv.Channel)
-			p.backupChannel(resv.Channel)
-			message := "Funding transaction broadcast; waiting for confirmation"
-			if !sent {
-				message = "Signed funding transaction saved; waiting for broadcast confirmation or retry"
-			}
-			p.updateOperationLogBestEffort(logID, OperationLogUpdate{
-				Status: OperationLogRunning, Message: message, TxID: fundingTxID,
-				Details: map[string]string{"txid": fundingTxID},
-			})
-			return resv.ChannelId, sendErr
 		}
-		p.updateOperationLogBestEffort(logID, OperationLogUpdate{
-			Status:  OperationLogRunning,
-			Message: "Funding transaction broadcast; waiting for confirmation",
-			TxID:    fundingTxID,
-			Details: map[string]string{"txid": fundingTxID},
-		})
-		p.AddResv(resv)
-		if err = p.SaveWalletReservation(resv); err != nil {
-			break
-		}
-		if err = p.SaveChannelToDB(resv.Channel); err != nil {
-			break
-		}
-		p.AddChannelToNode(resv.Channel)
-		p.SendFundingBroadcastedReq(resv)
-		break
-	}
-
-	if err != nil {
-		p.updateOperationLogBestEffort(logID, OperationLogUpdate{Status: OperationLogFailed, Message: err.Error(), Details: map[string]string{"error": err.Error()}})
-		p.DelResvWithId(resv.Id)
-		if resv.Id != 0 && p.serverNode != nil && p.serverNode.client != nil {
-			_ = p.serverNode.client.SendActionResultNfty(resv.LocalWallet(), resv.Id, RESV_TYPE_OPEN, -1, err.Error())
-		}
+	}()
+	if err = client.SendOpenChannelReq(resv); err != nil {
 		return "", err
 	}
-	return resv.Channel.ChannelId, nil
+	if resv.Id == 0 || resv.Accept == nil || resv.Accept.Id != resv.Id || resv.Accept.OpenFee == nil {
+		return "", fmt.Errorf("invalid channel acceptance")
+	}
+	p.bindOperationLogReservationBestEffort(logID, RESV_TYPE_OPEN, resv.Id)
+	p.updateOperationLogBestEffort(logID, OperationLogUpdate{
+		Status: OperationLogRunning, Message: "Peer accepted channel request",
+		Details: map[string]string{"reservation_id": strconv.FormatInt(resv.Id, 10)},
+	})
+	if err = p.prepareFundingCreated(resv); err != nil {
+		return "", err
+	}
+	if err = client.SendFundingCreatedReq(resv); err != nil {
+		return "", err
+	}
+	if resv.FundingSigned == nil || resv.FundingSigned.Id != resv.Id {
+		return "", fmt.Errorf("funding signature does not match reservation")
+	}
+	if err = p.funderProcessFundingSigned(resv); err != nil {
+		return "", err
+	}
+	sent := true
+	if resv.NeedSendFundingTx {
+		sent, err = p.broadcastOpen(resv)
+		if err != nil {
+			return "", err
+		}
+	}
+	return p.publishOpen(client, resv, sent, logID)
+}
+
+func (p *Manager) publishOpen(client NodeRPCClient, resv *FundingReservation, sent bool, logID string) (string, error) {
+	fundingTxID := resv.Channel.ChanPoint.TxID()
+	resv.Channel.Status = CS_FUNDING_CONFIRMED
+	if resv.NeedSendFundingTx {
+		resv.Channel.Status = CS_FUNDING_BROADCASTED
+	}
+	resv.Status = ResvStatus(resv.Channel.Status)
+	resv.Channel.ResvId = 0
+	resv.FundingBroadcasted = &wwire.FundingBroadcasted{Id: resv.Id, FundingTxId: fundingTxID}
+	resv.Channel.StaticMerkleRoot = resv.Channel.CalcStaticMerkleRoot()
+	resv.Channel.UpdateTime = resv.Id
+
+	// With an existing output the handoff to Core is the first irreversible
+	// step. If its reply is lost, Core can finish and the wallet can Sync.
+	if !resv.NeedSendFundingTx {
+		if err := sendFundingBroadcasted(client, resv); err != nil {
+			return "", err
+		}
+	}
+	saveErr := p.saveOpen(resv)
+	var notifyErr error
+	if resv.NeedSendFundingTx {
+		// The L1 payment has already been dispatched, even if saving failed.
+		notifyErr = sendFundingBroadcasted(client, resv)
+	}
+	p.AddResv(resv)
+	p.AddChannelToNode(resv.Channel)
+	if saveErr == nil {
+		p.backupChannel(resv.Channel)
+	}
+	message := "Existing funding output accepted; preparing channel"
+	if !sent {
+		message = "Signed funding transaction saved; waiting for broadcast confirmation or retry"
+	} else if resv.NeedSendFundingTx {
+		message = "Funding transaction broadcast; waiting for confirmation"
+	}
+	p.updateOperationLogBestEffort(logID, OperationLogUpdate{
+		Status: OperationLogRunning, Message: message, TxID: fundingTxID,
+		Details: map[string]string{"txid": fundingTxID},
+	})
+	return resv.ChannelId, errors.Join(saveErr, notifyErr)
 }
 
 func (p *Manager) FunderInitReOpenProcess(amt int64, fundingUtxo *TxOutput, memo string, needSendFundingTx bool,
 	skipOpeningAnchorTx bool, fundingFeeCfg *ChannelFeeConfig, l2DrainTxId string) (string, error) {
 	if memo == "reopen" {
-		w, client, err := p.closedRecoveryWalletSnapshot()
-		if err != nil {
-			return "", err
-		}
-		channelID, err := p.channelIDForWallet(w)
-		if err != nil {
-			return "", err
-		}
-		owner, intent, err := p.closedReopenIntentForWallet(w, channelID)
-		if err != nil {
-			return "", err
-		}
-		opts := FundingInitOptions{FeeRate: p.GetFeeRate(), Amount: amt, FundingUtxo: fundingUtxo, Memo: memo,
-			NeedSendFundingTx: needSendFundingTx, SkipOpeningAnchorTx: skipOpeningAnchorTx, L2DrainTxId: l2DrainTxId, InitialCapacity: amt}
-		return p.funderClosedReopenForWallet(w, client, owner, intent, opts, fundingFeeCfg)
+		opts := FundingInitOptions{FeeRate: p.GetFeeRate(), Amount: amt, FundingUtxo: fundingUtxo, Memo: memo, NeedSendFundingTx: needSendFundingTx, SkipOpeningAnchorTx: skipOpeningAnchorTx, L2DrainTxId: l2DrainTxId, InitialCapacity: amt}
+		return p.startReopen(false, &opts, fundingFeeCfg)
 	}
 	channelID, err := p.GetChannelAddress()
 	if err != nil {
@@ -554,15 +543,7 @@ func (p *Manager) FunderInitReOpenProcess(amt int64, fundingUtxo *TxOutput, memo
 			Message: "Peer accepted channel recovery request",
 			Details: map[string]string{"reservation_id": strconv.FormatInt(resv.Id, 10)},
 		})
-		resv.Channel.FeeCfg = NewFromOpenChannelFee(resv.Accept.OpenFee)
-		if resv.NeedSendFundingTx {
-			resv.Channel.Capacity = amt - resv.Channel.FeeCfg.FeeToDAO()
-			resv.FundingUtxos, err = p.AllowOpen(feeRate, amt, outpoints, resv.Channel.FeeCfg)
-			if err != nil {
-				break
-			}
-		}
-		if err = p.funderProcessAcceptChannel(resv); err != nil {
+		if err = p.prepareFundingCreated(resv); err != nil {
 			break
 		}
 		if err = p.serverNode.client.SendFundingCreatedReq(resv); err != nil {

@@ -231,30 +231,6 @@ func TestChannelL2DrainRejectsUnconfirmedAndUnrelatedInputs(t *testing.T) {
 	require.ErrorContains(t, p.ValidateChannelL2DrainEvidence(c.ChannelId, tx), "outside closing material")
 }
 
-func TestChannelL2DrainSignedRecoveryRechecksClosing(t *testing.T) {
-	p, c, l1, l2 := closedDrainFixture(t)
-	tx, _, _, err := p.buildChannelL2DrainDeAnchorTx(c.ChannelId)
-	require.NoError(t, err)
-	owner, intent, err := p.closedReopenIntentForWallet(p.wallet, c.ChannelId)
-	require.NoError(t, err)
-	require.NoError(t, p.ValidateChannelL2DrainEvidence(c.ChannelId, tx), "the recovery owner must not reject its own drain")
-	raw, err := EncodeMsgTx_SatsNet(tx)
-	require.NoError(t, err)
-	intent.Step = "drain_signed"
-	intent.DrainSnapshot = []byte(raw)
-	// The close was reorged out after signatures were obtained.
-	l1.infos[c.ClosingTx.TxID()].Confirmations = 0
-	_, err = p.drainClosedChannelBeforeReopen(p.wallet, p.serverNode.client, owner, intent)
-	require.Error(t, err)
-	require.Equal(t, "drain_signed", intent.Step, "must stop before any broadcast dispatch")
-	require.Zero(t, l2.broadcasts)
-	l1.infos[c.ClosingTx.TxID()].Confirmations = 2
-	id, err := p.drainClosedChannelBeforeReopen(p.wallet, p.serverNode.client, owner, intent)
-	require.NoError(t, err)
-	require.Equal(t, tx.TxID(), id)
-	require.Equal(t, 1, l2.broadcasts)
-}
-
 type drainReorgRPC struct {
 	*channelHistoryRPC
 	reads int

@@ -20,18 +20,23 @@ func TestContractAssetKeyUsesCanonicalShortName(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := hex.EncodeToString(id[:])
-	if name.Protocol != Protocol || name.Type != indexer.ASSET_TYPE_FT || name.Ticker != "usd@"+full[len(full)-4:] {
+	if name.Protocol != Protocol || name.Type != indexer.ASSET_TYPE_FT || name.Ticker != "usd@Bo7E" {
 		t.Fatalf("not the canonical short name: %+v", name)
 	}
 	if !ContractAssetKeyMatches(name, contractA, "USD") || ContractAssetKeyMatches(name, contractB, "USD") {
 		t.Fatal("wrong derived name comparison")
 	}
-	for _, rejected := range []string{full, "usd@alice", "USD@" + full[len(full)-4:], "usd@@1234"} {
+	for _, rejected := range []string{full, "usd@alice", "USD@Bo7E", "usd@B_7E", "usd@@1234"} {
 		forged := name
 		forged.Ticker = rejected
 		if IsCanonicalAssetName(forged) || ContractAssetKeyMatches(forged, contractA, "USD") {
 			t.Fatalf("malformed or old name accepted: %s", rejected)
 		}
+	}
+	wrongCase := name
+	wrongCase.Ticker = "usd@bo7E"
+	if ContractAssetKeyMatches(wrongCase, contractA, "USD") {
+		t.Fatal("the contract name comparison ignored suffix case")
 	}
 	forged := name
 	forged.Protocol = "other"

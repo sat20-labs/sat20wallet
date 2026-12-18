@@ -95,17 +95,19 @@ type RGBRecipientView struct {
 }
 
 type RGBTransferView struct {
-	ID            string             `json:"id"` // 预览候选或原转账/批次 ID，SDK 内部管理生命周期
-	Recipients    []RGBRecipientView `json:"recipients"`
-	FeeSats       int64              `json:"fee_sats"`
-	Status        string             `json:"status"` // preview（仅内存）、prepared、awaiting_receipts、awaiting_ack、pending_chain、completed、rejected、cancelled、failed
-	TxID          string             `json:"tx_id"`
-	ErrorCode     string             `json:"error_code"`
-	WarningCodes  []string           `json:"warning_codes"` // 含实际收款载体/费用提示，替代独立内部预检查询
-	NeedsReceipts bool               `json:"needs_receipts"`
-	CanConfirm    bool               `json:"can_confirm"` // 展示“确认”或“继续”；真正的状态检查在 SDK
-	CanCancel     bool               `json:"can_cancel"`
-	CanExport     bool               `json:"can_export"`
+	ID                     string             `json:"id"` // 预览候选或原转账/批次 ID，SDK 内部管理生命周期
+	Recipients             []RGBRecipientView `json:"recipients"`
+	FeeSats                int64              `json:"fee_sats"`
+	Status                 string             `json:"status"` // preview（仅内存）、prepared、awaiting_receipts、awaiting_ack、pending_chain、completed、rejected、cancelled、failed
+	TxID                   string             `json:"tx_id"`
+	ErrorCode              string             `json:"error_code"`
+	WarningCodes           []string           `json:"warning_codes"` // 含实际收款载体/费用提示，替代独立内部预检查询
+	NeedsReceipts          bool               `json:"needs_receipts"`
+	CanConfirm             bool               `json:"can_confirm"` // 展示“确认”或“继续”；真正的状态检查在 SDK
+	CanCancel              bool               `json:"can_cancel"`
+	CanExport              bool               `json:"can_export"`
+	NextAction             string             `json:"next_action"` // confirm、provide_receipts、resume_same_transfer、none
+	BroadcastResultUnknown bool               `json:"broadcast_result_unknown"`
 }
 
 type RGBReceiveView struct {
@@ -145,14 +147,15 @@ type RGBLockView struct {
 }
 
 type RGBView struct {
-	LockScope RGBLockScope      `json:"lock_scope"`
-	Locks     []RGBLockView     `json:"locks"` // read-only network locks with explicit RGB protection
-	Assets    []RGBAssetView    `json:"assets"`
-	Transfers []RGBTransferView `json:"transfers"` // 当前钱包的待办及可展示记录；包含恢复操作所需的展示信息
-	Receives  []RGBReceiveView  `json:"receives"`
-	Syncing   bool              `json:"syncing"`
-	CanWrite  bool              `json:"can_write"`
-	ErrorCode string            `json:"error_code"` // 真实证明错误、重组等异常仍由 SDK 判定并报告
+	LockScope      RGBLockScope      `json:"lock_scope"`
+	Locks          []RGBLockView     `json:"locks"` // read-only network locks with explicit RGB protection
+	Assets         []RGBAssetView    `json:"assets"`
+	Transfers      []RGBTransferView `json:"transfers"` // 当前钱包的待办及可展示记录；包含恢复操作所需的展示信息
+	Receives       []RGBReceiveView  `json:"receives"`
+	Syncing        bool              `json:"syncing"`
+	CanWrite       bool              `json:"can_write"`
+	ErrorCode      string            `json:"error_code"`       // 真实证明错误、重组等异常仍由 SDK 判定并报告
+	AssetListState string            `json:"asset_list_state"` // complete 仅表示当前作用域资产投影完整；其余为 unknown
 	// 不返回 reservations、proof 对象、批次成员、已签名交易或邮箱记录。
 }
 

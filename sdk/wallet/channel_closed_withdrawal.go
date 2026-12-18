@@ -2,8 +2,10 @@ package wallet
 
 import (
 	"bytes"
-	"encoding/json"
+	"errors"
 	"fmt"
+	indexer "github.com/sat20-labs/indexer/common"
+	"github.com/sat20-labs/sat20wallet/sdk/common"
 
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -32,6 +34,10 @@ func (p *Manager) withdrawClosedChannelExactParent(channelID, expectedParentID s
 		return 0, gateErr
 	}
 
+	if !p.closedSpendMu.TryLock() {
+		return 0, fmt.Errorf("closed channel operation in progress")
+	}
+	defer p.closedSpendMu.Unlock()
 	p.channelIdentityMu.RLock()
 	p.mutex.RLock()
 	if p.wallet == nil {
@@ -65,36 +71,18 @@ func (p *Manager) withdrawClosedChannelExactParent(channelID, expectedParentID s
 	if expectedParentID != "" && parentID != expectedParentID {
 		return 0, fmt.Errorf("the reviewed closing parent or closed-channel state changed; review again")
 	}
-	// Look up an existing choice before any chain query; failed preparation
-	// must not create a new permanent choice by itself.
-	for _, item := range p.GetLocalActionReservations() {
-		owner, ok := item.(*LocalActionPerformData)
-		if !ok || owner.Action != localActionClosedChannelRecovery || !closedIntentWalletMatches(owner, w) {
-			continue
+	previous, err := p.storedWithdrawal(&stored)
+	if err != nil {
+		return 0, err
+	}
+	if previous != nil {
+		if previous.Status == RS_CLOSED {
+			return previous.Id, nil
 		}
-		owner.RLock()
-		intent, parseErr := loadClosedChannelIntent(owner)
-		status := owner.Status
-		owner.RUnlock()
-		if parseErr != nil {
-			return 0, parseErr
-		}
-		if intent.ChannelID != channelID || intent.OldParentID != parentID {
-			continue
-		}
-		if intent.Choice != "withdraw" {
-			return 0, fmt.Errorf("closed-channel recovery already chose %s", intent.Choice)
-		}
-		id := closedWithdrawalChildID(owner)
-		if status == closedIntentWithdrawn {
-			return id, nil
-		}
-		if intent.Step == "withdraw_pending" {
-			return id, p.retryClosedChannelWithdrawal(owner)
-		}
-		if intent.Step != "prepared" {
-			return id, closedChannelRecoveryPending(owner, intent.Step, nil)
-		}
+		return previous.Id, p.retryClosedChannelWithdrawal(previous.Id, w)
+	}
+	if err := p.rejectUnfinishedChannelLifecycleForWallet(channelID, w); err != nil {
+		return 0, err
 	}
 	if p.GetIndexerRPCClient() == nil || !p.GetIndexerRPCClient().IsTxConfirmed(parentID) {
 		return 0, fmt.Errorf("stored server main commitment is awaiting confirmation")
@@ -108,7 +96,7 @@ func (p *Manager) withdrawClosedChannelExactParent(channelID, expectedParentID s
 		return 0, fmt.Errorf("confirmed server main transaction is unavailable")
 	}
 	channel := &Channel{ChannelInDB: stored, manager: p, localWallet: w.Clone()}
-	preparation := &closedChannelIntent{}
+	preparation := &ClosingDataInDB{}
 	material, err := p.prepareClosedWithdrawal(channel, actual, preparation)
 	if err != nil {
 		return 0, err
@@ -153,22 +141,24 @@ func (p *Manager) withdrawClosedChannelExactParent(channelID, expectedParentID s
 		}
 		material.DeAnchorTx = burn
 	}
-	owner, intent, err := p.ensureClosedChannelIntent(w, channelID, parentID, "withdraw")
-	if err != nil {
-		return 0, err
+	if len(ordered) < 2 {
+		return 0, fmt.Errorf("missing signed withdrawal child")
 	}
-	if intent.Step != "prepared" {
-		return closedWithdrawalChildID(owner), closedChannelRecoveryPending(owner, intent.Step, nil)
-	}
-	intent.InputFacts = preparation.InputFacts
+	alreadyConfirmed := p.GetIndexerRPCClient().IsTxConfirmed(ordered[1].TxID())
+	material.Withdrawal = true
+	material.InputFacts = preparation.InputFacts
 	id := p.GenerateNewResvId()
 	material.ReservationBase = NewReservationBase(id, false, ResvStatus(CS_CLOSE_FORCELY_SWEEP_BROADCASTED), w)
 	material.ChannelId, material.CloseHeight, material.PreTxs = channelID, height, ordered
 	closing := &ClosingReservation{ClosingDataInDB: *material, Channel: channel}
-	if err := p.persistClosedWithdrawal(owner, intent, closing, raw, false); err != nil {
+	if err := p.applyClosedWithdrawal(closing, raw, false); err != nil {
 		return 0, err
 	}
-	return id, p.retryClosedChannelWithdrawal(owner)
+	if alreadyConfirmed {
+		return id, p.retryClosedChannelWithdrawal(id, w)
+	}
+	// A newly dispatched child is now owned by the close monitor.
+	return id, nil
 }
 
 // A reserved slot is not an empty recovery. Reuse the existing strict Other
@@ -211,140 +201,93 @@ func closedWithdrawalPackage(parent *wire.MsgTx, commitment *ChannelCommitment) 
 	return result, nil
 }
 
-func closedWithdrawalChildID(owner *LocalActionPerformData) int64 {
-	if owner == nil {
-		return 0
+// A completed withdrawal is identified by the channel's last close reservation.
+// A later funding generation cannot inherit that choice.
+func (p *Manager) storedWithdrawal(channel *ChannelInDB) (*ClosingDataInDB, error) {
+	if channel.UpdateTime == 0 || channel.RemoteCommitment == nil || channel.RemoteCommitment.CommitTx == nil {
+		return nil, nil
 	}
-	owner.RLock()
-	defer owner.RUnlock()
-	for _, child := range owner.ActionResvs {
-		if child != nil && child.ActionType == RESV_TYPE_CLOSE {
-			return child.ResvId
-		}
+	raw, err := p.db.Read([]byte(GetResvKey(RESV_TYPE_CLOSE, channel.UpdateTime)))
+	if errors.Is(err, indexer.ErrKeyNotFound) {
+		return nil, nil
 	}
-	return 0
+	if err != nil {
+		return nil, err
+	}
+	var data ClosingDataInDB
+	if err = DecodeFromBytes(raw, &data); err != nil {
+		return nil, err
+	}
+	if !data.Withdrawal {
+		return nil, nil
+	}
+	if data.Id != channel.UpdateTime || data.ChannelId != channel.ChannelId || data.WalletId.Id != channel.LocalWalletId ||
+		data.WalletId.SubAccountId != channel.LocalChanCfg.WalletId || data.CloseTx == nil || data.CloseTx.TxID() != channel.RemoteCommitment.CommitTx.TxID() {
+		return nil, fmt.Errorf("withdrawal does not match the closed channel")
+	}
+	return &data, nil
 }
 
-// Persist the decision, exact authorized dependency package and channel phase
-// atomically before any broadcast. Only local short locks are held here.
-func (p *Manager) persistClosedWithdrawal(owner *LocalActionPerformData, intent *closedChannelIntent, resv *ClosingReservation, expectedChannel []byte, complete bool) error {
-	if owner == nil || intent == nil || resv == nil || resv.Id == 0 || resv.Channel == nil || intent.Choice != "withdraw" {
-		return fmt.Errorf("invalid closed-channel withdrawal context")
-	}
-	current := p.GetChannel(intent.ChannelID)
+// Stage the exact package and channel together. Only a visible or dispatched
+// child commits the withdrawal choice. The parent was already confirmed.
+func (p *Manager) applyClosedWithdrawal(resv *ClosingReservation, expectedChannel []byte, complete bool) error {
+	current := p.GetChannel(resv.ChannelId)
 	if current != nil {
 		current.Mutex.Lock()
 		defer current.Mutex.Unlock()
-		if p.GetChannel(intent.ChannelID) != current {
+		if p.GetChannel(resv.ChannelId) != current {
 			return fmt.Errorf("closed channel changed during withdrawal preparation")
 		}
 	}
-	owner.Lock()
-	snapshot, err := loadClosedChannelIntent(owner)
+	latest, err := p.db.Read([]byte(GetChannelKey(resv.ChannelId)))
 	if err != nil {
-		owner.Unlock()
-		return err
-	}
-	if complete && owner.Status == closedIntentWithdrawn && snapshot.ChannelID == intent.ChannelID && snapshot.OldParentID == intent.OldParentID && snapshot.Choice == "withdraw" {
-		owner.Unlock()
-		return nil
-	}
-	if snapshot.source != intent.source || snapshot.ChannelID != intent.ChannelID || snapshot.OldParentID != intent.OldParentID || snapshot.Choice != "withdraw" {
-		owner.Unlock()
-		return fmt.Errorf("closed recovery choice changed; retry its current state")
-	}
-	latest, err := p.db.Read([]byte(GetChannelKey(intent.ChannelID)))
-	if err != nil {
-		owner.Unlock()
 		return err
 	}
 	if !bytes.Equal(latest, expectedChannel) {
-		if complete {
-			var expected, actual ChannelInDB
-			expectedErr := decodeLocalSTPChan(p.db, expectedChannel, &expected)
-			actualErr := decodeLocalSTPChan(p.db, latest, &actual)
-			sameRemote := expected.RemoteCommitment != nil && actual.RemoteCommitment != nil &&
-				equalSTPBitcoinTx(expected.RemoteCommitment.CommitTx, actual.RemoteCommitment.CommitTx)
-			Log.Warningf("closed withdrawal completion CAS mismatch: manager=%d channel_tag=%s expected_hash=%s actual_hash=%s expected_decoded=%t actual_decoded=%t status=%d/%d update_time=%d/%d commit_height=%d/%d same_remote_parent=%t same_local_wallet=%t",
-				p.debugID, accountTraceScope(intent.ChannelID), accountStateDigest(expectedChannel)[:12], accountStateDigest(latest)[:12],
-				expectedErr == nil, actualErr == nil, expected.Status, actual.Status, expected.UpdateTime, actual.UpdateTime,
-				expected.CommitHeight, actual.CommitHeight, sameRemote,
-				expected.LocalWalletId == actual.LocalWalletId && expected.LocalChanCfg.WalletId == actual.LocalChanCfg.WalletId)
-		}
-		owner.Unlock()
 		return fmt.Errorf("closed channel changed before withdrawal persistence")
 	}
-	nextOwner := *owner
-	nextOwner.ActionResvs = append([]*SubActionInfo(nil), owner.ActionResvs...)
-	linked := false
-	for _, child := range nextOwner.ActionResvs {
-		if child != nil && child.ActionType == RESV_TYPE_CLOSE && child.ResvId == resv.Id {
-			linked = true
-		}
-	}
-	if !linked {
-		nextOwner.ActionResvs = append(nextOwner.ActionResvs, &SubActionInfo{ActionType: RESV_TYPE_CLOSE, ResvId: resv.Id})
-	}
-	nextOwner.Status = RS_PERFORM_ACTION_RUN_STARTED
-	intent.Step = "withdraw_pending"
 	nextChannel := resv.Channel.ChannelInDB
 	nextChannel.Status, nextChannel.UpdateTime = CS_CLOSE_FORCELY_SWEEP_BROADCASTED, resv.Id
 	nextChannel.ClosingTx = resv.CloseTx.Copy()
 	nextClosing := resv.ClosingDataInDB
 	nextClosing.Status = ResvStatus(CS_CLOSE_FORCELY_SWEEP_BROADCASTED)
 	if complete {
-		nextOwner.Status = closedIntentWithdrawn
-		intent.Step = "withdrawn"
 		nextChannel.Status = CS_CLOSED_FORCELY
 		nextClosing.Status = RS_CLOSED
 	}
-	encodedIntent, err := json.Marshal(intent)
-	if err != nil {
-		owner.Unlock()
-		return err
-	}
-	nextOwner.ActionParam = string(encodedIntent)
 	if err := nextChannel.PrepareForSave(); err != nil {
-		owner.Unlock()
-		return err
-	}
-	ownerRaw, err := EncodeToBytes(&nextOwner)
-	if err != nil {
-		owner.Unlock()
 		return err
 	}
 	closingRaw, err := EncodeToBytes(&nextClosing)
 	if err != nil {
-		owner.Unlock()
 		return err
 	}
 	channelRaw, err := EncodeToBytes(&nextChannel)
 	if err != nil {
-		owner.Unlock()
 		return err
 	}
 	batch, err := NewAtomicWriteBatch(p.db)
 	if err != nil {
-		owner.Unlock()
 		return err
 	}
 	defer batch.Close()
-	if err = batch.Put([]byte(GetResvKey(RESV_TYPE_LOCALACTION, owner.Id)), ownerRaw); err == nil {
-		err = batch.Put([]byte(GetResvKey(RESV_TYPE_CLOSE, resv.Id)), closingRaw)
-	}
+	err = batch.Put([]byte(GetResvKey(RESV_TYPE_CLOSE, resv.Id)), closingRaw)
 	if err == nil {
-		err = batch.Put([]byte(GetChannelKey(intent.ChannelID)), channelRaw)
-	}
-	if err == nil {
-		err = p.flushChannelInputClaims(batch, GetChannelKey(intent.ChannelID), &nextChannel)
+		err = batch.Put([]byte(GetChannelKey(resv.ChannelId)), channelRaw)
 	}
 	if err != nil {
-		owner.Unlock()
 		return err
 	}
-	owner.Status, owner.ActionParam, owner.ActionResvs = nextOwner.Status, nextOwner.ActionParam, nextOwner.ActionResvs
-	intent.source = string(encodedIntent)
-	owner.Unlock()
+	if !complete {
+		// Once the first child is sent, even a later failure needs the
+		// regular close monitor. A rejected first send leaves no reservation.
+		if _, err := p.broadcastPunishPackage(nextClosing.PreTxs[1:2], "closed-channel withdrawal"); err != nil {
+			return err
+		}
+	}
+	if err = p.flushChannelInputClaims(batch, GetChannelKey(resv.ChannelId), &nextChannel); err != nil {
+		return err
+	}
 	resv.ClosingDataInDB = nextClosing
 	resv.Channel.ChannelInDB = nextChannel
 	if current != nil {
@@ -365,24 +308,9 @@ func (p *Manager) persistClosedWithdrawal(owner *LocalActionPerformData, intent 
 
 // Retries reuse the exact durable bytes. Visibility is only a broadcast retry
 // aid; completion requires every dependency to be confirmed on Bitcoin.
-func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) error {
-	owner.RLock()
-	intent, err := loadClosedChannelIntent(owner)
-	status := owner.Status
-	w := owner.LocalWallet()
-	owner.RUnlock()
-	if err != nil {
-		return err
-	}
-	if status == closedIntentWithdrawn {
-		return nil
-	}
-	if intent.Choice != "withdraw" || intent.Step != "withdraw_pending" || w == nil || !closedIntentWalletMatches(owner, w) {
-		return fmt.Errorf("closed-channel withdrawal identity is unavailable")
-	}
-	id := closedWithdrawalChildID(owner)
-	if id == 0 {
-		return fmt.Errorf("closed-channel withdrawal has no durable closing child")
+func (p *Manager) retryClosedChannelWithdrawal(id int64, w common.Wallet) error {
+	if w == nil {
+		return fmt.Errorf("withdrawal wallet is unavailable")
 	}
 	raw, err := p.db.Read([]byte(GetResvKey(RESV_TYPE_CLOSE, id)))
 	if err != nil {
@@ -392,10 +320,14 @@ func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) er
 	if err := DecodeFromBytes(raw, &stored); err != nil {
 		return err
 	}
-	if stored.Id != id || stored.ChannelId != intent.ChannelID || stored.WalletId != w.GetWalletId() || stored.CloseTx == nil || stored.CloseTx.TxID() != intent.OldParentID || len(stored.PreTxs) == 0 {
-		return fmt.Errorf("closed withdrawal child changed identity")
+	if !stored.Withdrawal || stored.Id != id || stored.WalletId != w.GetWalletId() || stored.CloseTx == nil || len(stored.PreTxs) == 0 {
+		return fmt.Errorf("invalid closed withdrawal reservation")
 	}
-	channelRaw, err := p.db.Read([]byte(GetChannelKey(intent.ChannelID)))
+	if stored.Status == RS_CLOSED {
+		return nil
+	}
+	parentID := stored.CloseTx.TxID()
+	channelRaw, err := p.db.Read([]byte(GetChannelKey(stored.ChannelId)))
 	if err != nil {
 		return err
 	}
@@ -403,25 +335,25 @@ func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) er
 	if err := decodeLocalSTPChan(p.db, channelRaw, &channel); err != nil {
 		return err
 	}
-	if channel.UpdateTime != id || channel.LocalWalletId != w.GetId() || channel.LocalChanCfg.WalletId != w.GetSubAccount() {
+	if channel.ChannelId != stored.ChannelId || channel.LocalChanCfg.PaymentKey == nil || !channel.LocalChanCfg.PaymentKey.IsEqual(w.GetPaymentPubKey()) || channel.UpdateTime != id || channel.LocalWalletId != w.GetId() || channel.LocalChanCfg.WalletId != w.GetSubAccount() {
 		return fmt.Errorf("closed withdrawal no longer owns this channel")
 	}
-	if p.GetIndexerRPCClient() == nil || !p.GetIndexerRPCClient().IsTxConfirmed(intent.OldParentID) {
+	if p.GetIndexerRPCClient() == nil || !p.GetIndexerRPCClient().IsTxConfirmed(parentID) {
 		return fmt.Errorf("withdrawal server parent is awaiting confirmation")
 	}
-	canonicalRaw, err := p.GetIndexerRPCClient().GetRawTx(intent.OldParentID)
+	canonicalRaw, err := p.GetIndexerRPCClient().GetRawTx(parentID)
 	if err != nil {
 		return err
 	}
 	canonical, err := DecodeMsgTx(canonicalRaw)
-	if err != nil || canonical.TxID() != intent.OldParentID {
+	if err != nil || canonical.TxID() != parentID {
 		return fmt.Errorf("closed withdrawal canonical server parent is unavailable")
 	}
-	if channel.RemoteCommitment == nil || channel.RemoteCommitment.CommitTx == nil || channel.RemoteCommitment.CommitTx.TxID() != intent.OldParentID {
+	if channel.RemoteCommitment == nil || channel.RemoteCommitment.CommitTx == nil || channel.RemoteCommitment.CommitTx.TxID() != parentID {
 		return fmt.Errorf("closed withdrawal stored parent changed")
 	}
 	resv := &ClosingReservation{ClosingDataInDB: stored, Channel: &Channel{ChannelInDB: channel, manager: p, localWallet: w.Clone()}}
-	if intent.InputFacts != nil {
+	if stored.InputFacts != nil {
 		approved, err := closedWithdrawalPackage(canonical, channel.RemoteCommitment)
 		if err != nil || !equalSTPBitcoinChain(approved, stored.PreTxs) || !equalSTPBitcoinTx(canonical, stored.CloseTx) || len(stored.AssetProofs) != 0 {
 			return fmt.Errorf("indexed withdrawal no longer matches its owner's exact approved package: %v", err)
@@ -430,7 +362,7 @@ func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) er
 	// An already-confirmed indexed package needs only its local done commit.
 	// Completion revalidates the exact canonical package and its historical
 	// allocations; it must not rebroadcast or recreate current wallet holdings.
-	confirmedPackage := intent.InputFacts != nil && len(stored.PreTxs) >= 2
+	confirmedPackage := stored.InputFacts != nil && len(stored.PreTxs) >= 2
 	if confirmedPackage {
 		for _, tx := range stored.PreTxs {
 			if tx == nil || !p.GetIndexerRPCClient().IsTxConfirmed(tx.TxID()) {
@@ -441,9 +373,9 @@ func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) er
 	}
 	var expected *ClosingDataInDB
 	if confirmedPackage {
-		expected, err = p.prepareClosedWithdrawalCandidate(resv.Channel, canonical, intent, true)
+		expected, err = p.prepareClosedWithdrawalCandidate(resv.Channel, canonical, &stored, true)
 	} else {
-		expected, err = p.prepareClosedWithdrawal(resv.Channel, canonical, intent)
+		expected, err = p.prepareClosedWithdrawal(resv.Channel, canonical, &stored)
 	}
 	if err != nil {
 		return err
@@ -469,8 +401,8 @@ func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) er
 	}
 	fetcher := txscript.NewMultiPrevOutFetcher(nil)
 	AddTxOutputsToPrevFetcher(fetcher, canonical)
-	if intent.InputFacts != nil {
-		for _, fact := range intent.InputFacts.Inputs {
+	if stored.InputFacts != nil {
+		for _, fact := range stored.InputFacts.Inputs {
 			output := closedWithdrawalFactOutput(fact)
 			fetcher.AddPrevOut(*output.OutPoint(), output.TxOut())
 		}
@@ -487,7 +419,7 @@ func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) er
 		AddTxOutputsToPrevFetcher(fetcher, tx)
 	}
 	if confirmedPackage {
-		return p.persistClosedWithdrawal(owner, intent, resv, channelRaw, true)
+		return p.applyClosedWithdrawal(resv, channelRaw, true)
 	}
 	if _, err := p.broadcastPunishPackage(stored.PreTxs, "client-selected closed-channel Other recovery"); err != nil {
 		return err
@@ -497,52 +429,37 @@ func (p *Manager) retryClosedChannelWithdrawal(owner *LocalActionPerformData) er
 			return nil
 		}
 	}
-	if err := p.completeClosedWithdrawal(resv, intent); err != nil {
+	if err := p.completeClosedWithdrawal(resv, &stored); err != nil {
 		return err
 	}
-	return p.persistClosedWithdrawal(owner, intent, resv, channelRaw, true)
+	return p.applyClosedWithdrawal(resv, channelRaw, true)
 }
 
 func (p *Manager) retryClosedWithdrawalChild(resv *ClosingReservation) (bool, error) {
-	if resv == nil {
+	if resv == nil || !resv.Withdrawal {
 		return false, nil
 	}
-	for _, reservation := range p.GetLocalActionReservations() {
-		owner, ok := reservation.(*LocalActionPerformData)
-		if !ok || owner.Action != localActionClosedChannelRecovery {
-			continue
-		}
-		if closedWithdrawalChildID(owner) != resv.Id {
-			continue
-		}
-		owner.RLock()
-		intent, err := loadClosedChannelIntent(owner)
-		owner.RUnlock()
-		if err != nil {
-			return true, err
-		}
-		if intent.Choice != "withdraw" || intent.ChannelID != resv.ChannelId || owner.WalletId != resv.WalletId {
-			return true, fmt.Errorf("closed withdrawal child does not match its owning intent")
-		}
-		return true, p.retryClosedChannelWithdrawal(owner)
+	if !p.closedSpendMu.TryLock() {
+		return true, nil
 	}
-	return false, nil
+	defer p.closedSpendMu.Unlock()
+	return true, p.retryClosedChannelWithdrawal(resv.Id, resv.LocalWallet())
 }
 
 // Protocol-specific material never owns the withdrawal lifecycle. The caller
-// alone chooses, persists, broadcasts, retries and completes the common C2.
-func (p *Manager) prepareClosedWithdrawal(channel *Channel, parent *wire.MsgTx, contexts ...*closedChannelIntent) (*ClosingDataInDB, error) {
+// alone chooses, broadcasts, persists, retries and completes the common C2.
+func (p *Manager) prepareClosedWithdrawal(channel *Channel, parent *wire.MsgTx, contexts ...*ClosingDataInDB) (*ClosingDataInDB, error) {
 	if len(contexts) > 1 {
 		return nil, fmt.Errorf("invalid closed withdrawal material context")
 	}
-	context := &closedChannelIntent{}
+	context := &ClosingDataInDB{}
 	if len(contexts) == 1 && contexts[0] != nil {
 		context = contexts[0]
 	}
 	return p.prepareClosedWithdrawalCandidate(channel, parent, context, false)
 }
 
-func (p *Manager) prepareClosedWithdrawalCandidate(channel *Channel, parent *wire.MsgTx, context *closedChannelIntent, indexedComplete bool) (*ClosingDataInDB, error) {
+func (p *Manager) prepareClosedWithdrawalCandidate(channel *Channel, parent *wire.MsgTx, context *ClosingDataInDB, indexedComplete bool) (*ClosingDataInDB, error) {
 	if channel == nil || parent == nil || context == nil {
 		return nil, fmt.Errorf("missing closed withdrawal context")
 	}
@@ -554,8 +471,8 @@ func (p *Manager) prepareClosedWithdrawalCandidate(channel *Channel, parent *wir
 		if indexedComplete {
 			return nil, fmt.Errorf("indexed completion cannot consume a private recovery branch")
 		}
-		pending := context.Choice == "withdraw" && context.Step == "withdraw_pending" &&
-			context.ChannelID == channel.ChannelId && context.OldParentID == parent.TxID()
+		pending := context.Withdrawal &&
+			context.ChannelId == channel.ChannelId && context.CloseTx != nil && context.CloseTx.TxID() == parent.TxID()
 		return plan.adapter.prepareClosedWithdrawalMaterial(p, channel, parent, pending)
 	}
 	channel, err = plan.publicChannel(p, channel)
@@ -616,11 +533,11 @@ func verifyFirstPlainBurn(channel *Channel, parentID string, burn *swire.MsgTx) 
 
 // All dependencies are already confirmed before this hook. Legacy C2 has no
 // additional import; protocols with channel receipts must finish those first.
-func (p *Manager) completeClosedWithdrawal(resv *ClosingReservation, contexts ...*closedChannelIntent) error {
+func (p *Manager) completeClosedWithdrawal(resv *ClosingReservation, contexts ...*ClosingDataInDB) error {
 	if len(contexts) > 1 {
 		return fmt.Errorf("invalid closed withdrawal completion context")
 	}
-	var context *closedChannelIntent
+	var context *ClosingDataInDB
 	if len(contexts) == 1 {
 		context = contexts[0]
 	}
