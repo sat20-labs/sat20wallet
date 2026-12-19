@@ -85,6 +85,30 @@ func (p *Manager) selectWalletFundingOutpointsForWallet(w common.Wallet, feeRate
 	return utxos, nil
 }
 
+// Open preview and execution use the same fee and single-output selection.
+func (p *Manager) openFunding(address string, amount int64) (*ChannelFeeConfig, *TxOutput, error) {
+	info, err := p.GetChannelOpenFeeInServer()
+	if err != nil {
+		return nil, nil, err
+	}
+	if info == nil || info.OpenFee == nil {
+		return nil, nil, fmt.Errorf("server returned empty channel fee config")
+	}
+	fee := NewFromOpenChannelFee(info.OpenFee)
+	history, err := p.channelLedgerHasHistory(address)
+	if err != nil {
+		return nil, nil, err
+	}
+	if history {
+		fee = reopenFeeConfigWithoutOpeningFee(fee)
+	}
+	if fee.FeeToDAO() != 0 || amount < fee.MinCapacity() {
+		return fee, nil, nil
+	}
+	out, err := p.channelFundingOutput(address, amount)
+	return fee, out, err
+}
+
 // PreviewOpenChannel calculates the amount that will be committed to the
 // channel and the L1 input required for it.  It only reads the service
 // configuration and local UTXO/indexer state; it does not reserve, sign, or
@@ -113,25 +137,23 @@ func (p *Manager) PreviewOpenChannel(feeRate, amt int64) (*wwire.ChannelOpenFeeI
 		return nil, fmt.Errorf("invalid channel amount %d", amt)
 	}
 
-	serverInfo, err := p.GetChannelOpenFeeInServer()
+	feeCfg, output, err := p.openFunding(channelID, amt)
 	if err != nil {
 		return nil, err
 	}
-	if serverInfo == nil || serverInfo.OpenFee == nil {
-		return nil, fmt.Errorf("server returned empty channel fee config")
-	}
-	info := *serverInfo
-	info.OpenFee = serverInfo.OpenFee
+	info := *feeCfg.ToOpenChannelFeeInfo()
 	info.Amount = amt
-	info.ChannelCapacity = amt - serverInfo.FeeToDAO
-	info.Valid = false
-
-	if amt < serverInfo.MinCapacity {
-		info.ValidationError = fmt.Sprintf("channel capacity must be at least %d sats", serverInfo.MinCapacity)
+	info.ChannelCapacity = amt - info.FeeToDAO
+	if amt < info.MinCapacity {
+		info.Valid = false
+		info.ValidationError = fmt.Sprintf("channel capacity must be at least %d sats", info.MinCapacity)
 		return &info, nil
 	}
-
-	feeCfg := NewFromOpenChannelFee(serverInfo.OpenFee)
+	if output != nil {
+		info.ChannelCapacity = output.Value()
+		return &info, nil
+	}
+	info.Valid = false
 	outpoints, err := p.SelectWalletFundingOutpoints(feeRate, amt, feeCfg)
 	if err != nil {
 		info.ValidationError = err.Error()

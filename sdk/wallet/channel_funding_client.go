@@ -336,17 +336,21 @@ func (p *Manager) FunderInitFundingProcess(feeRate, amt int64, utxos []string, m
 	if feeRate == 0 {
 		feeRate = p.GetFeeRate()
 	}
+	opts := FundingInitOptions{FeeRate: feeRate, Amount: amt, Outpoints: utxos, Memo: memo, NeedSendFundingTx: true, L2DrainTxId: l2DrainTxId}
 	if len(utxos) == 0 {
-		feeInfo, err := p.GetChannelOpenFeeInServer()
+		fee, output, err := p.openFunding(channelID, amt)
 		if err != nil {
 			return "", err
 		}
-		if feeInfo == nil || feeInfo.OpenFee == nil {
-			return "", fmt.Errorf("server returned empty channel fee config")
-		}
-		utxos, err = p.SelectWalletFundingOutpoints(feeRate, amt, NewFromOpenChannelFee(feeInfo.OpenFee))
-		if err != nil {
-			return "", err
+		if output != nil {
+			opts.NeedSendFundingTx = false
+			opts.FundingUtxo = output
+			opts.Amount, opts.InitialCapacity = output.Value(), output.Value()
+		} else {
+			opts.Outpoints, err = p.SelectWalletFundingOutpoints(feeRate, amt, fee)
+			if err != nil {
+				return "", err
+			}
 		}
 	}
 
@@ -356,20 +360,13 @@ func (p *Manager) FunderInitFundingProcess(feeRate, amt int64, utxos []string, m
 		Title:    "Open channel",
 		Summary:  "Preparing channel opening",
 		Parameters: map[string]string{
-			"amount":   strconv.FormatInt(amt, 10),
+			"amount":   strconv.FormatInt(opts.Amount, 10),
 			"fee_rate": strconv.FormatInt(feeRate, 10),
 			"memo":     memo,
 		},
 	})
 
-	resv, err := p.InitInitiatorFundingReservation(FundingInitOptions{
-		FeeRate:           feeRate,
-		Amount:            amt,
-		Outpoints:         utxos,
-		Memo:              memo,
-		NeedSendFundingTx: true,
-		L2DrainTxId:       l2DrainTxId,
-	})
+	resv, err := p.InitInitiatorFundingReservation(opts)
 	if err != nil {
 		p.updateOperationLogBestEffort(logID, OperationLogUpdate{Status: OperationLogFailed, Message: err.Error(), Details: map[string]string{"error": err.Error()}})
 		return "", err

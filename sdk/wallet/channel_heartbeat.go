@@ -37,23 +37,24 @@ func closedReopenAscendMissing(outpoint string, err error) bool {
 		(err.Error() == "not found" || err.Error() == fmt.Sprintf("GetAscendData %s not found", outpoint))
 }
 
-func (p *Manager) validateClosedReopenExistingFunding(channelID string, selected *TxOutput, amount int64) (*TxOutput, error) {
-	if selected == nil || selected.OutPointStr == "" {
-		return nil, closedChannelFundingApprovalRequired(channelID)
+// ValidateChannelFundingOutput checks the same existing Bitcoin output on both peers.
+func (p *Manager) ValidateChannelFundingOutput(channelID, point string, amount int64) (*TxOutput, error) {
+	if point == "" {
+		return nil, fmt.Errorf("missing channel funding outpoint")
 	}
-	if protected, err := p.utxoLockerL1.inputRequiresProtocolProof(selected.OutPointStr); err != nil {
+	if protected, err := p.utxoLockerL1.inputRequiresProtocolProof(point); err != nil {
 		return nil, err
 	} else if protected {
-		return nil, fmt.Errorf("selected channel funding %s is a protected asset carrier", selected.OutPointStr)
+		return nil, fmt.Errorf("selected channel funding %s is a protected asset carrier", point)
 	}
-	existing, err := p.l1IndexerClient.GetExistingUtxos([]string{selected.OutPointStr})
+	existing, err := p.l1IndexerClient.GetExistingUtxos([]string{point})
 	if err != nil {
 		return nil, fmt.Errorf("cannot revalidate channel funding availability: %w", err)
 	}
-	if len(existing) != 1 || existing[0] != selected.OutPointStr {
-		return nil, fmt.Errorf("selected channel funding %s is no longer unspent", selected.OutPointStr)
+	if len(existing) != 1 || existing[0] != point {
+		return nil, fmt.Errorf("selected channel funding %s is no longer unspent", point)
 	}
-	actual, err := p.getL1TxOutput(selected.OutPointStr)
+	actual, err := p.getL1TxOutput(point)
 	if err != nil {
 		return nil, err
 	}
@@ -61,13 +62,13 @@ func (p *Manager) validateClosedReopenExistingFunding(channelID string, selected
 	if err != nil {
 		return nil, err
 	}
-	if actual == nil || actual.OutPointStr != selected.OutPointStr || actual.Value() != amount ||
+	if actual == nil || actual.OutPointStr != point || actual.Value() != amount ||
 		actual.HasAsset() || !bytes.Equal(actual.OutValue.PkScript, script) {
 		return nil, fmt.Errorf("selected channel funding no longer matches its exact plain output, value and payment account")
 	}
-	if _, err := p.l2IndexerClient.GetAscendData(selected.OutPointStr); err == nil {
-		return nil, fmt.Errorf("selected channel funding %s is already ascended", selected.OutPointStr)
-	} else if !closedReopenAscendMissing(selected.OutPointStr, err) {
+	if _, err := p.l2IndexerClient.GetAscendData(point); err == nil {
+		return nil, fmt.Errorf("selected channel funding %s is already ascended", point)
+	} else if !closedReopenAscendMissing(point, err) {
 		return nil, fmt.Errorf("cannot revalidate channel funding ascend state: %w", err)
 	}
 	return actual, nil

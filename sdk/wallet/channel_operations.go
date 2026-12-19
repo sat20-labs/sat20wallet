@@ -85,7 +85,7 @@ func (p *Manager) OpenChannel(feeRate int64, amt int64, utxos []string, memo str
 		addr, _ := indexer.GetCoreNodeChannelAddress(pubkey.SerializeCompressed(), GetChainParam())
 		return "", fmt.Errorf("channel address %s has no stake assets", addr)
 	}
-	// Funds already at the channel address can be added after opening via expand.
+	// Use the same funding selection as the fee preview.
 	result, err := p.FunderInitFundingProcess(feeRate, amt, utxos, memo, "")
 	Log.Infof("OpenChannel finished: %s, %v", result, time.Since(start))
 	return result, err
@@ -1294,52 +1294,37 @@ func (p *Manager) reopenFunding(w common.Wallet, client NodeRPCClient, expectedC
 	return p.runOpen(client, r, "")
 }
 
-func (p *Manager) prepareClosedReopenFunding(address string, feeCfg *ChannelFeeConfig, policy closedReopenFundingPolicy) (FundingInitOptions, *ChannelFeeConfig, error) {
+func (p *Manager) channelFundingOutput(address string, minimum int64) (*TxOutput, error) {
 	// Only a complete, successfully classified list can establish that a
 	// second transfer is needed. GetUtxoListWithTicker drops lookup errors.
 	if p.l1IndexerClient == nil {
-		return FundingInitOptions{}, nil, fmt.Errorf("Bitcoin indexer unavailable")
+		return nil, fmt.Errorf("Bitcoin indexer unavailable")
 	}
 	source, ok := p.l1IndexerClient.getActiveIndexer().(completeL1PlainOutputs)
 	if !ok {
-		return FundingInitOptions{}, nil, fmt.Errorf("indexer does not provide a complete Bitcoin output list")
+		return nil, fmt.Errorf("indexer does not provide a complete Bitcoin output list")
 	}
 	utxos, err := source.GetCompleteL1PlainOutputs(address)
 	if err != nil {
-		return FundingInitOptions{}, nil, err
+		return nil, err
 	}
 	if utxos == nil {
-		return FundingInitOptions{}, nil, fmt.Errorf("Bitcoin output list unavailable")
+		return nil, fmt.Errorf("Bitcoin output list unavailable")
 	}
 	if local := p.l1IndexerClient.localAssets; local != nil {
 		utxos, err = local.plainOutputs(address, utxos)
 		if err != nil {
-			return FundingInitOptions{}, nil, err
+			return nil, err
 		}
 	}
 	for _, out := range utxos {
 		if out == nil || out.OutPoint == "" {
-			return FundingInitOptions{}, nil, fmt.Errorf("incomplete Bitcoin funding output")
+			return nil, fmt.Errorf("incomplete Bitcoin funding output")
 		}
-	}
-	if policy == closedReopenExistingFundingOnly && len(utxos) == 0 {
-		return FundingInitOptions{}, nil, closedChannelFundingApprovalRequired(address)
-	}
-	ledger, err := p.l2IndexerClient.GetChannelLedger(address)
-	if err != nil {
-		return FundingInitOptions{}, nil, fmt.Errorf("GetChannelLedger %s failed: %v", address, err)
-	}
-	hasHistory := channelLedgerHasHistory(address, ledger)
-	if hasHistory {
-		feeCfg = reopenFeeConfigWithoutOpeningFee(feeCfg)
-	}
-	fundingFeeCfg := feeCfg
-	if !hasHistory {
-		fundingFeeCfg = NewFeeConfig()
 	}
 	sort.Slice(utxos, func(i, j int) bool { return utxos[i].Value > utxos[j].Value })
 	var readErr error
-	output := selectReopenFundingOutput(utxos, feeCfg.MinCapacity(), func(outpoint string) bool {
+	output := selectReopenFundingOutput(utxos, minimum, func(outpoint string) bool {
 		protected, err := p.utxoLockerL1.inputRequiresProtocolProof(outpoint)
 		if err != nil {
 			readErr = err
@@ -1349,14 +1334,36 @@ func (p *Manager) prepareClosedReopenFunding(address string, feeCfg *ChannelFeeC
 			return true
 		}
 		_, err = p.l2IndexerClient.GetAscendData(outpoint)
-		if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
+		if err != nil && !closedReopenAscendMissing(outpoint, err) {
 			readErr = err
 			return true
 		}
 		return err == nil
 	})
 	if readErr != nil {
-		return FundingInitOptions{}, nil, fmt.Errorf("cannot verify existing channel funding: %w", readErr)
+		return nil, fmt.Errorf("cannot verify existing channel funding: %w", readErr)
+	}
+	if output == nil {
+		return nil, nil
+	}
+	return p.ValidateChannelFundingOutput(address, output.OutPoint, output.Value)
+}
+
+func (p *Manager) prepareClosedReopenFunding(address string, feeCfg *ChannelFeeConfig, policy closedReopenFundingPolicy) (FundingInitOptions, *ChannelFeeConfig, error) {
+	hasHistory, err := p.channelLedgerHasHistory(address)
+	if err != nil {
+		return FundingInitOptions{}, nil, err
+	}
+	if hasHistory {
+		feeCfg = reopenFeeConfigWithoutOpeningFee(feeCfg)
+	}
+	fundingFeeCfg := feeCfg
+	if !hasHistory {
+		fundingFeeCfg = NewFeeConfig()
+	}
+	output, err := p.channelFundingOutput(address, feeCfg.MinCapacity())
+	if err != nil {
+		return FundingInitOptions{}, nil, err
 	}
 	if policy == closedReopenExistingFundingOnly && output == nil {
 		return FundingInitOptions{}, nil, closedChannelFundingApprovalRequired(address)
@@ -1365,16 +1372,9 @@ func (p *Manager) prepareClosedReopenFunding(address string, feeCfg *ChannelFeeC
 	if output == nil {
 		opts.Amount = fundingFeeCfg.MinCapacity()
 	} else {
-		opts.Amount, opts.FundingUtxo = output.Value, OutputInfoToOutput(output)
+		opts.Amount, opts.FundingUtxo = output.Value(), output
 	}
 	opts.InitialCapacity = opts.Amount
-	if output != nil {
-		actual, err := p.validateClosedReopenExistingFunding(address, opts.FundingUtxo, opts.Amount)
-		if err != nil {
-			return FundingInitOptions{}, nil, err
-		}
-		opts.FundingUtxo = actual
-	}
 	return opts, fundingFeeCfg, nil
 }
 
@@ -1457,16 +1457,18 @@ func (p *Manager) channelOverview(w common.Wallet, includeOutside bool) (*Channe
 			if err != nil {
 				return view, err
 			}
-			view.State = "closed"
-			if stored.ClosingTx != nil &&
-				stored.RemoteCommitment != nil && stored.RemoteCommitment.CommitTx != nil &&
-				stored.ClosingTx.TxID() == stored.RemoteCommitment.CommitTx.TxID() &&
-				withdrawal == nil {
-				view.ClosingTxID = stored.ClosingTx.TxID()
+			// A client force close finishes through its close reservation. Only a
+			// server commitment (or its withdrawal) needs the closed-channel view.
+			if withdrawal != nil || stored.ClosingTx == nil || stored.RemoteCommitment == nil || stored.RemoteCommitment.CommitTx == nil {
+				view.State = "closed"
+				return view, nil
 			}
-			return view, nil
-		}
-		if stored.Status != CS_CLOSED {
+			if stored.ClosingTx.TxID() == stored.RemoteCommitment.CommitTx.TxID() {
+				view.State = "closed"
+				view.ClosingTxID = stored.ClosingTx.TxID()
+				return view, nil
+			}
+		} else if stored.Status != CS_CLOSED {
 			view.State, view.Reason = "pending", "Channel state requires synchronization."
 			return view, nil
 		}

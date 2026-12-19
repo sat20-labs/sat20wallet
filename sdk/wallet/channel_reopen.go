@@ -29,7 +29,7 @@ func (p *Manager) LoadClosedChannelForReopen(channelID string) (*ChannelInDB, er
 	if stored.ChannelId != channelID || stored.CommitHeight < 0 || stored.CommitHeight == int(^uint(0)>>1) {
 		return nil, fmt.Errorf("previous channel %s has invalid identity or commit height", channelID)
 	}
-	if stored.Status > CS_CLOSED {
+	if stored.Status != CS_CLOSED && stored.Status != CS_CLOSED_FORCELY {
 		return nil, fmt.Errorf("channel %s is not closed; resume its pending lifecycle", channelID)
 	}
 	if recovered, err := p.loadSTPRevocationRecovery(stored); err != nil {
@@ -49,8 +49,7 @@ func (p *Manager) LoadClosedChannelForReopen(channelID string) (*ChannelInDB, er
 
 var errPeerReviewUnavailable = errors.New("peer channel review unavailable")
 
-// reviewPeerChannel distinguishes a normal open from force-close recovery.
-// A normal pong, a failed read or a different peer cannot authorize opening.
+// Only a signed review for this account can distinguish Open from a server force close.
 func (p *Manager) reviewPeerChannel(w common.Wallet, id string) (*wwire.ReopenInfo, error) {
 	c, err := p.captureClosedSingleUTXOTopup()
 	if err != nil {
@@ -91,7 +90,7 @@ func (p *Manager) reviewPeerChannel(w common.Wallet, id string) (*wwire.ReopenIn
 	if err := VerifySignOfMessage(raw, resp.Sig, c.peer); err != nil {
 		return nil, err
 	}
-	if resp.NextAction == "open" && resp.Reopen == nil {
+	if resp.NextAction == "pong" && resp.Reopen == nil {
 		return nil, nil
 	}
 	info := resp.Reopen

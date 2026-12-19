@@ -27,7 +27,7 @@ func TestSTPSingleUTXOTopupSameAccountLockExpandBlocksSignedRetry(t *testing.T) 
 	quote := f.quote(t)
 	api := singleUTXOTopupAPIForTest(t, f.manager)
 	if _, err := api.ConfirmClosedChannelSingleUTXOTopup(quote); err == nil {
-		t.Fatal("fixture must retain signed original after temporary acceptance-test failure")
+		t.Fatal("mempool preflight should fail before broadcast")
 	}
 	addSingleUTXOPendingLockExpand(t, f, f.manager.wallet.Clone(), f.channelID)
 	if _, err := api.QuoteClosedChannelSingleUTXOTopup(5); err == nil || !strings.Contains(strings.ToLower(err.Error()), "lock") {
@@ -48,7 +48,10 @@ func TestSTPSingleUTXOTopupUnrelatedLockExpandDoesNotBlockOriginal(t *testing.T)
 			quote := f.quote(t)
 			api := singleUTXOTopupAPIForTest(t, f.manager)
 			if _, err := api.ConfirmClosedChannelSingleUTXOTopup(quote); err == nil {
-				t.Fatal("fixture did not retain signed original")
+				t.Fatal("mempool preflight should fail before broadcast")
+			}
+			if *f.signatures != 1 || len(f.rpc.broadcasts) != 0 || len(f.manager.GetFundingReservations()) != 0 {
+				t.Fatal("expected one signature and no broadcast or funding reservation after preflight failure")
 			}
 			owner := f.manager.wallet.Clone()
 			channelID := f.channelID
@@ -68,8 +71,8 @@ func TestSTPSingleUTXOTopupUnrelatedLockExpandDoesNotBlockOriginal(t *testing.T)
 			if _, err = api.ConfirmClosedChannelSingleUTXOTopup(same); err != nil {
 				t.Fatal(err)
 			}
-			if len(f.rpc.broadcasts) != 1 || *f.signatures != 1 || f.rpc.durableError != nil {
-				t.Fatal("unrelated operation changed original signed transaction or owner")
+			if len(f.rpc.broadcasts) != 1 || *f.signatures != 2 || f.rpc.durableError != nil || len(f.manager.GetFundingReservations()) != 1 {
+				t.Fatalf("retry of original quote: sends=%d signs=%d durable=%v reservations=%d", len(f.rpc.broadcasts), *f.signatures, f.rpc.durableError, len(f.manager.GetFundingReservations()))
 			}
 		})
 	}

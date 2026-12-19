@@ -51,7 +51,7 @@ type fundingReviewPeer struct {
 }
 
 func (c *fundingReviewPeer) SendPingReq(req *wwire.PingReq) (*wwire.PingResp, error) {
-	resp := &wwire.PingResp{PingResponse: &wwire.PingResponse{NextAction: "open", ActionParam: c.id}}
+	resp := &wwire.PingResp{PingResponse: &wwire.PingResponse{NextAction: "pong", ActionParam: c.id}}
 	raw, err := resp.ReviewMessage(req.Sig)
 	if err != nil {
 		return nil, err

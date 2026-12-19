@@ -97,7 +97,14 @@ func (r *singleUTXOExecutionRPC) TestRawTx_Bitcoin(raw []string) error {
 		return err
 	}
 	fetcher := txscript.NewMultiPrevOutFetcher(nil)
-	AddTxOutputsToPrevFetcher(fetcher, r.source)
+	for _, input := range tx.TxIn {
+		point := input.PreviousOutPoint
+		output, err := r.GetTxOutput(point.String())
+		if err != nil {
+			return fmt.Errorf("missing fixture prevout %s: %w", point, err)
+		}
+		fetcher.AddPrevOut(point, &output.OutValue)
+	}
 	if err := VerifySignedTx(tx, fetcher); err != nil {
 		return err
 	}
