@@ -26,9 +26,10 @@ type ETHHistoryPage struct {
 }
 
 type ETHAccountStatus struct {
-	Heads accounteth.Heads
-	Host  indexapi.ETHInclusion
-	Event *indexapi.ETHEvent
+	HasExport bool
+	Heads     accounteth.Heads
+	Host      indexapi.ETHInclusion
+	Event     *indexapi.ETHEvent
 }
 
 func validETHEvent(e indexapi.ETHEvent, h accounteth.Heads, rules account.Rules) bool {
@@ -251,7 +252,7 @@ func (c *IndexClient) ethTransaction(ctx context.Context, s indexapi.AccountStat
 			return z, nil, err
 		}
 	}
-	return ETHAccountStatus{Heads: p.Heads, Host: host, Event: e}, fact, ctx.Err()
+	return ETHAccountStatus{Heads: p.Heads, Host: host, Event: e, HasExport: fact != nil && fact.HasExport()}, fact, ctx.Err()
 }
 
 func readETHOriginal(id string, raw []byte) (*types.Transaction, common.Address, error) {

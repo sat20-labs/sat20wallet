@@ -25,7 +25,53 @@ export interface SettingsUTXORelease {
   damaged: boolean
   independent_guard: boolean
 }
+export interface DevPaymentView {
+  address: string
+  balance?: string
+  to?: string
+  amount?: string
+  gasFee?: string
+  anchor?: string
+  maxFee?: string
+  state?: string
+  txid?: string
+  height?: string
+  fee?: string
+}
+export interface XAPTAccount {
+  chain: number
+  address: string
+  ready: boolean
+  reason?: string
+  assets: Array<{ ticker: string; deploy_id: string; spendable: string; immature: string; incoming?: string }>
+}
+type DevResult<T> = Promise<[Error | undefined, T | undefined]>
+
 class WalletManager {
+  getDevETHAddress(): DevResult<DevPaymentView> {
+    return this._handleRequest('getDevETHAddress', '{}')
+  }
+  getDevETH(txid = ''): DevResult<DevPaymentView> {
+    return this._handleRequest('getDevETH', JSON.stringify({ genesis: __ETH_DEV_GENESIS__, txid }))
+  }
+  previewDevETH(to: string, amount: string): DevResult<{id: string; payment: DevPaymentView}> {
+    return this._handleRequest('previewDevETH', JSON.stringify({ genesis: __ETH_DEV_GENESIS__, to, amount }))
+  }
+  confirmDevPayment(id: string): DevResult<DevPaymentView> {
+    return this._handleRequest('confirmDevPayment', JSON.stringify({ id }))
+  }
+  previewDevXAPT(source: number, ticker: string, deployID: string, destination: number, to: string, amount: string): DevResult<{ id: string; payment: DevPaymentView }> {
+    const payment = { instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, source, ticker, deployID, destination, to, amount }
+    return this._handleRequest('previewDevXAPT', JSON.stringify({ payment }))
+  }
+  trackDevXAPT(chain: number, txid: string, register = false): DevResult<DevPaymentView> {
+    return this._handleRequest(register ? 'registerDevXAPT' : 'trackDevXAPT',
+      JSON.stringify({ instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, chain, txid }))
+  }
+  getDevXAPT(chain: number): DevResult<XAPTAccount> {
+    return this._handleRequest('getDevXAPT', JSON.stringify({ chain, instance: __XAP_DEV_INSTANCE__ }))
+  }
+
   private initTask?: Promise<[Error | undefined, any | undefined]>
 
   private async _handleRequest(

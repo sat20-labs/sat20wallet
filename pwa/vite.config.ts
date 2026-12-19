@@ -231,12 +231,22 @@ export default defineConfig(({ command, mode }) => {
   const releaseId = `${versionInfo.version || '0.0.0'}-${versionInfo.buildId || ''}`
   const productionBuild = command === 'build' && mode === 'production'
   const regtestBuild = mode === 'regtest'
+  const localPin = (name: string) => {
+    if (!regtestBuild) return ''
+    const file = path.resolve(__dirname, '../../xap-indexer/data', name)
+    if (!fs.existsSync(file)) return ''
+    const value = fs.readFileSync(file, 'utf8').trim()
+    if (!/^[0-9a-f]{64}$/.test(value)) throw new Error('Invalid local network pin in ' + name)
+    return value
+  }
   const outputDirectory = buildDir ? path.join(buildDir, 'dist') : regtestBuild ? 'dist-regtest' : 'dist'
 
   return {
     ...(buildDir ? { publicDir: path.join(buildDir, 'public'), cacheDir: path.join(buildDir, 'vite-cache') } : {}),
     base: process.env.VITE_PWA_BASE_PATH || (mode === 'production' ? '/pwa/' : '/'),
     define: {
+      __ETH_DEV_GENESIS__: JSON.stringify(localPin('eth-dev.genesis')),
+      __XAP_DEV_INSTANCE__: JSON.stringify(localPin('plan-dev.instance')),
       __SAT20_APP_VERSION__: JSON.stringify(versionInfo.version || '0.0.0'),
       __SAT20_BUILD_ID__: JSON.stringify(versionInfo.buildId || ''),
     },

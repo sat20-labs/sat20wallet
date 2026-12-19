@@ -347,7 +347,10 @@ func TestAccountPlanRecovery(t *testing.T) {
 	r.offlinePlan(t, func(s *indexer.PlanAccounts) {
 		stopped, err := s.InspectRecovery()
 		planOK(t, err)
+		progress, err := s.Progress(ctx)
+		planOK(t, err)
 		if stopped.Phase != state.PlanStopped || stopped.Reason != "review_interrupted" ||
+			progress.Ready || progress.Observed != nil || progress.Reason != stopped.Reason || s.Waiting().Reason != stopped.Reason ||
 			stopped.Active != halt.Active || stopped.LastBTC != halt.LastBTC || !stopped.Manual {
 			t.Fatal("unconfirmed review escaped restart")
 		}
@@ -362,6 +365,7 @@ func TestAccountPlanRecovery(t *testing.T) {
 		held, err := s.InspectRecovery()
 		planOK(t, err)
 		if held.Phase != state.PlanStopped || held.Reason != "review_invalidated" ||
+			s.Waiting().Reason != held.Reason ||
 			held.Active != halt.Active || held.LastBTC != halt.LastBTC || !held.Manual {
 			t.Fatal("moved the serving branch after the review became stale")
 		}
@@ -491,6 +495,9 @@ func (r *planChainRun) checkHalt(t *testing.T, btc, eth int64) state.PlanRecover
 		t.Fatalf("unexpected durable recovery record: %+v", before)
 	}
 	reason := r.native.live.Waiting().Reason
+	if reason != before.Reason {
+		t.Fatalf("reported stop reason %q differs from journal %q", reason, before.Reason)
+	}
 	r.offlinePlan(t, func(s *indexer.PlanAccounts) {
 		after, err := s.InspectRecovery()
 		planOK(t, err)

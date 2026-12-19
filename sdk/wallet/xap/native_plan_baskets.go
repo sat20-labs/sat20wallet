@@ -124,7 +124,7 @@ func (c *IndexClient) liveNativeBaskets(ctx context.Context, v nativeTView, keys
 					opening.Assets = append(opening.Assets, txcore.SemiEntry{Name: a.Name, Amount: a.Amount})
 				}
 			} else {
-				if out.SAssets.IsNativeC() || !bytes.Equal(out.PkScript, lock) {
+				if out.SAssets.IsNativeC() != f.PublicTicker || !bytes.Equal(out.PkScript, lock) {
 					return z, indexapi.ErrChanged
 				}
 				opening, err = openNativeM(book, source, ref.Vout, keys)

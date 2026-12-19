@@ -38,27 +38,28 @@
         </div>
 
         <!-- 账户地址 -->
-        <a :href="accountExplorerUrl" target="_blank" rel="noopener noreferrer" :title="$t('wallet.viewTradeHistory')"
+        <span v-if="isETH" class="text-xs text-muted-foreground">Ethereum · 1337</span>
+        <a v-else :href="accountExplorerUrl" target="_blank" rel="noopener noreferrer" :title="$t('wallet.viewTradeHistory')"
           :class="currentUserName ? 'text-xs' : ''" class="truncate text-muted-foreground hover:underline">
           {{ hideAddress(showAddress) }}
         </a>
       </div>
 
       <div class="flex shrink-0 items-center">
-        <Button v-if="!isChannelActive" variant="ghost" size="icon" class="min-h-10 min-w-10 text-foreground/50"
+        <Button v-if="!isChannelActive && !isETH" variant="ghost" size="icon" class="min-h-10 min-w-10 text-foreground/50"
           :aria-label="$t('balanceSummary.Receive')" :title="$t('balanceSummary.Receive')"
           :disabled="!showAddress" @click="showReceiveDialog = true">
           <Icon icon="lucide:qr-code" aria-hidden="true" class="size-4" />
         </Button>
-        <CopyButton :text="showAddress" class="text-foreground/50" />
+        <CopyButton v-if="!isETH" :text="showAddress" class="text-foreground/50" />
         <SubWalletSelector />
       </div>
     </div>
-    <ReceiveQRCode v-if="showReceiveDialog && showAddress && !isChannelActive" :key="balanceSummaryKey"
+    <ReceiveQRCode v-if="showReceiveDialog && showAddress && !isChannelActive && !isETH" :key="balanceSummaryKey"
       :address="showAddress" :account-name="receiveAccountName" :chain="selectedChainLabel"
       @close="showReceiveDialog = false" />
     <!-- 资产余额 -->
-    <BalanceSummary :key="balanceSummaryKey" :selectedChain="selectedChainLabel" :mempool-url="mempoolUrl"
+    <BalanceSummary v-if="!isETH" :key="balanceSummaryKey" :selectedChain="selectedChainLabel" :mempool-url="mempoolUrl"
       @asset-action="(action, asset) => assetList?.openAssetOperation(action, asset)" />
 
     <!-- 资产列表 -->
@@ -86,6 +87,7 @@ import L1Card from '@/components/wallet/L1Card.vue'
 import L2Card from '@/components/wallet/L2Card.vue'
 
 import SubWalletSelector from '@/components/wallet/SubWalletSelector.vue'
+import { isRegtestBuild } from '@/utils/networkMode'
 import CopyButton from '@/components/common/CopyButton.vue'
 import ReceiveQRCode from '@/components/wallet/ReceiveQRCode.vue'
 import { useChannelStore, useWalletStore, useL1Store } from '@/store'
@@ -126,6 +128,7 @@ const { plainList, sat20List, brc20List, runesList } = storeToRefs(l1Store)
 
 const normalizeTab = (value: unknown) => {
   const tab = String(value || 'l1')
+  if (isRegtestBuild && tab === 'eth') return tab
   return ['l1', 'channel', 'l2'].includes(tab) ? tab : 'l1'
 }
 
@@ -138,6 +141,7 @@ const selectTab = ref(routeTab())
 const assetList = ref<InstanceType<typeof AssetList> | null>(null)
 const isL1AssetsActive = computed(() => selectTab.value === 'l1')
 const isL2AssetsActive = computed(() => selectTab.value === 'l2')
+const isETH = computed(() => selectTab.value === 'eth')
 const isChannelActive = computed(() => selectTab.value === 'channel')
 const assetQueriesReady = ref(false)
 const { refreshL1Assets } = useL1Assets({
@@ -243,6 +247,7 @@ const l1Assets = computed(() => {
 
 // 导航项
 const items = [
+  { label: 'Ethereum', value: 'eth' },
   {
     label: 'Bitcoin',
     value: 'l1',

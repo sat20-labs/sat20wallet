@@ -14,8 +14,12 @@ wallet-wasm:
 	if command -v wasm-opt >/dev/null; then wasm-opt -Oz "$$WASM_DIR/sat20wallet.wasm" -o "$$WASM_DIR/sat20wallet.wasm" --enable-bulk-memory; fi
 	cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" "$$WASM_DIR/wasm_exec.js"
 
+.PHONY: pwa-xap-wasm
+pwa-xap-wasm: wallet_tags := pwa_wallet,xapnative,xap_plan_chain,xap_account_regtest,xap_rules_20261216
+pwa-xap-wasm: pwa-wallet-wasm
+wallet_tags := pwa_wallet
 pwa-wallet-wasm:
 	mkdir -p "$$PWA_WASM_DIR"
-	GOOS=js GOARCH=wasm go build -tags=pwa_wallet -ldflags="-s -w" -o "$$PWA_WASM_DIR/sat20wallet.wasm" .
+	GOOS=js GOARCH=wasm go build -tags=$(wallet_tags) -ldflags="-s -w" -o "$$PWA_WASM_DIR/sat20wallet.wasm" .
 	if command -v wasm-opt >/dev/null; then wasm-opt -Oz "$$PWA_WASM_DIR/sat20wallet.wasm" -o "$$PWA_WASM_DIR/sat20wallet.wasm" --enable-bulk-memory; fi
 	cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" "$$PWA_WASM_DIR/wasm_exec.js"

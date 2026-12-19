@@ -5808,6 +5808,7 @@ func main() {
 	obj.Set("getAssetSummary", js.FuncOf(getAssetSummary))
 	obj.Set("getAssetTickerCatalog", js.FuncOf(getAssetTickerCatalog))
 	registerRGBViews(obj)
+	registerXAPDev(obj)
 	obj.Set("exportPublicRGB11Contract", js.FuncOf(exportPublicRGB11Contract))
 	obj.Set("verifyRGB11PublicContract", js.FuncOf(verifyRGB11PublicContract))
 

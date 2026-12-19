@@ -3,7 +3,8 @@
 
     <Tabs defaultValue="l1" v-model="selectedChain" @update:model-value="handleTabChange" class="w-full">
       <TabsList
-        class="mb-4 grid w-full grid-cols-3 bg-zinc-700/90"
+        :class="isRegtestBuild ? 'grid-cols-4' : 'grid-cols-3'"
+        class="mb-4 grid w-full bg-zinc-700/90"
       >
         <TabsTrigger value="l1" class="px-0 text-xs">
           <span class="flex flex-col items-center gap-0.5">
@@ -28,6 +29,12 @@
             <span>SatoshiNet</span>
           </span>
         </TabsTrigger>
+        <TabsTrigger v-if="isRegtestBuild" value="eth" class="px-0 text-xs">
+          <span class="flex flex-col items-center gap-0.5">
+            <Icon icon="cryptocurrency:eth" class="size-4" aria-hidden="true" />
+            Ethereum
+          </span>
+        </TabsTrigger>
       </TabsList>
 
       <TabsContent value="l1">
@@ -48,10 +55,15 @@
           @lock="handleLock" @send="handleSend" @withdraw="handleWithdraw"
           @refresh="refreshL2Assets" />
       </TabsContent>
+      <TabsContent v-if="isRegtestBuild" value="eth">
+        <EthereumCard v-if="selectedChain === 'eth'" :key="assetScope()" />
+      </TabsContent>
     </Tabs>
+    <XAPAssets v-if="showXAP && selectedChain !== 'channel'" :key="assetScope()"
+      :chain="selectedChain === 'eth' ? 514 : selectedChain === 'l2' ? 258 : 2" />
 
     <!-- Asset Operation Dialog -->
-    <AssetOperationDialog v-model:open="showDialog" :title="translatedOperationTitle"
+    <AssetOperationDialog v-if="selectedChain !== 'eth'" v-model:open="showDialog" :title="translatedOperationTitle"
       :description="operationDescription" :amount="operationAmount" :chain="selectedChain" :address="operationAddress"
       :operation-type="operationType" :max-amount="operationMaxAmount" :suggested-max-amount="operationSuggestedMax" :amount-precision="sendPrecision" :asset-type="selectedAsset?.type"
       :service-fee-sats="operationServiceFee" :exit-reserve-sats="operationExitReserve"
@@ -99,6 +111,9 @@
 </template>
 
 <script setup lang="ts">
+import EthereumCard from './EthereumCard.vue'
+import XAPAssets from './XAPAssets.vue'
+import { isRegtestBuild } from '@/utils/networkMode'
 import { ref, computed, watch } from 'vue'
 import { Icon } from '@iconify/vue'
 import { Label } from '@/components/ui/label'
@@ -175,13 +190,15 @@ const refreshL2Assets = () => {
 }
 
 // 状态管理
-type ChainType = 'l1' | 'channel' | 'l2'
+const showXAP = isRegtestBuild && !!__XAP_DEV_INSTANCE__
+type ChainType = 'l1' | 'channel' | 'l2' | 'eth'
 
 const selectedChain = ref<ChainType>('l1')
 const selectedAssetType = ref('ORDX')
 
 // 将父组件的 v-model 值与子组件内部的选项进行映射（统一使用 items 的 value）
 const parentToChildTabMap: Record<string, ChainType> = {
+  eth: 'eth',
   l1: 'l1',
   channel: 'channel',
   l2: 'l2',

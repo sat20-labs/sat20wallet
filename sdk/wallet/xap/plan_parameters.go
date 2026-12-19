@@ -1,0 +1,54 @@
+//go:build xapnative && xap_plan_chain && xap_account_regtest && xap_rules_20261216
+
+package xap
+
+import (
+	"context"
+	"io/fs"
+
+	"github.com/sat20-labs/satoshinet/txscript"
+	"github.com/sat20-labs/xaplib/indexapi"
+	"github.com/sat20-labs/xaplib/txcore"
+)
+
+// WithPlanKeys binds local parameters to the existing pinned IndexClient.
+// The catalog digest must come from local configuration, never the endpoint.
+// Use verifier-only files for recovery and the prover bundles for signing.
+func (c *IndexClient) WithPlanKeys(ctx context.Context, dir fs.FS, pin [32]byte, prove bool, relations ...string) (*IndexClient, *txcore.PlanKeys, error) {
+	s, err := c.AccountStatus(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if s.Rules.BasketKey == "" && s.Rules.CKey == "" {
+		return nil, nil, indexapi.ErrInstance
+	}
+	progress, err := c.PlanProgress(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if progress.HostQuery != s.HostQuery || progress.Proofs != indexapi.Hex(pin) {
+		return nil, nil, indexapi.ErrInstance
+	}
+	keys, err := txcore.LoadPlanKeys(dir, pin, prove, relations...)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	_, profile, err := txscript.BindPlanKeys(s, s.Rules.ETHGenesis, keys)
+	if err != nil {
+		return nil, nil, err
+	}
+	if profile == nil {
+		if c.semi != nil {
+			return nil, nil, indexapi.ErrInstance
+		}
+		return c, keys, nil
+	}
+	client, err := c.WithNativeM(profile)
+	if err != nil {
+		return nil, nil, err
+	}
+	return client, keys, nil
+}

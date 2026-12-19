@@ -489,7 +489,7 @@ func checkPaidFork(t *testing.T, r, peer *planChainRun, paidTx string, cut index
 			if status.Ready || status.Fees != nil || status.Head != short {
 				t.Fatal("changed withdrawal source released a ledger or moved the last verified head")
 			}
-			if status.Reason == "ledger_or_evidence_failure" {
+			if status.Reason == "confirmed_fact_changed" {
 				break
 			}
 			if status.Reason != "indexing_or_reorganizing" || wait.Err() != nil {
@@ -517,7 +517,7 @@ func checkPaidFork(t *testing.T, r, peer *planChainRun, paidTx string, cut index
 	for _, run := range hosts {
 		status, err := run.c.AccountStatus(ctx)
 		planOK(t, err)
-		if status.Ready || status.Reason != "ledger_or_evidence_failure" {
+		if status.Ready || status.Reason != "confirmed_fact_changed" {
 			t.Fatal("restoring the host automatically released a stopped ledger")
 		}
 		stop := run.stoppedPlan(t, 2, 0)
