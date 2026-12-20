@@ -551,6 +551,7 @@
   },
   "setting": {
     "versionWriteBlocked": "Update required. New wallet operations are paused; reading and unlocking remain available.",
+    "updateInstalling": "Downloading and installing the update…",
     "updateWaitingOperations": "Waiting for wallet operations already in progress to finish.",
     "updateActivating": "Activating the new wallet version…",
     "title": "System Settings",
@@ -2247,6 +2248,22 @@
       "lockErrorMessage": "The exclusive wallet lock was not granted. No wallet data was opened.",
       "startErrorMessage": "Wallet startup failed. Refresh this page to retry.",
       "retry": "Refresh and retry"
+    },
+    "localReset": {
+      "entry": "Reset local wallet",
+      "title": "Reset this network’s wallet",
+      "network": "Current network: {network}",
+      "warning": "This clears the local wallet and local authorization for this network. Unbacked local RGB data cannot be recovered.",
+      "confirmation": "Type 清空 to confirm",
+      "confirm": "Clear local wallet",
+      "working": "Preparing to clear local wallet data…",
+      "shutdownFailed": "Wallet shutdown was not confirmed. Return to the lock screen to review the reset again.",
+      "incomplete": "The reset was not confirmed. Some local data may have been cleared. Confirm again to finish.",
+      "databaseBlocked": "A wallet database is still open. Close other wallet windows so this reset can finish.",
+      "instanceBusy": "Another page holds the wallet lock. Close it, then confirm again.",
+      "networkChanged": "The confirmed network is unavailable or no longer selected. No further data was cleared.",
+      "reviewAgain": "Return to confirmation",
+      "openWallet": "Open the current wallet"
     },
     "approvalTitles": {
       "authorization": "Authorization Request",

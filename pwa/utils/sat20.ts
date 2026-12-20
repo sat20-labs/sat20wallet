@@ -49,6 +49,7 @@ class WalletManager {
         noteWasmOperation(methodName, 'returned')
         trace('returned')
         checkSession()
+        if (methodName === 'release' && !response) throw new Error('Wallet shutdown was not acknowledged')
         if (response && response.code !== 0) throw wasmResponseError(response.msg, response.error_code)
 
 

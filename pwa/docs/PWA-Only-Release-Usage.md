@@ -1,38 +1,41 @@
-# PWA 独立发布脚本：使用和站点接入
+# PWA 打包与部署
 
-`pwa-only-release.sh` 是可执行客户端；默认只读核验本地制品。它不会重构建官网、不调用现有整站脚本，也不会自己 SSH、提交代码、改强制更新或删除远端。接好可信的专用控制器后，`--apply` 实际调用 `preflight → stage → activate → verify`；`--rollback` 是单独批准的实际动作。**现在可核包，不可直接上线**：人工 Testnet4 清单未完成，现网也未验证有符合契约的 PWA 专用控制器及原子入口。
+在 `sat20wallet/pwa` 目录执行。先打包，成功后按目标站选择一条部署命令。
 
-## 可立即做：只读核包
+| 操作 | 命令 | 结果 |
+| --- | --- | --- |
+| 打包 | `npm run build` | 重编钱包 WASM、生成版本和完整性信息、执行类型检查并打包到 `dist/` |
+| 只发公测 | `npm run deploy -- test` | 更新 https://test.sat20.org/pwa/ |
+| 只发正式 | `npm run deploy -- prod` | 更新 https://sat20.org/pwa/ |
 
-在原工作目录使用已经构建的、绝对规范路径的 `dist`，不复制仓库。Python 3 和 Bash 为本机依赖。
+部署直接读取当前 `dist/` 的 Build 和摘要，不重新构建。如需将公测验证过的包发到正式站，保持本次构建结果不变，执行正式命令即可。
 
-```bash
-bash pwa-only-release.sh --inspect --dist /canonical/path/to/dist
-bash pwa-only-release.sh --dist /canonical/path/to/dist \
-  --receipt /canonical/path/to/approved-ui-result.json \
-  --receipt-sha256 <从验收负责人独立取得的摘要>
-```
+构建和部署使用同一份 `latest.json`。设置了 `SAT20_PWA_BUILD_STATUS_DIR` 时，相对路径从 `pwa/` 解析，绝对路径直接使用。未设置或值为空时，默认目录为 `pwa/.build-status/`。
 
-`--inspect` 只产 Build/manifest/WASM/SW 与完整制品树摘要；**不是手工结果，更不是上线批准**。第二条校验同一包的验收文件；也不碰服务。UI 回执由验收负责人在实际全通过后提供：`schema=sat20-pwa-acceptance-v1`、`network=testnet4`、`method=manual-ui`、`result=PASS`、`base=/pwa/`，加 inspect 返回的 `buildId, releaseId, treeSha256, releaseManifestSha256`；`gates` 的 `candidate, wallet_and_network, account_and_recovery, rgb_l1, rgb_cross_layer, iris, ux_and_upgrade` 都须是 `PASS`。不要照样例为还在测试的包自填通过或替换 Build ID。
+连接服务器前，脚本检查最近一次构建是否为 `PASSED` 且退出码为 0，并确认 `public/version.json` 与 `dist/version.json` 内容一致，`publishedAt` 落在该次构建的起止时间内。记录缺失、仍在构建、构建失败或版本不属于同一轮时会停止，避免误发残留的旧包。请先完成 `npm run build`。
 
-## 实际上线前由谁补什么
+`npm run deploy` 不带参数只显示用法。未知目标或多个参数会报错退出。以上情况均不联网、不写远端。
 
-由 **sat20.org 的网站/部署负责人** 在已获准环境里提供并证明：
+## 发布和失败处理
 
-1. **真实的 PWA 专用控制器**：正式可执行文件的规范绝对路径与独立发布的 SHA-256，已验证服务身份。客户端不会从现有整站 Actions 或 `rsync --delete` 猜权限。控制器端必须独立查验审批、调用权限及验收签发来源；本地 SHA 只是绑定档案，不是授权或数字签名。
-2. **隔离的根与回退能力**：同一可信 origin `https://sat20.org` 的确切 `/pwa/` 子树、专用物理根和同卷原子切换点，整站部署不会覆盖它；旧代已验证可回退，旧安装还可取对应版本的 HTML、资产、WASM/清单，CDN 不把不同 `?release=` 合并。线上 `version.json` 保持原有控制语义，不能为旧 SW 固定到失效的强更/关闭设置。主站首页和受管的非钱包入口前后可比。
-3. **本轮操作签发**：包含操作编号、预期线上 Build、这份已验收制品的完整摘要以及短时效的批准回执。和 policy 的 SHA-256 分别经已核渠道交给操作者。回退另签，指定不可变旧 Build、完整树/manifest/SW 摘要；不假设浏览器已装的 service worker 会立即回退。
+部署使用本机 Python 3、Bash、tar 和已配置的 SSH 别名 `SAT20_177`。脚本复用 `pwa-only-release.sh` 检查制品，在远端持有现有的 `/var/www/test.sat20.org-pwa/deploy.lock`，只核对和切换所选站点。
 
-## 有可信配置才执行的命令
+上传并校验制品和独立编译器后，若 Build 相同，脚本会比较完整目录的文件名、大小和 SHA-256。完全相同返回 `already_current`，仍核验公网，不切换也不清理旧版本。内容不同则拒绝覆盖。新 Build 必须晚于该站当前 Build，钱包版本按三段数字比较，禁止降级。
 
-```bash
-bash pwa-only-release.sh --apply --dist /canonical/path/to/dist \
-  --receipt /canonical/path/to/approved-ui-result.json --receipt-sha256 <验收摘要> \
-  --policy /canonical/path/to/pwa-owner.json --policy-sha256 <owner策略摘要> \
-  --approval /canonical/path/to/approved-op.json --approval-sha256 <操作批准摘要>
-# 网络断开/返回不确定：使用同一 policy/approval，改用 --status（无 --dist/--receipt）。
-# 已另获准回退：用新的 rollback approval 加同一 policy 运行 --rollback。
-```
+- 公测写入 `/var/www/test.sat20.org-pwa/releases/<Build>/dist`，再原子替换 `active` 软链接。
+- 正式在同卷暂存，原子交换 `/var/www/sat20.org/pwa` 目录。公网核验通过后，再持锁确认新旧目录摘要并清理本次暂存。
+
+Solidity 编译器保持按需加载。脚本比对当前 Service Worker 的 SOLC 配置和 Solidity Worker 的虚拟路径，只复用所选站点当前目录下同名且大小、SHA-256 都匹配的独立文件。缺失或不匹配时会显示所需文件和摘要，在切换前停止。
+
+公网核验只访问所选站点的 HTTPS 地址，不跟随重定向。脚本核对 `/pwa/` 首页、`/pwa/wasm/sat20wallet.wasm` 和编译器的 SHA-256 与 MIME，核对版本文件、发布清单和 Service Worker 摘要，并确认虚拟路径直接请求返回 404。
+
+- SSH 发布后未收到有效且一致的回执时，所选站可能已切换，先查线上版本，不要重发或回退。
+- 已收到回执但公网读回失败时，按提示区分已切换和同包未切换。只有本次正式站确实切换且公网核验通过，才会清理本轮交换出的旧目录。清理未确认时请核对回执中的暂存位置。
+
+<details>
+<summary>独立控制器接口参考（仅适用于原 pwa-only-release.sh 的控制器模式）</summary>
+
+日常 npm 部署只使用该脚本的本地核包功能。下列接口约定与控制器模式的验收、审批有关，不参与上述 SSH 部署。
 
 **控制器接口**：`ABS_OWNER_CTL <preflight|stage|activate|verify|rollback|status> --policy ABS_POLICY --approval ABS_APPROVAL --request-json -`。标准输入是一份 `sat20-pwa-owner-request-v1` JSON。标准输出是一份不超过 16 KiB 的 `sat20-pwa-owner-receipt-v1` JSON，回传 `ownerId, origin, scope, targetRoot, operationId, phase, status`；成功返回 0。不能打印凭据或原文件内容。操作编号必须幂等；未确认写端时只查状态，不自动复试或盲回退。
 
@@ -42,7 +45,4 @@ bash pwa-only-release.sh --apply --dist /canonical/path/to/dist \
 - `stage` 在受护的同卷 staging 重哈希并返回 `stageToken, treeSha256, releaseManifestSha256, serviceWorkerSha256`，未核一致不切换。`activate` 在 owner 持锁下复核操作、旧当前值、stage token 和 staging 的树摘要，同卷一次原子切。返回 `activeBuildId, activeTreeSha256, activeReleaseManifestSha256, activeServiceWorkerSha256`。
 - `verify` 在实际源站与边缘分别 GET 正文及 MIME，返回活动版本/三摘要，且 `originAssetsExact, edgeAssetsExact, legacyReleaseRoutes, updateControlsUnchanged, websiteUnchanged` 均为 true 才算客户端核验完成。首页不只比较 HTTP 200。恢复只按同样原子前置与已批准旧代摘要；现场抢占、失败或未知不能直接覆盖。
 
-## 已验证／未验证
-
-- 真实本地 T010903Z 制品使用 `--inspect` 读取 28 个文件，核过完整制品树、发布清单、WASM、SW 和生产 HTML 的 WASM CSP 设置；没有运行真实上线。
-- 完全本地、无网络的合成专用控制器用于验证脚本调用流、失败停、状态和回退。它不是现网控制器，也不是 PWA 验收回执。正式源站、CDN、防整站覆盖和回退仍未在现场验证。
+</details>

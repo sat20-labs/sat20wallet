@@ -64,11 +64,20 @@ export const installWalletIdentityCrossTabBoundary = (finishNetworkReload: () =>
 
 export const getWalletIdentityState = (): Readonly<WalletIdentityState> => ({ ...state })
 
+const quiesceWalletIdentity = () => {
+  state = { phase: 'QUIESCING', generation: state.generation + 1 }
+  emit()
+}
+
+export const sealWalletIdentity = () => {
+  markNetworkReload()
+  quiesceWalletIdentity()
+}
+
 export const beginWalletIdentityTransition = (networkReload = false): number => {
   if (networkReloading) return state.generation
   if (networkReload) markNetworkReload()
-  state = { phase: 'QUIESCING', generation: state.generation + 1 }
-  emit()
+  quiesceWalletIdentity()
   const token = crypto.randomUUID().replace(/-/g, '_')
   rememberCrossTabTransition(token)
   crossTabChannel?.postMessage({ type: CROSS_TAB_EVENT, token, ...(networkReload ? { networkReload } : {}) })

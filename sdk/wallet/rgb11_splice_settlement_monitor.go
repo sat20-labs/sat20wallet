@@ -283,6 +283,7 @@ func (p *Manager) settleRGBSpliceAtTip(ctx context.Context, data *SplicingDataIn
 	}
 	c.Mutex.RLock()
 	ref, err := rgbSpliceMonitorRef(c, data)
+	owner := c.LocalWallet()
 	c.Mutex.RUnlock()
 	if err != nil || ref != data.SettlementRef {
 		return errSTPRGBEvidenceMissing
@@ -331,6 +332,12 @@ func (p *Manager) settleRGBSpliceAtTip(ctx context.Context, data *SplicingDataIn
 		facts, err = p.confirmRGBSpliceTx(data.SplicingTx, pkg, op, tip)
 	}
 	if err != nil {
+		if errors.Is(err, errRGB11SpliceInPending) && data.Status == RS_SPLICINGIN_BROADCASTED &&
+			p.clientRGB11SpliceIn(own) && p.readSTPRGBIndex(c) == nil {
+			if history := p.spliceHistoryCapture(own, c, owner, pkg); history != nil {
+				history.archiveParents(p, tip, pkg)
+			}
+		}
 		return err
 	}
 	writeReceipt := func(batch db.WriteBatch) error {

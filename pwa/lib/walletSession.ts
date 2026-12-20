@@ -4,6 +4,15 @@ import { getWalletIdentityState } from './identity-boundary'
 // Never retain credentials here or restore authorization from persisted state.
 let walletSessionUnlocked = false
 let walletRuntimeUnlocked = false
+let resetting = false
+
+export const isWalletResetting = () => resetting
+
+export const sealWalletSession = () => {
+  resetting = true
+  walletSessionUnlocked = false
+  walletRuntimeUnlocked = false
+}
 
 export const isWalletSessionUnlocked = () => walletSessionUnlocked
 
@@ -35,6 +44,7 @@ const sessionIndependentMethods = new Set([
 export const walletRequestSessionGuard = (method: string): (() => void) => {
   const generation = getWalletIdentityState().generation
   const check = () => {
+    if (resetting && method !== 'release') throw new Error('Wallet reset is in progress')
     if (generation !== getWalletIdentityState().generation) {
       throw new Error('Wallet session changed; request is no longer valid')
     }

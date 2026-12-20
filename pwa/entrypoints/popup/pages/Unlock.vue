@@ -3,15 +3,39 @@
     <div class="max-w-md w-full space-y-8">
       <div class="text-center">
         <div class="flex flex-col items-center justify-center gap-2 mb-6">
-          <img src="@/assets/sat20-logo.svg" alt="ORDX" class="w-14 h-14 mb-2" />
+          <button type="button" class="mb-2 rounded" :disabled="resetUnavailable"
+            @click="tapResetLogo" @blur="resetTaps = 0">
+            <img src="@/assets/sat20-logo.svg" alt="ORDX" class="w-14 h-14" />
+          </button>
           <h1 class="text-2xl font-semibold mb-2 text-center">{{ $t('unlock.title') }}</h1>
-          <NetworkSelect :disabled="loading || biometricLoading" />
+          <NetworkSelect :disabled="loading || biometricLoading || resetOpen" />
         </div>
         <!-- <p class="text-gray-600 dark:text-gray-400 mb-4">
           {{ $t('unlock.subtitle') }}
         </p> -->
       </div>
-      <div>
+      <form v-if="resetOpen && resetNetwork" class="space-y-4" @submit.prevent="confirmLocalReset">
+        <h2 class="text-lg font-semibold">{{ t('pwaUi.localReset.title') }}</h2>
+        <p>{{ t('pwaUi.localReset.network', { network: t(`networkSelect.${resetNetworkLabels[resetNetwork]}`) }) }}</p>
+        <p>{{ t('pwaUi.localReset.warning') }}</p>
+        <p v-if="resetState !== 'idle'" role="status">
+          {{ t(resetState === 'working' ? 'pwaUi.localReset.working' : 'pwaUi.localReset.shutdownFailed') }}
+        </p>
+        <div v-if="resetState === 'idle'" class="space-y-2">
+          <label for="wallet-reset-confirmation">{{ t('pwaUi.localReset.confirmation') }}</label>
+          <Input id="wallet-reset-confirmation" v-model="resetText" autocomplete="off" :spellcheck="false" />
+          <div class="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" @click="closeLocalReset">{{ t('common.cancel') }}</Button>
+            <Button type="submit" variant="destructive" :disabled="resetText !== resetConfirmation">
+              {{ t('pwaUi.localReset.confirm') }}
+            </Button>
+          </div>
+        </div>
+        <Button v-if="resetState === 'failed'" type="button" variant="outline" @click="reloadLockPage">
+          {{ t('pwaUi.localReset.reviewAgain') }}
+        </Button>
+      </form>
+      <div v-else>
         <!-- 优先显示生物识别解锁 -->
         <div v-if="showBiometricButton && !showPasswordInput" class="space-y-6 mb-2 p-2">
           <div class="text-center mb-6">
@@ -135,13 +159,16 @@
         <Button type="button" variant="link" class="w-full" @click="router.push('/import')">
           {{ $t('pwaUi.onboarding.continuePhrase') }}
         </Button>
+        <Button v-if="showReset" type="button" variant="link" class="w-full" :disabled="resetUnavailable" @click="openLocalReset">
+          {{ t('pwaUi.localReset.entry') }}
+        </Button>
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useToast } from '@/components/ui/toast-new'
 import { Button } from '@/components/ui/button'
@@ -167,6 +194,9 @@ import { biometricService } from '@/utils/biometric'
 import { biometricCredentialManager } from '@/utils/biometricCredentials'
 import { localWalletError } from '@/lib/walletPersistence'
 import { getWalletIdentityState } from '@/lib/identity-boundary'
+import { boundWalletNetwork } from '@/lib/storage-adapter'
+import { beginLocalWalletReset } from '@/lib/network-reload'
+import { resetConfirmation, resetNetworkLabels } from '@/lib/wallet-reset'
 
 const formSchema = toTypedSchema(unlockPasswordSchema)
 
@@ -186,6 +216,50 @@ const biometricButtonText = ref(t('unlock.useBiometricUnlock'))
 const showPasswordInput = ref(false)
 
 const showPassword = ref(false)
+
+const resetTaps = ref(0)
+let lastResetTap = 0
+const showReset = ref(false)
+const resetOpen = ref(false)
+const resetText = ref('')
+const resetState = ref<'idle' | 'working' | 'failed'>('idle')
+const resetNetwork = ref(boundWalletNetwork())
+const resetUnavailable = computed(() =>
+  resetOpen.value || loading.value || biometricLoading.value || walletStore.isSwitchingNetwork || !resetNetwork.value,
+)
+
+const tapResetLogo = () => {
+  if (resetUnavailable.value || showReset.value) return
+  const now = performance.now()
+  if (now - lastResetTap > 1500) resetTaps.value = 0
+  lastResetTap = now
+  if (++resetTaps.value === 7) showReset.value = true
+}
+
+const openLocalReset = () => {
+  if (resetUnavailable.value || !showReset.value) return
+  resetText.value = ''
+  resetOpen.value = true
+}
+
+const closeLocalReset = () => {
+  if (resetState.value !== 'idle') return
+  resetText.value = ''
+  resetOpen.value = false
+}
+
+const confirmLocalReset = async () => {
+  const network = resetNetwork.value
+  if (!resetOpen.value || resetState.value !== 'idle' || !network || resetText.value !== resetConfirmation) return
+  resetState.value = 'working'
+  try {
+    await beginLocalWalletReset(network)
+  } catch {
+    resetState.value = 'failed'
+  }
+}
+
+const reloadLockPage = () => window.location.reload()
 
 const captureIdentity = () => {
   const generation = getWalletIdentityState().generation
@@ -234,7 +308,7 @@ const checkBiometricSupport = async (isCurrent: () => boolean) => {
 
 // 生物识别解锁
 const performBiometricUnlock = async () => {
-  if (biometricLoading.value || loading.value || walletStore.isSwitchingNetwork) return
+  if (resetOpen.value || biometricLoading.value || loading.value || walletStore.isSwitchingNetwork) return
   const isCurrent = captureIdentity()
   biometricLoading.value = true
 
@@ -283,7 +357,7 @@ const performBiometricUnlock = async () => {
 
 
 const onSubmit = form.handleSubmit(async (values) => {
-  if (loading.value || biometricLoading.value || walletStore.isSwitchingNetwork) return
+  if (resetOpen.value || loading.value || biometricLoading.value || walletStore.isSwitchingNetwork) return
   const isCurrent = captureIdentity()
   loading.value = true
 

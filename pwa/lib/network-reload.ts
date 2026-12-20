@@ -1,13 +1,28 @@
 import { Network } from '@/types'
 import { clearSessionDappGrants } from './authorized-origins'
-import { beginWalletIdentityTransition, getWalletIdentityState } from './identity-boundary'
-import { isWalletSessionUnlocked, setWalletRuntimeUnlocked, setWalletSessionUnlocked } from './walletSession'
+import { beginWalletIdentityTransition, getWalletIdentityState, sealWalletIdentity } from './identity-boundary'
+import { isWalletResetting, isWalletSessionUnlocked, sealWalletSession, setWalletRuntimeUnlocked, setWalletSessionUnlocked } from './walletSession'
 import { walletStorage } from './walletStorage'
+import { boundWalletNetwork } from './storage-adapter'
+import { reloadForWalletReset } from './wallet-reset'
 import walletManager from '@/utils/sat20'
 import { isRegtestBuild } from '@/utils/networkMode'
 
 let selectionPending = false
 let reloadTask: Promise<void> | undefined
+
+export const beginLocalWalletReset = async (network: Network): Promise<void> => {
+  if (isWalletResetting() || selectionPending || reloadTask || getWalletIdentityState().phase !== 'READY' ||
+    !walletStorage.getValue('hasWallet') || !walletStorage.getValue('locked') || isWalletSessionUnlocked() ||
+    boundWalletNetwork() !== network || walletStorage.getValue('network') !== network) {
+    throw new Error('The locked wallet is not ready to reset')
+  }
+  sealWalletSession()
+  sealWalletIdentity()
+  const [error] = await walletManager.release()
+  if (error) throw error
+  reloadForWalletReset(network)
+}
 
 // The identity boundary cancels requests and approvals before either tab calls this.
 export const finishNetworkReload = (): Promise<void> => {
@@ -38,7 +53,7 @@ export const selectWalletNetwork = async (network: Network): Promise<boolean> =>
     throw new Error('Unsupported network for this wallet build')
   }
   const previousNetwork = walletStorage.getValue('network')
-  if (selectionPending || reloadTask || network === previousNetwork) return false
+  if (selectionPending || reloadTask || isWalletResetting() || network === previousNetwork) return false
   const { generation, phase } = getWalletIdentityState()
   if (phase === 'REBUILDING' || phase === 'VERIFYING') {
     throw new Error('Wallet identity is changing')

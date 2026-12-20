@@ -175,8 +175,15 @@ function walletSessionFixture(globals = {}) {
   const approve = loadModule('../../store/approve.ts', {
     vue, '@/types/message': messageTypes, '@/types': typeEnums,
     '@/lib/approval-queue': { BoundedApprovalQueue }, '@/lib/identity-boundary': identity,
-    '@/lib/walletSession': session,
+    '@/lib/walletSession': session, '@/lib/walletStorage': { walletStorage },
   }).useApproveStore()
+  const resets = []
+  const networkReload = loadModule('../../lib/network-reload.ts', {
+    '@/types': typeEnums, './authorized-origins': grants, './identity-boundary': identity, './walletSession': session,
+    './walletStorage': { walletStorage }, './storage-adapter': { boundWalletNetwork: () => state.network },
+    './wallet-reset': { reloadForWalletReset: network => resets.push(network) }, '@/utils/sat20': walletManager,
+    '@/utils/networkMode': { isRegtestBuild: false },
+  }, { window: { location: { reload() {} } } })
   const store = loadModule('../../store/wallet.ts', {
     pinia: { defineStore: (_name, factory) => factory }, vue,
     '@/lib/walletStorage': { walletStorage }, '@/types': typeEnums,
@@ -186,13 +193,14 @@ function walletSessionFixture(globals = {}) {
     '@/lib/utils': { sendNetworkChangedEvent() {}, sendAccountsChangedEvent() {} },
     '@/config/wasm': { getConfig: (_env, network) => ({ network }) }, '@/lib/accountSwitchChannel': { awaitAccountChannelRefresh: (fn) => fn() },
     '@/lib/walletSession': session, '@/lib/identity-boundary': identity, '@/lib/authorized-origins': grants,
+    '@/lib/network-reload': networkReload,
     '@/lib/walletPasswordPrompt': passwordPrompt,
     '@/utils/networkMode': { isRegtestBuild: false },
     '@/utils/accountManagement': { __esModule: true, default: {
       status: async () => ({ active: true, account_id: 'root-account' }),
     } },
   }, globals).useWalletStore()
-  return { store, session, identity, grants, dappEvents, approve, calls, handlers, state, passwordPrompt,
+  return { store, session, identity, grants, dappEvents, approve, calls, handlers, state, passwordPrompt, networkReload, resets,
     wallet: walletManager.default, stp: stp.default }
 }
 
@@ -211,7 +219,8 @@ test('UI lock keeps the runtime, clears credentials/grants and rejects approvals
   assert.equal(h.state.locked, true)
   assert.equal(h.approve.queueSize.value, 0)
   assert.equal(h.approve.isVisible.value, false)
-  assert.equal(await h.grants.getMatchingDappGrant(grant.origin, scope, 'accounts:read'), null)
+  await assert.rejects(h.grants.getMatchingDappGrant(grant.origin, scope, 'accounts:read'),
+    error => error.code === 'WALLET_IDENTITY_UNAVAILABLE')
   assert.throws(() => h.identity.assertWalletIdentityReady(scope.identityGeneration))
   await assert.rejects(h.approve.showApprove({ action: 'signMessage' }), /must be unlocked/)
   assert.deepEqual(h.calls, [['clearSettingsUTXORelease']], 'UI lock only clears the Settings release challenge')
@@ -220,6 +229,9 @@ test('UI lock keeps the runtime, clears credentials/grants and rejects approvals
   assert.equal(h.state.locked, true)
   assert.equal(h.session.isWalletSessionUnlocked(), false)
   assert.deepEqual(h.calls, [['clearSettingsUTXORelease'], ['unlockWallet', 'wrong-password']])
+  assert.ifError((await h.store.unlockWallet('correct-password'))[0])
+  assert.equal(await h.grants.getMatchingDappGrant(grant.origin, scope, 'accounts:read'), null)
+  assert.equal((await h.grants.snapshotCurrentDappGrantTargets(scope.identityGeneration)).length, 0)
 })
 
 test('100 UI lock/unlock cycles only re-authenticate the existing runtime', async () => {
@@ -610,6 +622,65 @@ test('network reload persists only the target, notifies the old DApp, and preser
     }
     assert.deepEqual(writes, [['network', 'mainnet']])
   }
+})
+
+test('local reset allows only release and requires an actual shutdown receipt', async () => {
+  for (const response of [undefined, { code: 0 }]) {
+    const h = walletSessionFixture()
+    h.state.locked = true
+    h.session.setWalletSessionUnlocked(false)
+    h.handlers.release = () => response
+
+    const resetting = h.networkReload.beginLocalWalletReset('testnet')
+    const completed = response ? resetting : assert.rejects(resetting, /shutdown was not acknowledged/)
+    assert.equal((await h.wallet.start())[0]?.message, 'Wallet reset is in progress')
+    assert.equal((await h.wallet.unlockWallet('fixture'))[0]?.message, 'Wallet reset is in progress')
+    assert.deepEqual(h.calls, [['release']])
+    assert.equal(await h.networkReload.selectWalletNetwork('mainnet'), false)
+    await completed
+    assert.deepEqual(h.resets, response ? ['testnet'] : [])
+  }
+})
+
+test('a blocked local reset waits for the original requests in order', async () => {
+  const types = loadModule('../../types/index.ts')
+  const storage = loadModule('../../lib/storage-adapter.ts', {
+    '@/types': types, '@/utils/networkMode': { isRegtestBuild: false }, './walletSession': {},
+  })
+  const requests = [], progress = []
+  const { deleteWalletScope } = loadModule('../../lib/wallet-reset.ts', {
+    '@/types': types, './storage-adapter': storage,
+  }, { indexedDB: { deleteDatabase(name) {
+    const request = { name }
+    requests.push(request)
+    return request
+  } } })
+  let settled = false
+  const deletion = deleteWalletScope('testnet', blocked => progress.push(blocked)).then(result => {
+    settled = true
+    return result
+  })
+  requests[0].onblocked()
+  await Promise.resolve()
+  assert.equal(requests.length, 1)
+  assert.equal(settled, false)
+  requests[0].onsuccess()
+  await Promise.resolve()
+  assert.equal(requests.length, 2)
+  requests[1].onblocked()
+  await Promise.resolve()
+  assert.equal(settled, false)
+  assert.deepEqual(requests.map(({ name }) => name), [
+    'sat20-wallet-pwa-auth-v1-testnet4', 'sat20-wallet-pwa-v1-testnet4',
+  ])
+  requests[1].onsuccess()
+  assert.equal(await deletion, 'deleted')
+  assert.deepEqual(progress, [false, true, false, true])
+
+  const failed = deleteWalletScope('testnet', () => {})
+  requests[2].onerror()
+  assert.equal(await failed, 'failed')
+  assert.equal(requests.length, 3, 'an error does not start the wallet deletion')
 })
 
 test('regtest runtime fields never open a preferences transaction', async () => {

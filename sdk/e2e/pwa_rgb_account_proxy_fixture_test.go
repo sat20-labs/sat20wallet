@@ -287,11 +287,11 @@ func bindRGBManualColdTrace(t *testing.T) func() {
 	write("rgb_lock_view.go", func(s string, r func(string, string) string) string {
 		r("\tvar scope RGBLockScope\n\treleaseObservation := p.beginRGB11ReadObservation()\n",
 			"\tvar scope RGBLockScope\n\tvar report func()\n\tdefer func() { if report != nil { report() } }()\n\treleaseObservation := p.beginRGB11ReadObservation()\n")
-		return r("\treturn state, scope, rows, nil\n",
+		return r("\treturn state, scope, rows, complete, nil\n",
 			"\tif rgbColdTest != nil && scope.Network == \"regtest\" && scope.WalletID == rgbColdTest.wallet && scope.AccountIndex == 0 {\n"+
 				"\t\tawait := scopeState.coldStartup == rgb11ColdAwaitAccount\n"+
 				"\t\theld := scopeState.coldAligned != nil && scopeState.ReconciliationState == \"reorging\"\n"+
-				"\t\treport = func() { fmtTraceRGBView(await, held) }\n\t}\n\treturn state, scope, rows, nil\n")
+				"\t\treport = func() { fmtTraceRGBView(await, held) }\n\t}\n\treturn state, scope, rows, complete, nil\n")
 	})
 	data, err := json.Marshal(map[string]any{"Replace": files})
 	require.NoError(t, err)

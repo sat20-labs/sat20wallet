@@ -1323,7 +1323,7 @@ export async function runPwaRgbCases(t, fixture) {
         })
         assert.ok(preview.previewId && Number(preview.feeSats) > 0)
         await expect(reviewDialog.getByText(rootAddress, { exact: true })).toBeVisible()
-        await expect(reviewDialog.getByText(review.amount, { exact: true }).locator('+ dd')).toHaveText(/^25\s+PWASCOPE(?:@[A-F0-9]{4})?$/)
+        await expect(reviewDialog.getByText(review.amount, { exact: true }).locator('+ dd')).toHaveText(`25 ${issued.displayName.toUpperCase()}`)
         await expect(reviewDialog.getByText(`${preview.feeSats} sats`, { exact: true })).toBeVisible()
         const confirm = button(reviewDialog, review.confirm)
         await expect(confirm).toBeEnabled()

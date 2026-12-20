@@ -63,8 +63,12 @@ VITE_SAT20_MARKET_URL=http://localhost:3006/swap/ npm run dev
 ```bash
 npm run dev
 npm run compile
-npm run build:skip-check
+npm run build
 ```
+
+After a successful build, deploy the current `dist/` to one site with
+`npm run deploy -- test` (public test) or `npm run deploy -- prod` (production).
+See [PWA 发布说明](docs/PWA-Only-Release-Usage.md) for deployment details.
 
 Production build profiles write durable `RUNNING`/`PASSED`/`FAILED` state and a
 full log under `.build-status/`. Set `SAT20_PWA_BUILD_STATUS_DIR` to store these

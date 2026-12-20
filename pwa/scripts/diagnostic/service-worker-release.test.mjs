@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
+import { solcArtifact } from '../../config/solc-artifact.ts'
 
 const origin = 'https://wallet.test'
 const scope = `${origin}/pwa/`
@@ -40,7 +41,7 @@ const createCacheStorage = () => {
   }
 }
 
-const loadWorker = async ({ manifest: customManifest, cacheStorage = createCacheStorage(), fetch: customFetch } = {}) => {
+const loadWorker = async ({ manifest: customManifest, cacheStorage = createCacheStorage(), fetch: customFetch, solc = null } = {}) => {
   const sourcePath = new URL('../../public/service-worker.js', import.meta.url)
   let source = await readFile(sourcePath, 'utf8')
   const manifest = customManifest || {
@@ -52,6 +53,7 @@ const loadWorker = async ({ manifest: customManifest, cacheStorage = createCache
     ],
   }
   source = source
+    .replace('/* __SAT20_SOLC__ */ null', JSON.stringify(solc))
     .replace('/* __SAT20_BUILD_ASSETS__ */ []', `/* __SAT20_BUILD_ASSETS__ */ ${JSON.stringify(manifest.assets.map((asset) => asset.path))}`)
     .replace('/* __SAT20_RELEASE_MANIFEST__ */ {}', `/* __SAT20_RELEASE_MANIFEST__ */ ${JSON.stringify(manifest)}`)
 
@@ -130,6 +132,86 @@ test('cross-origin wallet queries do not extend the service worker lifetime', as
   assert.equal(worker.networkFetchCalls(), 0)
 })
 
+test('manual version check requires network while automatic checking still works offline', async () => {
+  const local = { version: '0.2.0', buildId: '20261219T131256Z', minVersion: '0.2.0', forceUpdate: false }
+  const latest = { ...local, buildId: '20261219T145521Z' }
+  const versionUrl = `${scope}version.json?channel=stable`
+  let online = () => { throw new TypeError('version source offline') }
+  const worker = await loadWorker({ fetch: (request) => {
+    assert.equal(request.cache, 'no-store')
+    return online()
+  } })
+  const releaseCache = await worker.cacheStorage.api.open(currentCacheName)
+  await releaseCache.put(`${scope}version.json`, Response.json(local))
+
+  const load = async (path, globals = {}) => {
+    const source = await readFile(new URL(path, import.meta.url), 'utf8')
+    const { outputText } = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    })
+    const exports = {}
+    vm.runInNewContext(outputText, { exports, ...globals })
+    return exports
+  }
+  const policy = await load('../../utils/versionPolicy.ts')
+  const versionPolicy = new policy.VersionPolicy(local.version, local.buildId)
+  const toasts = []
+  const requests = []
+  let updates = 0
+  const { useAppVersion } = await load('../../composables/useAppVersion.ts', {
+    require: (name) => {
+      if (name === 'vue') return { ref: (value) => ({ value }), computed: (get) => ({ get value() { return get() } }) }
+      if (name === 'vue-i18n') return { useI18n: () => ({ t: (key) => key }) }
+      if (name === '@/utils/versionPolicy') return policy
+      if (name === '@/utils/pwaVersionPolicy') return {
+        versionPolicy, policyRevision: { value: 0 }, versionUrl,
+        acceptVersionPolicy: (data) => versionPolicy.accept(data),
+      }
+      if (name === '@/components/ui/toast-new/use-toast') return { useToast: () => ({ toast: (value) => toasts.push(value) }) }
+      if (name === './usePwaUpdate') return { usePwaUpdate: () => ({ isUpdating: { value: false }, reloadApp: async () => { updates++ } }) }
+      throw new Error(`Unexpected import: ${name}`)
+    },
+    __SAT20_APP_VERSION__: local.version,
+    __SAT20_BUILD_ID__: local.buildId,
+    fetch: (url, init) => {
+      const request = new Request(url, init)
+      requests.push(request)
+      return worker.dispatch('fetch', { request })
+    },
+    console: { error: () => {} },
+  })
+  const app = useAppVersion()
+
+  assert.equal(await app.checkForUpdates(true), false)
+  assert.equal(versionPolicy.remote.buildId, local.buildId, 'automatic checking accepts the installed version offline')
+  assert.equal(new URL(requests.at(-1).url).searchParams.has('networkOnly'), false)
+  assert.equal(toasts.length, 0)
+
+  const expectManualFeedback = async (check, result, title) => {
+    toasts.length = 0
+    assert.equal(await check(), result)
+    assert.deepEqual(toasts.map((toast) => toast.title), [title])
+    const request = requests.at(-1)
+    const params = new URL(request.url).searchParams
+    assert.equal(params.get('channel'), 'stable')
+    assert.equal(params.get('networkOnly'), '1')
+    assert.equal(request.cache, 'no-store')
+    assert.equal(app.isChecking.value, false)
+  }
+  const checkFailed = 'setting.updateCheckFailed'
+  await expectManualFeedback(app.checkAndUpdate, false, checkFailed) // Offline, with installed version cached.
+  await expectManualFeedback(app.manualCheck, false, checkFailed)
+  online = () => new Response(null, { status: 503 })
+  await expectManualFeedback(app.checkAndUpdate, false, checkFailed)
+  online = () => Response.json(local)
+  await expectManualFeedback(app.checkAndUpdate, false, 'setting.latestVersionTitle')
+  assert.equal(updates, 0)
+  online = () => Response.json(latest)
+  await expectManualFeedback(app.checkAndUpdate, true, 'setting.updateAvailableTitle')
+  assert.equal(versionPolicy.remote.buildId, latest.buildId)
+  assert.equal(updates, 1)
+})
+
 test('upgrade keeps the old page and cache until the new page reports READY', async () => {
   const worker = await loadWorker()
   await seedReleaseCache(worker.cacheStorage, oldCacheName, '0.1.37-old-build', 'old asset')
@@ -146,10 +228,19 @@ test('upgrade keeps the old page and cache until the new page reports READY', as
   assert.equal(await worker.cacheStorage.api.has(obsoleteCacheName), true, 'no old cache is cleaned before READY')
   assert.ok(await control.match(`${origin}/pwa/__sat20_pending_release__`), 'upgrade transition must be recorded')
 
-  const navigationRequest = new Request(`${origin}/pwa/`)
-  Object.defineProperty(navigationRequest, 'mode', { value: 'navigate' })
-  const navigation = await worker.dispatch('fetch', { request: navigationRequest })
-  assert.match(await (await navigation).text(), /new page/, 'pending reload must boot the target release')
+  const navigate = (path) => {
+    const request = new Request(scope + path)
+    Object.defineProperty(request, 'mode', { value: 'navigate' })
+    return worker.dispatch('fetch', { request })
+  }
+  assert.equal(await navigate('other'), undefined)
+  assert.equal(worker.networkFetchCalls(), 0)
+  for (const path of ['#/wallet', 'index.html']) {
+    const before = worker.networkFetchCalls()
+    const navigation = await navigate(path)
+    assert.equal(await navigation.text(), `<meta name="sat20-release" content="${releaseId}">`)
+    assert.equal(worker.networkFetchCalls(), before + 1, 'only remote control may use the network')
+  }
   const targetAsset = await worker.dispatch('fetch', {
     request: new Request(`${origin}/pwa/assets/new.js`),
   })
@@ -220,6 +311,14 @@ test('missing hashed and manifest resources fail without network fallback', asyn
   })
   assert.equal((await missingWasm).status, 503)
   assert.equal(worker.networkFetchCalls(), 0)
+  const current = await worker.cacheStorage.api.open(currentCacheName)
+  await current.put(scope, new Response('root alias'))
+  await current.delete(scope + 'index.html')
+  await seedReleaseCache(worker.cacheStorage, oldCacheName, '0.1.37-old-build')
+  const request = new Request(scope)
+  Object.defineProperty(request, 'mode', { value: 'navigate' })
+  assert.equal((await worker.dispatch('fetch', { request })).status, 503)
+  assert.equal(worker.networkFetchCalls(), 1, 'missing shell must not fetch HTML')
 })
 
 const deferred = () => {
@@ -253,6 +352,102 @@ const releaseFixture = (id, beforeScript = async () => {}) => {
   }
   return { manifest, fetch, scriptPath, script }
 }
+
+test('solc virtual module requires the current build and verified uncached bytes', async () => {
+  const pin = solcArtifact('new-build')
+  assert.equal(pin.path, '/solc-0.8.36-bkLe_NDp.js')
+  assert.equal(pin.mime, 'text/javascript')
+  assert.equal(pin.size, 9_332_417)
+  assert.equal(pin.sha256, '575d4ddf13c3e7c35c665e266acaf0985de96be12e78b485b0c9f2477a0a4125')
+  assert.equal(pin.virtualPath, `/assets/solc-0.8.36-new-build-${pin.sha256}.mjs`)
+
+  // Use a tiny module in place of the separately deployed artifact.
+  const body = 'export default 1'
+  const sha256 = createHash('sha256').update(body).digest('hex')
+  const solc = { ...pin, sha256, size: body.length, virtualPath: pin.virtualPath.replace(pin.sha256, sha256) }
+  const url = `${origin}/pwa${solc.virtualPath}`
+  const real = `${origin}/pwa${pin.path}`
+  const fixture = releaseFixture(releaseId)
+  const requests = []
+  const moduleResponse = (text = body, mime = pin.mime, status = 200) =>
+    new Response(text, { status, headers: { 'Content-Type': mime } })
+  let respond = moduleResponse
+  const sw = await loadWorker({ manifest: fixture.manifest, solc, fetch: (request) => {
+    if (request.url !== real) return fixture.fetch(request)
+    requests.push(request)
+    return respond()
+  } })
+  const get = (target, worker = sw) => worker.dispatch('fetch', { request: new Request(target) })
+  await sw.dispatch('install')
+  assert.equal(requests.length, 0)
+  const before = sw.networkFetchCalls()
+  assert.equal(await get(url.replace(origin, 'https://other.test')), undefined)
+  assert.equal(await sw.dispatch('fetch', { request: new Request(url, { method: 'POST' }) }), undefined)
+  for (const other of [url + '?v=1', url.replace('new-build', 'old-build'), url.replace(sha256, pin.sha256),
+    scope + 'assets/missing.js', scope + 'wasm/missing.wasm']) {
+    assert.equal((await get(other)).status, 404)
+  }
+  assert.equal((await get(origin + '/pwa' + fixture.scriptPath)).status, 200)
+  assert.equal(sw.networkFetchCalls(), before)
+  const old = await loadWorker()
+  assert.equal((await get(url, old)).status, 404)
+  assert.equal(old.networkFetchCalls(), 0)
+
+  const source = await readFile(new URL('../../workers/solc.worker.ts', import.meta.url), 'utf8')
+  const { outputText } = ts.transpileModule(source.replace('import.meta.env.BASE_URL', "'/pwa/'"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  })
+  let imports = 0
+  let responses = 0
+  const compile = async (controller) => {
+    let reply
+    const self = { location: { origin }, postMessage: (value) => { reply = value } }
+    // Model dynamic import at the SW response boundary, without executing remote code.
+    vm.runInNewContext(outputText, {
+      self, URL, navigator: { serviceWorker: { controller } }, __SAT20_SOLC_PATH__: solc.virtualPath,
+      require: async (path) => {
+        imports++
+        assert.equal(origin + path, url)
+        const response = await get(url)
+        responses++
+        assert.equal(response.headers.get('Content-Type'), pin.mime)
+        assert.equal(response.headers.get('Cache-Control'), 'no-store')
+        assert.equal(await response.text(), body)
+        return { default: { version: () => '0.8.36', compile: (input) => input } }
+      },
+    })
+    await self.onmessage({ data: { id: 0, input: null } })
+    assert.equal(reply, undefined)
+    await self.onmessage({ data: { id: 1, input: '{}' } })
+    return reply
+  }
+  assert.match((await compile(null)).error, /controlling service worker/)
+  assert.equal(imports, 0)
+  assert.equal(sw.networkFetchCalls(), before)
+  assert.equal((await compile({})).output, '{}')
+  assert.equal(sw.networkFetchCalls(), before + 1)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].redirect, 'error')
+  assert.equal(requests[0].credentials, 'omit')
+  assert.equal(requests[0].cache, 'no-store')
+  for (const failure of [
+    () => moduleResponse(body, pin.mime, 206),
+    () => Object.defineProperty(moduleResponse(), 'redirected', { value: true }),
+    () => moduleResponse(body, 'application/javascript'),
+    () => moduleResponse(body + ' '),
+    () => moduleResponse('export default 2'),
+    () => { throw new Error('network error') },
+  ]) {
+    respond = failure
+    const calls = sw.networkFetchCalls()
+    assert.ok((await compile({})).error)
+    assert.equal(sw.networkFetchCalls(), calls + 1)
+    assert.equal(responses, 1, 'failed verification must reject before handing a response to import')
+  }
+  for (const cache of sw.cacheStorage.stores.values()) {
+    assert.equal(cache.has(url) || cache.has(real), false)
+  }
+})
 
 test('installed release serves matching HTML, JS and WASM online and offline without rollback controls', async () => {
   const oldId = '0.1.37-old-build'
@@ -407,18 +602,28 @@ test('170258 READY preserves 171805 installation and subsequent HTML/JS across r
   assert.equal(await storage.api.has(cacheName(latestId)), true)
 })
 
-const updateWorker = (state) => {
+const updateTarget = { version: '0.1.39', buildId: '20260912T090000Z', minVersion: '0.1.0', forceUpdate: false }
+const updateTargetId = `${updateTarget.version}-${updateTarget.buildId}`
+const updateWorker = (state, releaseId = updateTargetId) => {
   const listeners = new Set()
+  const messages = []
   const observed = deferred()
   const requested = deferred()
   const worker = {
     state,
+    releaseId,
     addEventListener: (_, listener) => {
       listeners.add(listener)
       observed.resolve()
     },
     removeEventListener: (_, listener) => listeners.delete(listener),
-    postMessage: (message) => {
+    postMessage: (message, [reply] = []) => {
+      messages.push(message.type)
+      if (message.type === 'GET_RELEASE_STATE') {
+        reply.postMessage({ releaseId: worker.releaseId })
+        reply.close()
+        return
+      }
       assert.equal(message.type, 'SAT20_ACTIVATE_UPDATE')
       requested.resolve()
     },
@@ -427,10 +632,39 @@ const updateWorker = (state) => {
     worker.state = next
     for (const listener of [...listeners]) listener()
   }
-  return { worker, observed, requested, change, listeners }
+  return { worker, observed, requested, change, listeners, messages }
 }
 
-const loadUpdater = async (registration, { remote, signal } = {}) => {
+const updateRegistration = (workers = {}, check = async () => {}) => {
+  const listeners = new Set()
+  const checking = deferred()
+  let checks = 0
+  const registration = {
+    installing: null, waiting: null, active: null, ...workers,
+    addEventListener: (_, callback) => listeners.add(callback),
+    removeEventListener: (_, callback) => listeners.delete(callback),
+    update: () => { checks++; checking.resolve(); return check() },
+  }
+  return {
+    registration, listeners, checking, checks: () => checks,
+    startInstall: (next) => {
+      registration.installing = next.worker
+      for (const callback of [...listeners]) callback()
+    },
+    finishInstall: (next) => {
+      registration.installing = null
+      registration.waiting = next.worker
+      next.change('installed')
+    },
+    activate: (next, state = 'activated') => {
+      registration.waiting = null
+      registration.active = next.worker
+      next.change(state)
+    },
+  }
+}
+
+const loadUpdater = async (registration, { remote = updateTarget, deadlineError } = {}) => {
   const en = JSON.parse(await readFile(new URL('../../locales/en.json', import.meta.url), 'utf8'))
   const i18n = createI18n({ legacy: false, locale: 'en', messages: { en } })
   const source = await readFile(new URL('../../composables/usePwaUpdate.ts', import.meta.url), 'utf8')
@@ -447,10 +681,15 @@ const loadUpdater = async (registration, { remote, signal } = {}) => {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText, { exports: policyExports })
   const policyRevision = { value: 0 }
-  const versionPolicy = new policyExports.VersionPolicy('0.1.38', '20260912T083628Z', () => { policyRevision.value++ })
+  const writeGate = deferred()
+  const versionPolicy = new policyExports.VersionPolicy('0.1.38', '20260912T083628Z', () => {
+    policyRevision.value++
+    if (versionPolicy.updating) writeGate.resolve()
+  })
   if (remote) versionPolicy.accept(remote)
   const document = { title: '', body: { innerHTML: '' } }
-  let closeCalls = 0
+  let reloadCalls = 0
+  const deadlines = []
   vm.runInNewContext(outputText, {
     exports,
     require: (name) => {
@@ -461,42 +700,67 @@ const loadUpdater = async (registration, { remote, signal } = {}) => {
       throw new Error(`Unexpected import: ${name}`)
     },
     navigator: { language: 'en', serviceWorker: { getRegistration: async () => registration } },
-    window: { close: () => { closeCalls++ } },
+    window: { location: { reload: () => { reloadCalls++ } } },
     document,
     console,
     MessageChannel,
-    AbortSignal: signal ? { timeout: () => signal } : AbortSignal,
+    AbortSignal: { timeout(ms) {
+      assert.equal(ms, 60000)
+      if (deadlineError) throw deadlineError
+      const controller = new AbortController()
+      deadlines.push(controller)
+      return controller.signal
+    } },
   })
-  return { updater: exports.usePwaUpdate(), document, versionPolicy, closeCalls: () => closeCalls }
+  return { updater: exports.usePwaUpdate(), anotherUpdater: exports.usePwaUpdate(), document,
+    versionPolicy, writeGate, deadlines, reloadCalls: () => reloadCalls }
 }
 
-test('update waits for the selected installing worker to activate before showing restart', { timeout: 5000 }, async () => {
+test('slow install outlives discovery and drains writes only before activating the requested release', { timeout: 5000 }, async (t) => {
   const selected = updateWorker('installing')
-  const registration = { installing: selected.worker, waiting: null, update: async () => {} }
-  const ui = await loadUpdater(registration)
+  const queued = deferred()
+  t.after(() => queued.resolve())
+  const sw = updateRegistration({}, () => queued.promise)
+  const ui = await loadUpdater(sw.registration)
+  const updating = ui.updater.reloadApp()
+  await sw.checking.promise
+  assert.equal(ui.updater.updateStatus.value, 'setting.updating')
+  sw.startInstall(selected)
+  await selected.observed.promise
+  assert.equal(ui.updater.updateStatus.value, 'setting.updateInstalling')
+  assert.equal(ui.deadlines.length, 1)
+  ui.deadlines[0].abort()
+  await ui.anotherUpdater.reloadApp()
+  assert.equal(sw.checks(), 1, 'another UI entrance must join the busy state, not start another update')
+  assert.equal(ui.updater.isUpdating.value, true)
+  assert.equal(ui.versionPolicy.updating, false)
+  assert.equal(ui.updater.isWaitingForOperations.value, false)
+  // A later version check must not change the target picked by the original click.
+  ui.versionPolicy.accept({ ...updateTarget, buildId: '20260912T091500Z' })
   const finishWrite = ui.versionPolicy.begin(false)
   const finishRead = ui.versionPolicy.begin(true)
-  const updating = ui.updater.reloadApp()
-  assert.equal(ui.updater.isWaitingForOperations.value, true)
+  sw.finishInstall(selected)
+  await ui.writeGate.promise
+  assert.equal(ui.updater.updateStatus.value, 'setting.updateWaitingOperations')
+  assert.equal(ui.deadlines.length, 2)
+  assert.equal(selected.messages.includes('SAT20_ACTIVATE_UPDATE'), false)
+  assert.throws(() => ui.versionPolicy.begin(false), /update required/)
   finishWrite()
-  await selected.observed.promise
-  assert.equal(ui.updater.isWaitingForOperations.value, false)
-  // Do not silently switch to a different worker while awaiting installation.
-  registration.waiting = updateWorker('activated').worker
-  selected.change('installed')
   await selected.requested.promise
   assert.equal(ui.document.body.innerHTML, '')
-  assert.equal(ui.closeCalls(), 0)
-  selected.change('activating')
+  assert.equal(ui.reloadCalls(), 0)
+  sw.activate(selected, 'activating')
   await new Promise(setImmediate)
   assert.equal(ui.document.body.innerHTML, '')
+  assert.equal(ui.reloadCalls(), 0)
   assert.equal(ui.updater.isUpdating.value, true)
   selected.change('activated')
   await updating
   finishRead()
-  assert.match(ui.document.body.innerHTML, /Update ready/)
-  assert.equal(ui.closeCalls(), 1)
+  assert.equal(ui.document.body.innerHTML, '')
+  assert.equal(ui.reloadCalls(), 1)
   assert.equal(selected.listeners.size, 0)
+  assert.equal(sw.listeners.size, 0)
 })
 
 test('update prefers the newly installing worker over an older waiting release', { timeout: 5000 }, async () => {
@@ -504,36 +768,86 @@ test('update prefers the newly installing worker over an older waiting release',
   let staleRequested = false
   stale.worker.postMessage = () => { staleRequested = true }
   const selected = updateWorker('installing')
-  const registration = { installing: selected.worker, waiting: stale.worker, update: async () => {} }
-  const ui = await loadUpdater(registration)
+  const sw = updateRegistration({ installing: selected.worker, waiting: stale.worker })
+  const ui = await loadUpdater(sw.registration)
   const updating = ui.updater.reloadApp()
   await selected.observed.promise
-  selected.change('installed')
+  assert.equal(sw.checks(), 0)
+  sw.finishInstall(selected)
   await selected.requested.promise
   assert.equal(staleRequested, false)
-  selected.change('activated')
+  sw.activate(selected)
   await updating
-  assert.equal(ui.closeCalls(), 1)
+  assert.equal(ui.reloadCalls(), 1)
   assert.equal(selected.listeners.size, 0)
 })
 
-test('redundant update worker fails without showing restart', async (t) => {
+test('an unresponsive waiting worker cannot block the one check for the requested build', { timeout: 5000 }, async () => {
+  const stale = updateWorker('installed', '0.1.39-20260912T085900Z')
+  stale.worker.postMessage = (message) => { stale.messages.push(message.type) }
+  const selected = updateWorker('installing')
+  const sw = updateRegistration({ waiting: stale.worker }, async () => sw.startInstall(selected))
+  const ui = await loadUpdater(sw.registration)
+  const updating = ui.updater.reloadApp()
+  await selected.observed.promise
+  assert.deepEqual(stale.messages, [])
+  assert.equal(sw.checks(), 1)
+  sw.finishInstall(selected)
+  await selected.requested.promise
+  sw.activate(selected)
+  await updating
+  assert.equal(ui.reloadCalls(), 1)
+})
+
+test('missing or unverifiable update workers do not report installation', async (t) => {
+  for (const [name, check, expected, expire] of [
+    ['no worker', async () => {}, /No new PWA update worker/, false],
+    ['browser rejects the check', async () => { throw new Error('worker script unavailable') }, /script unavailable/, false],
+    ['discovery deadline', () => new Promise(() => {}), /did not finish in time/, true],
+  ]) {
+    await t.test(name, { timeout: 5000 }, async () => {
+      const sw = updateRegistration({}, check)
+      const ui = await loadUpdater(sw.registration)
+      const failed = assert.rejects(ui.updater.reloadApp(), expected)
+      await sw.checking.promise
+      assert.equal(ui.updater.updateStatus.value, 'setting.updating')
+      if (expire) ui.deadlines[0].abort()
+      await failed
+      assert.equal(ui.versionPolicy.updating, false)
+      assert.equal(ui.updater.isUpdating.value, false)
+      assert.equal(ui.reloadCalls(), 0)
+      assert.equal(sw.checks(), 1)
+      assert.equal(sw.listeners.size, 0)
+    })
+  }
+})
+
+test('missing timeout support does not leave the shared update state busy', async () => {
+  const sw = updateRegistration()
+  const ui = await loadUpdater(sw.registration, { deadlineError: new Error('timeout unavailable') })
+  await assert.rejects(ui.updater.reloadApp(), /timeout unavailable/)
+  assert.equal(ui.anotherUpdater.isUpdating.value, false)
+  assert.equal(ui.versionPolicy.updating, false)
+  assert.equal(sw.checks(), 0)
+})
+
+test('redundant update worker leaves the page intact without reload', async (t) => {
   for (const state of ['installing', 'installed']) {
     await t.test(state, { timeout: 5000 }, async () => {
       const selected = updateWorker(state)
-      const registration = {
+      const sw = updateRegistration({
         installing: state === 'installing' ? selected.worker : null,
         waiting: state === 'installed' ? selected.worker : null,
-        update: async () => {},
-      }
-      const ui = await loadUpdater(registration)
+      })
+      const ui = await loadUpdater(sw.registration)
       const failure = assert.rejects(ui.updater.reloadApp(), /redundant/)
       await (state === 'installed' ? selected.requested.promise : selected.observed.promise)
+      if (state === 'installing') ui.deadlines[0].abort()
       selected.change('redundant')
       await failure
       assert.equal(ui.updater.isUpdating.value, false)
       assert.equal(ui.document.body.innerHTML, '')
-      assert.equal(ui.closeCalls(), 0)
+      assert.equal(ui.reloadCalls(), 0)
       assert.equal(selected.listeners.size, 0)
     })
   }
@@ -541,43 +855,115 @@ test('redundant update worker fails without showing restart', async (t) => {
 
 test('update observes activation before posting the activation request', { timeout: 5000 }, async () => {
   const selected = updateWorker('installed')
-  selected.worker.postMessage = () => selected.change('activated')
-  const ui = await loadUpdater({ waiting: selected.worker, update: async () => {} })
+  const sw = updateRegistration({ waiting: selected.worker })
+  const postMessage = selected.worker.postMessage
+  selected.worker.postMessage = (message, ports) => {
+    postMessage(message, ports)
+    if (message.type === 'SAT20_ACTIVATE_UPDATE') {
+      sw.activate(selected)
+    }
+  }
+  const ui = await loadUpdater(sw.registration)
   await ui.updater.reloadApp()
-  assert.equal(ui.closeCalls(), 1)
+  assert.equal(ui.reloadCalls(), 1)
+  assert.equal(sw.checks(), 1)
   assert.equal(selected.listeners.size, 0)
 })
 
-test('an already activated update can restart the old page only for the expected release', { timeout: 5000 }, async () => {
-  const remote = { version: '0.1.39', buildId: '20260912T090000Z', minVersion: '0.1.0', forceUpdate: false }
-  const active = {
-    postMessage(message, [reply]) {
-      assert.equal(message.type, 'GET_RELEASE_STATE')
-      reply.postMessage({ releaseId: active.releaseId })
-      reply.close()
-    },
-    releaseId: '0.1.38-20260912T083628Z',
-  }
-  const { updater, closeCalls } = await loadUpdater({ active, update: async () => {} }, { remote })
+test('an already active worker can match the requested build even with a known stale waiting worker', { timeout: 5000 }, async () => {
+  const active = updateWorker('activated', '0.1.39-20260912T085900Z')
+  const stale = updateWorker('installed', '0.1.39-20260912T091500Z')
+  const sw = updateRegistration({ active: active.worker, waiting: stale.worker })
+  const { updater, reloadCalls } = await loadUpdater(sw.registration)
   await assert.rejects(updater.reloadApp(), /No new PWA update worker/)
-  assert.equal(closeCalls(), 0)
-  active.releaseId = '0.1.39-20260912T090000Z'
+  assert.equal(reloadCalls(), 0)
+  sw.registration.active = updateWorker('activated').worker
   await updater.reloadApp()
-  assert.equal(closeCalls(), 1)
+  assert.equal(reloadCalls(), 1)
+  assert.equal(sw.checks(), 2)
+  assert.deepEqual(stale.messages, ['GET_RELEASE_STATE', 'GET_RELEASE_STATE'])
+})
+
+test('an observed install with a different build never activates or reloads', { timeout: 5000 }, async () => {
+  const selected = updateWorker('installing', '0.1.39-20260912T100000Z')
+  const sw = updateRegistration({ installing: selected.worker })
+  const ui = await loadUpdater(sw.registration)
+  const failed = assert.rejects(ui.updater.reloadApp(), /No new PWA update worker/)
+  await selected.observed.promise
+  sw.finishInstall(selected)
+  await failed
+  assert.deepEqual(selected.messages, ['GET_RELEASE_STATE'])
+  assert.equal(sw.checks(), 0)
+  assert.equal(ui.reloadCalls(), 0)
+  assert.equal(ui.updater.isUpdating.value, false)
+  assert.equal(ui.document.body.innerHTML, '')
+})
+
+test('replacing the selected waiting worker while writes drain leaves the old page intact', { timeout: 5000 }, async () => {
+  const selected = updateWorker('installed')
+  const replacement = updateWorker('installed')
+  const sw = updateRegistration({ waiting: selected.worker })
+  const ui = await loadUpdater(sw.registration)
+  const finish = ui.versionPolicy.begin(false)
+  const failed = assert.rejects(ui.updater.reloadApp(), /No new PWA update worker/)
+  await ui.writeGate.promise
+  sw.registration.waiting = replacement.worker
+  finish()
+  await failed
+  assert.deepEqual(selected.messages, ['GET_RELEASE_STATE'])
+  assert.equal(replacement.messages.length, 0)
+  assert.equal(ui.updater.isUpdating.value, false)
+  assert.equal(ui.versionPolicy.updating, false)
+  assert.equal(ui.reloadCalls(), 0)
+})
+
+test('a matching release reply cannot reload after its worker becomes redundant', { timeout: 5000 }, async () => {
+  const selected = updateWorker('activated')
+  const requested = deferred()
+  const postMessage = selected.worker.postMessage
+  let reads = 0
+  selected.worker.postMessage = (message, [reply]) => {
+    assert.equal(message.type, 'GET_RELEASE_STATE')
+    if (++reads === 1) postMessage(message, [reply])
+    else requested.resolve(reply)
+  }
+  const sw = updateRegistration({ active: selected.worker })
+  const ui = await loadUpdater(sw.registration)
+  const failed = assert.rejects(ui.updater.reloadApp(), /No new PWA update worker/)
+  const reply = await requested.promise
+  selected.change('redundant')  // The registration still refers to this object.
+  reply.postMessage({ releaseId: updateTargetId })
+  reply.close()
+  await failed
+  assert.equal(ui.reloadCalls(), 0)
+  assert.equal(ui.updater.isUpdating.value, false)
+})
+
+test('a stale update action for the already running release does not reload', async () => {
+  const remote = { ...updateTarget, version: '0.1.38', buildId: '20260912T083628Z' }
+  const { worker: active } = updateWorker('activated', `${remote.version}-${remote.buildId}`)
+  const sw = updateRegistration({ active })
+  const { updater, reloadCalls } = await loadUpdater(sw.registration, { remote })
+  await assert.rejects(updater.reloadApp(), /No new PWA update worker/)
+  assert.equal(reloadCalls(), 0)
+  assert.equal(updater.isUpdating.value, false)
 })
 
 test('update timeout releases the write gate while a dispatched operation can still finish', { timeout: 5000 }, async () => {
-  const controller = new AbortController()
-  const { updater, versionPolicy, closeCalls } = await loadUpdater({}, { signal: controller.signal })
+  const selected = updateWorker('installed')
+  const sw = updateRegistration({ waiting: selected.worker })
+  const { updater, versionPolicy, reloadCalls, writeGate, deadlines } = await loadUpdater(sw.registration)
   const finish = versionPolicy.begin(false)
   const failed = assert.rejects(updater.reloadApp(), /did not finish in time/)
   assert.equal(updater.isUpdating.value, true)
-  controller.abort()
+  await writeGate.promise
+  deadlines[1].abort()
   await failed
   assert.equal(updater.isUpdating.value, false)
   assert.equal(versionPolicy.activeWrites, 1)
   versionPolicy.begin(false)()
   finish()
   assert.equal(versionPolicy.activeWrites, 0)
-  assert.equal(closeCalls(), 0)
+  assert.equal(reloadCalls(), 0)
+  assert.deepEqual(selected.messages, ['GET_RELEASE_STATE'])
 })

@@ -551,6 +551,7 @@
   },
   "setting": {
     "versionWriteBlocked": "需要升级：已暂停新的钱包写操作，仍可读取和解锁。",
+    "updateInstalling": "正在下载并安装更新…",
     "updateWaitingOperations": "正在等待已发出的钱包操作完成。",
     "updateActivating": "正在激活新版钱包…",
     "title": "系统设置",
@@ -2247,6 +2248,22 @@
       "lockErrorMessage": "没有取得独占钱包锁。本页没有打开钱包数据。",
       "startErrorMessage": "钱包启动失败。刷新本页后重试。",
       "retry": "刷新并重试"
+    },
+    "localReset": {
+      "entry": "重置本地钱包",
+      "title": "重置当前网络的钱包",
+      "network": "当前网络：{network}",
+      "warning": "这会清除当前网络的本地钱包和本地授权。未备份的本地 RGB 数据将无法恢复。",
+      "confirmation": "输入「清空」以确认",
+      "confirm": "清空本地钱包",
+      "working": "正在准备清理本地钱包数据…",
+      "shutdownFailed": "未确认钱包已安全退出。请返回解锁页重新确认。",
+      "incomplete": "未确认清理完成。部分本地数据可能已清除，请重新确认以完成清理。",
+      "databaseBlocked": "钱包数据库仍被占用。请关闭其他钱包窗口，当前清理会继续等待。",
+      "instanceBusy": "另一个页面持有钱包锁。请关闭该页面，再重新确认。",
+      "networkChanged": "已确认的网络不可用或已切换。本次没有继续清理。",
+      "reviewAgain": "返回确认",
+      "openWallet": "打开当前网络钱包"
     },
     "approvalTitles": {
       "authorization": "授权请求",

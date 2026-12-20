@@ -3,11 +3,13 @@ const CONTROL_CACHE = 'sat20-wallet-control-v1'
 const APP_BASE = new URL(self.registration.scope).pathname.replace(/\/$/, '')
 const withBase = (path) => `${APP_BASE}${path}`
 
-// Both markers are replaced in dist/service-worker.js after Vite has emitted
+// These markers are replaced in dist/service-worker.js after Vite has emitted
 // the complete production bundle. A missing marker fails the build.
 const BUILD_ASSET_PATHS = /* __SAT20_BUILD_ASSETS__ */ []
 const RELEASE_MANIFEST = /* __SAT20_RELEASE_MANIFEST__ */ {}
 const RELEASE_ID = RELEASE_MANIFEST.releaseId || 'unbuilt'
+const SOLC = /* __SAT20_SOLC__ */ null
+const SOLC_URL = SOLC && new URL(withBase(SOLC.virtualPath), self.location.origin).href
 const CURRENT_CACHE = `${CACHE_PREFIX}${RELEASE_ID}`
 const ACTIVE_RELEASE_KEY = withBase('/__sat20_active_release__')
 const PENDING_RELEASE_KEY = withBase('/__sat20_pending_release__')
@@ -45,6 +47,26 @@ const versionedUrl = (path) => {
 }
 
 const cacheKey = (path) => new Request(new URL(withBase(path), self.location.origin))
+
+// Serve only the bytes we verified. The optional compiler never enters a release cache.
+const fetchVerifiedSolc = async () => {
+  const response = await fetch(new Request(new URL(withBase(SOLC.path), self.location.origin), {
+    redirect: 'error',
+    credentials: 'omit',
+    cache: 'no-store',
+  }))
+  if (response.status !== 200 || response.redirected ||
+      normalizeMime(response.headers.get('content-type')) !== SOLC.mime) {
+    throw new Error('Unexpected Solidity compiler response')
+  }
+  const bytes = await response.arrayBuffer()
+  if (bytes.byteLength !== SOLC.size || await sha256Hex(bytes) !== SOLC.sha256) {
+    throw new Error('Solidity compiler integrity check failed')
+  }
+  return new Response(bytes, {
+    headers: { 'Content-Type': SOLC.mime, 'Cache-Control': 'no-store' },
+  })
+}
 
 const fetchVerifiedReleaseAsset = async (asset) => {
   const response = await fetch(new Request(versionedUrl(asset.path), { cache: 'reload' }))
@@ -233,29 +255,6 @@ const protectedReleasePaths = new Set([
 const isHashedReleaseNamespace = (pathname) =>
   pathname.startsWith(`${withBase('/assets')}/`) || pathname.startsWith(`${withBase('/wasm')}/`)
 
-const networkFirstNavigation = async (request) => {
-  const cache = await caches.open(CURRENT_CACHE)
-  try {
-    const response = await fetch(new Request(request, { cache: 'no-store' }))
-    if (!response.ok) throw new Error(`navigation returned HTTP ${response.status}`)
-    const html = await response.clone().text()
-    const releaseMarker = `name="sat20-release" content="${RELEASE_ID}"`
-    if (!html.includes(releaseMarker)) {
-      throw new Error('network HTML belongs to a different release')
-    }
-    await cache.put(cacheKey('/index.html'), response.clone())
-    await cache.put(cacheKey('/'), response.clone())
-    return response
-  } catch {
-    const cached = await cache.match(cacheKey('/index.html')) || await cache.match(cacheKey('/'))
-    if (cached) return cached
-    return new Response('SAT20 Wallet release is unavailable', {
-      status: 503,
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-    })
-  }
-}
-
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return
   const requestUrl = new URL(event.request.url)
@@ -264,19 +263,30 @@ self.addEventListener('fetch', (event) => {
   if (requestUrl.origin !== self.location.origin) return
 
   if (event.request.mode === 'navigate') {
+    if (requestUrl.pathname !== withBase('/') && requestUrl.pathname !== withBase('/index.html')) return
     event.respondWith((async () => {
       const control = await applyRemoteControl()
       if (control === 'disabled') return fetch(event.request)
-      return networkFirstNavigation(event.request)
+      const cache = await caches.open(CURRENT_CACHE)
+      const shell = await cache.match(cacheKey('/index.html'))
+      return shell || new Response('SAT20 Wallet release is unavailable', {
+        status: 503,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      })
     })())
     return
   }
 
+  if (requestUrl.href === SOLC_URL) {
+    event.respondWith(fetchVerifiedSolc())
+    return
+  }
+
   if (requestUrl.pathname === withBase('/version.json')) {
-    event.respondWith(
-      fetch(new Request(event.request, { cache: 'no-store' }))
-        .catch(() => cachedResponseFor(requestUrl))
-    )
+    const network = fetch(new Request(event.request, { cache: 'no-store' }))
+    event.respondWith(requestUrl.searchParams.get('networkOnly') === '1'
+      ? network
+      : network.catch(() => cachedResponseFor(requestUrl)))
     return
   }
 

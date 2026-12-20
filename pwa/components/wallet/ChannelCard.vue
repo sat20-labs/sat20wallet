@@ -28,7 +28,7 @@
       <Button variant="outline" size="sm" @click="channelStore.refreshChannelFunding()">{{ $t('common.refresh') }}</Button>
     </div>
     <template v-else-if="!channel && fundingView && !['closed', 'staked', 'active', 'public'].includes(fundingView.state)">
-      <p v-if="fundingView.state !== 'open' && fundingView.state !== 'unchecked'" class="text-sm text-muted-foreground" role="status">
+      <p v-if="!['open', 'unchecked', 'unanchored'].includes(fundingView.state)" class="text-sm text-muted-foreground" role="status">
         {{ fundingView.reason || $t(`walletChannel.${fundingView.state}`) }}
       </p>
       <Button v-if="fundingReviewLabel" :disabled="fundingLoading || loading" :aria-busy="loading" @click="reviewFunding">
@@ -127,7 +127,7 @@
           <Label>{{ $t('walletComponents.channelDetails') }}</Label>
           <div class="rounded-lg border p-3 space-y-2">
             <div class="flex justify-between text-sm">
-              <span class="text-muted-foreground">{{ $t('walletComponents.fundingAmount') }}</span>
+              <span class="text-muted-foreground">{{ reuseFunding ? (locale.startsWith('zh') ? '复用通道地址上的白聪' : 'Use existing channel BTC') : $t('walletComponents.fundingAmount') }}</span>
               <span class="font-medium">{{ confirmAmount }} sats</span>
             </div>
             <div class="flex justify-between text-sm">
@@ -152,20 +152,20 @@
             </div>
             <div class="flex justify-between text-sm">
               <span class="text-muted-foreground">{{ $t('walletComponents.networkFee') }}</span>
-              <span class="font-medium">{{ feePreview?.estimatedNetworkFee ?? '-' }} sats</span>
+              <span class="font-medium">{{ feePreview?.estimatedNetworkFee ?? (reuseFunding ? 0 : '-') }} sats</span>
             </div>
             <div class="flex justify-between text-sm">
               <span class="text-muted-foreground">{{ $t('walletComponents.requiredInput') }}</span>
-              <span class="font-medium">{{ feePreview?.requiredInputSats ?? '-' }} sats</span>
+              <span class="font-medium">{{ feePreview?.requiredInputSats ?? (reuseFunding ? 0 : '-') }} sats</span>
             </div>
             <div v-if="feePreview?.validationError" class="text-sm text-destructive">
               {{ feePreview.validationError }}
             </div>
-            <div class="flex justify-between text-sm">
+            <div v-if="!reuseFunding" class="flex justify-between text-sm">
               <span class="text-muted-foreground">{{ $t('walletComponents.btcFeeRate') }}</span>
               <span class="font-medium">{{ btcFeeRate }} sat/vB</span>
             </div>
-            <p class="text-xs text-muted-foreground">
+            <p v-if="!reuseFunding" class="text-xs text-muted-foreground">
               {{ $t('walletComponents.feeHelp') }}
             </p>
 
@@ -191,7 +191,7 @@
 
 <script lang="ts" setup>
 import { useI18n } from 'vue-i18n'
-const { t } = useI18n()
+const { t, locale } = useI18n()
 import { ref, computed, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { Button } from '@/components/ui/button'
@@ -257,10 +257,14 @@ const loading = ref(false)
 const showAmt = ref(false)
 const channelAmt = ref('')
 const showConfirmDialog = ref(false)
-const confirmAmount = ref(0)
 let openGeneration: number | undefined
 let openAddress = ''
 const feePreview = ref<ChannelOpenFeeInfo | null>(null)
+const usesChannelFunds = (preview: ChannelOpenFeeInfo | null) =>
+  !!preview?.valid && preview.feeToDao === 0 && !preview.requiredInputSats &&
+  preview.channelCapacity != null && preview.channelCapacity >= preview.minCapacity
+const reuseFunding = computed(() => usesChannelFunds(feePreview.value))
+const confirmAmount = computed(() => (reuseFunding.value ? feePreview.value?.channelCapacity : feePreview.value?.amount) ?? 0)
 const amountBelowMinimum = computed(() => Boolean(
   feePreview.value && !feePreview.value.valid &&
   /capacity must be at least/i.test(feePreview.value.validationError || '')
@@ -332,6 +336,21 @@ const checkFunding = async (generation: number | undefined, address: string) => 
   fundingView.value = view
   return view
 }
+const previewOpen = async (generation: number | undefined, address: string, amount: number) => {
+  const [error, preview] = await satsnetStp.previewOpenChannel(btcFeeRate.value, amount)
+  assertWalletIdentityReady(generation)
+  if (error || !preview) throw error || new Error(t('walletComponents.feeUnavailable'))
+  if (!canOpen.value || channelAddress.value !== address) throw new Error(t('walletChannel.fundingChanged'))
+  return preview
+}
+
+const reviewOpen = (generation: number | undefined, address: string, preview: ChannelOpenFeeInfo) => {
+  openGeneration = generation
+  openAddress = address
+  feePreview.value = preview
+  showConfirmDialog.value = true
+}
+
 const reviewFunding = async () => {
   if (loading.value || fundingLoading.value || !fundingReviewLabel.value) return
   if (showAmt.value && canOpen.value) {
@@ -344,6 +363,17 @@ const reviewFunding = async () => {
   try {
     const view = await checkFunding(generation, reviewedAddress)
     if (view.fundingAction === 'open') {
+      if (view.state === 'unanchored') {
+        // Preview requires a positive amount. Read the minimum before asking the SDK to select a full output.
+        const { minCapacity, feeToDao } = await previewOpen(generation, view.address, 1)
+        if (feeToDao === 0) {
+          const preview = await previewOpen(generation, view.address, minCapacity)
+          if (usesChannelFunds(preview)) {
+            reviewOpen(generation, view.address, preview)
+            return
+          }
+        }
+      }
       showAmt.value = true
       return
     }
@@ -403,14 +433,8 @@ const amtConfirm = async () => {
 
   loading.value = true
   try {
-    const [error, preview] = await satsnetStp.previewOpenChannel(btcFeeRate.value, amt)
-    assertWalletIdentityReady(scope)
-    if (error || !preview) throw error || new Error(t('walletComponents.feeUnavailable'))
-    openGeneration = scope
-    openAddress = reviewedAddress
-    confirmAmount.value = amt
-    feePreview.value = preview
-    showConfirmDialog.value = true
+    const preview = await previewOpen(scope, reviewedAddress, amt)
+    reviewOpen(scope, reviewedAddress, preview)
   } catch (error) {
     toast({ title: t('walletComponents.error'), description: error instanceof Error ? error.message : String(error), variant: 'destructive' })
   } finally {
@@ -419,12 +443,19 @@ const amtConfirm = async () => {
 }
 
 const confirmOpenChannel = async () => {
-  if (loading.value || fundingLoading.value || !canOpen.value || !feePreview.value?.valid) return
+  if (loading.value || fundingLoading.value || !canOpen.value || !feePreview.value?.valid || !confirmAmount.value) return
   loading.value = true
   try {
     assertWalletIdentityReady(openGeneration)
     await checkFunding(openGeneration, openAddress)
     if (!canOpen.value || channelAddress.value !== openAddress) throw new Error(t('walletChannel.fundingChanged'))
+    if (reuseFunding.value) {
+      const preview = await previewOpen(openGeneration, openAddress, confirmAmount.value)
+      if (!usesChannelFunds(preview) || preview.channelCapacity !== confirmAmount.value) {
+        clear()
+        throw new Error(t('walletChannel.fundingChanged'))
+      }
+    }
     const [error] = await satsnetStp.openChannel(btcFeeRate.value, confirmAmount.value, [], '::open')
     assertWalletIdentityReady(openGeneration)
     if (error) throw error

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import ts from 'typescript'
+import { solcArtifact } from '../../config/solc-artifact.ts'
 const compile = (source) => ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText
 const read = (path) => readFile(new URL(path, import.meta.url), 'utf8')
 // Load the real build plugin without invoking Vite/building any artifacts.
@@ -24,9 +25,12 @@ assert.equal(plugin.load('other'), null)
 // Browser Worker-like module environment: deliberately no process/require/module.
 const replies = []
 let reply
+const { buildId } = JSON.parse(await read('../../public/version.json'))
+const { virtualPath } = solcArtifact(buildId)
 const context = vm.createContext({ console, atob, btoa, TextDecoder, TextEncoder, setTimeout, clearTimeout,
  importScripts() { throw Error('Unexpected external worker script') },
- location: { href: 'https://wallet.example/pwa/assets/solc.worker.js' },
+ URL, location: new URL('https://wallet.example/pwa/assets/solc.worker.js'),
+ navigator: { serviceWorker: { controller: {} } }, __SAT20_SOLC_PATH__: virtualPath,
  postMessage(data) { replies.push(data); reply?.(data) },
 })
 vm.runInContext('self = globalThis', context)
@@ -37,7 +41,8 @@ const wrapper = new vm.SourceTextModule(compile(await read('../../utils/solc-bro
 await wrapper.link((id) => { assert.equal(id, 'virtual:sat20-soljson'); return soljson })
 const worker = new vm.SourceTextModule(compile(await read('../../workers/solc.worker.ts')), {
  context,
- importModuleDynamically: async (id) => { assert.equal(id, '../utils/solc-browser'); await wrapper.evaluate(); return wrapper },
+ initializeImportMeta: (meta) => { meta.env = { BASE_URL: '/pwa/' } },
+ importModuleDynamically: async (id) => { assert.equal(id, `/pwa${virtualPath}`); await wrapper.evaluate(); return wrapper },
 })
 await worker.link(() => { throw Error('Unexpected static worker import') })
 await worker.evaluate()

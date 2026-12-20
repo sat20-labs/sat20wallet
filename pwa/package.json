@@ -10,6 +10,7 @@
     "write-version": "node scripts/write-version.cjs",
     "write-integrity": "node scripts/write-integrity-manifest.cjs",
     "build": "node scripts/build-with-status.cjs",
+    "deploy": "python3 -I -B scripts/release/deploy.py",
     "build:root": "node scripts/build-with-status.cjs root",
     "build:skip-check": "node scripts/build-with-status.cjs skip-check",
     "build:regtest": "node scripts/build-with-status.cjs regtest",

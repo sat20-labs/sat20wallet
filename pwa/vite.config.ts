@@ -1,5 +1,5 @@
 import { defineConfig, loadEnv } from 'vite'
-import { solcModulePlugin } from './build-plugins/solcModule'
+import { solcArtifact } from './config/solc-artifact'
 import vue from '@vitejs/plugin-vue'
 import path from 'path'
 import fs from 'node:fs'
@@ -47,11 +47,12 @@ const mimeForPath = (assetPath: string) => {
   throw new Error(`No release MIME policy for ${assetPath}`)
 }
 
-const releaseBuildPlugin = (versionInfo: Record<string, any>, outputDirectory: string) => ({
+const releaseBuildPlugin = (versionInfo: Record<string, any>, outputDirectory: string, solc: ReturnType<typeof solcArtifact>) => ({
   name: 'sat20-pwa-release',
   closeBundle() {
     const distRoot = path.resolve(__dirname, outputDirectory)
     const serviceWorkerPath = path.join(distRoot, 'service-worker.js')
+    const solcMarker = '/* __SAT20_SOLC__ */ null'
     const assetMarker = '/* __SAT20_BUILD_ASSETS__ */ []'
     const releaseMarker = '/* __SAT20_RELEASE_MANIFEST__ */ {}'
     const buildAssets = collectBuildAssets(path.join(distRoot, 'assets'), distRoot).sort()
@@ -112,12 +113,13 @@ const releaseBuildPlugin = (versionInfo: Record<string, any>, outputDirectory: s
     )
 
     const serviceWorker = fs.readFileSync(serviceWorkerPath, 'utf8')
-    if (!serviceWorker.includes(assetMarker) || !serviceWorker.includes(releaseMarker)) {
+    if (!serviceWorker.includes(solcMarker) || !serviceWorker.includes(assetMarker) || !serviceWorker.includes(releaseMarker)) {
       throw new Error('PWA service worker release markers are missing')
     }
     fs.writeFileSync(
       serviceWorkerPath,
       serviceWorker
+        .replace(solcMarker, JSON.stringify(solc))
         .replace(assetMarker, JSON.stringify(buildAssets, null, 2))
         .replace(releaseMarker, JSON.stringify(releaseManifest, null, 2))
     )
@@ -193,40 +195,10 @@ const productionCspPlugin = (env: Record<string, string>, releaseId: string) => 
   }
 }
 
-// soljson.js is an Emscripten universal build. Its Node-only branch contains
-// static require("path") / require("fs") calls even though that branch is never
-// entered in browsers. Resolve only those two imports, and only for soljson,
-// so Vite does not externalize Node modules or affect unrelated dependencies.
-const solcBrowserNodeShims = () => {
-  const virtualID = '\0sat20-solc-node-shim'
-  return {
-    name: 'sat20-solc-browser-node-shims',
-    enforce: 'pre' as const,
-    resolveId(source: string, importer?: string) {
-      const normalizedImporter = importer?.split(path.sep).join('/') || ''
-      if ((source === 'path' || source === 'fs') &&
-          normalizedImporter.endsWith('/node_modules/solc/soljson.js')) {
-        return virtualID
-      }
-      return null
-    },
-    load(id: string) {
-      if (id !== virtualID) return null
-      return `
-        const unavailable = () => { throw new Error('Node filesystem APIs are unavailable in the PWA') }
-        export const dirname = (value) => value
-        export const normalize = (value) => value
-        export const readFileSync = unavailable
-        export const readFile = unavailable
-        export default { dirname, normalize, readFileSync, readFile }
-      `
-    },
-  }
-}
-
 // https://vitejs.dev/config/
 export default defineConfig(({ command, mode }) => {
   const versionInfo = readVersionInfo()
+  const solc = solcArtifact(versionInfo.buildId || '')
   const env = loadEnv(mode, __dirname, '')
   const releaseId = `${versionInfo.version || '0.0.0'}-${versionInfo.buildId || ''}`
   const productionBuild = command === 'build' && mode === 'production'
@@ -238,18 +210,16 @@ export default defineConfig(({ command, mode }) => {
     base: process.env.VITE_PWA_BASE_PATH || (mode === 'production' ? '/pwa/' : '/'),
     define: {
       __SAT20_APP_VERSION__: JSON.stringify(versionInfo.version || '0.0.0'),
+      __SAT20_SOLC_PATH__: JSON.stringify(solc.virtualPath),
       __SAT20_BUILD_ID__: JSON.stringify(versionInfo.buildId || ''),
     },
     plugins: [
-      solcModulePlugin(),
-      solcBrowserNodeShims(),
       vue(),
       ...(productionBuild ? [productionCspPlugin(env, releaseId)] : []),
-      releaseBuildPlugin(versionInfo, outputDirectory),
+      releaseBuildPlugin(versionInfo, outputDirectory, solc),
     ],
     worker: {
       format: 'es',
-      plugins: () => [solcModulePlugin(), solcBrowserNodeShims()],
     },
     build: {
       sourcemap: false,
@@ -268,10 +238,6 @@ export default defineConfig(({ command, mode }) => {
     resolve: {
       alias: [
         ...(buildDir ? [{ find: /^@\/generated\/wasm-integrity$/, replacement: path.join(buildDir, 'generated/wasm-integrity.ts') }] : []),
-        // The PWA only needs local standard-JSON compilation. Avoid the
-        // Node-oriented solc wrapper (remote loader, http/stream/fs helpers)
-        // and keep the compiler in the lazy Tools chunk.
-        { find: /^solc$/, replacement: path.resolve(__dirname, './utils/solc-browser.ts') },
         { find: '@', replacement: path.resolve(__dirname, './') },
         { find: '~', replacement: path.resolve(__dirname, './') },
       ],

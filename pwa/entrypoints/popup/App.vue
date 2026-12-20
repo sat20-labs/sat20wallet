@@ -2,9 +2,7 @@
   <div>
     <main class="w-full h-screen overflow-hidden flex flex-col" v-if="!loading">
       <div v-if="isForceUpdate || isUpdating" role="alert" class="fixed inset-x-0 top-0 z-[2000] border-b border-border bg-popover p-2 text-sm text-popover-foreground">
-        {{ isUpdating
-          ? $t(isWaitingForOperations ? 'setting.updateWaitingOperations' : 'setting.updateActivating')
-          : $t('setting.versionWriteBlocked') }}
+        {{ $t(isUpdating ? updateStatus : 'setting.versionWriteBlocked') }}
         <button v-if="!isUpdating" class="underline ml-2" @click="checkAndUpdate">{{ $t('setting.checkAndUpdate') }}</button>
       </div>
       <div class="min-h-0 flex-1 overflow-hidden">
@@ -112,7 +110,7 @@ const walletStore = useWalletStore();
 const accountManagementStore = useAccountManagementStore();
 const globalStore = useGlobalStore();
 const router = useRouter();
-const { checkForUpdates, isForceUpdate, isUpdating, isWaitingForOperations, checkAndUpdate } = useAppVersion();
+const { checkForUpdates, isForceUpdate, isUpdating, updateStatus, checkAndUpdate } = useAppVersion();
 const { autoLockTime } = storeToRefs(globalStore);
 let autoLockTimer: ReturnType<typeof setTimeout> | undefined;
 const installPromptEvent = ref<BeforeInstallPromptEvent | undefined>();

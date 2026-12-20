@@ -352,18 +352,34 @@ func startSDKPWARegtestBitcoinControllerInternal(t *testing.T, address string, m
 				ctx, cancel := context.WithDeadline(r.Context(), deadline)
 				defer cancel()
 				outpoint := request.Funding + ":1"
-				if err := waitRGBPeerDeposit(ctx, nodes[0], request.RGBContract, outpoint); err != nil {
-					http.Error(w, err.Error(), http.StatusGatewayTimeout)
+				// The fork fixture must prove recovery at the replacement height.
+				// Otherwise L1 only records a pending deposit. A new block lets
+				// Core dispatch it if Bootstrap was still scanning at first sign.
+				var readyErr error
+				if nodes[0].rgbDepositFork != nil {
+					readyErr = waitRGBPeerDeposit(ctx, nodes[0], request.RGBContract, outpoint)
+				} else {
+					var height int
+					require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "getblockcount"), &height))
+					readyErr = waitRGBPeerL1(ctx, nodes[0], request.RGBContract, height)
+				}
+				if readyErr != nil {
+					http.Error(w, readyErr.Error(), http.StatusGatewayTimeout)
 					return
 				}
-				// A live L1 advances after both STP peers have indexed the deposit.
 				// An explicit empty template cannot confirm any unrelated transaction.
 				var block struct {
 					Hash string `json:"hash"`
 				}
 				require.NoError(t, json.Unmarshal(realRegtestBitcoinCLI(t, "generateblock", address, "[]"), &block))
 				require.Len(t, block.Hash, 64)
-				t.Logf("RGB public deposit %s indexed by both peers; advanced one coinbase-only Bitcoin block %s", outpoint, block.Hash)
+				if nodes[0].rgbDepositFork == nil {
+					if err := waitRGBPeerDeposit(ctx, nodes[0], request.RGBContract, outpoint); err != nil {
+						http.Error(w, err.Error(), http.StatusGatewayTimeout)
+						return
+					}
+				}
+				t.Logf("RGB public deposit %s indexed by both peers; coinbase-only Bitcoin block %s", outpoint, block.Hash)
 			}
 		}
 		var tip int
@@ -857,6 +873,30 @@ func readSpliceCloseReadiness(w http.ResponseWriter, r *http.Request, core *test
 		}
 	}
 	write()
+}
+
+func waitRGBPeerL1(ctx context.Context, network *realSatoshiNet, contract string, height int) error {
+	for _, node := range []*testHarness{network.Bootstrap, network.Core} {
+		for {
+			raw, err := rgb11RegtestContractRead(node, "/info/contract/"+contract)
+			var runtime wallet.ContractRuntimeBase
+			if err == nil {
+				if err := json.Unmarshal(raw, &runtime); err != nil {
+					return fmt.Errorf("%s: invalid contract status: %w", node.role, err)
+				}
+				if runtime.IsActive() && runtime.CurrBlockL1 >= height {
+					break
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("%s: expected active %s at L1 %d, got %d (read error %v): %w",
+					node.role, contract, height, runtime.CurrBlockL1, err, ctx.Err())
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	return nil
 }
 
 func waitRGBPeerDeposit(ctx context.Context, network *realSatoshiNet, contract, outpoint string) error {

@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -9,8 +10,9 @@ import (
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
-// Observe only the original successful settlement reads. This wrapper does
-// not serve cached facts back to the validator or issue a new request.
+// ownedSpliceHistory captures successful settlement reads without serving
+// cached facts to the validator. While a splice-in is pending, the monitor
+// can also fetch missing witnesses for its confirmed parent transactions.
 type ownedSpliceHistory struct {
 	rgb11wallet.BitcoinEvidenceProvider
 	facts *stpRGBReservationEvidence
@@ -41,7 +43,8 @@ func (p *Manager) spliceHistoryCapture(own *SplicingReservation, channel *Channe
 		if _, err := scope.ownSpliceRoot(source); err != nil {
 			continue
 		}
-		if point, err := wire.NewOutPointFromString(source.OutPoint); err == nil && point.String() == source.OutPoint {
+		if point, err := wire.NewOutPointFromString(source.OutPoint); err == nil && point.String() == source.OutPoint &&
+			slices.ContainsFunc(candidate.TxIn, func(in *wire.TxIn) bool { return in.PreviousOutPoint == *point }) {
 			ids[point.Hash.String()] = true // the existing initial-admission producer key
 		}
 	}
@@ -52,6 +55,32 @@ func (p *Manager) spliceHistoryCapture(own *SplicingReservation, channel *Channe
 	facts.channel, facts.channelID, facts.manager = channel, channel.ChannelId, p
 	facts.archiveGeneration, facts.archiveBound = p.stpArchive.generation.Load(), true
 	return &ownedSpliceHistory{facts: facts, ids: ids, bad: make(map[string]bool)}
+}
+
+// A wallet receipt can build the candidate without the original carrier tx.
+// While the signed splice is pending, archive only its already mined parents.
+// The splice itself still requires the normal settlement and import.
+func (h *ownedSpliceHistory) archiveParents(p *Manager, tip *bitcoinMonitorTip, pkg *rgb11wallet.ChannelPackage) {
+	missing := p.loadSTPChannelWitnesses(h.facts, h.ids)
+	if len(missing) == 0 {
+		return
+	}
+	var sources []string
+	for _, source := range pkg.Steps[0].Sources {
+		sources = append(sources, source.OutPoint)
+	}
+	provider := &indexerBitcoinEvidenceProvider{client: tip.source}
+	for _, id := range p.useLocallySettledSTPWitness(h.facts, sources, missing) {
+		status, raw := provider.readRGB11TxPair(id)
+		if status == nil || !status.Confirmed || status.BlockHeight <= 0 || status.BlockHeight > tip.point.Height {
+			continue
+		}
+		block, err := readL1CarrierPoint(tip, status.BlockHeight)
+		if err != nil || block.Hash != status.BlockHash {
+			continue
+		}
+		h.archiveWitness(p, id, raw, status)
+	}
 }
 
 func (h *ownedSpliceHistory) GetRawTx(id string) ([]byte, error) {
@@ -84,13 +113,16 @@ func (h *ownedSpliceHistory) archive(p *Manager) {
 		if h.bad[id] || status == nil {
 			continue // a successful candidate is never proof of mining
 		}
-		record := &stpRGBPaymentWitness{Tx: h.facts.rawTxs[id].raw, Mined: *status}
-		if record.valid(id) {
-			if err := p.rememberSTPRGBPaymentWitness(h.facts, id, record); err != nil {
-				// The independently confirmed splice stays confirmed. Missing
-				// immutable history still fails the later local proof gate.
-				Log.Warningf("save confirmed splice history %s: %v", id, err)
-			}
+		h.archiveWitness(p, id, h.facts.rawTxs[id].raw, status)
+	}
+}
+
+func (h *ownedSpliceHistory) archiveWitness(p *Manager, id string, raw []byte, status *rgb11wallet.BitcoinTxStatus) {
+	record := &stpRGBPaymentWitness{Tx: raw, Mined: *status}
+	if record.valid(id) {
+		if err := p.rememberSTPRGBPaymentWitness(h.facts, id, record); err != nil {
+			// Missing history still fails the local proof gate, independently of settlement.
+			Log.Warningf("save confirmed splice history %s: %v", id, err)
 		}
 	}
 }

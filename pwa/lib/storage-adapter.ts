@@ -1,4 +1,6 @@
+import { Network } from '@/types'
 import { isRegtestBuild } from '@/utils/networkMode'
+import { isWalletResetting } from './walletSession'
 
 export const WALLET_PREFS_KEY = 'preferences'
 const DB_VERSION = 1
@@ -8,25 +10,32 @@ const ASSET_CACHE_DB = 'sat20-wallet-pwa-asset-cache-v1'
 const authKeys = new Set(['local:wallet_biometric_credentials', 'local:dapp_grants_v2'])
 const dbPromises = new Map<string, Promise<IDBDatabase>>()
 
-let authDb: string | undefined
+let boundNetwork: Network | undefined
+
+export const walletDbScope = (chain: unknown) => {
+  if (isRegtestBuild ? chain !== Network.REGTEST : chain !== Network.MAINNET && chain !== Network.TESTNET) {
+    throw new Error('Invalid PWA wallet storage scope')
+  }
+  const network = chain as Network
+  const suffix = network === Network.TESTNET ? 'testnet4' : network
+  return { network, auth: `sat20-wallet-pwa-auth-v1-${suffix}`, wallet: `sat20-wallet-pwa-v1-${suffix}` }
+}
 
 // The loader binds this once, from the Chain accepted by the PWA WASM.
 export const bindWalletStorageScope = (chain: string): void => {
-  let name: string
-  if (isRegtestBuild && chain === 'regtest') name = 'sat20-wallet-pwa-auth-v1-regtest'
-  else if (!isRegtestBuild && chain === 'mainnet') name = 'sat20-wallet-pwa-auth-v1-mainnet'
-  else if (!isRegtestBuild && chain === 'testnet') name = 'sat20-wallet-pwa-auth-v1-testnet4'
-  else throw new Error('Invalid PWA wallet storage scope')
-
-  if (authDb !== undefined && authDb !== name) throw new Error('Wallet storage scope requires a page reload')
-  authDb = name
+  const { network } = walletDbScope(chain)
+  if (boundNetwork !== undefined && boundNetwork !== network) throw new Error('Wallet storage scope requires a page reload')
+  boundNetwork = network
 }
 
-const databaseFor = (key: string): string | undefined => {
+export const boundWalletNetwork = () => boundNetwork
+
+const databaseFor = (key: string, writing = false): string | undefined => {
   if (key === WALLET_PREFS_KEY) return PREFS_DB
   if (authKeys.has(key)) {
-    if (authDb === undefined) throw new Error('Wallet storage scope is not initialized')
-    return authDb
+    if (writing && isWalletResetting()) throw new Error('Wallet reset is in progress')
+    if (boundNetwork === undefined) throw new Error('Wallet storage scope is not initialized')
+    return walletDbScope(boundNetwork).auth
   }
   if (key.startsWith('local:wallet_asset_snapshot:')) return ASSET_CACHE_DB
   if (key.startsWith('local:wallet_') || key.startsWith('session:wallet_') ||
@@ -147,19 +156,19 @@ export const Storage = {
   },
 
   async update({ key, update }: { key: string; update: (value: string | null) => string }): Promise<string> {
-    const name = databaseFor(key)
+    const name = databaseFor(key, true)
     if (!name) throw new Error('Transactional updates require IndexedDB')
     return updateIndexedDb(name, key, update)
   },
 
   async set({ key, value }: { key: string; value: string }): Promise<void> {
-    const name = databaseFor(key)
+    const name = databaseFor(key, true)
     if (name) await writeIndexedDb(name, key, value)
     else localStorage.setItem(key, value)
   },
 
   async remove({ key }: { key: string }): Promise<void> {
-    const name = databaseFor(key)
+    const name = databaseFor(key, true)
     if (name) await writeIndexedDb(name, key, null)
     else localStorage.removeItem(key)
   },

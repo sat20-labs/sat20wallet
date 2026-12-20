@@ -1,10 +1,15 @@
 import en from './locales/en.json'
 import zh from './locales/zh.json'
+import {
+  clearResetIntent, deleteWalletScope, resetConfirmation, resetNetworkLabels, takeResetIntent,
+} from './lib/wallet-reset'
 
 const lockName = 'sat20-wallet-manager-v1'
 const root = document.getElementById('app')
 const locale = (navigator.language || 'en').toLowerCase().startsWith('zh') ? 'zh' : 'en'
-const copy = (locale === 'zh' ? zh : en).pwaUi.bootstrap
+const messages = locale === 'zh' ? zh : en
+const copy = messages.pwaUi.bootstrap
+const resetCopy = messages.pwaUi.localReset
 
 let ownsLock = false
 let statusNode: HTMLElement | undefined
@@ -12,7 +17,10 @@ let runChan: BroadcastChannel | undefined
 
 const holdLock = () => new Promise(() => {})
 
-const renderShell = (titleText: string, message: string, showFocus: boolean, showRetry: boolean, state: 'waiting' | 'error') => {
+const renderShell = (
+  titleText: string, message: string, showFocus: boolean, showRetry: boolean, state: 'waiting' | 'error',
+  retry = { label: copy.retry, run: () => window.location.reload() },
+) => {
   if (!root) return
   const shell = document.createElement('main')
   shell.dataset.testid = 'wallet-startup-shell'
@@ -47,12 +55,79 @@ const renderShell = (titleText: string, message: string, showFocus: boolean, sho
     const button = document.createElement('button')
     button.type = 'button'
     button.dataset.testid = 'wallet-retry-startup'
-    button.textContent = copy.retry
+    button.textContent = retry.label
     button.style.cssText = 'padding:10px 20px;border:1px solid currentColor;border-radius:6px;cursor:pointer;'
-    button.addEventListener('click', () => window.location.reload())
+    button.addEventListener('click', retry.run)
     shell.append(button)
   }
   root.replaceChildren(shell)
+  return shell
+}
+
+const showResetFailure = (message: string) =>
+  renderShell(resetCopy.title, message, false, true, 'error', {
+    label: resetCopy.reviewAgain, run: () => window.location.reload(),
+  })
+
+const confirmResetAgain = (network: string): Promise<void> => new Promise(resolve => {
+  const shell = renderShell(resetCopy.title, resetCopy.incomplete, false, false, 'error')
+  if (!shell) return
+  const form = document.createElement('form')
+  form.style.cssText = 'display:grid;gap:12px;justify-items:center;'
+  const selected = Object.assign(document.createElement('p'), {
+    textContent: resetCopy.network.replace('{network}', network),
+  })
+  const warning = Object.assign(document.createElement('p'), { textContent: resetCopy.warning })
+  const label = Object.assign(document.createElement('label'), {
+    htmlFor: 'wallet-reset-confirmation', textContent: resetCopy.confirmation,
+  })
+  const input = Object.assign(document.createElement('input'), {
+    id: label.htmlFor, type: 'text', autocomplete: 'off', spellcheck: false,
+  })
+  const button = Object.assign(document.createElement('button'), {
+    type: 'submit', textContent: resetCopy.confirm, disabled: true,
+  })
+  input.addEventListener('input', () => { button.disabled = input.value !== resetConfirmation })
+  form.addEventListener('submit', event => {
+    event.preventDefault()
+    if (input.value === resetConfirmation) resolve()
+  })
+  form.append(selected, warning, label, input, button)
+  shell.append(form)
+  input.focus()
+})
+
+const resetBeforeStart = async (intent: NonNullable<ReturnType<typeof takeResetIntent>>): Promise<boolean> => {
+  try {
+    const { walletStorage } = await import('./lib/walletStorage')
+    await walletStorage.initializeState()
+    if (window.top !== window || walletStorage.getValue('network') !== intent.network) {
+      renderShell(resetCopy.title, resetCopy.networkChanged, false, true, 'error', {
+        label: resetCopy.openWallet,
+        run: () => {
+          clearResetIntent()
+          window.location.reload()
+        },
+      })
+      return false
+    }
+    if (!intent.authorized) {
+      await confirmResetAgain(messages.networkSelect[resetNetworkLabels[intent.network]])
+    }
+    renderShell(resetCopy.title, resetCopy.working, false, false, 'waiting')
+    const result = await deleteWalletScope(intent.network, blocked => {
+      if (statusNode) statusNode.textContent = blocked ? resetCopy.databaseBlocked : resetCopy.working
+    })
+    if (result !== 'deleted') {
+      showResetFailure(resetCopy.incomplete)
+      return false
+    }
+    clearResetIntent(true)
+    return true
+  } catch {
+    showResetFailure(resetCopy.incomplete)
+    return false
+  }
 }
 
 try {
@@ -76,17 +151,38 @@ window.addEventListener('pageshow', event => {
 })
 
 const lockManager = (navigator as Navigator & { locks?: LockManager }).locks
-if (!lockManager) {
+let resetIntent: ReturnType<typeof takeResetIntent>
+let resetSetupFailed = false
+try {
+  resetIntent = takeResetIntent()
+} catch {
+  resetSetupFailed = true
+}
+if (resetSetupFailed) {
+  // A bad handoff must never start a reset or open the wallet over it.
+  renderShell(resetCopy.title, resetCopy.networkChanged, false, true, 'error', {
+    label: resetCopy.openWallet,
+    run: () => {
+      clearResetIntent()
+      window.location.reload()
+    },
+  })
+} else if (!lockManager) {
   renderShell(copy.unsupportedTitle, copy.unsupportedMessage, false, true, 'error')
 } else {
   const busyTimer = setTimeout(() => renderShell(copy.busyTitle, copy.busyMessage, true, true, 'waiting'), 1000)
-  void lockManager.request(lockName, { mode: 'exclusive' }, async lock => {
+  void lockManager.request(lockName, { mode: 'exclusive', ...(resetIntent ? { ifAvailable: true } : {}) }, async lock => {
     clearTimeout(busyTimer)
     if (!lock) {
-      renderShell(copy.lockErrorTitle, copy.lockErrorMessage, false, true, 'error')
+      if (resetIntent) showResetFailure(resetCopy.instanceBusy)
+      else renderShell(copy.lockErrorTitle, copy.lockErrorMessage, false, true, 'error')
       return
     }
     ownsLock = true
+    if (resetIntent && !await resetBeforeStart(resetIntent)) {
+      await holdLock()
+      return
+    }
     if (statusNode) root?.replaceChildren()
     try {
       await import('./main')

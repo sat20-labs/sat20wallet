@@ -36,7 +36,7 @@ let fetchGeneration = 0
 export function useAppVersion() {
   const { t } = useI18n()
   const { toast } = useToast()
-  const { isUpdating, isWaitingForOperations, notifyUpdateAvailable, reloadApp } = usePwaUpdate()
+  const { isUpdating, isWaitingForOperations, updateStatus, notifyUpdateAvailable, reloadApp } = usePwaUpdate()
 
   // 检查是否已经提醒过当前版本（避免重复提醒）
   const releaseKey = (info: RemoteVersionInfo) => info.buildId ? `${info.version}+${info.buildId}` : info.version
@@ -49,12 +49,14 @@ export function useAppVersion() {
     return lastCheckedRelease.value !== key
   }
 
-  const fetchRemoteVersion = async (): Promise<RemoteVersionInfo | null> => {
+  const fetchRemoteVersion = async (networkOnly = false): Promise<RemoteVersionInfo | null> => {
     const generation = ++fetchGeneration
     try {
       const timestamp = Date.now()
       const separator = versionUrl.includes('?') ? '&' : '?'
-      const response = await fetch(`${versionUrl}${separator}t=${timestamp}`)
+      // The service worker must not substitute the installed version for a manual check.
+      const query = `t=${timestamp}${networkOnly ? '&networkOnly=1' : ''}`
+      const response = await fetch(`${versionUrl}${separator}${query}`, networkOnly ? { cache: 'no-store' } : undefined)
 
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`)
@@ -91,11 +93,11 @@ export function useAppVersion() {
     }
   }
 
-  const checkForUpdates = async (silent = false): Promise<boolean> => {
+  const checkForUpdates = async (silent = false, networkOnly = false): Promise<boolean> => {
     isChecking.value = true
 
     try {
-      const info = await fetchRemoteVersion()
+      const info = await fetchRemoteVersion(networkOnly)
 
       if (!info) {
         if (!silent) {
@@ -138,14 +140,15 @@ export function useAppVersion() {
   }
 
   const manualCheck = async () => {
-    return checkForUpdates(false)
+    return checkForUpdates(false, true)
   }
 
   const checkAndUpdate = async (): Promise<boolean> => {
+    if (isUpdating.value) return false
     isChecking.value = true
 
     try {
-      const info = await fetchRemoteVersion()
+      const info = await fetchRemoteVersion(true)
 
       if (!info) {
         toast({
@@ -197,6 +200,7 @@ export function useAppVersion() {
     isChecking,
     isUpdating,
     isWaitingForOperations,
+    updateStatus,
     hasUpdate,
     remoteVersion,
     isForceUpdate,

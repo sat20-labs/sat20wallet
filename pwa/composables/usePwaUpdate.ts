@@ -1,10 +1,11 @@
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { versionPolicy, policyRevision } from '@/utils/pwaVersionPolicy'
 import { useToast } from '@/components/ui/toast-new/use-toast'
 
 const APP_CACHE_PREFIX = 'sat20-wallet-pwa-'
 const UPDATE_TIMEOUT_MS = 60000
+const updatePhase = ref<'starting' | 'installing' | 'activating' | null>(null)
 
 const untilAbort = async <T>(work: Promise<T>, signal: AbortSignal): Promise<T> => {
   let abort: () => void = () => {}
@@ -33,29 +34,44 @@ const readWorkerRelease = async (worker: ServiceWorker, signal: AbortSignal) => 
   }
 }
 
-const showRestartRequiredScreen = (title: string, description: string) => {
-  document.title = title
-  document.body.innerHTML = `
-    <main style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#09090b;color:#f4f4f5;padding:24px;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
-      <section style="max-width:420px;width:100%;border:1px solid rgba(244,244,245,.14);border-radius:12px;padding:24px;background:#18181b;text-align:center;">
-        <h1 style="font-size:20px;margin:0 0 12px;">${title}</h1>
-        <p style="font-size:14px;line-height:1.6;color:#d4d4d8;margin:0;">${description}</p>
-      </section>
-    </main>
-  `
-
-  // Installed PWAs may allow this. Browser tabs commonly reject window.close(),
-  // in which case the blocking screen above asks the user to close the app.
-  window.close()
+const findUpdateWorker = async (registration: ServiceWorkerRegistration, signal: AbortSignal) => {
+  if (registration.installing) return registration.installing
+  const waiting = registration.waiting
+  let onUpdateFound: () => void = () => {}
+  const found = new Promise<ServiceWorker>(resolve => {
+    onUpdateFound = () => {
+      const worker = registration.installing || (registration.waiting !== waiting ? registration.waiting : null)
+      if (worker) resolve(worker)
+    }
+    registration.addEventListener('updatefound', onUpdateFound)
+  })
+  try {
+    // An already running browser job may queue this request behind its install.
+    // Observe updatefound immediately instead of waiting for that queued request.
+    const checked = registration.update().then(() => registration.installing || registration.waiting || registration.active)
+    return await untilAbort(Promise.race([found, checked]), signal)
+  } finally {
+    registration.removeEventListener('updatefound', onUpdateFound)
+  }
 }
 
 export function usePwaUpdate() {
   const { t } = useI18n()
   const { toast } = useToast()
-  const isUpdating = computed(() => { void policyRevision.value; return versionPolicy.updating })
+  const isUpdating = computed(() => {
+    void policyRevision.value
+    return updatePhase.value !== null || versionPolicy.updating
+  })
   const isWaitingForOperations = computed(() => {
     void policyRevision.value
     return versionPolicy.updating && versionPolicy.activeWrites > 0
+  })
+  const updateStatus = computed(() => {
+    if (updatePhase.value === 'installing') return 'setting.updateInstalling'
+    if (updatePhase.value === 'activating') {
+      return isWaitingForOperations.value ? 'setting.updateWaitingOperations' : 'setting.updateActivating'
+    }
+    return 'setting.updating'
   })
 
   const clearAppShellCache = async () => {
@@ -71,41 +87,27 @@ export function usePwaUpdate() {
     )
   }
 
-  const awaitActivation = async (worker: ServiceWorker, signal: AbortSignal) => {
+  const awaitWorkerState = async (
+    worker: ServiceWorker, ready: (state: ServiceWorkerState) => boolean, signal?: AbortSignal,
+  ) => {
     let onStateChange: () => void = () => {}
-    let requested = false
-    const activated = new Promise<void>((resolve, reject) => {
+    const reached = new Promise<void>((resolve, reject) => {
       onStateChange = () => {
-        if (worker.state === 'activated') resolve()
-        else if (worker.state === 'redundant') reject(new Error(t('pwaUi.update.redundant')))
-        else if (worker.state === 'installed' && !requested && !signal.aborted) {
-          requested = true
-          try { worker.postMessage({ type: 'SAT20_ACTIVATE_UPDATE' }) }
-          catch (error) { reject(error) }
+        try {
+          signal?.throwIfAborted()
+          if (worker.state === 'redundant') throw new Error(t('pwaUi.update.redundant'))
+          if (ready(worker.state)) resolve()
+        } catch (error) {
+          reject(error)
         }
       }
       worker.addEventListener('statechange', onStateChange)
       onStateChange()
     })
     try {
-      await untilAbort(activated, signal)
+      await (signal ? untilAbort(reached, signal) : reached)
     } finally {
       worker.removeEventListener('statechange', onStateChange)
-    }
-  }
-
-  const prepareUpdateForRestart = async (registration: ServiceWorkerRegistration, signal: AbortSignal) => {
-    const worker = registration.installing || registration.waiting
-    if (worker) {
-      await awaitActivation(worker, signal)
-      return
-    }
-    const active = registration.active
-    const release = versionPolicy.remote
-    // Another client can activate the new worker while this page still runs the old release.
-    if (!active || !release ||
-        await readWorkerRelease(active, signal) !== `${release.version}-${release.buildId || ''}`) {
-      throw new Error(t('pwaUi.update.noWorker'))
     }
   }
 
@@ -114,9 +116,13 @@ export function usePwaUpdate() {
       return
     }
 
-    const signal = AbortSignal.timeout(UPDATE_TIMEOUT_MS)
+    const release = versionPolicy.remote
+    if (!release || !versionPolicy.isNew(release)) throw new Error(t('pwaUi.update.noWorker'))
+    const targetReleaseId = `${release.version}-${release.buildId || ''}`
+    let signal: AbortSignal | undefined = AbortSignal.timeout(UPDATE_TIMEOUT_MS)
+    updatePhase.value = 'starting'
+    let holdsWriteGate = false
     try {
-      await versionPolicy.waitForUpdate(signal)
       if (!('serviceWorker' in navigator)) {
         throw new Error(t('pwaUi.update.unavailable'))
       }
@@ -129,12 +135,60 @@ export function usePwaUpdate() {
       const registration = existing ?? await untilAbort(navigator.serviceWorker.register(
         `${base}service-worker.js`, { scope: base },
       ), signal)
-      if (existing) await untilAbort(registration.update(), signal)
-      await prepareUpdateForRestart(registration, signal)
-      showRestartRequiredScreen(t('pwaUi.update.ready'), t('pwaUi.update.restartHint'))
+      const initialWaiting = registration.installing ? null : registration.waiting
+      const worker = existing ? await findUpdateWorker(registration, signal)
+        : registration.installing || registration.waiting || registration.active
+      if (!worker) throw new Error(t('pwaUi.update.noWorker'))
+
+      if (worker.state === 'parsed') await awaitWorkerState(worker, state => state !== 'parsed', signal)
+      signal = undefined
+      if (worker.state === 'installing') {
+        updatePhase.value = 'installing'
+        await awaitWorkerState(worker, state => state !== 'installing')
+      }
+
+      // Downloading is passive. Only close the wallet write gate once this release can be activated.
+      signal = AbortSignal.timeout(UPDATE_TIMEOUT_MS)
+      updatePhase.value = 'activating'
+      const ensureCurrent = (candidate: ServiceWorker) => {
+        if (candidate.state === 'redundant') throw new Error(t('pwaUi.update.redundant'))
+        if (registration.waiting !== candidate && registration.active !== candidate) throw new Error(t('pwaUi.update.noWorker'))
+      }
+      ensureCurrent(worker)
+      let releaseId = await readWorkerRelease(worker, signal)
+      ensureCurrent(worker)
+      let selected = worker
+      const active = registration.active
+      // Only a pre-existing, different waiting release can yield to an already active target.
+      if (releaseId && releaseId !== targetReleaseId && worker === initialWaiting &&
+          registration.waiting === worker && !registration.installing && active) {
+        selected = active
+        releaseId = await readWorkerRelease(active, signal)
+      }
+      if (releaseId !== targetReleaseId) throw new Error(t('pwaUi.update.noWorker'))
+      ensureCurrent(selected)
+      signal.throwIfAborted()
+      const drain = versionPolicy.waitForUpdate(signal)
+      holdsWriteGate = true
+      await drain
+      ensureCurrent(selected)
+      let requested = false
+      await awaitWorkerState(selected, state => {
+        if (state === 'installed' && !requested) {
+          requested = true
+          selected.postMessage({ type: 'SAT20_ACTIVATE_UPDATE' })
+        }
+        return state === 'activated'
+      }, signal)
+      const isActive = () => registration.active === selected && selected.state === 'activated'
+      if (!isActive() || await readWorkerRelease(selected, signal) !== targetReleaseId || !isActive()) {
+        throw new Error(t('pwaUi.update.noWorker'))
+      }
+      window.location.reload()
     } catch (error) {
-      versionPolicy.updateFailed()
-      if (signal.aborted) throw new Error(t('pwaUi.update.timedOut'))
+      if (holdsWriteGate) versionPolicy.updateFailed()
+      updatePhase.value = null
+      if (signal?.aborted && error === signal.reason) throw new Error(t('pwaUi.update.timedOut'))
       throw error
     }
   }
@@ -160,6 +214,7 @@ export function usePwaUpdate() {
   return {
     isUpdating,
     isWaitingForOperations,
+    updateStatus,
     clearAppShellCache,
     reloadApp,
     notifyUpdateAvailable,
