@@ -201,15 +201,6 @@ func (p *Manager) runChannelHeartbeatTick(contexts ...context.Context) {
 		return
 	}
 	channel := p.GetActiveChannelWithId(channelID)
-	if channel != nil {
-		channel.Mutex.Lock()
-		if channel.IsBusy() {
-			channel.Mutex.Unlock()
-			return
-		}
-		channel.Mutex.Unlock()
-	}
-
 	req := &wwire.PingReq{PingRequest: wwire.PingRequest{
 		MsgHeader: wwire.NewMsgHeader(),
 		PubKey:    pubKey,
@@ -218,11 +209,16 @@ func (p *Manager) runChannelHeartbeatTick(contexts ...context.Context) {
 	}}
 	if channel != nil {
 		channel.Mutex.Lock()
+		if channel.IsBusy() {
+			channel.Mutex.Unlock()
+			return
+		}
 		channel.CalcAssetsMerkleRoot()
 		req.Channel = &wwire.AbbrChannelInfo{
 			Version:               channel.Version,
 			ChannelId:             channel.ChannelId,
 			CommitHeight:          channel.CommitHeight,
+			PendingL2Count:        len(channel.PendingUtxosL2),
 			LocalAssetMerkleRoot:  append([]byte(nil), channel.LocalAssetsMerkleRoot...),
 			RemoteAssetMerkleRoot: append([]byte(nil), channel.RemoteAssetsMerkleRoot...),
 			StaticMerkleRoot:      append([]byte(nil), channel.StaticMerkleRoot...),

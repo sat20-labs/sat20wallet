@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/rgb11/consignment"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	"github.com/sat20-labs/satoshinet/anchortx/nativeproof"
 )
 
 type stpChannelArchive struct {
@@ -239,6 +241,7 @@ func (p *Manager) installSettledSpliceWitness(f *stpRGBReservationEvidence, sour
 // signed witness was saved with a different, wallet-owned recipient output.
 func (p *Manager) loadSettledSpliceHistory(f *stpRGBReservationEvidence, missing []string) error {
 	base := string(rgb11SpliceRecipientCompleteKey(""))
+	unresolved := missing[:0]
 	for _, id := range missing {
 		var rows []rgb11SpliceRecvRow
 		err := p.db.BatchRead([]byte(base+id+":"), false, func(key, raw []byte) error {
@@ -254,12 +257,17 @@ func (p *Manager) loadSettledSpliceHistory(f *stpRGBReservationEvidence, missing
 				break
 			}
 		}
+		if f.statuses[id].value == nil {
+			unresolved = append(unresolved, id)
+		}
 	}
-	return nil
+	// A device restored before confirmation has no original splice receipt.
+	// Recover only parents of this observed, mined recipient transaction.
+	return p.recoverSTPChannelWitnesses(f, unresolved)
 }
 
-// Only explicit channel recovery and cold restore may fetch missing/reattached
-// historical bytes. A lock, unlock or ordinary splice never calls this path.
+// Only channel recovery and the confirmed recipient monitor fetch missing
+// history. Lock, unlock and splice negotiation never call this path.
 func (p *Manager) recoverSTPChannelWitnesses(f *stpRGBReservationEvidence, keys []string) error {
 	if len(keys) == 0 {
 		return nil
@@ -431,6 +439,45 @@ func (p *Manager) rewindSTPChannelWitnesses(commonHeight int64) error {
 	}
 	p.stpArchive.rewinding.Store(false)
 	return nil
+}
+
+// Check current RGB funding independently of L2 credits. Channel change
+// can be unspent in the mempool before the recipient settles on Bitcoin.
+func (p *Manager) recoverPeerChannelMaterial(channel *Channel) error {
+	view, err := p.channelMaterialRestoreView(channel)
+	if err != nil {
+		return err
+	}
+	raw := channel.AssetFunding[rgb11wallet.Protocol]
+	if len(raw) == 0 || p.IsServerMode() || !channel.IsPrivateChannel() || channel.Status != CS_READY {
+		return nil
+	}
+	rgb, ok := view.(*stpRGBEvidenceView)
+	if !ok || rgb == nil || rgb.facts == nil {
+		return errSTPRGBEvidenceMissing
+	}
+	inventory, err := rgb11wallet.DecodeChannelInventory(raw)
+	if err != nil {
+		return err
+	}
+	evidence, err := stpRGB11Evidence(p)
+	if err != nil {
+		return err
+	}
+	provider := rgb11wallet.ScopedBitcoinEvidence(evidence)
+	for _, source := range inventory.Sources {
+		if _, err := rgb11wallet.ValidateChannelFunding(context.Background(), source, rgb, nativeproof.Prepared, GetChainParam().Name); err != nil {
+			return err
+		}
+		out, err := provider.GetUTXO(source.OutPoint)
+		if err != nil {
+			return err
+		}
+		if out == nil || out.OutPoint != source.OutPoint || out.Value != source.Value || !bytes.Equal(out.PkScript, source.PkScript) {
+			return fmt.Errorf("%w: unavailable channel funding %s", errSTPRGBEvidenceMissing, source.OutPoint)
+		}
+	}
+	return rgb.complete()
 }
 
 func (p *Manager) prepareChannelMaterialRestore(channel *Channel) (stpAssetEvidenceView, error) {

@@ -1,4 +1,4 @@
-"""Publish one inspected PWA dist. Only an explicit test or prod opens SSH."""
+"""Publish one inspected PWA dist to both sites by default or to one explicit site."""
 from datetime import datetime
 import hashlib
 import json
@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -17,8 +18,10 @@ DIST = PWA / "dist"
 HOSTS = {"test": "https://test.sat20.org", "prod": "https://sat20.org"}
 SSH = ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "SAT20_177"]
 USAGE = """打包    npm run build
+双站    npm run deploy（先发公测并核验，再用同一制品发正式）
 公测    npm run deploy -- test
 正式    npm run deploy -- prod"""
+INSPECT_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError)
 
 
 def digest(data):
@@ -97,10 +100,36 @@ def command(action, target, info):
                               action, target, json.dumps(info)])]
 
 
-def send_dist(receiver):
+def tar_args():
     options = ["--no-mac-metadata"] if sys.platform == "darwin" else []
-    args = ["/usr/bin/tar", *options, "-C", str(PWA), "-cf", "-", "dist"]
-    with subprocess.Popen(args, stdout=subprocess.PIPE) as tar:
+    return ["/usr/bin/tar", *options, "-C", str(PWA), "-cf", "-", "dist"]
+
+
+def seal_dist():
+    # One private temporary archive; both sites read it from the beginning.
+    archive = tempfile.TemporaryFile()
+    try:
+        subprocess.run(tar_args(), stdout=archive, check=True, timeout=180)
+        if archive.tell() == 0:
+            raise ValueError("发布归档为空")
+        return archive
+    except BaseException:
+        archive.close()
+        raise
+
+
+def send_dist(receiver, archive=None):
+    if archive is not None:
+        archive.seek(0)
+        try:
+            result = subprocess.run(receiver, stdin=archive, stdout=subprocess.PIPE, timeout=180)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("传输超时，请先核对目标站实际状态") from None
+        if result.returncode:
+            raise RuntimeError(f"传输未确认 (tar=0, ssh={result.returncode})，请核对目标站实际状态")
+        return result.stdout
+
+    with subprocess.Popen(tar_args(), stdout=subprocess.PIPE) as tar:
         try:
             with tar.stdout as stream:
                 result = subprocess.run(receiver, stdin=stream, stdout=subprocess.PIPE, timeout=180)
@@ -113,8 +142,8 @@ def send_dist(receiver):
         return result.stdout
 
 
-def publish(target, info):
-    output = send_dist(command("publish", target, info))
+def publish(target, info, archive=None):
+    output = send_dist(command("publish", target, info), archive)
     receipt = json.loads(output)
     build = info["buildId"]
     old = receipt["previousBuild"]
@@ -163,18 +192,10 @@ def verify_site(target, info):
         print("OK", url, flush=True)
 
 
-def main(args):
-    if not args or args == ["--help"]:
-        print(USAGE)
-        return 0
-    if len(args) != 1 or args[0] not in HOSTS:
-        print(USAGE, file=sys.stderr)
-        return 64
-    target = args[0]
-    info = inspect_dist()
+def deploy_target(target, info, archive=None):
     print(f"发布 {info['buildId']} → {HOSTS[target]}/pwa/", flush=True)
     try:
-        receipt = publish(target, info)
+        receipt = publish(target, info, archive)
     except (Exception, KeyboardInterrupt) as error:
         print("未确认发布回执", str(error) if isinstance(error, (RuntimeError, ValueError))
               else type(error).__name__, file=sys.stderr)
@@ -197,11 +218,55 @@ def main(args):
     return 0
 
 
+def inspect_error(error):
+    # CalledProcessError may include the full command.
+    return type(error).__name__ if isinstance(error, (subprocess.SubprocessError, KeyboardInterrupt)) else str(error)
+
+
+def deploy_both(info, archive):
+    status = deploy_target("test", info, archive)
+    if status:
+        print("公测发布未确认或公网核验未通过，正式站未开始。", file=sys.stderr)
+        return status
+
+    try:
+        # Repeat full artifact and latest-build validation, not just the Build ID.
+        if inspect_dist() != info:
+            raise ValueError("本地发布制品已变更")
+    except (*INSPECT_ERRORS, KeyboardInterrupt) as error:
+        print(f"公测已通过公网核验，无法确认本地仍是同一制品，正式站未开始。{inspect_error(error)}",
+              file=sys.stderr)
+        return 1
+
+    status = deploy_target("prod", info, archive)
+    if status:
+        print("公测已通过公网核验；正式站的具体状态见前述结果，未自动回退。", file=sys.stderr)
+    return status
+
+
+def main(args):
+    if args == ["--help"]:
+        print(USAGE)
+        return 0
+    if args and (len(args) != 1 or args[0] not in HOSTS):
+        print(USAGE, file=sys.stderr)
+        return 64
+    if args:
+        return deploy_target(args[0], inspect_dist())
+
+    try:
+        info = inspect_dist()
+        archive = seal_dist()
+    except (*INSPECT_ERRORS, KeyboardInterrupt) as error:
+        print(f"本地核包或归档未通过，公测和正式均未开始。{inspect_error(error)}", file=sys.stderr)
+        return 1
+    with archive:
+        return deploy_both(info, archive)
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
-        # CalledProcessError may include the entire SSH command.
-        print("部署停止", type(error).__name__ if isinstance(error, subprocess.SubprocessError)
-              else str(error), file=sys.stderr)
+    except INSPECT_ERRORS as error:
+        print("部署停止", inspect_error(error), file=sys.stderr)
         sys.exit(1)

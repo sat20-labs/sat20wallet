@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 
@@ -92,6 +93,37 @@ func (protocol rgb11STPProtocol) rememberBuiltRGBMain(pkg *rgb11wallet.ChannelPa
 	return nil
 }
 
+// Only the active private splice-in phase may reuse its own checked funding
+// and main commitments. Recovery children and old obligations validate separately.
+func (protocol rgb11STPProtocol) spliceCandidateFacts(pkg *rgb11wallet.ChannelPackage) *stpRGBReservationEvidence {
+	v := protocol.view
+	if v == nil || v.facts == nil || v != v.facts.active || len(pkg.Steps) != 1 {
+		return nil
+	}
+	f := v.facts
+	if (f.ownSplice == nil && f.spliceAdmission == nil && !f.peerSpliceAdmitted) ||
+		f.channel == nil || !f.channel.IsPrivateChannel() {
+		return nil
+	}
+	ctx := pkg.Steps[0].Context
+	if (ctx.Operation != string(STPOpSpliceIn) && ctx.Operation != string(STPOpCommit)) ||
+		ctx.Height != v.context.Height || ctx.Entropy != v.context.Entropy ||
+		ctx.ChannelID != v.context.ChannelID || ctx.BitcoinNetwork != v.context.BitcoinNetwork {
+		return nil
+	}
+	return f
+}
+
+func (f *stpRGBReservationEvidence) rememberSpliceOutputs(pkg *rgb11wallet.ChannelPackage,
+	tx *wire.MsgTx, raw []byte, outputs []*TxOutput) {
+	if f.builtRGBMain == nil {
+		f.builtRGBMain = make(map[[32]byte]rgbSTPBuiltMain)
+	}
+	built := rgbSTPBuiltMain{id: tx.TxID(), context: pkg.Steps[0].Context, outputs: outputs}
+	built.outputs = built.cloneOutputs()
+	f.builtRGBMain[sha256.Sum256(raw)] = built
+}
+
 func (protocol rgb11STPProtocol) readBuiltRGBMain(c *Channel, tx *wire.MsgTx, raw []byte) ([]*TxOutput, bool, error) {
 	if root := protocol.publishedPayRoot(); root == nil || tx == nil {
 		return nil, false, nil
@@ -107,11 +139,16 @@ func (protocol rgb11STPProtocol) readBuiltRGBMain(c *Channel, tx *wire.MsgTx, ra
 		c.AssetEntropy != built.context.Entropy || uint64(c.CommitHeight)+1 < built.context.Height)) {
 		return nil, true, fmt.Errorf("RGB locally constructed commitment changed identity")
 	}
+	return built.cloneOutputs(), true, nil
+}
+
+func (built rgbSTPBuiltMain) cloneOutputs() []*TxOutput {
 	outputs := make([]*TxOutput, len(built.outputs))
 	for i, output := range built.outputs {
 		outputs[i] = output.Clone()
+		outputs[i].OutValue.PkScript = bytes.Clone(output.OutValue.PkScript)
 	}
-	return outputs, true, nil
+	return outputs
 }
 
 func (protocol rgb11STPProtocol) lookupRGBTxFacts(raw []byte) (rgbSTPBuiltMain, bool) {

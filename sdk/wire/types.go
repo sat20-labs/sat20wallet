@@ -24,6 +24,7 @@ type AbbrChannelInfo struct {
 	Version               int    `json:"version"`
 	ChannelId             string `json:"channelId"`
 	CommitHeight          int    `json:"commitHeight"`
+	PendingL2Count        int    `json:"pendingL2Count"`
 	StaticMerkleRoot      []byte `json:"staticMerkleRoot"`
 	LocalAssetMerkleRoot  []byte `json:"localAssetMerkleRoot"`
 	RemoteAssetMerkleRoot []byte `json:"remoteAssetMerkleRoot"`

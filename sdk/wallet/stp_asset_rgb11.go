@@ -91,11 +91,19 @@ func (protocol rgb11STPProtocol) validateConstructedPackage(pkg *rgb11wallet.Cha
 	if protocol.publishedPayRoot() != nil {
 		return nil, fmt.Errorf("%w: RGB candidate has no local constructed facts", errSTPRGBEvidenceMissing)
 	}
-	if _, err := protocol.checkSpliceCandidate(pkg, tx, raw, evidence, true); err != nil {
+	report, err := protocol.checkSpliceCandidate(pkg, tx, raw, evidence, true)
+	if err != nil {
 		return nil, err
 	}
 	if err := completeSTPAssetView(protocol.view); err != nil {
 		return nil, err
+	}
+	if facts := protocol.spliceCandidateFacts(pkg); facts != nil {
+		outputs, err := rgbProofOutputs(tx, report.TerminalAllocations)
+		if err != nil {
+			return nil, err
+		}
+		facts.rememberSpliceOutputs(pkg, tx, raw, outputs)
 	}
 	return raw, nil
 }

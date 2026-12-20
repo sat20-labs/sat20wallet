@@ -993,7 +993,8 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 		}
 		ref := rgb11ProofRecvRef(proof)
 		assignment, linked := receives[ref]
-		stableSpend := proof.Status == "spending" && stableSpends[proof.OutPoint]
+		stable, recorded := stableSpends[proof.OutPoint]
+		stableSpend := proof.Status == "spending" && stable
 		consumer := sendSpends[proof.OutPoint]
 		if inputs := splices.inputs[proof.OutPoint]; consumer == nil && len(inputs) != 0 &&
 			view.Outputs[proof.OutPoint] != nil && !stableSpend &&
@@ -1022,6 +1023,27 @@ func (p *rgb11Manager) reconcileClientRGB11Fork(ctx context.Context, event *RGB1
 				continue
 			}
 			consumer = mined
+		} else if consumer == nil && len(inputs) == 0 && !recorded && proof.Status == "spending" &&
+			!activeInputs[proof.OutPoint] && knownSends[proof.OutPoint] == "" && !view.Points[proof.OutPoint] {
+			// A restored splice change can outlive the previous splice's local
+			// spend marker. Its producer is only a hint: prove the exact VIN
+			// on the common chain before including it in the same fork commit.
+			for point, sources := range splices.inputs {
+				if !slices.ContainsFunc(sources, func(input rgb11ForkSpliceInput) bool {
+					return input.source.AssetName == proof.AssetName && len(splices.witnesses[input.txid]) != 0
+				}) {
+					continue
+				}
+				id := allocationOutpointTxID(point)
+				status := observe(id)
+				if status == nil || !status.Confirmed || status.BlockHeight > ancestor {
+					continue
+				}
+				if _, ok := verifyRGB11ExpectedSpend(facts, proof.OutPoint, id); ok {
+					consumer = status
+					break
+				}
+			}
 		}
 		if consumer != nil {
 			if proof.Status != "spending" {
@@ -1826,8 +1848,8 @@ func (p *rgb11Manager) rgb11ForkLocker(faults []rgb11wallet.ProofFault, proofs [
 		// The existing block-consumer marker records an already applied
 		// spend, including STP inputs without an ordinary send journal.
 		height := locker.confirmedCarrierSpends[proof.OutPoint]
-		if height > 0 && height <= ancestor {
-			stable[proof.OutPoint] = true
+		if height > 0 {
+			stable[proof.OutPoint] = height <= ancestor
 		}
 	}
 	return stable, nil

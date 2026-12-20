@@ -403,6 +403,19 @@ func (protocol rgb11STPProtocol) verifyChannelProof(p *Manager, channel *Channel
 			return nil, err
 		}
 	}
+	facts := protocol.spliceCandidateFacts(pkg)
+	if facts != nil && channel != nil && tx != nil && facts.manager == p && evidence == protocol.view && len(details) == 0 {
+		built, ok := facts.builtRGBMain[sha256.Sum256(raw)]
+		if ok && built.context == pkg.Steps[0].Context && built.id == tx.TxID() &&
+			bytes.Equal(protocol.view.prepared[built.id], pkg.Steps[0].Tx) {
+			if err := protocol.view.complete(); err != nil {
+				return nil, err
+			}
+			return built.cloneOutputs(), nil
+		}
+	} else {
+		facts = nil
+	}
 	report, err := protocol.checkSpliceCandidate(pkg, tx, raw, evidence, false)
 	if err != nil {
 		return nil, err
@@ -410,11 +423,29 @@ func (protocol rgb11STPProtocol) verifyChannelProof(p *Manager, channel *Channel
 	if err := completeSTPAssetView(protocol.view); err != nil {
 		return nil, err
 	}
+	outputs, err := rgbProofOutputs(tx, report.TerminalAllocations)
+	if err != nil {
+		return nil, err
+	}
+	// A new Core request validates its locally bound funding journal once
+	// before reusing it. Never carry the previous request's result forward.
+	if facts != nil && facts.peerSpliceAdmitted && facts.reservation != nil &&
+		pkg.Steps[0].Context.Operation == string(STPOpSpliceIn) &&
+		bytes.Equal(raw, facts.reservation.AssetProofs[rgb11wallet.Protocol]) {
+		facts.rememberSpliceOutputs(pkg, tx, raw, outputs)
+	}
+	if len(details) != 0 && details[0] != nil {
+		*details[0] = report.TerminalAllocations
+	}
+	return outputs, nil
+}
+
+func rgbProofOutputs(tx *wire.MsgTx, allocations []rgb11wallet.ValidatedAllocation) ([]*TxOutput, error) {
 	outputs := make([]*TxOutput, len(tx.TxOut))
 	for i := range outputs {
 		outputs[i] = indexer.GenerateTxOutput(tx, i)
 	}
-	for _, allocation := range report.TerminalAllocations {
+	for _, allocation := range allocations {
 		point, err := wire.NewOutPointFromString(allocation.OutPoint)
 		if err != nil || point.Hash.String() != tx.TxID() || uint64(point.Index) >= uint64(len(outputs)) {
 			return nil, rgb11wallet.ErrValidationReceipt
@@ -422,9 +453,6 @@ func (protocol rgb11STPProtocol) verifyChannelProof(p *Manager, channel *Channel
 		if err := outputs[point.Index].Assets.Add(&indexer.AssetInfo{Name: allocation.AssetName, Amount: *allocation.Amount.Clone(), BindingSat: 0}); err != nil {
 			return nil, err
 		}
-	}
-	if len(details) != 0 && details[0] != nil {
-		*details[0] = report.TerminalAllocations
 	}
 	return outputs, nil
 }

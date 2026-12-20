@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
@@ -33,18 +34,9 @@ func (p *Manager) syncChannelForWallet(ctx context.Context, reason string, clien
 	if err := p.rejectPendingChannelLifecycleSync(localWallet); err != nil {
 		return err
 	}
-	// Sync is also explicit recovery for a legacy or reorganized local
-	// commitment, even when the peer has no higher commitment to send.
-	var priorRepairErr error
-	if id, err := p.channelIDForWallet(localWallet); err == nil {
-		if current := p.GetChannel(id); current != nil {
-			priorRepairErr = p.recoverSTPChannelMaterial(current)
-		}
-	}
-	// A broken old snapshot must not prevent adopting a healthy, newer one.
 	channelData, err := p.requestChannelSync(ctx, reason, client, localWallet)
 	if err != nil {
-		return errors.Join(err, priorRepairErr)
+		return err
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -52,7 +44,7 @@ func (p *Manager) syncChannelForWallet(ctx context.Context, reason string, clien
 	}
 	if err := p.rebuildChannelFromPeerChanInfoForWallet(channelData, localWallet); err != nil {
 		Log.Errorf("RebuildChannelFromPeerChanInfo failed. %v", err)
-		return errors.Join(err, priorRepairErr)
+		return err
 	}
 	return nil
 }
@@ -195,12 +187,22 @@ func (p *Manager) rebuildChannelFromPeerChanInfoForWallet(peerChannelInDB []byte
 		return fmt.Errorf("peer snapshot local payment key does not match requested wallet")
 	}
 	c := newPeerSnapshotChannel(&channel, p, localWallet)
+	current := p.GetChannel(channel.ChannelId)
+	pending, err := p.verifiedPendingSync(current, c)
+	if err != nil {
+		return err
+	}
+	if pending != nil {
+		// Keep the local signed commitment. Enabling its L2 outputs does
+		// not require Bitcoin signing, acceptance or a proof download.
+		return p.applyPeerChannel(current, c, localWallet, pending)
+	}
 	if err := p.SignAndVerifyCommitTxV2(c, true); err != nil {
 		Log.Errorf("RebuildChannelFromPeerChanInfo VerifyCommitTx failed. %v", err)
 		return err
 	}
 
-	if err := p.recoverSTPChannelMaterial(c); err != nil {
+	if err := p.recoverPeerChannelMaterial(c); err != nil {
 		return err
 	}
 	if err := p.replaceChannelFromPeer(c, localWallet); err != nil {
@@ -210,11 +212,68 @@ func (p *Manager) rebuildChannelFromPeerChanInfoForWallet(peerChannelInDB []byte
 	return nil
 }
 
+func sameSyncCommitment(a, b *ChannelCommitment) bool {
+	return a != nil && b != nil && a.CommitTx != nil && b.CommitTx != nil &&
+		a.CommitTx.TxID() == b.CommitTx.TxID()
+}
+
+// An anchor can become spendable without advancing the commitment. Check
+// only outputs already recorded locally, with no channel lock across L2 I/O.
+func (p *Manager) verifiedPendingSync(current, peer *Channel) (map[string]*TxOutput_SatsNet, error) {
+	if current == nil {
+		return nil, nil
+	}
+	if !current.Mutex.TryRLock() {
+		return nil, fmt.Errorf("channel %s is busy; skip sync", peer.ChannelId)
+	}
+	if current.CommitHeight < peer.CommitHeight {
+		current.Mutex.RUnlock()
+		return nil, nil
+	}
+	if current.CommitHeight > peer.CommitHeight || current.Status != CS_READY || peer.Status != CS_READY ||
+		current.IsBusy() || len(current.PendingUtxosL2) <= len(peer.PendingUtxosL2) {
+		height := current.CommitHeight
+		current.Mutex.RUnlock()
+		return nil, fmt.Errorf("peer commit height %d must be greater than local %d; skip sync", peer.CommitHeight, height)
+	}
+	pending := maps.Clone(current.PendingUtxosL2)
+	current.Mutex.RUnlock()
+
+	points := make([]string, 0, len(pending))
+	for id, u := range pending {
+		if _, waiting := peer.PendingUtxosL2[id]; waiting {
+			continue
+		}
+		if u == nil || u.OutPointStr != id+":0" || peer.UtxosL2[u.OutPointStr] == nil {
+			return nil, fmt.Errorf("peer has not enabled pending output %s", id)
+		}
+		actual, err := p.l2IndexerClient.GetTxOutput(u.OutPointStr)
+		if err != nil {
+			return nil, err
+		}
+		if actual == nil || actual.OutPointStr != u.OutPointStr || actual.Value() != u.Value() ||
+			!bytes.Equal(actual.OutValue.PkScript, u.OutValue.PkScript) || !actual.Assets.Equal(u.OutValue.Assets) {
+			return nil, fmt.Errorf("L2 output differs from pending output %s", u.OutPointStr)
+		}
+		points = append(points, u.OutPointStr)
+	}
+	if len(points)+len(peer.PendingUtxosL2) != len(pending) {
+		return nil, fmt.Errorf("peer has different pending outputs at the same commitment")
+	}
+	if err := p.CheckUtxosSatsNet(points); err != nil {
+		return nil, err
+	}
+	return pending, nil
+}
+
 func (p *Manager) replaceChannelFromPeer(channel *Channel, localWallet common.Wallet) error {
 	if channel == nil {
 		return fmt.Errorf("peer channel is nil")
 	}
-	current := p.GetChannel(channel.ChannelId)
+	return p.applyPeerChannel(p.GetChannel(channel.ChannelId), channel, localWallet, nil)
+}
+
+func (p *Manager) applyPeerChannel(current, channel *Channel, localWallet common.Wallet, pending map[string]*TxOutput_SatsNet) error {
 	if current != nil {
 		if !current.Mutex.TryLock() {
 			return fmt.Errorf("channel %s is busy; skip sync", channel.ChannelId)
@@ -251,7 +310,26 @@ func (p *Manager) replaceChannelFromPeer(channel *Channel, localWallet common.Wa
 		if local != nil {
 			localHeight = local.CommitHeight
 		}
-		if channel.CommitHeight <= localHeight {
+		if pending != nil {
+			if current == nil || channel.CommitHeight != localHeight ||
+				local.FundingTime != channel.FundingTime || !maps.Equal(pending, local.PendingUtxosL2) ||
+				!sameSyncCommitment(local.LocalCommitment, channel.LocalCommitment) ||
+				!sameSyncCommitment(local.RemoteCommitment, channel.RemoteCommitment) {
+				return fmt.Errorf("pending sync does not match the current commitment")
+			}
+			// Preserve our signed branches and recovery material. Only the
+			// two output maps change, and only publish after the save succeeds.
+			remaining := channel.PendingUtxosL2
+			channel = &Channel{ChannelInDB: *local, PeerRPC: current.PeerRPC, manager: p, localWallet: current.LocalWallet()}
+			channel.rgbOwnerRef.Store(current.rgbOwnerRef.Load())
+			channel.UtxosL2 = maps.Clone(local.UtxosL2)
+			channel.PendingUtxosL2 = pending
+			for id := range pending {
+				if _, waiting := remaining[id]; !waiting {
+					channel.EnableUtxo_SatsNet(id)
+				}
+			}
+		} else if channel.CommitHeight <= localHeight {
 			return fmt.Errorf("peer commit height %d must be greater than local %d; skip sync",
 				channel.CommitHeight, localHeight)
 		}
@@ -259,7 +337,7 @@ func (p *Manager) replaceChannelFromPeer(channel *Channel, localWallet common.Wa
 			// A higher peer state cannot bury damaged local signing evidence
 			// by changing the funding generation. Healthy pending journals
 			// retain the original peer synchronization behavior.
-			if local != nil && local.Status == CS_READY {
+			if pending == nil && local != nil && local.Status == CS_READY {
 				if _, err := p.inspectSTPReadyJournals(local); err != nil {
 					return fmt.Errorf("existing channel recovery remains unreadable: %w", err)
 				}
@@ -279,7 +357,8 @@ func (p *Manager) replaceChannelFromPeer(channel *Channel, localWallet common.Wa
 			return err
 		}
 		channel = stored
-		if channel.Status == CS_READY {
+		// A credit update already saved and updated the installed channel.
+		if pending == nil && channel.Status == CS_READY {
 			p.installChannelLocked(channel)
 		}
 		return nil
@@ -289,7 +368,7 @@ func (p *Manager) replaceChannelFromPeer(channel *Channel, localWallet common.Wa
 	}
 
 	p.backupChannel(channel)
-	if channel.Status == CS_READY {
+	if pending == nil && channel.Status == CS_READY {
 		if tower := p.GetWatchTower(); tower != nil {
 			tower.CleanCurrentRemoteCommitTx(channel)
 		}

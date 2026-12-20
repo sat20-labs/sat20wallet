@@ -715,6 +715,10 @@ func TestClientSpliceInForkPending(t *testing.T) {
 	testRGB11SpliceHoldRepair(t, "client-splice-in-pending")
 }
 
+func TestClientSpliceInForkParent(t *testing.T) {
+	testRGB11SpliceHoldRepair(t, "client-splice-in-parent")
+}
+
 const coreSpliceFixtureWindow = 12 // production mainnet Core history
 
 func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
@@ -811,6 +815,12 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 			t.Fatal(err)
 		}
 	}
+	var parentInput string
+	if scenario == "client-splice-in-parent" {
+		parentInput = input.OutPointStr
+		sender, input = spliceParentChange(t, sender, rpc, evidence, input, issued.AssetName, receiveScript)
+		fundingHistory = append(fundingHistory, evidence.tip)
+	}
 	exit := wire.NewMsgTx(wire.TxVersion)
 	exit.AddTxIn(input.TxIn())
 	if _, err := rgb11wallet.ReserveChannelDBC(exit, 0); err != nil {
@@ -829,6 +839,7 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 		if err != nil {
 			t.Fatalf("load the real wallet splice package funding: %v", err)
 		}
+		amount = &funding.Amount
 	}
 	step, err := rgb11wallet.BuildChannelStep(ctx, []rgb11wallet.ChannelFunding{funding}, exit, 0,
 		[]rgb11wallet.ChannelAssignment{{OutputIndex: 1, Amount: *amount}},
@@ -851,8 +862,7 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	}
 	if clientIn {
 		testClientSpliceInFork(t, sender, rpc, evidence, fundingHistory, signed, prevout,
-			step, packageBytes, redeem, sibling, scenario == "client-splice-in-pending",
-			scenario == "client-splice-in-window", senderDB)
+			step, packageBytes, redeem, sibling, scenario, senderDB, parentInput)
 		return
 	}
 	var wireBytes, body bytes.Buffer
@@ -2114,9 +2124,63 @@ func checkColdSpliceEnd(t *testing.T, receiver *Manager, record *rgb11SpliceReci
 	}
 }
 
+// Settle a real splice with wallet change. Restore just the RGB projection on
+// another device, without the first device's local Locker heights or STP rows.
+func spliceParentChange(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer, evidence *rgb11ArchivedSpliceFixtureEvidence,
+	input *TxOutput, asset indexer.AssetName, channelScript []byte) (*Manager, *TxOutput) {
+	t.Helper()
+	ctx := context.Background()
+	local, err := sender.rgbManager.projectionStore.LoadOutput(input.OutPointStr)
+	coreRequire(t, "load first splice input", err)
+	source, err := sender.rgbManager.stpRGB11Funding(local, &asset)
+	coreRequire(t, "prepare first splice source", err)
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(input.TxIn())
+	_, err = rgb11wallet.ReserveChannelDBC(tx, 0)
+	coreRequire(t, "reserve first splice commitment", err)
+	tx.AddTxOut(wire.NewTxOut(330, channelScript))
+	tx.AddTxOut(wire.NewTxOut(input.Value()-1330, input.OutValue.PkScript))
+	half := *indexer.NewDefaultDecimal(20)
+	step, err := rgb11wallet.BuildChannelStep(ctx, []rgb11wallet.ChannelFunding{source}, tx, 0,
+		[]rgb11wallet.ChannelAssignment{{OutputIndex: 1, Amount: half}, {OutputIndex: 2, Amount: half}},
+		rgb11wallet.ChannelContext{ChannelID: "test-private-splice", Operation: string(STPOpSpliceIn),
+			Branch: "funding", Height: 1, Entropy: [32]byte{9, 1}, BitcoinNetwork: GetChainParam().Name}, evidence)
+	coreRequire(t, "build first splice with change", err)
+	prevout := txscript.NewMultiPrevOutFetcher(nil)
+	prevout.AddPrevOut(*input.OutPoint(), input.TxOut())
+	signed, err := SignTxWithWallet(sender.wallet, tx, prevout)
+	coreRequire(t, "sign first splice", err)
+	var raw bytes.Buffer
+	coreRequire(t, "serialize first splice", signed.Serialize(&raw))
+	_, err = evidence.Broadcast(raw.Bytes())
+	coreRequire(t, "broadcast first splice", err)
+	mined, _ := spliceWitnessBlock(t, evidence.tip, signed, 60)
+	evidence.confirmAt(signed.TxID(), mined)
+	_, err = sender.rgbManager.importObservedRGB11ChannelTransfer(ctx, signed, &rgb11wallet.ChannelPackage{
+		Version: 1, Funding: step.Sources, Steps: []rgb11wallet.ChannelStep{*step}})
+	coreRequire(t, "settle first splice", err)
+
+	id, err := sender.rgbManager.RGB11WalletID()
+	coreRequire(t, "identify splice wallet", err)
+	snapshot, _, err := sender.rgbManager.exportRGB11WalletSnapshot(id)
+	coreRequire(t, "export splice proofs", err)
+	restored := newRGB11FlowManager(t, sender.wallet, rpc, evidence, sender.status.CurrentWallet)
+	restored.rgbManager.scopeStates.stopReconciliations()
+	coreRequire(t, "restore splice proofs", restored.rgbManager.importRGB11WalletSnapshot(snapshot))
+	coreRequire(t, "rebuild local carrier locks after restore", restored.rgbManager.RebuildRGB11Locks())
+	change, err := rpc.GetTxOutput(signed.TxID() + ":2")
+	coreRequire(t, "load first splice change", err)
+	proof, err := restored.rgbManager.projectionStore.LoadProof(input.OutPointStr, asset)
+	if err != nil || proof == nil || proof.Status != "spending" || !restored.utxoLockerL1.IsLocked(change.OutPointStr) ||
+		restored.utxoLockerL1.confirmedCarrierSpends[input.OutPointStr] != 0 {
+		t.Fatalf("expected a historical input without a spend height and protected change: %v", err)
+	}
+	return restored, change
+}
+
 func testClientSpliceInFork(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer, evidence *rgb11ArchivedSpliceFixtureEvidence,
 	history []l1CarrierPoint, signed *wire.MsgTx, prevout txscript.PrevOutputFetcher,
-	step *rgb11wallet.ChannelStep, raw, redeem []byte, sibling *RGB11IssueResult, pending, windowOnly bool, senderDB string) {
+	step *rgb11wallet.ChannelStep, raw, redeem []byte, sibling *RGB11IssueResult, scenario, senderDB, parentInput string) {
 	t.Helper()
 	ctx := context.Background()
 	sender.cfg.Mode = LIGHT_NODE
@@ -2158,7 +2222,7 @@ func testClientSpliceInFork(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer
 	clients.Set(endpoint)
 	sender.l1IndexerClient = clients
 	sender.rgbManager.evidence = newIndexerBitcoinEvidenceProvider(clients)
-	if windowOnly {
+	if scenario == "client-splice-in-window" {
 		header := channel.ChannelInDB
 		header.LocalWalletId = wallet.GetWalletId().Id
 		header.LocalChanCfg.WalletId = wallet.GetSubAccount()
@@ -2189,7 +2253,13 @@ func testClientSpliceInFork(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer
 		t.Fatal("a mismatched full witness retired the RGB input")
 	}
 	resv.SplicingTx = signed
-	if pending {
+	if scenario == "client-splice-in-pending" || parentInput != "" {
+		if parentInput != "" {
+			state, err := sender.GetRGB11State()
+			if err != nil || state == nil || !rgbFaultHasAsset(state.AvailableAssets, sibling.AssetName) {
+				t.Fatalf("independent asset must be available before the fork: %v", err)
+			}
+		}
 		if err := sender.SaveWalletReservation(resv); err != nil {
 			t.Fatal(err)
 		}
@@ -2198,7 +2268,7 @@ func testClientSpliceInFork(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer
 		}
 		checkClientSpliceFork(t, sender, endpoint, evidence, history, originalSpliceTest{
 			funding: funding, mined: mined, priorTip: mined, signed: signed, alternate: alternate,
-			sibling: sibling.AssetName, siblingPoint: sibling.OutPoints[0],
+			sibling: sibling.AssetName, siblingPoint: sibling.OutPoints[0], parentInput: parentInput,
 		})
 		if err := sender.HandleSplicingInConfirmed(resv); err != nil || resv.Status != RS_CLOSED {
 			t.Fatalf("exact fork recovery must unblock the original STP confirmation: %v, %v", resv.Status, err)
@@ -2440,6 +2510,7 @@ type originalSpliceTest struct {
 	signed, alternate *wire.MsgTx
 	sibling           indexer.AssetName
 	siblingPoint      string
+	parentInput       string
 }
 
 func checkClientSpliceFork(t *testing.T, sender *Manager, endpoint *spliceFallbackRPC,
@@ -2496,6 +2567,12 @@ func checkClientSpliceFork(t *testing.T, sender *Manager, endpoint *spliceFallba
 		}
 		checkUnchanged := func() {
 			t.Helper()
+			if splice.parentInput != "" {
+				_, err := store.Read([]byte(sender.utxoLockerL1.rgb11CarrierSpendPrefix() + splice.parentInput))
+				if !errors.Is(err, indexer.ErrKeyNotFound) || sender.utxoLockerL1.confirmedCarrierSpends[splice.parentInput] != 0 {
+					t.Fatal("failed replacement published the parent spend")
+				}
+			}
 			checkpoint, err := m.loadRGB11L1MonitorCheckpoint()
 			if err != nil || checkpoint.Tip != RGB11L1ChainPoint(splice.priorTip) ||
 				!slices.Equal(checkpoint.Blocks, after.Blocks) || m.requireRGB11CurrentL1Branch() == nil {
@@ -2509,19 +2586,25 @@ func checkClientSpliceFork(t *testing.T, sender *Manager, endpoint *spliceFallba
 				t.Fatal("failed replacement published projection, spend or lock changes before ACK")
 			}
 		}
-		siblingTx := allocationOutpointTxID(splice.siblingPoint)
-		evidence.mu.Lock()
-		siblingRaw := evidence.raw[siblingTx]
-		delete(evidence.raw, siblingTx)
-		evidence.mu.Unlock()
-		err = sender.handleRGB11L1MonitorTick(ctx)
-		evidence.mu.Lock()
-		evidence.raw[siblingTx] = siblingRaw
-		evidence.mu.Unlock()
-		if len(siblingRaw) == 0 || !errors.Is(err, errL1BranchRecoveryInProgress) || fault.attempts != 0 {
-			t.Fatalf("unknown sibling must block the exact splice commit: %v", err)
+		checkMissing := func(id string) {
+			t.Helper()
+			evidence.mu.Lock()
+			raw := evidence.raw[id]
+			delete(evidence.raw, id)
+			evidence.mu.Unlock()
+			err := sender.handleRGB11L1MonitorTick(ctx)
+			evidence.mu.Lock()
+			evidence.raw[id] = raw
+			evidence.mu.Unlock()
+			if len(raw) == 0 || !errors.Is(err, errL1BranchRecoveryInProgress) || fault.attempts != 0 {
+				t.Fatalf("missing evidence for %s must block the splice commit: %v", id, err)
+			}
+			checkUnchanged()
 		}
-		checkUnchanged()
+		checkMissing(allocationOutpointTxID(splice.siblingPoint))
+		if splice.parentInput != "" {
+			checkMissing(allocationOutpointTxID(point))
+		}
 
 		fault.failure = errors.New("injected splice fork checkpoint write failure")
 		if err := sender.handleRGB11L1MonitorTick(ctx); !errors.Is(err, fault.failure) || fault.attempts != 1 {
@@ -2531,6 +2614,15 @@ func checkClientSpliceFork(t *testing.T, sender *Manager, endpoint *spliceFallba
 		fault.failure = nil
 	}
 	fault.afterFlush = func() {
+		if splice.parentInput != "" {
+			raw, err := store.Read([]byte(sender.utxoLockerL1.rgb11CarrierSpendPrefix() + splice.parentInput))
+			_, lockErr := store.Read([]byte(GetLockedUtxoKey(sender.utxoLockerL1.network, splice.parentInput)))
+			var height int64
+			if err != nil || DecodeFromBytes(raw, &height) != nil || height != base[len(base)-1].Height ||
+				!errors.Is(lockErr, indexer.ErrKeyNotFound) {
+				t.Error("parent spend was not committed with the replacement checkpoint")
+			}
+		}
 		checkpoint, err := m.loadRGB11L1MonitorCheckpoint()
 		raw, spendErr := store.Read(spendKey)
 		var height int64
@@ -2549,13 +2641,23 @@ func checkClientSpliceFork(t *testing.T, sender *Manager, endpoint *spliceFallba
 		t.Fatalf("the original signed splice must recover on the replacement branch: %v", err)
 	}
 	after, err = m.loadRGB11L1MonitorCheckpoint()
+	if splice.parentInput != "" {
+		proof, err := m.projectionStore.LoadProof(splice.parentInput, splice.funding.AssetName)
+		spent, unavailable := sender.utxoLockerL1.l1InputState(splice.parentInput)
+		if err != nil || proof == nil || proof.Status != "spending" || !spent || !unavailable ||
+			sender.utxoLockerL1.confirmedCarrierSpends[splice.parentInput] != base[len(base)-1].Height {
+			t.Fatalf("the common-chain input must remain spent at the first splice height: %v", err)
+		}
+	}
 	state, stateErr := sender.GetRGB11State()
 	proof, proofErr := m.projectionStore.LoadProof(splice.funding.OutPoint, splice.funding.AssetName)
 	if err != nil || after.Tip != RGB11L1ChainPoint(remined) || spendHeight() != remined.Height ||
 		m.requireRGB11CurrentL1Branch() != nil || stateErr != nil || state == nil ||
 		!rgbFaultHasAsset(state.AvailableAssets, splice.sibling) || endpoint.blocks != 0 ||
 		proofErr != nil || proof == nil || proof.Status != "spending" {
-		t.Fatalf("exact remine must reanchor only the original VIN without scanning blocks: %+v, %v / %v", after, err, stateErr)
+		t.Fatalf("remined splice: checkpoint=%v spend=%d want=%d gate=%v state=%v sibling=%t blocks=%d proof=%v",
+			err, spendHeight(), remined.Height, m.requireRGB11CurrentL1Branch(), stateErr,
+			state != nil && rgbFaultHasAsset(state.AvailableAssets, splice.sibling), endpoint.blocks, proofErr)
 	}
 }
 
