@@ -58,25 +58,20 @@ func (p *Manager) ValidateManagedChannelOutput(channel *Channel, expected *TxOut
 	if len(expected.Assets) != 0 {
 		checkedAsset = &expected.Assets[0]
 	}
-	var adapter stpManagedCarrierValidator
 	if checkedAsset != nil {
-		adapter, _ = stpAssetProtocols.byName[checkedAsset.Name.Protocol].(stpManagedCarrierValidator)
+		if adapter, ok := stpAssetProtocols.byName[checkedAsset.Name.Protocol].(stpManagedCarrierValidator); ok {
+			// The adapter checks the Bitcoin outpoint and the channel's own proof.
+			return adapter.validateManagedCarrier(p, channel, expected, *checkedAsset)
+		}
 	}
-	lookup := p.l1IndexerClient.GetTxOutput
-	if adapter != nil {
-		// The channel adapter validates its own archived allocation below.
-		lookup = p.l1IndexerClient.getIndexedTxOutput
-	}
-	actual, lookupErr := lookup(point)
+	actual, lookupErr := p.l1IndexerClient.GetTxOutput(point)
 	if errors.Is(lookupErr, ErrL1AssetBalanceUnavailable) {
 		return lookupErr
 	}
 	if actual == nil || lookupErr != nil {
-		if adapter == nil {
-			info, err := p.GetIndexerClient().GetTxInfo(expected.OutPoint().Hash.String())
-			if err == nil && info != nil && info.Confirmations <= 1 {
-				return nil
-			}
+		info, err := p.GetIndexerClient().GetTxInfo(expected.OutPoint().Hash.String())
+		if err == nil && info != nil && info.Confirmations <= 1 {
+			return nil
 		}
 		return fmt.Errorf("L1 UTXO %s in channel %s is unavailable", point, channel.ChannelId)
 	}
@@ -85,9 +80,6 @@ func (p *Manager) ValidateManagedChannelOutput(channel *Channel, expected *TxOut
 	}
 	if checkedAsset == nil {
 		return nil
-	}
-	if adapter != nil {
-		return adapter.validateManagedCarrier(p, channel, expected, *checkedAsset)
 	}
 	indexed, err := actual.Assets.Find(&checkedAsset.Name)
 	if err != nil || indexed == nil || indexed.Amount.Cmp(&checkedAsset.Amount) < 0 {

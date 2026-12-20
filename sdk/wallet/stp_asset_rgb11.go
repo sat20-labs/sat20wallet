@@ -201,7 +201,11 @@ func stpRGB11FundingName(source rgb11wallet.ChannelFunding) (indexer.AssetName, 
 // CheckRGB11ChannelUTXO authenticates the channel's saved allocation against
 // the controlled output. The L1 indexer supplies only Bitcoin evidence.
 func (p *Manager) CheckRGB11ChannelUTXO(channel *Channel, output *TxOutput, asset indexer.AssetInfo) error {
-	inventory, err := stpRGB11Inventory(channel)
+	view, err := p.channelMaterialRestoreView(channel)
+	if err != nil {
+		return err
+	}
+	inventory, err := stpRGB11Inventory(channel, view)
 	if err != nil {
 		return err
 	}
@@ -209,24 +213,12 @@ func (p *Manager) CheckRGB11ChannelUTXO(channel *Channel, output *TxOutput, asse
 		if source.OutPoint != output.OutPointStr {
 			continue
 		}
-		name, err := stpRGB11FundingName(source)
-		if err != nil {
-			return err
-		}
 		if source.Value != output.Value() || !bytes.Equal(source.PkScript, output.OutValue.PkScript) ||
-			name != asset.Name || asset.BindingSat != 0 || asset.Amount.Validate() != nil ||
+			source.AssetName != asset.Name || asset.BindingSat != 0 || asset.Amount.Validate() != nil ||
 			source.Amount.Precision != asset.Amount.Precision || source.Amount.Cmp(&asset.Amount) != 0 {
 			return fmt.Errorf("stored RGB11 funding does not match controlled output")
 		}
-		evidence := newIndexerBitcoinEvidenceProvider(p.GetIndexerClient())
-		result, err := rgb11wallet.ValidateChannelFunding(context.Background(), source, evidence, nativeproof.Current, GetChainParam().Name)
-		if err != nil {
-			return err
-		}
-		if result.Value != output.Value() {
-			return fmt.Errorf("RGB11 proof carrier value mismatch")
-		}
-		return nil
+		return p.checkRGBFundingUTXOs(view, source)
 	}
 	return fmt.Errorf("missing RGB11 channel funding proof")
 }

@@ -1371,14 +1371,15 @@ func (p *Manager) RestoreSTPChannels() error {
 func (p *Manager) restorePendingChannelRuntime() {
 	p.rehydratePendingFundingRuntime()
 	p.rehydratePendingClosingRuntime()
+	// Validate payments before installing a channel can rebind them.
+	if err := p.rehydratePendingPaymentRuntime(); err != nil {
+		Log.Warningf("restore pending payment channels failed: %v", err)
+	}
 	if err := p.rehydratePendingSplicingRuntime(); err != nil {
 		Log.Warningf("restore pending splicing channels failed: %v", err)
 	}
 	if err := p.rehydratePendingLocalActionRuntime(); err != nil {
 		Log.Warningf("restore pending local action channels failed: %v", err)
-	}
-	if err := p.rehydratePendingPaymentRuntime(); err != nil {
-		Log.Warningf("restore pending payment channels failed: %v", err)
 	}
 }
 
@@ -1571,6 +1572,12 @@ func (p *Manager) rehydratePendingFundingRuntime() {
 	}
 }
 
+func pendingSplice(r Reservation) bool {
+	s, ok := r.(*SplicingReservation)
+	return ok && s != nil && ((s.Status >= RS_SPLICINGIN_STARTED && s.Status <= RS_SPLICINGIN_ANCHOR_BROADCASTED) ||
+		(s.Status >= RS_SPLICINGOUT_STARTED && s.Status <= RS_SPLICINGOUT_BROADCASTED))
+}
+
 // rehydratePendingSplicingRuntime restores the persisted post-negotiation
 // channel without signing, broadcasting or rewriting either database record.
 // The caller holds channelIdentityMu after unlocking the wallet catalog.
@@ -1578,12 +1585,7 @@ func (p *Manager) rehydratePendingSplicingRuntime() error {
 	reservations := p.GetSplicingReservations()
 	var recoveryErrors []error
 	for id, original := range reservations {
-		if original == nil || original.Channel != nil || p.GetChannel(original.ChannelId) != nil {
-			continue
-		}
-		in := original.Status >= RS_SPLICINGIN_STARTED && original.Status <= RS_SPLICINGIN_ANCHOR_BROADCASTED
-		out := original.Status >= RS_SPLICINGOUT_STARTED && original.Status <= RS_SPLICINGOUT_BROADCASTED
-		if !in && !out {
+		if !pendingSplice(original) || original.Channel != nil {
 			continue
 		}
 		loaded, err := LoadReservation(p.db, p, RESV_TYPE_SPLICING, id)
@@ -1604,14 +1606,22 @@ func (p *Manager) rehydratePendingSplicingRuntime() error {
 		}
 
 		p.mutex.Lock()
-		if p.splicingChannelMap[id] != original || original.Channel != nil ||
-			original.Status != replacement.Status || p.channelMap[channel.ChannelId] != nil {
+		if p.splicingChannelMap[id] != original || original.Channel != nil || original.Status != replacement.Status {
+			p.mutex.Unlock()
+			continue
+		}
+		// A validated payment or earlier splice already installed this snapshot.
+		if current := p.channelMap[channel.ChannelId]; current != nil {
+			if current == channel {
+				replacement.Channel = current
+				p.addResvLocked(replacement)
+			}
 			p.mutex.Unlock()
 			continue
 		}
 		conflict := false
-		for otherID, other := range p.resvMap {
-			if otherID != id && other != nil &&
+		for _, other := range p.resvMap {
+			if other != nil && !pendingSplice(other) &&
 				reservationMatchesChannelContext(other, channel.ChannelId, other.GetWalletId()) {
 				conflict = true
 				break
@@ -1634,41 +1644,6 @@ func (p *Manager) rehydratePendingSplicingRuntime() error {
 }
 
 func (p *Manager) loadPendingSplicingChannel(resv *SplicingReservation) (*Channel, error) {
-	wallet := resv.LocalWallet()
-	if resv.ChannelId == "" || resv.Id <= 0 || resv.WalletId.Id == 0 || wallet == nil ||
-		wallet.GetWalletId() != resv.WalletId {
-		return nil, fmt.Errorf("invalid splicing channel or local wallet identity")
-	}
-	p.mutex.RLock()
-	info := p.walletInfoMap[resv.WalletId.Id]
-	accountExists := info != nil && uint64(resv.WalletId.SubAccountId) < uint64(info.Accounts)
-	p.mutex.RUnlock()
-	if !accountExists {
-		return nil, fmt.Errorf("splicing wallet account is unavailable")
-	}
-	var ref [32]byte
-	stored, err := loadChannelWithRef(p.db, resv.ChannelId, &ref)
-	if err != nil {
-		return nil, err
-	}
-	if stored.ChannelId != resv.ChannelId || stored.Status != CS_READY || stored.UpdateTime != resv.Id {
-		return nil, fmt.Errorf("channel %s identity, READY state or splicing generation mismatch", resv.ChannelId)
-	}
-	if err := p.requireSTPReadyJournals(stored); err != nil {
-		return nil, err
-	}
-	if stored.LocalWalletId != resv.WalletId.Id || stored.LocalChanCfg.WalletId != resv.WalletId.SubAccountId {
-		return nil, fmt.Errorf("channel %s wallet/account does not match splicing reservation", resv.ChannelId)
-	}
-	if stored.LocalChanCfg.PaymentKey == nil || stored.RemoteChanCfg.PaymentKey == nil ||
-		wallet.GetPaymentPubKey() == nil || !stored.LocalChanCfg.PaymentKey.IsEqual(wallet.GetPaymentPubKey()) {
-		return nil, fmt.Errorf("channel %s local payment key mismatch", resv.ChannelId)
-	}
-	expectedID, err := GetP2WSHaddress(stored.LocalChanCfg.PaymentKey.SerializeCompressed(),
-		stored.RemoteChanCfg.PaymentKey.SerializeCompressed())
-	if err != nil || expectedID != resv.ChannelId {
-		return nil, fmt.Errorf("channel %s payment keys do not match channel id", resv.ChannelId)
-	}
 	in := resv.Status >= RS_SPLICINGIN_STARTED && resv.Status <= RS_SPLICINGIN_ANCHOR_BROADCASTED
 	if (!in || resv.NeedSendSplicingTx) && resv.SplicingTx == nil {
 		return nil, fmt.Errorf("splicing transaction is missing")
@@ -1686,10 +1661,7 @@ func (p *Manager) loadPendingSplicingChannel(resv *SplicingReservation) (*Channe
 			return nil, fmt.Errorf("splicing prerequisite transaction is missing")
 		}
 	}
-	channel := &Channel{ChannelInDB: *stored, manager: p, localWallet: wallet,
-		PeerRPC: p.GetPeerNodeClient(stored)}
-	channel.setRGBOwnerRef(ref)
-	return channel, nil
+	return p.loadPendingReadyChannel(resv.ChannelId, &resv.ReservationBase)
 }
 
 func (p *Manager) rehydratePendingClosingRuntime() {

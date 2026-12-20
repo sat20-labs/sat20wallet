@@ -452,28 +452,36 @@ func (p *Manager) recoverPeerChannelMaterial(channel *Channel) error {
 	if len(raw) == 0 || p.IsServerMode() || !channel.IsPrivateChannel() || channel.Status != CS_READY {
 		return nil
 	}
-	rgb, ok := view.(*stpRGBEvidenceView)
-	if !ok || rgb == nil || rgb.facts == nil {
-		return errSTPRGBEvidenceMissing
-	}
 	inventory, err := rgb11wallet.DecodeChannelInventory(raw)
 	if err != nil {
 		return err
+	}
+	return p.checkRGBFundingUTXOs(view, inventory.Sources...)
+}
+
+// For accepted channel funding, validate the saved proof and require the
+// exact output to be unspent, including in the mempool.
+func (p *Manager) checkRGBFundingUTXOs(view stpAssetEvidenceView, sources ...rgb11wallet.ChannelFunding) error {
+	rgb, ok := view.(*stpRGBEvidenceView)
+	if !ok || rgb == nil || rgb.facts == nil {
+		return errSTPRGBEvidenceMissing
 	}
 	evidence, err := stpRGB11Evidence(p)
 	if err != nil {
 		return err
 	}
 	provider := rgb11wallet.ScopedBitcoinEvidence(evidence)
-	for _, source := range inventory.Sources {
-		if _, err := rgb11wallet.ValidateChannelFunding(context.Background(), source, rgb, nativeproof.Prepared, GetChainParam().Name); err != nil {
+	for _, source := range sources {
+		proof, err := rgb11wallet.ValidateChannelFunding(context.Background(), source, rgb, nativeproof.Prepared, GetChainParam().Name)
+		if err != nil {
 			return err
 		}
 		out, err := provider.GetUTXO(source.OutPoint)
 		if err != nil {
 			return err
 		}
-		if out == nil || out.OutPoint != source.OutPoint || out.Value != source.Value || !bytes.Equal(out.PkScript, source.PkScript) {
+		if out == nil || out.OutPoint != source.OutPoint || out.Value != source.Value || proof.Value != source.Value ||
+			!bytes.Equal(out.PkScript, source.PkScript) {
 			return fmt.Errorf("%w: unavailable channel funding %s", errSTPRGBEvidenceMissing, source.OutPoint)
 		}
 	}

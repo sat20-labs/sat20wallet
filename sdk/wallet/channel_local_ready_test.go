@@ -190,6 +190,13 @@ func TestUnlockWalletRestoresPendingSplicingRuntime(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("phase%x", status), func(t *testing.T) {
 			manager, stored, resv := pendingSplicingRuntimeFixture(t, status)
+			if status == RS_SPLICINGIN_BROADCASTED || status == RS_SPLICINGOUT_BROADCASTED {
+				// A later Lock or Unlock can complete while this splice is pending.
+				stored.UpdateTime++
+				if err := manager.SaveChannelInDB(stored); err != nil {
+					t.Fatal(err)
+				}
+			}
 			channelBefore, _ := manager.db.Read([]byte(GetChannelKey(stored.ChannelId)))
 			reservationBefore, _ := manager.db.Read([]byte(GetResvKey(RESV_TYPE_SPLICING, resv.Id)))
 			manager.wallet = nil
@@ -209,7 +216,7 @@ func TestUnlockWalletRestoresPendingSplicingRuntime(t *testing.T) {
 			if runtime == nil || restored == nil || restored.Channel != runtime {
 				t.Fatal("cold unlock did not restore the pending splicing channel")
 			}
-			if runtime.ChannelId != stored.ChannelId || runtime.UpdateTime != resv.Id ||
+			if runtime.ChannelId != stored.ChannelId || runtime.UpdateTime != stored.UpdateTime ||
 				runtime.manager != manager || runtime.PeerRPC != manager.serverNode.client ||
 				runtime.LocalWallet().GetWalletId() != resv.WalletId ||
 				restored.LocalWallet().GetWalletId() != resv.WalletId || restored.Status != status {
@@ -334,7 +341,6 @@ func TestSplicingRuntimeRecoveryRejectsInvalidPersistedState(t *testing.T) {
 		mutate func(*ChannelInDB, *SplicingReservation)
 		raw    func(*testing.T, *Manager, *ChannelInDB, *SplicingReservation)
 	}{
-		{name: "oldGeneration", mutate: func(c *ChannelInDB, _ *SplicingReservation) { c.UpdateTime++ }},
 		{name: "notReady", mutate: func(c *ChannelInDB, _ *SplicingReservation) { c.Status = CS_CLOSED }},
 		{name: "wrongChannelWallet", mutate: func(c *ChannelInDB, _ *SplicingReservation) { c.LocalWalletId++ }},
 		{name: "wrongChannelAccount", mutate: func(c *ChannelInDB, _ *SplicingReservation) { c.LocalChanCfg.WalletId++ }},

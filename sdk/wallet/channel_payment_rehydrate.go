@@ -54,7 +54,7 @@ func (p *Manager) rehydratePendingPaymentRuntime() error {
 				break
 			}
 			if channel == nil {
-				channel, err = p.loadPendingPaymentChannel(replacement)
+				channel, err = p.loadPendingReadyChannel(channelID, &replacement.ReservationBase)
 				if err != nil {
 					recoveryErr = err
 					break
@@ -101,7 +101,7 @@ func (p *Manager) rehydratePendingPaymentRuntime() error {
 		}
 		conflict := false
 		for id, other := range p.resvMap {
-			if replacements[id] == nil && other != nil &&
+			if replacements[id] == nil && other != nil && !pendingSplice(other) &&
 				reservationMatchesChannelContext(other, channelID, other.GetWalletId()) {
 				conflict = true
 				break
@@ -133,30 +133,36 @@ func (p *Manager) rehydratePendingPaymentRuntime() error {
 	return errors.Join(recoveryErrors...)
 }
 
-func (p *Manager) loadPendingPaymentChannel(resv *PaymentReservation) (*Channel, error) {
+func (p *Manager) loadPendingReadyChannel(channelID string, resv *ReservationBase) (*Channel, error) {
 	wallet := resv.LocalWallet()
-	if resv.ChannelId == "" || resv.Id <= 0 || resv.WalletId.Id == 0 || wallet == nil || wallet.GetWalletId() != resv.WalletId {
-		return nil, fmt.Errorf("invalid payment channel or local wallet identity")
+	if resv.Id <= 0 || resv.WalletId.Id == 0 || wallet == nil || wallet.GetWalletId() != resv.WalletId {
+		return nil, fmt.Errorf("invalid reservation or local wallet identity")
+	}
+	if current := p.GetChannel(channelID); current != nil {
+		if current.Status != CS_READY || current.LocalWallet() == nil || current.LocalWallet().GetWalletId() != resv.WalletId {
+			return nil, fmt.Errorf("active channel state or wallet mismatch")
+		}
+		return current, nil
 	}
 	p.mutex.RLock()
 	info := p.walletInfoMap[resv.WalletId.Id]
 	accountExists := info != nil && uint64(resv.WalletId.SubAccountId) < uint64(info.Accounts)
 	p.mutex.RUnlock()
 	if !accountExists {
-		return nil, fmt.Errorf("payment wallet account is unavailable")
+		return nil, fmt.Errorf("channel wallet account is unavailable")
 	}
 	var ref [32]byte
-	stored, err := loadChannelWithRef(p.db, resv.ChannelId, &ref)
+	stored, err := loadChannelWithRef(p.db, channelID, &ref)
 	if err != nil {
 		return nil, err
 	}
-	if stored.ChannelId != resv.ChannelId || stored.Status != CS_READY ||
+	if stored.Status != CS_READY ||
 		stored.LocalWalletId != resv.WalletId.Id || stored.LocalChanCfg.WalletId != resv.WalletId.SubAccountId {
-		return nil, fmt.Errorf("payment channel identity, READY state or wallet/account mismatch")
+		return nil, fmt.Errorf("channel READY state or wallet/account mismatch")
 	}
 	if stored.LocalChanCfg.PaymentKey == nil || stored.RemoteChanCfg.PaymentKey == nil ||
 		wallet.GetPaymentPubKey() == nil || !stored.LocalChanCfg.PaymentKey.IsEqual(wallet.GetPaymentPubKey()) {
-		return nil, fmt.Errorf("payment channel local payment key mismatch")
+		return nil, fmt.Errorf("channel local payment key mismatch")
 	}
 	expectedID, err := GetP2WSHaddress(stored.LocalChanCfg.PaymentKey.SerializeCompressed(), stored.RemoteChanCfg.PaymentKey.SerializeCompressed())
 	if err != nil || expectedID != stored.ChannelId {
@@ -164,7 +170,7 @@ func (p *Manager) loadPendingPaymentChannel(resv *PaymentReservation) (*Channel,
 	}
 	// Do not run channel proof validation here: RGB evidence may require network
 	// access. Inspect only the local next-generation obligation. A normal,
-	// unrevoked journal does not prevent restoring an ordinary payment.
+	// unrevoked journal does not prevent restoring an ordinary operation.
 	if err := p.requireSTPReadyJournals(stored); err != nil {
 		return nil, err
 	}
@@ -216,12 +222,12 @@ func validatePendingPayment(channel *Channel, resv *PaymentReservation) (int, er
 			if !bytes.Equal(output.OutValue.PkScript, channel.GetChannelPkScript()) {
 				return 0, fmt.Errorf("unlock prevout does not belong to channel")
 			}
-		} else if err := ValidateSatsNetInputFromInitiator(channel, resv.IsInitiator == channel.IsInitiator, output, "payment"); err != nil {
+		} else if err := ValidateSatsNetInputFromInitiator(channel, resv.IsInitiator, output, "payment"); err != nil {
 			return 0, err
 		}
 	}
 	for _, output := range resv.Fees {
-		if err := ValidateSatsNetInputFromInitiator(channel, resv.IsInitiator == channel.IsInitiator, output, "payment fee"); err != nil {
+		if err := ValidateSatsNetInputFromInitiator(channel, resv.IsInitiator, output, "payment fee"); err != nil {
 			return 0, err
 		}
 	}
