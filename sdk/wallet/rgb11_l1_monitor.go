@@ -784,7 +784,14 @@ func (p *rgb11Manager) stageRGB11ForkCommit(batch indexer.WriteBatch, fork *rgb1
 	owner := p.accountManagementOwner()
 	owner.l1CarrierFrontierMu.Lock()
 	release := owner.l1CarrierFrontierMu.Unlock
-	if p.coldCarrierCheckPending() || p.rgb11ScopeState().ReconciliationState != "reorging" {
+	// Startup masks spendability until the pending send settles. Check the
+	// underlying carrier state here so the monitor can perform that settlement.
+	scope := p.rgb11ScopeKey()
+	p.scopeStates.mu.RLock()
+	state := p.scopeStates.states[scope]
+	p.scopeStates.mu.RUnlock()
+	if state.ReconciliationState != "reorging" || rgb11ColdCarrierScopeUnverified(state.ColdCarrierCheck) ||
+		state.coldStartup != 0 && (state.coldStartup != rgb11ColdObservePending || state.firstAnchor != nil) {
 		release()
 		return nil, errL1BranchRecoveryInProgress
 	}
@@ -1473,8 +1480,11 @@ func (p *rgb11Manager) resolveForkConflicts(ctx context.Context, event *RGB11L1R
 
 func rgb11ForkSendPending(pending *rgb11wallet.PendingTransfer) bool {
 	state := &pending.State
-	return pending.ChannelSend == nil && state.Direction == "send" && rgbDeliveryReady(pending) &&
-		(state.Status == "broadcast" || state.Status == "pending" || state.Status == rgb11StatusBroadcastAttempted)
+	if pending.ChannelSend != nil || !rgb11ChainPendingSend(state) {
+		return false
+	}
+	return rgbDeliveryReady(pending) || !state.AddressMode && state.TransportMode == "out-of-band" &&
+		state.AckStatus == "accepted-out-of-band" && state.BatchSize == 1 && len(state.BatchTransferIDs) == 1
 }
 
 func rgb11ForkChangeProof(pending *rgb11wallet.PendingTransfer, proof *rgb11wallet.AllocationProof) bool {
@@ -1499,8 +1509,7 @@ func rgb11ForkChangeProof(pending *rgb11wallet.PendingTransfer, proof *rgb11wall
 	return false
 }
 
-// Build the existing Direct settlement closure for this exact confirmed
-// witness. The caller has already paired the signed bytes and branch status.
+// The caller has already paired the signed bytes and branch status.
 func (p *rgb11Manager) buildRGB11ForkSend(ctx context.Context, records []rgb11wallet.SnapshotRecord,
 	first *rgb11wallet.PendingTransfer, proofs []*rgb11wallet.AllocationProof,
 	status *rgb11wallet.BitcoinTxStatus) ([]rgb11wallet.SnapshotRecord, error) {
@@ -1508,7 +1517,11 @@ func (p *rgb11Manager) buildRGB11ForkSend(ctx context.Context, records []rgb11wa
 		return nil, ErrRGB11Inconsistent
 	}
 	release := p.beginRGB11ReservationRead()
-	batch, err := p.loadRGB11AddressBatch(first)
+	batch := []*rgb11wallet.PendingTransfer{first}
+	var err error
+	if first.State.AddressMode {
+		batch, err = p.loadRGB11AddressBatch(first)
+	}
 	if err == nil {
 		err = p.checkRGB11DurableDispatch(first)
 	}
@@ -1873,7 +1886,7 @@ func (p *rgb11Manager) checkRGB11ForkProof(ctx context.Context, facts *rgb11Cand
 		}
 	}
 	if changeReceipt != nil {
-		// The Direct candidate already matched this disclosed change seal and
+		// The send candidate already matched this disclosed change seal and
 		// witness in core history. Its selected receipt is still in memory.
 		hash, err := changeReceipt.Hash()
 		allocation := rgb11ValidatedAllocationForProof(proof, changeReceipt, output)

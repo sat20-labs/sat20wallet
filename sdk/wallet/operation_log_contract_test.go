@@ -265,6 +265,25 @@ func TestRGB11LocalOperationsWithRegistryNameConflict(t *testing.T) {
 
 }
 
+func setupDepositBridge(t *testing.T, mgr *Manager, chainAsset indexer.AssetName) *depositLogNode {
+	t.Helper()
+	node := &depositLogNode{NodeRPCClient: mgr.serverNode.client}
+	mgr.serverNode.client = node
+	bridge := NewTranscendContractRuntime(mgr)
+	*bridge.GetAssetName() = chainAsset
+	bridge.ChannelAddr = mgr.GetCoreChannelAddr()
+	bridge.LocalPubKey = mgr.serverNode.Pubkey.SerializeCompressed()
+	var err error
+	bridge.RemotePubKey, err = hex.DecodeString(indexer.GetBootstrapPubKey())
+	require.NoError(t, err)
+	bridge.Status, bridge.EnableBlockL1 = CONTRACT_STATUS_READY, 0
+	node.contract = bridge.URL()
+	status, err := json.Marshal(bridge)
+	require.NoError(t, err)
+	node.status = string(status)
+	return node
+}
+
 func TestRGB11DepositLog(t *testing.T) {
 	t.Run("first-deposit-registers", func(t *testing.T) { testRGB11DepositLog(t, false, false, true) })
 	t.Run("accepted", func(t *testing.T) { testRGB11DepositLog(t, false, false, false) })
@@ -326,19 +345,7 @@ func testRGB11DepositLog(t *testing.T, lostResponse, missingWitness, unregistere
 	indexed := &depositLogIndexer{rgb11FlowIndexer: rpc}
 	mgr.l1IndexerClient = &IndexerRPCClientMgr{active: indexed}
 	mgr.l2IndexerClient = &IndexerRPCClientMgr{active: rpc}
-	node := &depositLogNode{NodeRPCClient: mgr.serverNode.client}
-	mgr.serverNode.client = node
-	bridge := NewTranscendContractRuntime(mgr)
-	*bridge.GetAssetName() = chainAsset
-	bridge.ChannelAddr = mgr.GetCoreChannelAddr()
-	bridge.LocalPubKey = mgr.serverNode.Pubkey.SerializeCompressed()
-	bridge.RemotePubKey, err = hex.DecodeString(indexer.GetBootstrapPubKey())
-	require.NoError(t, err)
-	bridge.Status, bridge.EnableBlockL1 = CONTRACT_STATUS_READY, 0
-	node.contract = bridge.URL()
-	status, err := json.Marshal(bridge)
-	require.NoError(t, err)
-	node.status = string(status)
+	node := setupDepositBridge(t, mgr, chainAsset)
 
 	asset, dest := issued.AssetName.String(), recipient.wallet.GetAddress()
 	if missingWitness {

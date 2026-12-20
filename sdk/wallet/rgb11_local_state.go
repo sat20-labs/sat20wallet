@@ -98,9 +98,21 @@ func (p *rgb11Manager) commitRGB11LocalChecked(ctx context.Context, current, nex
 			}
 		}
 	}
+	// A reserved change starts with no BTC value. Settle its lock with the
+	// same confirmed output already checked on the replacement branch.
+	var carrierValues map[string]int64
+	if facts := rgb11TrackedCandidateFacts(ctx); forkCommit != nil && facts != nil {
+		carrierValues = make(map[string]int64, len(forkCommit.sendChanges))
+		for point := range forkCommit.sendChanges {
+			coin := facts.utxos[point]
+			if rgb11SnapshotOutputMatchesUTXO(view.Outputs[point], coin) && coin.Confirmations > 0 {
+				carrierValues[point] = coin.Value
+			}
+		}
+	}
 	_, err = p.publishRGB11CandidateSnapshot(ctx, current, &rgb11ResolvedRecoveryProjection{work: work,
 		snapshot: next, afterView: view, lockReasons: reasons, confirmedSpends: confirmedSpends, localObservation: localObservation,
-		tickerInfos: infos, faults: view.Faults, forkCommit: forkCommit, checkEvidence: checkEvidence,
+		tickerInfos: infos, faults: view.Faults, forkCommit: forkCommit, carrierValues: carrierValues, checkEvidence: checkEvidence,
 	})
 	return err
 }

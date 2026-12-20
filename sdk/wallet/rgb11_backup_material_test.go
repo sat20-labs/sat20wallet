@@ -724,6 +724,7 @@ const coreSpliceFixtureWindow = 12 // production mainnet Core history
 func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	t.Helper()
 	accountImport := scenario == "import" || scenario == "compensated"
+	depositFork := strings.HasPrefix(scenario, "client-deposit-")
 	clientIn := strings.HasPrefix(scenario, "client-splice-in")
 	coreMode := scenario == "core" || strings.HasPrefix(scenario, "core-") || scenario == "block-core"
 	normalBlock := strings.HasPrefix(scenario, "block-")
@@ -762,7 +763,13 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	senderDB := t.TempDir()
 	sender := newRGB11FlowManagerAt(t, wallet, rpc, evidence, 946, senderDB)
 	receiverDB := t.TempDir()
-	receiver := newRGB11FlowManagerAt(t, recipient, rpc, evidence, recipient.id, receiverDB)
+	var receiver *Manager
+	if depositFork {
+		remote := newRGB11MemoryDKVSHTTP()
+		receiver = newRGB11ActivatedFlowAccount(t, coreE2EReceiverMnemonic, remote, newRGB11MessageNodeClient(remote), evidence, rpc)
+	} else {
+		receiver = newRGB11FlowManagerAt(t, recipient, rpc, evidence, recipient.id, receiverDB)
+	}
 	issued, err := sender.rgbManager.IssueRGB11Asset(ctx, RGB11IssueRequest{
 		Schema: "NIA", Ticker: "SPMEM", Name: "Splice receipt mempool recovery", Amounts: []uint64{40},
 	})
@@ -883,6 +890,11 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 		t.Fatalf("authentic STP package cannot establish exact B scope: %v", err)
 	}
 	parent := evidence.tip
+	var deposit *RGB11ContractDeposit
+	if depositFork {
+		record.Scope = receiver.localAccountScopeForWallet(receiver.wallet)
+		deposit = pendingForkDeposit(t, receiver, rpc, evidence, fundingHistory, wallet.GetAddress())
+	}
 	previousMode := receiver.cfg.Mode
 	defer func() { receiver.cfg.Mode = previousMode }()
 	var monitor *l1CarrierMonitor
@@ -978,6 +990,10 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 		clients.Set(wireRPC)
 		receiver.l1IndexerClient = clients
 		receiver.rgbManager.evidence = newIndexerBitcoinEvidenceProvider(wireRPC)
+		if depositFork {
+			checkDepositFork(t, receiver, wireRPC, record, deposit, scenario == "client-deposit-restart")
+			return
+		}
 		before := chain.broadcastCount()
 		exactBlocks := 1
 		if scenario == "client-active-origin" || scenario == "client-unrestored-origin" {
