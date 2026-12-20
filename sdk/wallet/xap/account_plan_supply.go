@@ -74,7 +74,7 @@ func (c *IndexClient) supplyPage(ctx context.Context, s indexapi.AccountStatus, 
 	if err != nil {
 		return z, err
 	}
-	p, err := c.readPlanView(ctx, q, nil)
+	p, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return z, err
 	}

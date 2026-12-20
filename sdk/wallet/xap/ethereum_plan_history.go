@@ -33,7 +33,7 @@ type ETHAccountStatus struct {
 }
 
 func validETHEvent(e indexapi.ETHEvent, h accounteth.Heads, rules account.Rules) bool {
-	if !chainindex.ValidHash(e.TxID) || !chainindex.ValidHash(e.BlockHash) || e.Height == 0 ||
+	if !chainindex.ValidHash(e.TxID) || !chainindex.ValidHash(e.BlockHash) || e.Height < rules.ETHStart ||
 		e.Height > h.Ethereum.Height || e.Height == h.Ethereum.Height && e.BlockHash != indexapi.Hex(h.Ethereum.Hash) ||
 		e.Position > chainindex.MaxTxIndex || e.GasUsed == 0 {
 		return false
@@ -166,7 +166,7 @@ func (c *IndexClient) readETHHistory(ctx context.Context, s indexapi.AccountStat
 		height, position = a.Height, a.Position
 		seen[a.TxID] = true
 	}
-	p, err := c.readPlanView(ctx, q, nil)
+	p, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return z, err
 	}
@@ -222,7 +222,7 @@ func (c *IndexClient) ETHTransaction(ctx context.Context, txid string) (ETHAccou
 func (c *IndexClient) ethTransaction(ctx context.Context, s indexapi.AccountStatus, epoch, id string, heads *accounteth.Heads) (ETHAccountStatus, *account.Transaction, error) {
 	var z ETHAccountStatus
 	q := indexapi.PlanViewRequest{HostQuery: s.HostQuery, Head: s.Head, ReplayEpoch: epoch, TxID: id, Track: true}
-	p, err := c.readPlanView(ctx, q, heads)
+	p, err := c.accountPlanView(ctx, s, q, heads)
 	if err != nil {
 		return z, nil, err
 	}

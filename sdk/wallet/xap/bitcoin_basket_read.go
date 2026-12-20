@@ -99,7 +99,7 @@ func (c *IndexClient) btcBasketAt(ctx context.Context, script []byte) (btcBasket
 		return z, indexapi.ErrUnsupported
 	}
 	q.Limit = 1
-	page, err := c.readPlanView(ctx, q, nil)
+	page, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return z, err
 	}

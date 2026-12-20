@@ -39,7 +39,7 @@ func (c *IndexClient) ETHAccountFees(ctx context.Context, i accounteth.Instructi
 	}
 	q.Owner, q.To = hex.EncodeToString(from[:]), hex.EncodeToString(to[:])
 	q.FeeFacts = true
-	p, err := c.readPlanView(ctx, q, nil)
+	p, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return z, err
 	}

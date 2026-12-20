@@ -74,6 +74,28 @@ func (c *IndexClient) SignNativeToETHC(ctx context.Context, w *HostWallet, p *tx
 	return c.signNativeM(ctx, w, NativeMRequest{Source: source}, &x)
 }
 
+// SignNativeCreditExit funds one authenticated C increment with native inputs.
+func (c *IndexClient) SignNativeCreditExit(ctx context.Context, w *HostWallet, p *txcore.CProver, sources []wire.OutPoint, pay txcore.SemiEntry, btc *BTCMInvoice, eth *ETHMInvoice) (*wire.NativeXAPSemiSpendFull, error) {
+	if p == nil && len(sources) < 2 || len(sources) == 0 || (btc == nil) == (eth == nil) {
+		return nil, indexapi.ErrRequest
+	}
+	x := nativeExit{credit: p, jointC: p == nil, pay: []txcore.SemiEntry{pay}}
+	if btc != nil {
+		recipient, e := btcAccountRecipient(btc.Address, &chaincfg.RegressionNetParams)
+		if e != nil {
+			return nil, e
+		}
+		x.dest, x.condition, x.view, x.auth = uint32(envelope.Regtest), recipient.PkScript, btc.View, btc.Signature
+	} else {
+		lock, e := txcore.EncodeEthereumEOACondition(accounteth.Chain, eth.Address)
+		if e != nil {
+			return nil, e
+		}
+		x.dest, x.condition, x.view, x.auth = accounteth.Chain, lock, eth.View, eth.Signature
+	}
+	return c.signNativeM(ctx, w, NativeMRequest{Source: sources[0], MoreInputs: sources[1:]}, &x)
+}
+
 // SignNativePrivateToT pays a BTC or ETH T account from one C, M or F
 // predecessor. The route is the same D3 destination as PrepareNativeTExit.
 // Only the selected amount becomes public. Omit pay for a single-asset sweep.
@@ -86,8 +108,50 @@ func (c *IndexClient) SignNativePrivateToT(ctx context.Context, w *HostWallet, s
 	return c.signNativeM(ctx, w, NativeMRequest{Source: source}, &x)
 }
 
-// An independent D3 consumes one whole input without a fee input.
+// SignNativeExit uses all selected inputs for one foreign T or M receipt.
+// Keep the same destination and invoice checks as the single-input helpers.
+func (c *IndexClient) SignNativeExit(ctx context.Context, w *HostWallet, sources []wire.OutPoint, pay txcore.SemiEntry, route []byte, btc *BTCBasketDestination, eth *ETHMInvoice) (*wire.NativeXAPSemiSpendFull, error) {
+	if len(sources) == 0 || c.semi == nil || !c.semi.UsesBaskets() {
+		return nil, indexapi.ErrRequest
+	}
+	x := nativeExit{pay: []txcore.SemiEntry{pay}}
+	var err error
+	switch {
+	case len(route) > 0 && btc == nil && eth == nil:
+		x.toT = true
+		x.dest, x.condition, err = xwire.ParseXAPDescendD3(route)
+	case len(route) == 0 && btc != nil && eth == nil:
+		recipient, e := btcAccountRecipient(btc.Invoice.Address, &chaincfg.RegressionNetParams)
+		if e != nil {
+			return nil, e
+		}
+		x.dest, x.condition, x.view, x.auth, x.btc = uint32(envelope.Regtest), recipient.PkScript, btc.Invoice.View, btc.Invoice.Signature, btc
+	case len(route) == 0 && btc == nil && eth != nil:
+		x.dest, x.view, x.auth = accounteth.Chain, eth.View, eth.Signature
+		x.condition, err = txcore.EncodeEthereumEOACondition(x.dest, eth.Address)
+	default:
+		return nil, indexapi.ErrRequest
+	}
+	if err != nil {
+		return nil, err
+	}
+	return c.signNativeM(ctx, w, NativeMRequest{Source: sources[0], MoreInputs: sources[1:]}, &x)
+}
+
+// SignJointFullExit uses the ordinary native basket proof for a single
+// foreign F output funded by multiple physical prevouts of one wallet.
+func (c *IndexClient) SignJointFullExit(ctx context.Context, w *HostWallet, ops []wire.OutPoint, pay txcore.SemiEntry, dest uint32, to PersonalRecipient) (*wire.NativeXAPSemiSpendFull, error) {
+	if len(ops) < 2 {
+		return nil, indexapi.ErrRequest
+	}
+	x := nativeExit{full: &to, dest: dest, pay: []txcore.SemiEntry{pay}}
+	return c.signNativeM(ctx, w, NativeMRequest{Source: ops[0], MoreInputs: ops[1:]}, &x)
+}
+
+// An independent D3 consumes whole inputs without a fee input.
 type nativeExit struct {
+	full            *PersonalRecipient
+	jointC          bool
 	toT             bool
 	pay             []txcore.SemiEntry
 	dest            uint32
@@ -118,9 +182,15 @@ func (x *nativeExit) check(p *txscript.PlanM, v nativeTView) error {
 		}
 		return nil
 	}
-	if x.credit != nil {
+	if x.full != nil {
+		if x.full.Universe != ctx.Universe || x.dest != ctx.Chain && x.dest != accounteth.Chain || p.Full() == nil {
+			return indexapi.ErrRequest
+		}
+		return (txcore.Recipient{OwnerRoot: x.full.Owner, View: x.full.ViewPublicKey}).Validate()
+	}
+	if x.credit != nil || x.jointC {
 		rules := v.status.Rules
-		if !p.UsesBaskets() || rules.CKey == "" || rules.UseC(p.CVerifier()) != nil || rules.UseC(x.credit.CVerifier) != nil {
+		if !p.UsesBaskets() || rules.CKey == "" || rules.UseC(p.CVerifier()) != nil || x.credit != nil && rules.UseC(x.credit.CVerifier) != nil {
 			return indexapi.ErrUnsupported
 		}
 		lock, err := xwire.EncodeXAPDescendD3Script(x.dest, x.condition)
@@ -160,7 +230,7 @@ func (x *nativeExit) check(p *txscript.PlanM, v nativeTView) error {
 	return accounteth.CheckInvoice(ctx, domain, to, x.view, x.auth)
 }
 
-func (x nativeExit) prepare(v txcore.View, p *txscript.PlanM, source txcore.SemiPrevious, entry txcore.SemiEntry, sender [32]byte, spend txcore.SemiOpening, prev *wire.TxOut, change []txcore.SemiEntry) (*wire.NativeXAPFrame, []byte, error) {
+func (x nativeExit) prepare(v txcore.View, p *txscript.PlanM, sources []nativeSemiInput, entry txcore.SemiEntry, sender [32]byte, prev *wire.TxOut, change []txcore.SemiEntry) (*wire.NativeXAPFrame, []byte, error) {
 	slots := p.Slots()
 	slot, err := xwire.ResolveChainSlot(slots, x.dest)
 	if err != nil {
@@ -170,22 +240,42 @@ func (x nativeExit) prepare(v txcore.View, p *txscript.PlanM, source txcore.Semi
 	if err != nil {
 		return nil, nil, err
 	}
-	id := source.ID
-	op := wire.OutPoint{Hash: chainhash.Hash(id.Hash), Index: id.Index}
-	in := wire.NewTxIn(&op, nil, nil)
-	var back *wire.TxOut
+	source := sources[0].prev
 	public := source.Output.Tier == txcore.TierTransparent
 	if public && x.toT {
 		return nil, nil, indexapi.ErrRequest
 	}
-	if public && len(x.pay) != 0 {
-		_, back, err = nativeTExitParts(prev, entry.Name, entry.Amount)
-		if err != nil {
-			return nil, nil, err
+	var back *wire.TxOut
+	if public && len(change) > 0 {
+		basket := make(wire.TxAssets, len(change))
+		for i, a := range change {
+			d, ok := v.NativeAssets[a.Name.Ticker]
+			if !ok {
+				return nil, nil, txcore.ErrUnavailable
+			}
+			basket[i].Name = a.Name
+			basket[i].Amount.Value, basket[i].Amount.Precision = a.Amount, int(d.Precision)
 		}
+		back = wire.NewTxOut(0, basket, prev.PkScript)
+		change = nil
+	}
+	ins := make([]*wire.TxIn, len(sources))
+	for i, s := range sources {
+		id := s.prev.ID
+		op := wire.OutPoint{Hash: chainhash.Hash(id.Hash), Index: id.Index}
+		ins[i] = wire.NewTxIn(&op, nil, nil)
 	}
 	if x.credit != nil {
-		st, err := txcore.CExitStatement(v, source, p.AccountDomain(), lock, x.view, entry.Name.Ticker, back)
+		priors := make([]txcore.SemiPrevious, len(sources))
+		for i, s := range sources {
+			priors[i] = s.prev
+		}
+		var spend txcore.SemiOpening
+		if sources[0].opening != nil {
+			spend = *sources[0].opening
+			defer clear(spend.Seed[:])
+		}
+		st, err := txcore.CExitInputs(v, priors, p.AccountDomain(), lock, x.view, entry.Name.Ticker, back)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -208,22 +298,31 @@ func (x nativeExit) prepare(v txcore.View, p *txscript.PlanM, source txcore.Semi
 				return nil, nil, err
 			}
 		}
-		frame, err := x.creditFrame(v, p, in, lock, slot, entry.Name.Ticker, r, back)
+		frame, err := x.creditFrame(v, p, ins, lock, slot, entry.Name.Ticker, r, back)
 		return frame, r.Proof, err
 	}
 	owner := prev.PkScript
-	width := len(spend.Assets)
-	var spends map[envelope.OutPoint]txcore.SemiOpening
-	if public {
-		width = len(source.Output.PublicAssets)
-	} else {
-		spends = map[envelope.OutPoint]txcore.SemiOpening{id: spend}
-		defer clear(spends)
+	spends := make(map[envelope.OutPoint]txcore.SemiOpening)
+	defer clear(spends)
+	var layout txcore.SemiLayout
+	body := txcore.TieredTransfer{Context: v.Context, Fee: new(big.Int), ExtraFee: new(big.Int)}
+	shape := txcore.Shape{Operation: envelope.Transfer, Outputs: []int{1}}
+	priors := make([]*txcore.SemiPrevious, len(sources))
+	for i, s := range sources {
+		o := s.prev.Output
+		if o.Tier != source.Output.Tier || o.NativeTicker != source.Output.NativeTicker || public != (s.opening == nil) {
+			return nil, nil, indexapi.ErrRequest
+		}
+		width := len(o.PublicAssets)
+		if !public {
+			width = len(s.opening.Assets)
+			spends[s.prev.ID] = *s.opening
+		}
+		priors[i] = &sources[i].prev
+		layout.Inputs = append(layout.Inputs, txcore.SemiInputLayout{Tier: s.prev.ProofTier(), Entries: width})
+		body.Inputs = append(body.Inputs, envelope.TxIn{PreviousOutPoint: s.prev.ID, Sequence: ins[i].Sequence})
+		shape.Inputs = append(shape.Inputs, width)
 	}
-	layout := txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{{Tier: source.ProofTier(), Entries: width}}}
-	body := txcore.TieredTransfer{Context: v.Context, Fee: new(big.Int), ExtraFee: new(big.Int),
-		Inputs: []envelope.TxIn{{PreviousOutPoint: id, Sequence: in.Sequence}}}
-	shape := txcore.Shape{Operation: envelope.Transfer, Inputs: []int{width}, Outputs: []int{1}}
 	var openings []txcore.SemiOpening
 	var pay *wire.TxOut
 	if x.toT {
@@ -320,57 +419,69 @@ func (x nativeExit) prepare(v txcore.View, p *txscript.PlanM, source txcore.Semi
 			return nil, nil, err
 		}
 	}
-	frame, err := x.frame(v, p, in, outputs...)
+	frame, err := x.frame(v, p, ins, outputs...)
 	if err != nil {
 		return nil, nil, err
 	}
-	proof, err := prover.ProveNativeSemi(v, []*txcore.SemiPrevious{&source}, frame.BaseBytes(), slots, spends, sender)
+	proof, err := prover.ProveNativeSemi(v, priors, frame.BaseBytes(), slots, spends, sender)
 	if err != nil {
 		return nil, nil, err
 	}
 	return frame, proof, nil
 }
 
-func (x nativeExit) creditFrame(v txcore.View, p *txscript.PlanM, in *wire.TxIn, lock []byte, slot byte, ticker string, r txcore.CReceipt, back *wire.TxOut) (*wire.NativeXAPFrame, error) {
+func (x nativeExit) creditFrame(v txcore.View, p *txscript.PlanM, ins []*wire.TxIn, lock []byte, slot byte, ticker string, r txcore.CReceipt, back *wire.TxOut) (*wire.NativeXAPFrame, error) {
 	out, err := xwire.NewNativeCD3(lock, slot, ticker, x.view, r.Delta, r.Ephemeral, r.Cipher)
 	if err != nil {
 		return nil, err
 	}
 	if back != nil {
-		return x.frame(v, p, in, out, back)
+		return x.frame(v, p, ins, out, back)
 	}
-	return x.frame(v, p, in, out)
+	return x.frame(v, p, ins, out)
 }
 
 // Use the existing native F witness. The tag binds the public D3 and
 // any private return, or the C invoice and encrypted increment.
-func (c *IndexClient) signFExit(ctx context.Context, v nativeTView, status *NativeTStatus, op wire.OutPoint, keys *PersonalKeys, x nativeExit) (*wire.NativeXAPSemiSpendFull, error) {
+func (c *IndexClient) signFExit(ctx context.Context, v nativeTView, statuses []*NativeTStatus, ops []wire.OutPoint, keys *PersonalKeys, x nativeExit) (*wire.NativeXAPSemiSpendFull, error) {
 	book, err := c.nativeMBook(ctx, v)
 	if err != nil {
 		return nil, err
 	}
-	recipient, err := keys.Recipient()
+	recipient, err := CompactRecipient(keys)
 	if err != nil {
 		return nil, err
 	}
-	row := status.Outputs[op.Index]
-	if row.Full == nil || row.Full.ID != (envelope.OutPoint{Hash: envelope.TxID(op.Hash), Index: op.Index}) {
-		return nil, indexapi.ErrChanged
+	sources := make([]txcore.NativeFSource, len(ops))
+	spends := make([]txcore.BasketSpend, len(ops))
+	defer clear(spends)
+	for i, op := range ops {
+		row := statuses[i].Outputs[op.Index]
+		if row.Full == nil || row.Full.ID != (envelope.OutPoint{Hash: envelope.TxID(op.Hash), Index: op.Index}) {
+			return nil, indexapi.ErrChanged
+		}
+		opening, e := c.openNativeF(v, book.View, statuses[i], op.Index, keys.ViewSecret, recipient.OwnerRoot)
+		if e != nil {
+			return nil, e
+		}
+		if opening.Recipient != recipient || opening.Rho != row.Full.Rho || len(opening.Assets) != row.Full.Entries || len(opening.Assets) == 0 {
+			clear(opening.Seed[:])
+			return nil, indexapi.ErrChanged
+		}
+		sources[i] = *row.Full
+		spends[i] = txcore.BasketSpend{Seed: opening.Seed, Secret: keys.SpendSecret, Assets: fullEntries(opening).Assets}
+		clear(opening.Seed[:])
 	}
-	opening, err := c.openNativeF(v, book.View, status, op.Index, keys.ViewSecret, recipient.Owner)
-	if err != nil {
-		return nil, err
+	if x.credit == nil {
+		return c.signFBasketExit(ctx, v, book.View, sources, spends, recipient, keys.SenderRecovery, x)
 	}
-	defer clear(opening.Seed[:])
-	if opening.Rho != row.Full.Rho || len(opening.Assets) != row.Full.Entries || len(opening.Assets) == 0 {
-		return nil, indexapi.ErrChanged
+	if len(ops) != 1 {
+		return nil, indexapi.ErrRequest
 	}
-	spend := txcore.BasketSpend{Seed: opening.Seed, Secret: keys.SpendSecret, Assets: fullEntries(opening).Assets}
+	op, spend := ops[0], spends[0]
 	defer clear(spend.Seed[:])
 	defer clear(spend.Secret[:])
-	if x.credit == nil {
-		return c.signFBasketExit(ctx, v, book.View, *row.Full, spend, opening.Recipient, keys.SenderRecovery, x)
-	}
+	row := statuses[0].Outputs[op.Index]
 	if len(x.pay) == 0 && len(spend.Assets) != 1 {
 		return nil, indexapi.ErrRequest
 	}
@@ -387,7 +498,7 @@ func (c *IndexClient) signFExit(ctx context.Context, v nativeTView, status *Nati
 			return nil, indexapi.ErrRequest
 		}
 		if len(left) > 0 {
-			change = &opening.Recipient
+			change = &recipient
 		}
 	}
 	slot, err := xwire.ResolveChainSlot(c.semi.Slots(), x.dest)
@@ -418,7 +529,7 @@ func (c *IndexClient) signFExit(ctx context.Context, v nativeTView, status *Nati
 				return [32]byte{}, e
 			}
 		}
-		base, e = x.creditFrame(book.View, c.semi, wire.NewTxIn(&op, nil, nil), lock, slot, a.Name.Ticker, r, back)
+		base, e = x.creditFrame(book.View, c.semi, []*wire.TxIn{wire.NewTxIn(&op, nil, nil)}, lock, slot, a.Name.Ticker, r, back)
 		if e != nil {
 			return [32]byte{}, e
 		}
@@ -435,20 +546,24 @@ func (c *IndexClient) signFExit(ctx context.Context, v nativeTView, status *Nati
 	return wire.EncodeNativeXAPSemiSpendFull(base.BaseBytes(), []wire.TxWitness{{tag[:]}}, r.Proof, v.native, wire.TxVersion, limit)
 }
 
-func (c *IndexClient) signFBasketExit(ctx context.Context, v nativeTView, book txcore.View, src txcore.NativeFSource,
-	spend txcore.BasketSpend, owner txcore.Recipient, sender [32]byte, x nativeExit) (*wire.NativeXAPSemiSpendFull, error) {
-	defer clear(spend.Seed[:])
-	defer clear(spend.Secret[:])
+func (c *IndexClient) signFBasketExit(ctx context.Context, v nativeTView, book txcore.View, sources []txcore.NativeFSource,
+	spends []txcore.BasketSpend, owner txcore.Recipient, sender [32]byte, x nativeExit) (*wire.NativeXAPSemiSpendFull, error) {
+	left := make(basketAmounts)
+	for _, spend := range spends {
+		if err := left.collect(spend.Assets); err != nil {
+			return nil, err
+		}
+	}
 	pay := x.pay
 	if len(pay) == 0 {
-		pay = spend.Assets
+		var err error
+		pay, err = left.remaining()
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(pay) != 1 {
 		return nil, indexapi.ErrRequest
-	}
-	left := make(basketAmounts)
-	if err := left.collect(spend.Assets); err != nil {
-		return nil, err
 	}
 	if err := left.allocate(pay); err != nil {
 		return nil, err
@@ -490,7 +605,7 @@ func (c *IndexClient) signFBasketExit(ctx context.Context, v nativeTView, book t
 		clear(seed.Seed[:])
 		defer clear(target.Seed[:])
 	}
-	base, w, err := full.Baskets.BuildNativeFExit(book, src, spend, route, tier, target, receipt, sender, c.semi.Slots())
+	base, w, err := full.Baskets.BuildNativeFExit(book, sources, spends, route, tier, target, receipt, sender, c.semi.Slots())
 	if err != nil {
 		return nil, err
 	}
@@ -498,10 +613,12 @@ func (c *IndexClient) signFBasketExit(ctx context.Context, v nativeTView, book t
 		return nil, err
 	}
 	limit := min(c.semi.Verifiers().Budget().Bytes, indexapi.MaxSignedTransactionBytes)
-	return wire.EncodeNativeXAPSemiSpendFull(base, []wire.TxWitness{{w.AuthTag[:]}}, w.Proof[:], v.native, wire.TxVersion, limit)
+	stacks := make([]wire.TxWitness, len(sources))
+	stacks[0] = wire.TxWitness{w.AuthTag[:]}
+	return wire.EncodeNativeXAPSemiSpendFull(base, stacks, w.Proof[:], v.native, wire.TxVersion, limit)
 }
 
-func (x nativeExit) frame(v txcore.View, p *txscript.PlanM, in *wire.TxIn, out ...*wire.TxOut) (*wire.NativeXAPFrame, error) {
+func (x nativeExit) frame(v txcore.View, p *txscript.PlanM, ins []*wire.TxIn, out ...*wire.TxOut) (*wire.NativeXAPFrame, error) {
 	code, err := envelope.EncodeChainTag(v.Context.Chain)
 	if err != nil {
 		return nil, err
@@ -511,5 +628,5 @@ func (x nativeExit) frame(v txcore.View, p *txscript.PlanM, in *wire.TxIn, out .
 		data = append(data, x.auth...)
 	}
 	return wire.NewNativeXAPSpendBase(wire.NativeXAPContext{Universe: v.Context.Universe, ExecChain: code}, wire.TxVersion,
-		[]*wire.TxIn{in}, out, data, 0, min(p.Verifiers().Budget().Bytes, indexapi.MaxSignedTransactionBytes))
+		ins, out, data, 0, min(p.Verifiers().Budget().Bytes, indexapi.MaxSignedTransactionBytes))
 }

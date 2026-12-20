@@ -21,6 +21,9 @@ func (c *IndexClient) NativeFRecipient(ctx context.Context, w *HostWallet) (Pers
 	if err != nil {
 		return z, err
 	}
+	if v.heads.Native.Height+1 < v.status.Rules.NativeStart {
+		return z, indexapi.ErrNotReady
+	}
 	k, err := nativeMKeys(w, v)
 	if err != nil {
 		return z, err
@@ -72,6 +75,9 @@ func (c *IndexClient) openNativeF(v nativeTView, book txcore.View, s *NativeTSta
 		return z, indexapi.ErrChanged
 	}
 	budget := c.semi.Verifiers().Budget()
+	if s.joint != nil {
+		return s.joint.OpenAccountF(book, i, budget.Bytes, view, owner)
+	}
 	if s.outC != nil {
 		if i != 1 || len(s.outC.FReturn) != 2 || !s.Outputs[i].Output.IsFCExitReturn() || !s.exported(0) {
 			return z, indexapi.ErrChanged

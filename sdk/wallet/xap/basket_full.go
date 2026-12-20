@@ -205,6 +205,9 @@ func (c *IndexClient) openRemoteF(ctx context.Context, s indexapi.AccountStatus,
 			return z, indexapi.ErrChanged
 		}
 		v.Context = p.Context
+		if r.joint != nil {
+			return r.joint.OpenAccountF(v, 0, c.semi.Verifiers().Budget().Bytes, view, owner)
+		}
 		return txcore.OpenDevNativeFToFReceived(v, r.fields[0], c.semi.Verifiers().Budget().Bytes, view, owner)
 	case accounteth.Chain:
 		src, err := c.TrackETHExport(ctx, coin.Origin, p.Num)
@@ -291,7 +294,7 @@ func (c *IndexClient) scanAccountF(ctx context.Context, s indexapi.AccountStatus
 		return z, indexapi.ErrUnsupported
 	}
 	q.Limit = 1
-	tip, err := c.readPlanView(ctx, q, nil)
+	tip, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return z, err
 	}

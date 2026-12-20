@@ -40,7 +40,7 @@ func (c *IndexClient) btcCAt(ctx context.Context, script []byte, v txcore.CVerif
 		return s, indexapi.ErrInstance
 	}
 	read.Limit = 1
-	page, err := c.readPlanView(ctx, read, nil)
+	page, err := c.accountPlanView(ctx, status, read, nil)
 	if err != nil {
 		return s, err
 	}

@@ -42,7 +42,7 @@ func (c *IndexClient) ExternalPosition(ctx context.Context, cut indexapi.Externa
 func (c *IndexClient) externalPosition(ctx context.Context, s indexapi.AccountStatus, q indexapi.PlanViewRequest, cut indexapi.ExternalCut, pin *accounteth.Heads) (ExternalPosition, error) {
 	var z ExternalPosition
 	q.Cut = &cut
-	page, err := c.readPlanView(ctx, q, pin)
+	page, err := c.accountPlanView(ctx, s, q, pin)
 	if err != nil {
 		return z, err
 	}
@@ -50,7 +50,7 @@ func (c *IndexClient) externalPosition(ctx context.Context, s indexapi.AccountSt
 	tip := page.Heads.Bitcoin
 	if cut.Chain == accounteth.Chain {
 		tip = page.Heads.Ethereum
-		if f.Start == 0 {
+		if f.Start == 0 || f.Start != s.Rules.ETHStart {
 			return z, indexapi.ErrChanged
 		}
 	} else if f.Start != s.StartHeight || s.Fees == nil || f.Collected == nil ||

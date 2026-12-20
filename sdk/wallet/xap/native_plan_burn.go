@@ -26,6 +26,17 @@ type NativeTBurnRequest struct {
 }
 
 func (q NativeTBurnRequest) outputs(lock []byte, prev map[wire.OutPoint]txscript.NativeXAPPrevout, precision uint8) ([]*wire.TxOut, error) {
+	return (nativeAllocation{q.Inputs, q.Destroy, q.GasFee, q.SatFee}).outputs(lock, txscript.NativeBurnScript(), prev, precision)
+}
+
+type nativeAllocation struct {
+	Inputs []wire.OutPoint
+	Items  []txcore.TieredPublicAsset
+	GasFee *big.Int
+	SatFee int64
+}
+
+func (q nativeAllocation) outputs(lock, target []byte, prev map[wire.OutPoint]txscript.NativeXAPPrevout, precision uint8) ([]*wire.TxOut, error) {
 	var total wire.TxAssets
 	var sats int64
 	for _, id := range q.Inputs {
@@ -42,7 +53,7 @@ func (q NativeTBurnRequest) outputs(lock []byte, prev map[wire.OutPoint]txscript
 			return nil, indexapi.ErrRequest
 		}
 	}
-	if len(total) < len(q.Destroy) || sats < q.SatFee {
+	if len(total) < len(q.Items) || sats < q.SatFee {
 		return nil, indexapi.ErrRequest
 	}
 	rest := wire.NewTxOut(0, total, lock)
@@ -57,9 +68,9 @@ func (q NativeTBurnRequest) outputs(lock []byte, prev map[wire.OutPoint]txscript
 		rest = change
 		return pay.Assets, nil
 	}
-	var destroyed wire.TxAssets
+	var selected wire.TxAssets
 	last := ""
-	for _, a := range q.Destroy {
+	for _, a := range q.Items {
 		if a.Ticker <= last {
 			return nil, indexapi.ErrRequest
 		}
@@ -68,14 +79,14 @@ func (q NativeTBurnRequest) outputs(lock []byte, prev map[wire.OutPoint]txscript
 		if err != nil {
 			return nil, err
 		}
-		destroyed = append(destroyed, pay[0])
+		selected = append(selected, pay[0])
 	}
 	if q.GasFee.Sign() != 0 {
 		if _, err := take("gas", q.GasFee, precision); err != nil {
 			return nil, err
 		}
 	}
-	outputs := []*wire.TxOut{wire.NewTxOut(0, destroyed, txscript.NativeBurnScript())}
+	outputs := []*wire.TxOut{wire.NewTxOut(0, selected, target)}
 	if rest != nil {
 		outputs = append(outputs, rest)
 	}

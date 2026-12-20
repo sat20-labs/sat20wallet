@@ -254,11 +254,15 @@ func (c *IndexClient) replayBTCM(ctx context.Context, s indexapi.AccountStatus, 
 	q := indexapi.PlanRead{ReplayEpoch: pin.ExpectedView.ReplayEpoch, Height: s.StartHeight, Limit: indexapi.MaxItems, WithOriginals: true}
 	err = c.walkBTCPlan(ctx, s, q, func(b indexapi.PlanBlock) error {
 		h := uint64(b.Point.Height)
-		window, err := history.Cover(s.Chain, h)
-		prefix := m.PlanWindow{Window: window}
-		if err != nil {
-			return err
+		var window chainview.Window
+		if history.Observed(s.Chain) {
+			w, err := history.Cover(s.Chain, h)
+			if err != nil {
+				return err
+			}
+			window = w
 		}
+		prefix := m.PlanWindow{Window: window}
 		var coverage *m.RunCoverage
 		if h < prefix.Boundary() && h >= assets[0].Height {
 			hash, err := indexapi.ParseID(b.Point.Hash)

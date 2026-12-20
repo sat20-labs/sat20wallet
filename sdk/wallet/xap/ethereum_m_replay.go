@@ -224,7 +224,15 @@ func (c *IndexClient) scanETHM(ctx context.Context, q indexapi.PlanViewRequest, 
 	var local []string
 	var hash string
 	var position uint32
-	height, parent := uint64(1), a.heads.Genesis
+	height := r.status.Rules.ETHStart
+	if height == 0 || height > a.heads.Ethereum.Height {
+		return indexapi.ErrChanged
+	}
+	parent := a.heads.Genesis
+	if height > 1 {
+		// The previous block predates the XAP stream.
+		parent = ""
+	}
 	seen := make(map[string]bool)
 	var previous indexapi.PlanReceipt
 	arrived := make(map[indexapi.BTCDepositRef]indexapi.PlanReceipt)
@@ -240,7 +248,7 @@ func (c *IndexClient) scanETHM(ctx context.Context, q indexapi.PlanViewRequest, 
 				return indexapi.ErrChanged
 			}
 			var window chainview.Window
-			if h.Head() != h.Parent() {
+			if h.Observed(accounteth.Chain) {
 				window, err = h.Cover(accounteth.Chain, height)
 				if err != nil {
 					return err
@@ -333,7 +341,7 @@ func (c *IndexClient) scanETHM(ctx context.Context, q indexapi.PlanViewRequest, 
 				}
 				continue
 			}
-			if !chainindex.ValidHash(row.Hash) || row.Parent != parent || hash != "" && hash != row.Hash ||
+			if !chainindex.ValidHash(row.Hash) || !chainindex.ValidHash(row.Parent) || parent != "" && row.Parent != parent || hash != "" && hash != row.Hash ||
 				(row.Ref != "") != (covered && r.next != 0) {
 				return indexapi.ErrChanged
 			}

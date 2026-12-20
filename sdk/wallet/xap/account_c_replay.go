@@ -138,7 +138,16 @@ func (c *IndexClient) loadCCredits(ctx context.Context, r *cReplay, view nativeT
 				src.Statement.Precision != a.Terms.Precision || effect.Credit != src.Receipt.Delta {
 				return indexapi.ErrChanged
 			}
-			delta, err := v.Open(src.Statement, src.Receipt, k.ViewSecret, true)
+			var delta txcore.COpening
+			if status.joint != nil {
+				book, e := c.nativeMBook(ctx, view)
+				if e != nil {
+					return e
+				}
+				_, delta, err = status.joint.OpenBasketCredit(book.View, 0, c.semi.Verifiers().Budget().Bytes, k.ViewSecret)
+			} else {
+				delta, err = v.Open(src.Statement, src.Receipt, k.ViewSecret, true)
+			}
 			if err != nil {
 				return err
 			}

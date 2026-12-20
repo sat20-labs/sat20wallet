@@ -22,7 +22,7 @@ func checkNativeBase(s indexapi.AccountStatus, p indexapi.PlanViewPage) error {
 	genesis := chaincfg.RegressionNetParams.GenesisHash
 	if genesis == nil || p.Base.Height != 0 || p.Base.Hash != *genesis || len(s.Rules.Enabled) != 2 ||
 		!s.Rules.Enabled[s.Chain] || !s.Rules.Enabled[accounteth.Chain] ||
-		!slices.Equal(p.Chains, []chainview.Activation{{Chain: s.Chain, Start: 1}, {Chain: accounteth.Chain, Start: 1}}) {
+		!slices.Equal(p.Chains, []chainview.Activation{{Chain: s.Chain, Start: s.Rules.NativeStart}, {Chain: accounteth.Chain, Start: s.Rules.NativeStart}}) {
 		return indexapi.ErrInstance
 	}
 	return nil

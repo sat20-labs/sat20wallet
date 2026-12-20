@@ -24,7 +24,8 @@ import (
 // output never enters the local spendable set. Output facts are
 // for the returned view. Admission rechecks the active parent independently.
 type NativeTStatus struct {
-	TxID string
+	joint *txcore.TieredTransfer
+	TxID  string
 	indexapi.NativeTRecord
 	Heads        accounteth.Heads
 	Inputs       map[wire.OutPoint]txscript.NativeXAPPrevout
@@ -363,6 +364,9 @@ func (c *IndexClient) nativeInputs(ctx context.Context, v nativeTView, tx *wire.
 }
 
 func (c *IndexClient) nativePrevouts(ctx context.Context, v nativeTView, inputs []*wire.TxIn, height uint64, allowSats bool) (map[wire.OutPoint]txscript.NativeXAPPrevout, error) {
+	if height < v.status.Rules.NativeStart {
+		return nil, indexapi.ErrNotReady
+	}
 	confirmed := height <= v.heads.Native.Height
 	previous := make(map[wire.OutPoint]txscript.NativeXAPPrevout)
 	parents := make(map[string]*NativeTStatus)

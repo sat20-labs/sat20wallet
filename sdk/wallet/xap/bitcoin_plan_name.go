@@ -87,7 +87,7 @@ func (c *IndexClient) checkBTCOrigin(ctx context.Context, s indexapi.AccountStat
 		return nil, err
 	}
 	q := indexapi.PlanViewRequest{HostQuery: s.HostQuery, Head: s.Head, ReplayEpoch: pin.ExpectedView.ReplayEpoch, Origin: &indexapi.BTCOriginQuery{DID: i.DID}}
-	p, err := c.readPlanView(ctx, q, nil)
+	p, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return nil, err
 	}

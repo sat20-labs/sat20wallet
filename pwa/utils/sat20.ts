@@ -26,10 +26,14 @@ export interface SettingsUTXORelease {
   independent_guard: boolean
 }
 export interface DevPaymentView {
+  inputCount?: number
+  changeAssets?: number
   address: string
   balance?: string
   to?: string
   amount?: string
+  satFee?: number
+  recipientSat?: number
   gasFee?: string
   anchor?: string
   maxFee?: string
@@ -44,6 +48,13 @@ export interface XAPTAccount {
   ready: boolean
   reason?: string
   assets: Array<{ ticker: string; deploy_id: string; spendable: string; immature: string; incoming?: string }>
+}
+export type XAPMode = 'C' | 'M' | 'F'
+export interface PrivateView {
+  chain: number
+  mode: XAPMode
+  assets?: Array<{ ticker: string; spendable: string; immature: string }>
+  recipient?: string
 }
 type DevResult<T> = Promise<[Error | undefined, T | undefined]>
 
@@ -60,16 +71,28 @@ class WalletManager {
   confirmDevPayment(id: string): DevResult<DevPaymentView> {
     return this._handleRequest('confirmDevPayment', JSON.stringify({ id }))
   }
-  previewDevXAPT(source: number, ticker: string, deployID: string, destination: number, to: string, amount: string): DevResult<{ id: string; payment: DevPaymentView }> {
+  previewDevXAPT(source: number, ticker: string, deployID: string, destination: number, to: string, amount: string, merge = false): DevResult<{ id: string; payment: DevPaymentView }> {
     const payment = { instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, source, ticker, deployID, destination, to, amount }
-    return this._handleRequest('previewDevXAPT', JSON.stringify({ payment }))
+    return this._handleRequest('previewDevXAPT', JSON.stringify({ payment, merge, ...(source === 258 ? __XAP_DEV_VERIFY__ : {}) }))
   }
   trackDevXAPT(chain: number, txid: string, register = false): DevResult<DevPaymentView> {
     return this._handleRequest(register ? 'registerDevXAPT' : 'trackDevXAPT',
-      JSON.stringify({ instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, chain, txid }))
+      JSON.stringify({ instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, chain, txid, ...__XAP_DEV_VERIFY__ }))
+  }
+  previewDevPrivate(chain: number, mode: XAPMode | 'T', destination: number, target: XAPMode | 'T', deployID: string, ticker: string, amount: string, to: string, satFee: number, merge: boolean, relation = '', data?: Uint8Array):
+    DevResult<{ issue?: 'mergeNeeded' | 'missingLayout'; relation?: string; id?: string; payment?: DevPaymentView }> {
+    const request = { chain, mode, destination, target, deployID, ticker, amount, to, satFee, merge, relation, instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, ...__XAP_DEV_VERIFY__ }
+    return this._handleRequest('previewDevPrivate', JSON.stringify(request), ...(data ? [data] : []))
+  }
+  discardDevPayment(id: string): DevResult<boolean> {
+    return this._handleRequest('discardDevPayment', JSON.stringify({ id }))
+  }
+  getDevPrivate(chain: number, mode: XAPMode, ticker: string, receive = false, crossBTC = false): DevResult<PrivateView> {
+    const request = { chain, mode, ticker, crossBTC, instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, ...__XAP_DEV_VERIFY__ }
+    return this._handleRequest(receive ? 'createDevRecipient' : 'getDevPrivate', JSON.stringify(request))
   }
   getDevXAPT(chain: number): DevResult<XAPTAccount> {
-    return this._handleRequest('getDevXAPT', JSON.stringify({ chain, instance: __XAP_DEV_INSTANCE__ }))
+    return this._handleRequest('getDevXAPT', JSON.stringify({ chain, instance: __XAP_DEV_INSTANCE__, ...(chain === 258 || chain === 2 ? __XAP_DEV_VERIFY__ : {}) }))
   }
 
   private initTask?: Promise<[Error | undefined, any | undefined]>

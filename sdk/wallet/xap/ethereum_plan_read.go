@@ -255,7 +255,7 @@ func (c *IndexClient) ethBalanceRow(ctx context.Context, s indexapi.AccountStatu
 	ticker string, heads *accounteth.Heads) (indexapi.ETHRow, error) {
 	var z indexapi.ETHRow
 	q.Tickers = []string{ticker}
-	p, err := c.readPlanView(ctx, q, heads)
+	p, err := c.accountPlanView(ctx, s, q, heads)
 	if err != nil {
 		return z, err
 	}
@@ -279,7 +279,7 @@ func (c *IndexClient) ETHEvent(ctx context.Context, txid string) (indexapi.ETHEv
 		return z, err
 	}
 	q.TxID = txid
-	p, err := c.readPlanView(ctx, q, nil)
+	p, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return z, err
 	}

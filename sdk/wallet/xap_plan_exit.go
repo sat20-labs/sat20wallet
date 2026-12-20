@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"math/big"
 	"time"
 
@@ -44,7 +45,7 @@ func devExitRoute(q XAPTRequest) ([]byte, error) {
 
 // Only source UTXOs are selected. Neither account destination needs
 // a funded outpoint. The signer returns other assets to the same lock.
-func (p *Manager) PreviewDevExit(ctx context.Context, q XAPTRequest) (DevPaymentView, *DevApproval, error) {
+func (p *Manager) PreviewDevExit(ctx context.Context, q XAPTRequest, files fs.FS, proofs string) (DevPaymentView, *DevApproval, error) {
 	var z DevPaymentView
 	if q.Source != uint32(sncommon.DevXAPSNChain) {
 		return z, nil, indexapi.ErrRequest
@@ -53,11 +54,7 @@ func (p *Manager) PreviewDevExit(ctx context.Context, q XAPTRequest) (DevPayment
 	if err != nil {
 		return z, nil, err
 	}
-	s, err := p.planSession(q.Instance)
-	if err != nil {
-		return z, nil, err
-	}
-	holdings, err := p.XAPTHoldings(ctx, q.Source, q.Instance)
+	holdings, s, c, err := p.nativePublicView(ctx, q.Instance, files, proofs)
 	if err != nil {
 		return z, nil, err
 	}
@@ -84,7 +81,7 @@ func (p *Manager) PreviewDevExit(ctx context.Context, q XAPTRequest) (DevPayment
 	var cursor *xap.NativeTCursor
 	total := new(big.Int)
 	for total.Cmp(d.Amount) < 0 {
-		page, err := s.client.NativeTOutputs(ctx, from, cursor, indexapi.MaxItems)
+		page, err := c.NativeTOutputs(ctx, from, cursor, indexapi.MaxItems)
 		if err != nil {
 			return z, nil, err
 		}
@@ -119,13 +116,87 @@ func (p *Manager) PreviewDevExit(ctx context.Context, q XAPTRequest) (DevPayment
 	}
 	expires := time.Now().Add(2 * time.Minute)
 	approval := &DevApproval{scope: s, from: from, expires: expires}
-	approval.exit = func(ctx context.Context, m *Manager) (DevPaymentView, error) {
-		return m.submitDevExit(ctx, s, from, d, expires)
+	approval.submit = func(ctx context.Context, m *Manager) (DevPaymentView, error) {
+		return m.submitNative(ctx, s, c, from, d.Inputs, expires, func(host *xap.HostWallet) (*wire.NativeXAPFrame, error) {
+			return c.SignNativeTExit(ctx, host, d)
+		})
 	}
 	return DevPaymentView{Address: from, To: q.To, Amount: q.Amount, GasFee: "0"}, approval, nil
 }
 
-func (p *Manager) submitDevExit(ctx context.Context, s *xapSession, from string, d xap.NativeTExitRequest, expires time.Time) (DevPaymentView, error) {
+func (p *Manager) PreviewDevNative(ctx context.Context, q XAPTRequest, files fs.FS, proofs string, merge bool) (DevPaymentView, *DevApproval, error) {
+	var z DevPaymentView
+	if q.Source != uint32(sncommon.DevXAPSNChain) || q.Destination != q.Source {
+		return z, nil, indexapi.ErrRequest
+	}
+	h, s, c, err := p.nativePublicView(ctx, q.Instance, files, proofs)
+	if err != nil {
+		return z, nil, err
+	}
+	item, err := devPublicItem(h, q)
+	if err != nil {
+		return z, nil, err
+	}
+	p.mutex.RLock()
+	locker := p.utxoLockerL2
+	p.mutex.RUnlock()
+	if locker == nil || locker.Reload(h.Address) != nil {
+		return z, nil, indexapi.ErrNotReady
+	}
+	count := 0
+	if merge {
+		if q.To != h.Address {
+			return z, nil, indexapi.ErrRequest
+		}
+		coins, e := nativePublicCoins(ctx, c, h, DevPrivatePay{Ticker: q.Ticker, DeployID: q.DeployID})
+		if e != nil {
+			return z, nil, e
+		}
+		sum := new(big.Int)
+		for _, coin := range coins.Outputs {
+			if locker.IsLocked(coin.Point.String()) {
+				continue
+			}
+			for _, asset := range coin.Assets {
+				if asset.Name.Ticker == q.Ticker {
+					sum.Add(sum, asset.Amount)
+					count++
+					break
+				}
+			}
+		}
+		if count < 2 || sum.Cmp(item.Amount) > 0 {
+			return z, nil, indexapi.ErrNotReady
+		}
+		item.Amount = sum
+		q.Amount, e = xapDecimal(sum.String(), item.Precision)
+		if e != nil {
+			return z, nil, e
+		}
+	}
+	d, err := c.PlanNativePay(ctx, h.Address, q.To, h.Heads, item, func(id string) bool { return !locker.IsLocked(id) })
+	if err != nil {
+		return z, nil, err
+	}
+	gas, sats := d.Fees()
+	fee, err := xapDecimal(gas.String(), d.Precision)
+	if err != nil {
+		return z, nil, err
+	}
+	if err = p.checkXAPScope(s); err != nil {
+		return z, nil, err
+	}
+	expires := time.Now().Add(2 * time.Minute)
+	approval := &DevApproval{scope: s, from: h.Address, expires: expires}
+	approval.submit = func(ctx context.Context, m *Manager) (DevPaymentView, error) {
+		return m.submitNative(ctx, s, c, h.Address, d.Points(), expires, func(host *xap.HostWallet) (*wire.NativeXAPFrame, error) {
+			return c.SignNativePay(ctx, host, d)
+		})
+	}
+	return DevPaymentView{InputCount: count, Address: h.Address, To: q.To, Amount: q.Amount, GasFee: fee, SatFee: sats}, approval, nil
+}
+
+func (p *Manager) submitNative(ctx context.Context, s *xapSession, c *xap.IndexClient, from string, points []wire.OutPoint, expires time.Time, sign func(*xap.HostWallet) (*wire.NativeXAPFrame, error)) (DevPaymentView, error) {
 	var z DevPaymentView
 	w, err := p.xapWallet(s)
 	if err != nil {
@@ -145,7 +216,7 @@ func (p *Manager) submitDevExit(ctx context.Context, s *xapSession, from string,
 		if locker == nil || locker.Reload(from) != nil || time.Now().After(expires) {
 			return indexapi.ErrNotReady
 		}
-		for _, id := range d.Inputs {
+		for _, id := range points {
 			if locker.IsLocked(id.String()) {
 				return indexapi.ErrChanged
 			}
@@ -155,25 +226,22 @@ func (p *Manager) submitDevExit(ctx context.Context, s *xapSession, from string,
 	if err := check(); err != nil {
 		return z, err
 	}
-	signed, err := s.client.SignNativeTExit(ctx, host, d)
+	signed, err := sign(host)
 	if err != nil {
 		return z, err
 	}
 	if err := check(); err != nil {
 		return z, err
 	}
-	out := DevPaymentView{Address: from, TxID: signed.TxID().String(), State: "unknown"}
-	ack, err := s.client.BroadcastNativeT(ctx, signed)
-	if err != nil && !errors.Is(err, xap.ErrBroadcastUnknown) {
-		return z, err
-	}
-	if err == nil && ack.HostTxID == out.TxID {
-		out.State = ack.Result
-	}
-	return out, nil
+	ack, err := c.BroadcastNativeT(ctx, signed)
+	return devSubmitted(from, signed.TxID().String(), ack, err)
 }
 
 func (p *Manager) TrackDevExit(ctx context.Context, instance string, chain uint32, id string) (DevPaymentView, error) {
+	return p.TrackDevNative(ctx, instance, chain, id, nil, "")
+}
+
+func (p *Manager) TrackDevNative(ctx context.Context, instance string, chain uint32, id string, files fs.FS, proofs string) (DevPaymentView, error) {
 	var z DevPaymentView
 	if chain != uint32(sncommon.DevXAPSNChain) {
 		return z, indexapi.ErrRequest
@@ -190,20 +258,76 @@ func (p *Manager) TrackDevExit(ctx context.Context, instance string, chain uint3
 	if err != nil {
 		return z, err
 	}
-	progress, err := s.client.TrackNativeT(ctx, id)
+	client, err := devPlanClient(ctx, s, files, proofs)
+	if err != nil {
+		return z, err
+	}
+	progress, err := client.TrackNativeT(ctx, id)
 	if err != nil {
 		return z, err
 	}
 	out := DevPaymentView{Address: host.Address(), TxID: id, State: progress.State}
 	if r := progress.Confirmed; r != nil {
 		lock, err := planPayScript(host.Address())
-		if err != nil || len(r.Inputs) == 0 || (r.BTCAt == 0) == (r.ETHAt == 0) || r.Registration != nil {
+		if err != nil || len(r.Inputs) == 0 || r.BTCAt > 0 && r.ETHAt > 0 || r.Registration != nil {
 			return z, indexapi.ErrChanged
 		}
-		for _, prev := range r.Inputs {
-			if prev.Output == nil || !bytes.Equal(prev.Output.PkScript, lock) || len(prev.Output.Assets) == 0 {
+		hasAssets, private, paid := false, false, false
+		exit := r.BTCAt != 0 || r.ETHAt != 0
+		for op, prev := range r.Inputs {
+			if prev.Full != nil {
+				if err := client.OwnNativeFInput(ctx, host, r.Heads, op); err != nil {
+					return z, err
+				}
+				private = true
+				continue
+			}
+			if prev.Output == nil || !bytes.Equal(prev.Output.PkScript, lock) {
 				return z, indexapi.ErrChanged
 			}
+			private = private || prev.Output.SAssets != nil
+			paid = paid || txscript.PlanSat(prev.Output)
+			hasAssets = hasAssets || len(prev.Output.Assets) > 0
+		}
+		for _, dest := range r.Outputs {
+			private = private || dest.Full != nil || dest.Output != nil && dest.Output.SAssets != nil
+		}
+		if exit {
+			if paid || r.PrivateBurn || len(r.Burned) > 0 || r.SatFee != 0 || r.GasFee != nil && r.GasFee.Sign() != 0 || !private && !hasAssets {
+				return z, indexapi.ErrChanged
+			}
+			out.State = "exiting"
+			if r.InvalidTarget {
+				out.State = "invalidTarget"
+			} else if r.BTCAt > 0 && r.BTCAt <= r.Heads.Bitcoin.Height || r.ETHAt > 0 && r.ETHAt <= r.Heads.Ethereum.Height {
+				out.State = "delivered"
+			}
+			return out, p.checkXAPScope(s)
+		}
+		if private {
+			// TrackNativeT has verified both fee deltas against the original
+			// prevouts. This wallet only funds local fees from public inputs.
+			if r.PrivateBurn || len(r.Burned) > 0 || r.SatFee < 0 || paid != (r.SatFee > 0) || r.GasFee == nil || r.GasFee.Sign() < 0 ||
+				r.SatFee == 0 && r.GasFee.Sign() == 0 || r.GasFee.Sign() > 0 && !hasAssets {
+				return z, indexapi.ErrChanged
+			}
+			status, e := client.AccountStatus(ctx)
+			if e != nil {
+				return z, e
+			}
+			if !status.Ready || status.Instance != instance {
+				return z, indexapi.ErrChanged
+			}
+			out.GasFee, e = xapDecimal(r.GasFee.String(), status.Rules.GasPrecision)
+			if e != nil {
+				return z, e
+			}
+			out.SatFee = r.SatFee
+			out.State = "settled"
+			return out, p.checkXAPScope(s)
+		}
+		if !hasAssets {
+			return z, indexapi.ErrChanged
 		}
 		u, err := indexapi.ParseID(s.scope.Universe)
 		if err != nil {
@@ -211,13 +335,67 @@ func (p *Manager) TrackDevExit(ctx context.Context, instance string, chain uint3
 		}
 		native := wire.NativeXAPContext{Universe: u, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
 		tx, _, err := wire.ParseNativeXAPTransparentFull(r.Original, native, wire.TxVersion, indexapi.MaxSignedTransactionBytes)
-		if err != nil || !txscript.NativeTransparentD3(tx) {
+		if err != nil {
+			return z, err
+		}
+		if !txscript.PlanLocalT(tx) || txscript.NativeTBurn(tx) || !txscript.PlanTOutputs(tx) {
 			return z, indexapi.ErrUnsupported
 		}
-		out.State = "exiting"
-		if r.BTCAt > 0 && r.BTCAt <= r.Heads.Bitcoin.Height || r.ETHAt > 0 && r.ETHAt <= r.Heads.Ethereum.Height {
-			out.State = "delivered"
-		}
+		out.State = "settled"
 	}
 	return out, p.checkXAPScope(s)
+}
+
+func devPlanClient(ctx context.Context, s *xapSession, files fs.FS, proofs string) (*xap.IndexClient, error) {
+	if proofs == "" {
+		return s.client, nil
+	}
+	pin, e := indexapi.ParseID(proofs)
+	if e != nil {
+		return nil, e
+	}
+	client, _, e := s.client.WithPlanKeys(ctx, files, pin, false)
+	return client, e
+}
+
+func (p *Manager) TrackDevETH(ctx context.Context, instance, genesis, id string, register bool, files fs.FS, proofs string) (DevPaymentView, error) {
+	s, e := p.planSession(instance)
+	if e != nil {
+		return DevPaymentView{}, e
+	}
+	c, e := devPlanClient(ctx, s, files, proofs)
+	if e != nil {
+		return DevPaymentView{}, e
+	}
+	return p.trackXAPETH(ctx, s, c, genesis, id, register)
+}
+
+// Transparent receipts and sat change can have a C, M or F parent.
+// Keep its verifiers local to this request and reuse them when signing.
+func (p *Manager) nativePublicView(ctx context.Context, instance string, files fs.FS, proofs string) (XAPTAccount, *xapSession, *xap.IndexClient, error) {
+	s, e := p.planSession(instance)
+	if e != nil {
+		return XAPTAccount{}, nil, nil, e
+	}
+	c, e := devPlanClient(ctx, s, files, proofs)
+	if e != nil {
+		return XAPTAccount{}, nil, nil, e
+	}
+	h, e := p.readTHoldings(ctx, uint32(sncommon.DevXAPSNChain), s, c)
+	return h, s, c, e
+}
+
+func (p *Manager) DevPublicHoldings(ctx context.Context, chain uint32, instance string, files fs.FS, proofs string) (XAPTAccount, error) {
+	if !devChain(chain) {
+		return XAPTAccount{}, indexapi.ErrRequest
+	}
+	s, err := p.planSession(instance)
+	if err != nil {
+		return XAPTAccount{}, err
+	}
+	c, err := devPlanClient(ctx, s, files, proofs)
+	if err != nil {
+		return XAPTAccount{}, err
+	}
+	return p.loadTHoldings(ctx, chain, s, c, true)
 }

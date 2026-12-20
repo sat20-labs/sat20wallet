@@ -110,7 +110,7 @@ func (c *IndexClient) SignNativeFJoint(ctx context.Context, wallets []*HostWalle
 		points = append(points, part.Signed...)
 	}
 	mixed := len(points) > count
-	if count == 0 || !mixed && len(wallets) < 2 || mixed && len(q.Parts[len(wallets)-1].Signed) == 0 && q.Gas == nil && len(q.SatInputs) == 0 {
+	if count == 0 || !mixed && len(wallets) < 2 && q.Gas == nil && q.SatFee == 0 || mixed && len(q.Parts[len(wallets)-1].Signed) == 0 && q.Gas == nil && len(q.SatInputs) == 0 {
 		return nil, indexapi.ErrRequest
 	}
 	to := txcore.Recipient{OwnerRoot: q.ToF.Owner, View: q.ToF.ViewPublicKey}

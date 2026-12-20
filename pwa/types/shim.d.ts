@@ -7,3 +7,4 @@ interface WindowEventMap {
 
 declare const __ETH_DEV_GENESIS__: string
 declare const __XAP_DEV_INSTANCE__: string
+declare const __XAP_DEV_VERIFY__: { proofs: string; files: Record<string, string> }

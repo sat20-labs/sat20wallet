@@ -25,9 +25,9 @@ func TestAccountCross(t *testing.T) {
 	planOK(t, err)
 	after, err := amount.FeeRatesAt(r.x.Chain, 116)
 	planOK(t, err)
-	if !slices.Equal(before.BindingValues(), []uint64{10, 5, 20, 10, 100, 50, 10000, 100, 200}) ||
-		!slices.Equal(after.BindingValues(), []uint64{10, 5, 20, 10, 50, 25, 100, 50, 10000, 100, 1000}) {
-		t.Fatal("wrong BTC fee release")
+	want := []uint64{10, 5, 20, 10, 50, 25, 100, 50, 10000, 100, 1000}
+	if !slices.Equal(before.BindingValues(), want) || !slices.Equal(after.BindingValues(), want) {
+		t.Fatal("wrong BTC fee table")
 	}
 	mix := after.NewFee()
 	planOK(t, mix.Add(amount.FeeAmountHidden, true))
@@ -47,9 +47,8 @@ func TestAccountCross(t *testing.T) {
 	if source.Minimum.Cmp(acctGas(1015)) != 0 {
 		t.Fatal("wrong BTC cross fee")
 	}
-	// Mine the submitted original on a replacement of the last old-price
-	// block. Its 1015 GAS is voluntary overpayment there. Then include the
-	// same bytes at activation, with no second submission or signature.
+	// Mine the same signed bytes on two branches at different heights.
+	// The fee must be identical and only the canonical charge survives.
 	f := r.f
 	replace := func(hash string, ids ...string) indexapi.AccountStatus {
 		t.Helper()
@@ -59,7 +58,7 @@ func TestAccountCross(t *testing.T) {
 		f.node.call(t, ctx, "", "generateblock", []any{miner, append([]string{}, ids...)}, nil)
 		got := acctReady(t, f, r.c, 115)
 		if got.Head.Hash == hash {
-			t.Fatal("no BTC branch change at the fee switch")
+			t.Fatal("no BTC branch change at height 115")
 		}
 		return got
 	}
@@ -69,8 +68,8 @@ func TestAccountCross(t *testing.T) {
 	firstTx, err := r.c.BTCTransaction(ctx, source.HostTxID)
 	planOK(t, err)
 	if len(firstTx.Host.Original) == 0 || old.Event.Block.Height != 115 || old.XAPTxID != source.XAPTxID || old.Event.Operation != envelope.Transfer ||
-		old.Minimum.Cmp(acctGas(215)) != 0 || old.Event.Result.Fee.Cmp(acctGas(1015)) != 0 {
-		t.Fatal("old tariff changed the signed amount, transfer identity or minimum")
+		old.Minimum.Cmp(acctGas(1015)) != 0 || old.Event.Result.Fee.Cmp(acctGas(1015)) != 0 {
+		t.Fatal("incorrect amount, identity or minimum on first inclusion")
 	}
 	past := indexapi.FeeRangeRequest{Chain: r.x.Chain, From: 115, To: 115}
 	checkFeeRange(t, r.c, past, 0, acctGas(1015).Int64())
@@ -84,7 +83,7 @@ func TestAccountCross(t *testing.T) {
 	nextTx, err := r.c.BTCTransaction(ctx, source.HostTxID)
 	planOK(t, err)
 	if !bytes.Equal(firstTx.Host.Original, nextTx.Host.Original) || live.Minimum.Cmp(acctGas(1015)) != 0 || live.XAPTxID != old.XAPTxID {
-		t.Fatal("re-inclusion failed to reprice the same signed transfer")
+		t.Fatal("re-inclusion changed the signed transfer or minimum")
 	}
 	checkFeeRange(t, r.c, past, 0, 0)
 	checkFeeRange(t, r.c, indexapi.FeeRangeRequest{Chain: r.x.Chain, From: 116, To: 116}, acctGas(1015).Int64(), 0)
@@ -166,5 +165,5 @@ func TestAccountCross(t *testing.T) {
 	r.dir = t.TempDir()
 	r.reopenNative(t)
 	check()
-	t.Log("BTC h115 -> h116 minimum 215 -> 1015 GAS, one charge of 1015. ETH h130 charged 2025 GAS, credited local slot 0 and exported 1 and 2, cold replay agreed")
+	t.Log("BTC h115 -> h116 minimum stays 1015 GAS, one charge of 1015. ETH h130 charged 2025 GAS, credited local slot 0 and exported 1 and 2, cold replay agreed")
 }

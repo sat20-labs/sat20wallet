@@ -46,6 +46,16 @@ func (p *Manager) XAPTHoldings(ctx context.Context, chain uint32, instance strin
 	if err != nil {
 		return zero, err
 	}
+	return p.loadTHoldings(ctx, chain, session, session.client, true)
+}
+
+// A signing check reads settled balances only. Pending arrivals never fund a debit.
+func (p *Manager) readTHoldings(ctx context.Context, chain uint32, session *xapSession, c *xapsdk.IndexClient) (XAPTAccount, error) {
+	return p.loadTHoldings(ctx, chain, session, c, false)
+}
+
+func (p *Manager) loadTHoldings(ctx context.Context, chain uint32, session *xapSession, c *xapsdk.IndexClient, incoming bool) (XAPTAccount, error) {
+	var zero XAPTAccount
 	w, err := p.xapWallet(session)
 	if err != nil {
 		return zero, err
@@ -61,7 +71,6 @@ func (p *Manager) XAPTHoldings(ctx context.Context, chain uint32, instance strin
 			return zero, err
 		}
 	}
-	c := session.client
 	status, err := c.AccountStatus(ctx)
 	if err != nil {
 		return zero, err
@@ -76,10 +85,13 @@ func (p *Manager) XAPTHoldings(ctx context.Context, chain uint32, instance strin
 		switch chain {
 		case accounteth.Chain:
 			err = out.readETH(ctx, c)
-		case native:
+		case uint32(envelope.SatoshiNet)<<8 | uint32(envelope.Regtest):
 			err = out.readNative(ctx, c)
 		default:
 			err = out.readBTC(ctx, c)
+			if err == nil && incoming {
+				err = out.readBTCIncoming(ctx, c)
+			}
 		}
 		if err != nil {
 			return zero, err
@@ -136,9 +148,132 @@ func (a *XAPTAccount) readBTC(ctx context.Context, c *xapsdk.IndexClient) error 
 		}
 		after = page.Next
 		if after == nil {
-			return nil
+			break
 		}
 	}
+	return nil
+}
+
+// Discover pending tickers by destination, even before the first BTC
+// balance exists. Only count registered items in the same three-chain view.
+func (a *XAPTAccount) readBTCIncoming(ctx context.Context, c *xapsdk.IndexClient) error {
+	pending := make(map[string]map[string]bool)
+	track := func(ticker, id string) error {
+		if pending[ticker] == nil {
+			pending[ticker] = make(map[string]bool)
+		}
+		if pending[ticker][id] {
+			return indexapi.ErrChanged
+		}
+		pending[ticker][id] = true
+		return nil
+	}
+	var eth *xapsdk.ETHDepositCursor
+	for {
+		page, err := c.BTCFromETH(ctx, a.Address, eth, indexapi.MaxItems)
+		if err != nil {
+			return err
+		}
+		if page.Heads != a.Heads {
+			return indexapi.ErrChanged
+		}
+		for _, row := range page.Rows {
+			r := row.Registration
+			if r == nil || r.BTCAt <= a.Heads.Bitcoin.Height {
+				continue
+			}
+			assets := row.Body.Outputs[row.Index].PublicAssets
+			if len(assets) != 1 {
+				return indexapi.ErrChanged
+			}
+			if err := track(assets[0].Ticker, r.TxID); err != nil {
+				return err
+			}
+		}
+		eth = page.Next
+		if eth == nil {
+			break
+		}
+	}
+	var native *xapsdk.BTCExitCursor
+	for {
+		page, err := c.BTCFromNative(ctx, a.Address, native, indexapi.MaxItems)
+		if err != nil {
+			return err
+		}
+		if page.Heads != a.Heads {
+			return indexapi.ErrChanged
+		}
+		for _, row := range page.Rows {
+			if row.BTCAt <= a.Heads.Bitcoin.Height {
+				continue
+			}
+			assets := row.Outputs[0].Output.Assets
+			if len(assets) != 1 {
+				return indexapi.ErrChanged
+			}
+			if err := track(assets[0].Name.Ticker, row.TxID); err != nil {
+				return err
+			}
+		}
+		native = page.Next
+		if native == nil {
+			break
+		}
+	}
+	for ticker, ids := range pending {
+		var cur *xapsdk.BTCTCursor
+		total := new(big.Int)
+		for {
+			page, err := c.BTCTHistory(ctx, a.Address, ticker, cur, indexapi.MaxItems)
+			if err != nil {
+				return err
+			}
+			if page.Heads != a.Heads {
+				return indexapi.ErrChanged
+			}
+			cur = page.Next
+			if cur != nil {
+				continue
+			}
+			for _, d := range page.Incoming {
+				if !ids[d.TxID] || d.Amount == nil || d.Amount.Sign() <= 0 {
+					return indexapi.ErrChanged
+				}
+				delete(ids, d.TxID)
+				total.Add(total, d.Amount)
+			}
+			if len(ids) != 0 || page.Balance == nil {
+				return indexapi.ErrChanged
+			}
+			i := 0
+			for i < len(a.Assets) && a.Assets[i].Ticker != ticker {
+				i++
+			}
+			if i == len(a.Assets) {
+				supply, heads, err := c.AccountSupply(ctx, ticker)
+				if err != nil {
+					return err
+				}
+				if heads != a.Heads || supply.Asset.TxID != page.DeployID || page.Balance.Spendable.Sign() != 0 || page.Balance.Immature.Sign() != 0 {
+					return indexapi.ErrChanged
+				}
+				if err := a.add(*page.Balance, supply.Asset.Terms.Precision, total); err != nil {
+					return err
+				}
+			} else {
+				if a.Assets[i].DeployID != page.DeployID {
+					return indexapi.ErrChanged
+				}
+				a.Assets[i].Incoming, err = xapDecimal(total.String(), a.Assets[i].Precision)
+				if err != nil {
+					return err
+				}
+			}
+			break
+		}
+	}
+	return ctx.Err()
 }
 
 func (a *XAPTAccount) readETH(ctx context.Context, c *xapsdk.IndexClient) error {

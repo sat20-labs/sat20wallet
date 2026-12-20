@@ -87,6 +87,19 @@ func (c *IndexClient) verifyNativeM(ctx context.Context, v nativeTView, tx *wire
 	if err != nil {
 		return nil, 0, err
 	}
+	if result != nil && len(tx.TxIn) > 1 && (tx.IsJointFullExit() || txscript.NativeCD3(tx) && prev[tx.TxIn[0].PreviousOutPoint].Output.SAssets != nil) {
+		_, frame, err := parseNativePayment(raw, v.native)
+		if err != nil {
+			return nil, 0, err
+		}
+		b := c.semi.Verifiers().Budget()
+		t, err := txcore.JointExitBody(projection.Context, frame.BaseBytes(), c.semi.Slots(), b.Bytes)
+		if err != nil {
+			return nil, 0, err
+		}
+		result.joint = &t
+		result.semi = t.JointReturn(b)
+	}
 	if txscript.NativeCD3(tx) {
 		source, effect, err := c.semi.CheckCExit(projection, tx, raw, prev)
 		if err != nil {
@@ -105,6 +118,9 @@ func (c *IndexClient) verifyNativeM(ctx context.Context, v nativeTView, tx *wire
 		}
 		if result != nil {
 			result.full = verified
+			if tx.IsJointFullExit() {
+				return fee, sats, nil
+			}
 			if tx.IsNativeFullMerge() || tx.IsNativeFAllocation() {
 				for _, out := range tx.TxOut {
 					if out.SAssets == nil || out.SAssets.Mode != wire.PrivacyModeSemi {
@@ -217,6 +233,9 @@ func (c *IndexClient) NativeMInvoice(ctx context.Context, w *HostWallet) (Native
 	v, err := c.nativeTView(ctx)
 	if err != nil {
 		return z, err
+	}
+	if v.heads.Native.Height+1 < v.status.Rules.NativeStart {
+		return z, indexapi.ErrNotReady
 	}
 	keys, err := nativeMKeys(w, v)
 	if err != nil {
@@ -598,7 +617,7 @@ func (c *IndexClient) BroadcastNativeM(ctx context.Context, signed *wire.NativeX
 	}
 	raw := signed.FullBytes()
 	tx, frame, err := parseNativePayment(raw, v.native)
-	if err != nil || !txscript.PlanLocalM(tx) && !txscript.NativeSemiD3(tx) && !(tx.IsNativeXAPSemiSpend() && tx.IsNativeFAllocation()) || frame.TxID() != signed.TxID() || frame.WitnessID() != signed.WitnessID() {
+	if err != nil || !txscript.PlanLocalM(tx) && !txscript.NativeSemiD3(tx) && !txscript.NativeFullD3(tx) && !(tx.IsNativeXAPSemiSpend() && tx.IsNativeFAllocation()) || frame.TxID() != signed.TxID() || frame.WitnessID() != signed.WitnessID() {
 		return z, indexapi.ErrRequest
 	}
 	if _, _, _, err := c.verifyNativeT(ctx, v, tx, raw, v.heads.Native.Height+1, nil); err != nil {

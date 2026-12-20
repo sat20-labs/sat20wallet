@@ -20,23 +20,35 @@ import (
 const devHostEndpoint = "http://127.0.0.1:18088"
 
 type DevPaymentView struct {
-	GasFee  string `json:"gasFee,omitempty"`
-	Anchor  string `json:"anchor,omitempty"`
-	Address string `json:"address"`
-	Balance string `json:"balance,omitempty"`
-	To      string `json:"to,omitempty"`
-	Amount  string `json:"amount,omitempty"`
-	MaxFee  string `json:"maxFee,omitempty"`
-	TxID    string `json:"txid,omitempty"`
-	State   string `json:"state,omitempty"`
-	Height  string `json:"height,omitempty"`
-	Fee     string `json:"fee,omitempty"`
+	InputCount   int    `json:"inputCount,omitempty"`
+	ChangeAssets int    `json:"changeAssets,omitempty"`
+	SatFee       int64  `json:"satFee,omitempty"`
+	RecipientSat int64  `json:"recipientSat,omitempty"`
+	GasFee       string `json:"gasFee,omitempty"`
+	Anchor       string `json:"anchor,omitempty"`
+	Address      string `json:"address"`
+	Balance      string `json:"balance,omitempty"`
+	To           string `json:"to,omitempty"`
+	Amount       string `json:"amount,omitempty"`
+	MaxFee       string `json:"maxFee,omitempty"`
+	TxID         string `json:"txid,omitempty"`
+	State        string `json:"state,omitempty"`
+	Height       string `json:"height,omitempty"`
+	Fee          string `json:"fee,omitempty"`
+}
+
+// DiscardDevPayment releases unsigned basket reservations without broadcasting.
+func (a *DevApproval) DiscardDevPayment() {
+	if a != nil && !a.used.Swap(true) && a.discard != nil {
+		a.discard()
+	}
 }
 
 // No key material is retained by the preview. A wallet switch, changed
 // nonce or insufficient funds requires a new review.
 type DevApproval struct {
-	exit    func(context.Context, *Manager) (DevPaymentView, error)
+	discard func()
+	submit  func(context.Context, *Manager) (DevPaymentView, error)
 	payment *xapETHReview
 	scope   *xapSession
 	genesis string
@@ -211,14 +223,20 @@ func (p *Manager) PreviewETH(ctx context.Context, genesis, to, amount string) (D
 
 func (p *Manager) ConfirmDevPayment(ctx context.Context, a *DevApproval) (DevPaymentView, error) {
 	var z DevPaymentView
-	if a == nil || a.scope == nil || a.used.Swap(true) || time.Now().After(a.expires) {
+	if a == nil || a.scope == nil || a.used.Swap(true) {
 		return z, indexapi.ErrChanged
 	}
-	if a.exit != nil {
+	if a.discard != nil {
+		defer a.discard()
+	}
+	if time.Now().After(a.expires) {
+		return z, indexapi.ErrChanged
+	}
+	if a.submit != nil {
 		if err := p.checkXAPScope(a.scope); err != nil {
 			return z, err
 		}
-		return a.exit(ctx, p)
+		return a.submit(ctx, p)
 	}
 	session, signer, from, err := p.ethAccount()
 	if err != nil {

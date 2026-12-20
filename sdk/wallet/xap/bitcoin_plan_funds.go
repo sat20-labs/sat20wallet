@@ -63,7 +63,7 @@ func (c *IndexClient) BTCFunding(ctx context.Context, address string, after *ind
 		f.After = &a
 		start, prevID, prevVout = a.Offset, a.TxID, a.Vout
 	}
-	p, err := c.readPlanView(ctx, q, nil)
+	p, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return z, err
 	}
@@ -105,6 +105,7 @@ func (c *IndexClient) BTCFunding(ctx context.Context, address string, after *ind
 }
 
 type BTCAccountStatus struct {
+	HasExport     bool
 	Heads         accounteth.Heads
 	Host          indexapi.BTCHostRecord
 	Confirmations uint64
@@ -128,7 +129,7 @@ func (c *IndexClient) BTCTransaction(ctx context.Context, id string) (BTCAccount
 func (c *IndexClient) btcTransaction(ctx context.Context, s indexapi.AccountStatus, epoch, id string, heads *accounteth.Heads) (BTCAccountStatus, *account.Transaction, error) {
 	var z BTCAccountStatus
 	q := indexapi.PlanViewRequest{HostQuery: s.HostQuery, Head: s.Head, ReplayEpoch: epoch, BTCID: id}
-	p, err := c.readPlanView(ctx, q, heads)
+	p, err := c.accountPlanView(ctx, s, q, heads)
 	if err != nil {
 		return z, nil, err
 	}
@@ -191,6 +192,7 @@ func (c *IndexClient) btcTransaction(ctx context.Context, s indexapi.AccountStat
 		if fact.Operation == envelope.Deploy && e.Result.Accepted() && !e.Result.MatchesDeploy(fact, s.Rules) {
 			return z, nil, indexapi.ErrChanged
 		}
+		out.HasExport = fact.HasExport()
 		return out, &fact, ctx.Err()
 	}
 	if len(h.Prevouts) != 0 {

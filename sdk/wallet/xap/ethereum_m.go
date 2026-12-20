@@ -170,7 +170,7 @@ func (c *IndexClient) prepareETHM(ctx context.Context, w *HostWallet, sys *m.Sna
 	}
 	base := indexapi.PlanViewRequest{HostQuery: s.HostQuery, Head: s.Head, ReplayEpoch: q.ReplayEpoch}
 	q.FeeFacts = true
-	p, err := c.readPlanView(ctx, q, nil)
+	p, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -498,7 +498,7 @@ func (w *HostWallet) SignETHM(ctx context.Context, c *IndexClient, network Ether
 	q.Owner, q.To, q.FeeFacts = d.query.Owner, d.query.To, true
 	var pinned *accounteth.Heads
 	check := func() error {
-		p, err := c.readPlanView(ctx, q, pinned)
+		p, err := c.accountPlanView(ctx, s, q, pinned)
 		if err != nil {
 			return err
 		}

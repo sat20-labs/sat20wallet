@@ -5,6 +5,7 @@ package xap
 import (
 	"context"
 	"encoding/hex"
+	"github.com/sat20-labs/satoshinet/wire"
 	"math/big"
 	"slices"
 	"strings"
@@ -54,21 +55,7 @@ func (c *IndexClient) RecoverPlan(ctx context.Context, w *HostWallet, keys *txco
 	var err error
 	switch mode {
 	case txcore.TierAmountHidden:
-		v, e := c.nativeTView(ctx)
-		if e != nil {
-			return nil, e
-		}
-		lock, e := nativeLock(w.Address(), indexapi.MaxItems)
-		if e != nil {
-			return nil, e
-		}
-		personal, e := nativeMKeys(w, v)
-		if e != nil {
-			return nil, e
-		}
-		defer personal.Clear()
-		f := indexapi.NativeFunds{Private: true, PublicTicker: true, Script: hex.EncodeToString(lock), Limit: indexapi.MaxItems}
-		wallet, err = c.liveNativeBaskets(ctx, v, personal, f, lock, [32]byte{})
+		wallet, err = c.RestoreNativeCBaskets(ctx, w)
 	case txcore.TierAssetHidden:
 		switch chain {
 		case account.PlanNativeChain:
@@ -171,4 +158,57 @@ func (c *IndexClient) recoverPublicName(ctx context.Context, w *HostWallet, v tx
 		return nil, err
 	}
 	return []PlanHolding{{ticker, terms.Terms.Precision, amount.Spendable, amount.Immature}}, nil
+}
+
+func (c *IndexClient) RestoreNativeCBaskets(ctx context.Context, w *HostWallet) (BasketWallet, error) {
+	if c.semi == nil {
+		return BasketWallet{}, indexapi.ErrUnsupported
+	}
+	v, e := c.nativeTView(ctx)
+	if e != nil {
+		return BasketWallet{}, e
+	}
+	lock, e := nativeLock(w.Address(), indexapi.MaxItems)
+	if e != nil {
+		return BasketWallet{}, e
+	}
+	personal, e := nativeMKeys(w, v)
+	if e != nil {
+		return BasketWallet{}, e
+	}
+	defer personal.Clear()
+	f := indexapi.NativeFunds{Private: true, PublicTicker: true, Script: hex.EncodeToString(lock), Limit: indexapi.MaxItems}
+	return c.liveNativeBaskets(ctx, v, personal, f, lock, [32]byte{})
+
+}
+
+// A fee-free F departure has no clear payer. Check the original receipt
+// with this wallet even after its output has left the unspent set.
+func (c *IndexClient) OwnNativeFInput(ctx context.Context, w *HostWallet, heads accounteth.Heads, op wire.OutPoint) error {
+	v, e := c.nativeTView(ctx)
+	if e != nil {
+		return e
+	}
+	if v.heads != heads {
+		return indexapi.ErrChanged
+	}
+	keys, e := nativeMKeys(w, v)
+	if e != nil {
+		return e
+	}
+	defer keys.Clear()
+	recv, e := keys.Recipient()
+	if e != nil {
+		return e
+	}
+	book, e := c.nativeMBook(ctx, v)
+	if e != nil {
+		return e
+	}
+	parent, e := c.nativeTTransaction(ctx, v, op.Hash.String())
+	if e != nil {
+		return e
+	}
+	_, e = c.openNativeF(v, book.View, parent, op.Index, keys.ViewSecret, recv.Owner)
+	return e
 }

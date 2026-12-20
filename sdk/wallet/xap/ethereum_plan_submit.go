@@ -40,7 +40,7 @@ func (c *IndexClient) BroadcastETHAccount(ctx context.Context, network EthereumN
 	// snapshot before releasing any signed bytes to the configured host.
 	q.Owner, q.To = hex.EncodeToString(from[:]), hex.EncodeToString(to[:])
 	q.Tickers = []string{"gas"}
-	p, err := c.readPlanView(ctx, q, nil)
+	p, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return z, err
 	}

@@ -68,9 +68,10 @@ func planAccountConfig(x envelope.Context, id, genesis string, v account.MVerifi
 	cfg := chainreader.HostConfig{Chain: x.Chain, Network: "regtest", Genesis: btc.RegressionNetParams.GenesisHash.String(), ActivationHeight: 102}
 	rules := account.Rules{Bitcoin: x, Enabled: map[uint32]bool{x.Chain: true, accounteth.Chain: true},
 		TickerRule: asset.TickerRule{Version: 1, Height: cfg.ActivationHeight}, GasTxID: id, GasPrecision: acctGasPrec}
+	rules.ETHStart, rules.NativeStart = 1, 1
+	rules.ETHGenesis = genesis
 	if v != nil {
 		rules.MProfile = v.Profile()
-		rules.ETHGenesis = genesis
 		if profile != nil {
 			rules.NativeM = true
 			rules.NativeSlot = profile.Slot()
@@ -93,11 +94,9 @@ func (r *planChainRun) openPlan(t *testing.T) (*indexer.PlanAccounts, *state.Acc
 		if r.native.semi != nil {
 			rules.NativeM, rules.NativeSlot = true, r.native.semi.Slot()
 		}
-		rules.ETHGenesis = r.g.network.Genesis
 	}
 	if r.cVerifier != nil {
 		planOK(t, rules.UseC(*r.cVerifier))
-		rules.ETHGenesis = r.g.network.Genesis
 	}
 	source, err := indexer.NewBTCAccountSource(f.node.rpcURI(), cfg)
 	planOK(t, err)
@@ -299,6 +298,7 @@ func (g *planGethHost) send(t *testing.T, s *xap.SignedEthereumCarrier) uint64 {
 type planNativeHost struct {
 	semi        *txscript.PlanM
 	poolOwner   [32]byte
+	configID    [32]byte
 	blockDir    string
 	closeDB     func()
 	pool        *mempool.TxPool
@@ -314,10 +314,10 @@ type planNativeHost struct {
 	incomplete  bool
 }
 
-func planNativeStart(t *testing.T, pos *planPOS, owner [32]byte, semi *txscript.PlanM) *planNativeHost {
+func planNativeStart(t *testing.T, pos *planPOS, owner [32]byte, semi *txscript.PlanM, configID [32]byte) *planNativeHost {
 	t.Helper()
 	params := chaincfg.RegressionNetParams
-	n := &planNativeHost{semi: semi, poolOwner: owner, pos: pos, base: chainview.Point{Hash: *params.GenesisHash}, chains: []chainview.Activation{
+	n := &planNativeHost{configID: configID, semi: semi, poolOwner: owner, pos: pos, base: chainview.Point{Hash: *params.GenesisHash}, chains: []chainview.Activation{
 		{Chain: uint32(envelope.Regtest), Start: 1}, {Chain: accounteth.Chain, Start: 1}}}
 	n.blockDir = filepath.Join(t.TempDir(), "blocks")
 	db, err := database.Create("ffldb", n.blockDir, params.Net)
@@ -338,7 +338,7 @@ func (n *planNativeHost) openPlanNode(t *testing.T, db database.DB) {
 		}
 		cfg.AssetIndexReadiness = pos
 	}
-	cfg.XAPPlan = &sn.PlanSource{Chains: n.chains, Current: n.ready, PoolOwner: n.poolOwner,
+	cfg.XAPPlan = &sn.PlanSource{ConfigID: n.configID, Chains: n.chains, Current: n.ready, PoolOwner: n.poolOwner,
 		FeeCut: func(ctx context.Context, head indexapi.Frontier, q indexapi.ExternalCut) (indexapi.CutFacts, error) {
 			if n.live == nil {
 				return indexapi.CutFacts{}, chainview.ErrNotReady
@@ -640,7 +640,6 @@ func planBasketsWithin(t *testing.T, budget time.Duration, v account.MVerifier, 
 		if baskets != nil {
 			planOK(t, rules.UseBaskets(baskets))
 			rules.NativeM, rules.NativeSlot = true, profile.Slot()
-			rules.ETHGenesis = g.network.Genesis
 		}
 		if cv != nil {
 			planOK(t, rules.UseC(*cv))
@@ -655,7 +654,10 @@ func planBasketsWithin(t *testing.T, budget time.Duration, v account.MVerifier, 
 		profile, err = profile.WithFull(full[0])
 		planOK(t, err)
 	}
-	native := planNativeStart(t, pos, sha256.Sum256(lock), profile)
+	cfg, rules := planAccountConfig(x, reg.HostTxID(), g.network.Genesis, nil, nil)
+	manifest, err := (indexapi.AccountStatus{HostQuery: indexapi.HostQuery{Chain: cfg.Chain, Genesis: cfg.Genesis}, StartHeight: cfg.ActivationHeight, MaxActionBytes: 10000, Rules: rules}).AccountManifest()
+	planOK(t, err)
+	native := planNativeStart(t, pos, sha256.Sum256(lock), profile, sha256.Sum256(append(manifest, g.network.Genesis...)))
 	r := &planChainRun{f: f, g: g, native: native, x: x, id: reg.HostTxID(), dir: t.TempDir(), verifier: v, baskets: baskets, cVerifier: cv}
 	r.start(t)
 	c := r.c

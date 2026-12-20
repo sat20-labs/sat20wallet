@@ -50,6 +50,19 @@ func (c *IndexClient) PlanProgress(ctx context.Context) (indexapi.PlanProgress, 
 	return out, ctx.Err()
 }
 
+// The first response must match the instance manifest. Subsequent pages
+// compare the complete heads, including genesis, with that response.
+func (c *IndexClient) accountPlanView(ctx context.Context, s indexapi.AccountStatus, q indexapi.PlanViewRequest, heads *accounteth.Heads) (indexapi.PlanViewPage, error) {
+	if q.HostQuery != s.HostQuery || q.Head != s.Head || s.Instance != c.instance {
+		return indexapi.PlanViewPage{}, indexapi.ErrChanged
+	}
+	p, err := c.readPlanView(ctx, q, heads)
+	if err == nil && (p.Heads.Genesis != s.Rules.ETHGenesis || p.Heads.Ethereum.Height < s.Rules.ETHStart) {
+		return indexapi.PlanViewPage{}, indexapi.ErrInstance
+	}
+	return p, err
+}
+
 func (c *IndexClient) readPlanView(ctx context.Context, q indexapi.PlanViewRequest, heads *accounteth.Heads) (indexapi.PlanViewPage, error) {
 	var p indexapi.PlanViewPage
 	if err := q.Validate(); err != nil {
@@ -105,7 +118,7 @@ func (c *IndexClient) scanNativeFrames(ctx context.Context, s indexapi.AccountSt
 	var history *chainview.History
 	q := indexapi.PlanViewRequest{HostQuery: s.HostQuery, Head: s.Head, ReplayEpoch: epoch, Limit: indexapi.MaxItems}
 	for {
-		p, err := c.readPlanView(ctx, q, nil)
+		p, err := c.accountPlanView(ctx, s, q, nil)
 		if err != nil {
 			return nil, heads, err
 		}

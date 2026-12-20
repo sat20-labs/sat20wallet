@@ -56,7 +56,7 @@ func (c *IndexClient) readJointInput(ctx context.Context, v nativeTView, book na
 
 // NativeMPart groups one wallet's inputs in actual vin order. Assets is
 // its contribution before fees. Change defaults to M. Select C for a
-// single named asset or T for public change in an F allocation.
+// single named asset or T for a public principal return.
 type NativeMPart struct {
 	Inputs  []wire.OutPoint
 	Assets  []txcore.SemiEntry
@@ -96,7 +96,7 @@ func (c *IndexClient) SignNativeMJoint(ctx context.Context, wallets []*HostWalle
 	if create && c.semi.Full() == nil {
 		return nil, indexapi.ErrUnsupported
 	}
-	if len(q.Parts) != len(wallets) || !create && (len(wallets) < 2 || len(q.Payments) == 0) || len(q.Payments) > envelope.MaxTxOutputs-len(q.Full) || q.Fee == nil || q.Fee.Sign() < 0 || q.Fee.BitLen() > 128 ||
+	if len(q.Parts) != len(wallets) || !create && (len(q.Payments) == 0 || len(wallets) == 1 && q.Gas == nil && q.SatFee == 0) || len(q.Payments) > envelope.MaxTxOutputs-len(q.Full) || q.Fee == nil || q.Fee.Sign() < 0 || q.Fee.BitLen() > 128 ||
 		q.SatFee < 0 || (q.SatFee == 0) != (len(q.SatInputs) == 0) || q.Fee.Sign() == 0 && (q.SatFee == 0 || q.Gas != nil) {
 		return nil, indexapi.ErrRequest
 	}
@@ -114,7 +114,7 @@ func (c *IndexClient) SignNativeMJoint(ctx context.Context, wallets []*HostWalle
 	}
 	var points []wire.OutPoint
 	for _, part := range q.Parts {
-		if len(part.Inputs) == 0 || part.ChangeT && (!create || part.ChangeC) {
+		if len(part.Inputs) == 0 || part.ChangeT && (part.ChangeC || !create && len(wallets) != 1) {
 			return nil, indexapi.ErrRequest
 		}
 		points = append(points, part.Inputs...)

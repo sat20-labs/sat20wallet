@@ -55,7 +55,7 @@ func (c *IndexClient) ETHTHoldings(ctx context.Context, owner [20]byte, after *E
 	}
 	read := q
 	read.ETHFunds = f
-	p, err := c.readPlanView(ctx, read, heads)
+	p, err := c.accountPlanView(ctx, s, read, heads)
 	if err != nil {
 		return z, err
 	}

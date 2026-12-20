@@ -14,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/txscript"
 	eth "github.com/ethereum/go-ethereum/common"
 	xap "github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
+	"github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/accounteth"
 	"github.com/sat20-labs/xaplib/amount"
 	"github.com/sat20-labs/xaplib/chainview"
@@ -144,23 +145,12 @@ func (p *Manager) PreviewXAPETH(ctx context.Context, q XAPTRequest) (DevPaymentV
 	if view.Heads != holdings.Heads || view.Heads != quote.Heads || !view.Result.Accepted() || view.Result.Fee == nil || view.Result.Fee.Cmp(op.GasFee) != 0 {
 		return z, nil, indexapi.ErrChanged
 	}
-	nonce, e1 := indexapi.DecimalUint(quote.Nonce)
-	limit, e2 := indexapi.DecimalUint(quote.EstimatedGas)
-	base, e3 := readWei(quote.BaseFeePerGas)
-	tip, e4 := readWei(quote.PriorityFeePerGas)
-	funds, e5 := readWei(quote.BalanceWei)
-	if errors.Join(e1, e2, e3, e4, e5) != nil {
-		return z, nil, indexapi.ErrChanged
+	budget, err := devETHBudget(quote)
+	if err != nil {
+		return z, nil, err
 	}
-	cap := new(big.Int).Lsh(base, 1)
-	cap.Add(cap, tip)
-	maxFee := new(big.Int).Mul(new(big.Int).SetUint64(limit), cap)
-	if funds.Cmp(maxFee) < 0 {
-		return z, nil, errors.New("insufficient ETH for network fee")
-	}
-	budget := xap.EthereumFeeBudget{Nonce: nonce, GasLimit: limit, MaxPriorityFeePerGas: tip, MaxFeePerGas: cap, MaxFeeWei: maxFee}
 	v := DevPaymentView{Address: holdings.Address, To: q.To, Amount: q.Amount}
-	v.MaxFee, err = xapDecimal(maxFee.String(), 18)
+	v.MaxFee, err = xapDecimal(budget.MaxFeeWei.String(), 18)
 	if err != nil {
 		return z, nil, err
 	}
@@ -240,11 +230,15 @@ func (p *Manager) TrackXAPETH(ctx context.Context, instance, genesis, id string,
 	if err != nil {
 		return z, err
 	}
+	return p.trackXAPETH(ctx, s, s.client, genesis, id, register)
+}
+
+func (p *Manager) trackXAPETH(ctx context.Context, s *xapSession, c *xap.IndexClient, genesis, id string, register bool) (DevPaymentView, error) {
+	var z DevPaymentView
 	_, _, from, err := p.ethAccount()
 	if err != nil {
 		return z, err
 	}
-	c := s.client
 	st, err := c.ETHTransaction(ctx, id)
 	if err != nil {
 		return z, err
@@ -271,67 +265,99 @@ func (p *Manager) TrackXAPETH(ctx context.Context, instance, genesis, id string,
 		out.State = "settled"
 		return out, p.checkXAPScope(s)
 	}
-	progress, err := c.TrackETHExport(ctx, id, 0)
+	progress, err := c.TrackSingleETHExport(ctx, id)
 	if err != nil {
 		return z, err
 	}
 	if progress.Heads != st.Heads {
 		return z, indexapi.ErrChanged
 	}
-	if len(progress.Body.Outputs) != 1 || progress.Body.Outputs[0].Tier != txcore.TierTransparent ||
-		len(progress.Body.Outputs[0].PublicAssets) != 1 {
-		return z, indexapi.ErrUnsupported
-	}
 	if progress.Registration != nil {
 		out.Anchor = progress.Registration.TxID
 	}
-	// Admission uses the verified live tip for the next candidate. The
-	// preceding native block may predate the debit (or be genesis).
-	depth, err := chainview.Depth(envelope.Ethereum)
-	if err != nil {
-		return z, err
-	}
-	tip := progress.Heads.Ethereum.Height
 	switch {
+	case progress.InvalidTarget:
+		out.State = "invalidTarget"
 	case progress.Delivered():
 		out.State = "delivered"
 	case progress.Registration != nil:
 		out.State = "registered"
-	case tip < depth || e.Height > tip-depth:
-		out.State = "maturing"
+	case !progress.RegistrationOpen:
+		out.State = "waitingActivation"
 	default:
-		tx, err := progress.Anchor(0)
+		tx, err := progress.Anchor(progress.Index)
 		if err != nil {
 			return z, err
 		}
-		out.Anchor = tx.TxHash().String()
-		current, err := c.TrackETHAnchor(ctx, out.Anchor)
-		if err != nil {
+		return p.devRegistration(ctx, s, c, out, tx, progress.Heads, envelope.Ethereum, progress.Confirmations, register)
+	}
+	return out, p.checkXAPScope(s)
+}
+
+// A confirmed debit is enough to submit a candidate. Only the native
+// block's committed observation determines whether it can be included.
+func (p *Manager) devRegistration(ctx context.Context, s *xapSession, c *xap.IndexClient, out DevPaymentView,
+	tx *wire.MsgTx, heads accounteth.Heads, family byte, confirmations uint64, register bool) (DevPaymentView, error) {
+	var z DevPaymentView
+	depth, err := chainview.Depth(family)
+	if err != nil || confirmations == 0 {
+		return z, indexapi.ErrChanged
+	}
+	track, send := c.TrackBTCAnchor, c.BroadcastBTCAnchor
+	if family == envelope.Ethereum {
+		track, send = c.TrackETHAnchor, c.BroadcastETHAnchor
+	}
+	out.Anchor = tx.TxHash().String()
+	current, err := track(ctx, out.Anchor)
+	if err != nil {
+		return z, err
+	}
+	if current.Heads != heads || current.State != "unknown" && current.State != "pending" {
+		// A mined candidate requires a matching source receipt in this view.
+		return z, indexapi.ErrChanged
+	}
+	if err := p.checkXAPScope(s); err != nil {
+		return z, err
+	}
+	out.State = "canRegister"
+	submitted := "registering"
+	if confirmations <= depth {
+		out.State, submitted = "maturing", "registrationQueued"
+	}
+	if current.State == "pending" {
+		out.State = submitted
+	} else if register {
+		ack, err := send(ctx, tx)
+		if err != nil && !errors.Is(err, xap.ErrBroadcastUnknown) {
 			return z, err
 		}
-		if current.Heads != progress.Heads {
-			return z, indexapi.ErrChanged
-		}
-		if current.State != "unknown" {
-			out.State = "registering"
-			break
-		}
-		out.State = "canRegister"
-		if register {
-			if err := p.checkXAPScope(s); err != nil {
-				return z, err
-			}
-			ack, err := c.BroadcastETHAnchor(ctx, tx)
-			if err != nil && !errors.Is(err, xap.ErrBroadcastUnknown) {
-				return z, err
-			}
-			out.State = "registrationUnknown"
-			if err == nil && ack.Result == "submitted" {
-				out.State = "registering"
-			} else if err == nil && ack.Result == "rejected" {
-				out.State = "registrationRejected"
-			}
+		out.State = "registrationUnknown"
+		if err == nil && ack.Result == "submitted" {
+			out.State = submitted
+		} else if err == nil && ack.Result == "rejected" {
+			out.State = "registrationRejected"
 		}
 	}
 	return out, p.checkXAPScope(s)
+}
+
+func devETHBudget(quote xap.ETHAccountQuote) (xap.EthereumFeeBudget, error) {
+	var z xap.EthereumFeeBudget
+	nonce, e1 := indexapi.DecimalUint(quote.Nonce)
+	limit, e2 := indexapi.DecimalUint(quote.EstimatedGas)
+	base, e3 := readWei(quote.BaseFeePerGas)
+	tip, e4 := readWei(quote.PriorityFeePerGas)
+	funds, e5 := readWei(quote.BalanceWei)
+	if errors.Join(e1, e2, e3, e4, e5) != nil {
+		return z, indexapi.ErrChanged
+	}
+	cap := new(big.Int).Lsh(base, 1)
+	cap.Add(cap, tip)
+	maxFee := new(big.Int).Mul(new(big.Int).SetUint64(limit), cap)
+	if funds.Cmp(maxFee) < 0 {
+		return z, errors.New("insufficient ETH for network fee")
+	}
+	budget := xap.EthereumFeeBudget{Nonce: nonce, GasLimit: limit, MaxPriorityFeePerGas: tip, MaxFeePerGas: cap, MaxFeeWei: maxFee}
+
+	return budget, nil
 }

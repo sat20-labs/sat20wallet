@@ -73,7 +73,7 @@ func (c *IndexClient) runeInputs(ctx context.Context, s indexapi.AccountStatus, 
 		batch := q
 		batch.Points = points[:n]
 		request := indexapi.PlanViewRequest{HostQuery: s.HostQuery, Head: s.Head, ReplayEpoch: epoch, Origin: &batch}
-		p, err := c.readPlanView(ctx, request, heads)
+		p, err := c.accountPlanView(ctx, s, request, heads)
 		if err != nil {
 			return nil, err
 		}

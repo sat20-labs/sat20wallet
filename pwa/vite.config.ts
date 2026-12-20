@@ -239,6 +239,35 @@ export default defineConfig(({ command, mode }) => {
     if (!/^[0-9a-f]{64}$/.test(value)) throw new Error('Invalid local network pin in ' + name)
     return value
   }
+  const instance = localPin('plan-dev.instance')
+  const localVerifiers = () => {
+    const files: Record<string, string> = {}
+    const dir = path.resolve(__dirname, '../../xap-indexer/data/plan')
+    const config = path.join(dir, 'plan.json')
+    if (!instance || !fs.existsSync(config)) return { proofs: '', files }
+    const pins = JSON.parse(fs.readFileSync(config, 'utf8'))
+    const proofs = pins.Proofs
+    if (!proofs) return { proofs: '', files }
+    if (pins.Instance !== instance || pins.Genesis !== localPin('eth-dev.genesis') || !/^[0-9a-f]{64}$/.test(proofs))
+      throw new Error('Inconsistent local XAP instance, genesis or proof catalog')
+    // Select only public verifier files. Never copy the provisioning directory.
+    const read = (name: string, limit: number) => {
+      const file = path.join(dir, 'proofs', name)
+      const stat = fs.lstatSync(file)
+      if (!stat.isFile() || !stat.size || stat.size > limit) throw new Error('Invalid XAP verifier file')
+      const raw = fs.readFileSync(file)
+      files[name] = raw.toString('base64')
+      return raw
+    }
+    const manifest = read('parameters.json', 1 << 20)
+    if (crypto.createHash('sha256').update(manifest).digest('hex') !== proofs)
+      throw new Error('Local XAP catalog digest mismatch')
+    for (const { Verifier } of JSON.parse(manifest.toString('utf8')).Keys) {
+      if (typeof Verifier !== 'string' || !/^[0-9a-f]{64}$/.test(Verifier)) throw new Error('Invalid verifier name')
+      read(Verifier + '.vk', 64 << 10)
+    }
+    return { proofs, files }
+  }
   const outputDirectory = buildDir ? path.join(buildDir, 'dist') : regtestBuild ? 'dist-regtest' : 'dist'
 
   return {
@@ -246,7 +275,8 @@ export default defineConfig(({ command, mode }) => {
     base: process.env.VITE_PWA_BASE_PATH || (mode === 'production' ? '/pwa/' : '/'),
     define: {
       __ETH_DEV_GENESIS__: JSON.stringify(localPin('eth-dev.genesis')),
-      __XAP_DEV_INSTANCE__: JSON.stringify(localPin('plan-dev.instance')),
+      __XAP_DEV_INSTANCE__: JSON.stringify(instance),
+      __XAP_DEV_VERIFY__: JSON.stringify(localVerifiers()),
       __SAT20_APP_VERSION__: JSON.stringify(versionInfo.version || '0.0.0'),
       __SAT20_BUILD_ID__: JSON.stringify(versionInfo.buildId || ''),
     },

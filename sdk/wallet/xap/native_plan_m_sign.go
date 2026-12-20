@@ -73,7 +73,7 @@ func (c *IndexClient) signNativeM(ctx context.Context, w *HostWallet, q NativeMR
 		}
 		q.ToM = q.ToC // shared recipient and opening construction
 	}
-	if len(q.MoreInputs) != 0 && (exit != nil || q.ToM == nil && !xwire.NativeCEnabled) ||
+	if len(q.MoreInputs) != 0 && (exit != nil && (!xwire.NativeExitChangeEnabled) || q.ToM == nil && !xwire.NativeCEnabled) ||
 		len(q.Additional) != 0 && (exit != nil || q.ToM == nil && !xwire.NativeCEnabled) ||
 		len(q.Additional) != 0 && q.Amount == nil && len(q.Assets) == 0 || len(q.Additional) >= envelope.MaxTxOutputs ||
 		len(q.Assets) != 0 && (exit != nil || q.ToM == nil && !xwire.NativeCEnabled || q.Amount != nil) {
@@ -100,6 +100,9 @@ func (c *IndexClient) signNativeM(ctx context.Context, w *HostWallet, q NativeMR
 	}
 	var lock []byte
 	if exit != nil {
+		if q.Gas != nil {
+			return nil, indexapi.ErrRequest
+		}
 		if err := exit.check(c.semi, v); err != nil {
 			return nil, err
 		}
@@ -178,8 +181,35 @@ func (c *IndexClient) signNativeM(ctx context.Context, w *HostWallet, q NativeMR
 			}
 		}()
 	}
+	// A multi-input private C payment uses the joint layout even when
+	// the caller loaded a C prover for other payments as well.
+	if exit != nil && len(ops) > 1 && (exit.credit != nil || exit.jointC) {
+		exit.jointC = src.Output.SAssets != nil || src.Full != nil
+		if !exit.jointC && exit.credit == nil {
+			return nil, indexapi.ErrUnsupported
+		}
+	}
+	if exit != nil && (exit.full != nil || exit.jointC) {
+		statuses := []*NativeTStatus{source}
+		for _, op := range ops[1:] {
+			r, e := input(op)
+			if e != nil {
+				return nil, e
+			}
+			statuses = append(statuses, r)
+		}
+		return c.signJointExit(ctx, w, v, keys, *exit, ops, statuses, previous)
+	}
 	if src.Full != nil {
-		return c.signFExit(ctx, v, source, q.Source, keys, *exit)
+		statuses := []*NativeTStatus{source}
+		for _, op := range ops[1:] {
+			r, e := input(op)
+			if e != nil {
+				return nil, e
+			}
+			statuses = append(statuses, r)
+		}
+		return c.signFExit(ctx, v, statuses, ops, keys, *exit)
 	}
 	// Load the public registry once if a private input needs opening.
 	// Never choose a registry lookup based on a recovered asset name.
@@ -198,6 +228,9 @@ func (c *IndexClient) signNativeM(ctx context.Context, w *HostWallet, q NativeMR
 			}
 		}
 		out := previous[op].Output
+		if previous[op].Full != nil {
+			return nil, indexapi.ErrRequest
+		}
 		if out.SAssets == nil {
 			if len(out.Assets) == 0 || exit != nil && !c.semi.UsesBaskets() ||
 				!xwire.NativeCEnabled && (len(ops) != 1 || explicit) {
@@ -272,20 +305,15 @@ func (c *IndexClient) signNativeM(ctx context.Context, w *HostWallet, q NativeMR
 		var change []txcore.SemiEntry
 		if len(exit.pay) != 0 {
 			entry = exit.pay[0]
-			if a.Output.Tier != txcore.TierTransparent {
-				if a.Output.Tier != txcore.TierAssetHidden {
-					return nil, indexapi.ErrUnsupported
-				}
-				if err := totals.allocate(exit.pay); err != nil {
-					return nil, err
-				}
-				change, err = totals.remaining()
-				if err != nil {
-					return nil, err
-				}
+			if err := totals.allocate(exit.pay); err != nil {
+				return nil, err
+			}
+			change, err = totals.remaining()
+			if err != nil {
+				return nil, err
 			}
 		}
-		base, proof, err := exit.prepare(view, p, a, entry, keys.SenderRecovery, openings[0], src.Output, change)
+		base, proof, err := exit.prepare(view, p, sources, entry, keys.SenderRecovery, src.Output, change)
 		if err != nil {
 			return nil, err
 		}

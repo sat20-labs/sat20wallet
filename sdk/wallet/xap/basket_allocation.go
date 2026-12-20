@@ -67,3 +67,18 @@ func basketEntries(units []txcore.TieredPublicAsset) []txcore.SemiEntry {
 	}
 	return entries
 }
+
+// BasketRemainder uses the signing allocation rules for the wallet preview.
+// The returned amounts are independent of the recovered holdings.
+func BasketRemainder(inputs []BasketHolding, pay txcore.TieredPublicAsset) ([]txcore.SemiEntry, error) {
+	totals := make(basketAmounts)
+	for _, input := range inputs {
+		if err := totals.collect(input.Assets); err != nil {
+			return nil, err
+		}
+	}
+	if err := totals.allocate(basketEntries([]txcore.TieredPublicAsset{pay})); err != nil {
+		return nil, err
+	}
+	return totals.remaining()
+}

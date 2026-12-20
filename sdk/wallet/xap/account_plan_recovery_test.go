@@ -47,7 +47,7 @@ func (r *planChainRun) peer(t *testing.T) *planChainRun {
 	if r.native.pos != nil {
 		pos = &planPOS{pub: r.native.pos.pub}
 	}
-	p := &planChainRun{f: r.f, g: g, native: planNativeStart(t, pos, r.native.poolOwner, r.native.semi), x: r.x, id: r.id, dir: t.TempDir(), verifier: r.verifier, baskets: r.baskets, cVerifier: r.cVerifier}
+	p := &planChainRun{f: r.f, g: g, native: planNativeStart(t, pos, r.native.poolOwner, r.native.semi, r.native.configID), x: r.x, id: r.id, dir: t.TempDir(), verifier: r.verifier, baskets: r.baskets, cVerifier: r.cVerifier}
 	p.start(t)
 	return p
 }

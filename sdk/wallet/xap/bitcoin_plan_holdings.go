@@ -62,7 +62,7 @@ func (c *IndexClient) BTCTHoldings(ctx context.Context, address string, after *B
 	// history page to identify all three heads around that read.
 	pin := q
 	pin.Limit = 1
-	view, err := c.readPlanView(ctx, pin, nil)
+	view, err := c.accountPlanView(ctx, s, pin, nil)
 	if err != nil {
 		return z, err
 	}

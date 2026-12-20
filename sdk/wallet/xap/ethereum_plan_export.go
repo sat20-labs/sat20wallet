@@ -217,12 +217,25 @@ type ETHExportProgress struct {
 func (p ETHExportProgress) Delivered() bool { return p.Native != nil || p.Bitcoin != nil }
 
 func (c *IndexClient) TrackETHExport(ctx context.Context, host string, n uint32) (ETHExportProgress, error) {
+	return c.trackETHExport(ctx, host, &n)
+}
+
+// TrackSingleETHExport requires exactly one foreign payment in the original.
+func (c *IndexClient) TrackSingleETHExport(ctx context.Context, host string) (ETHExportProgress, error) {
+	return c.trackETHExport(ctx, host, nil)
+}
+
+func (c *IndexClient) trackETHExport(ctx context.Context, host string, ordinal *uint32) (ETHExportProgress, error) {
 	var z ETHExportProgress
 	v, err := c.nativeTView(ctx)
 	if err != nil {
 		return z, err
 	}
 	s, err := c.ethExport(ctx, v, strings.TrimPrefix(host, "0x"))
+	if err != nil {
+		return z, err
+	}
+	n, err := exportOrdinal(s.Body, accounteth.Chain, ordinal)
 	if err != nil {
 		return z, err
 	}

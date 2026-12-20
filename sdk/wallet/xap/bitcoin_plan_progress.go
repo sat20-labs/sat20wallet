@@ -5,10 +5,10 @@ package xap
 import (
 	"context"
 	"encoding/hex"
-	"github.com/sat20-labs/xaplib/account"
 	"math"
 	"reflect"
 
+	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accounteth"
 	"github.com/sat20-labs/xaplib/chainindex"
 	"github.com/sat20-labs/xaplib/chainview"
@@ -26,9 +26,12 @@ type exportTiming struct {
 	Observation   chainview.Point
 	Seen, Mature  bool
 	Successors    uint64
-	Registration  *indexapi.PlanReceipt
-	FirstSpend    uint64
-	Native        *NativeTStatus
+	// RegistrationOpen refers to the next native block. Admission can
+	// precede maturity and never implies inclusion.
+	RegistrationOpen bool
+	Registration     *indexapi.PlanReceipt
+	FirstSpend       uint64
+	Native           *NativeTStatus
 }
 
 type BTCExportProgress struct {
@@ -48,6 +51,16 @@ func (p BTCExportProgress) Delivered() bool {
 // TrackBTCExport follows one original recipient ordinal H:n. Only an
 // accepted debit can start this lookup. No candidate or claim is sent.
 func (c *IndexClient) TrackBTCExport(ctx context.Context, host string, n uint32) (BTCExportProgress, error) {
+	return c.trackBTCExport(ctx, host, &n)
+}
+
+// TrackSingleBTCExport resolves the wallet's sole foreign payment from
+// the verified original, even when a local output precedes it.
+func (c *IndexClient) TrackSingleBTCExport(ctx context.Context, host string) (BTCExportProgress, error) {
+	return c.trackBTCExport(ctx, host, nil)
+}
+
+func (c *IndexClient) trackBTCExport(ctx context.Context, host string, ordinal *uint32) (BTCExportProgress, error) {
 	var z BTCExportProgress
 	if !chainindex.ValidHash(host) {
 		return z, indexapi.ErrRequest
@@ -61,10 +74,50 @@ func (c *IndexClient) TrackBTCExport(ctx context.Context, host string, n uint32)
 	if err != nil {
 		return z, err
 	}
-	if uint64(n) >= uint64(len(src.Body.Outputs)) || src.Body.Outputs[n].SpendChain == s.Chain {
-		return z, indexapi.ErrRequest
+	n, err := exportOrdinal(src.Body, s.Chain, ordinal)
+	if err != nil {
+		return z, err
 	}
 	return c.btcProgress(ctx, v, src, n)
+}
+
+// A transaction ID alone never authorizes the wallet to choose among
+// multiple foreign receipts. Indexed callers select one explicitly.
+func exportOrdinal(body txcore.TieredTransfer, chain uint32, ordinal *uint32) (uint32, error) {
+	if ordinal != nil {
+		n := *ordinal
+		if uint64(n) >= uint64(len(body.Outputs)) || body.Outputs[n].SpendChain == chain {
+			return 0, indexapi.ErrRequest
+		}
+		return n, nil
+	}
+	at := -1
+	for i, o := range body.Outputs {
+		if o.SpendChain == chain {
+			continue
+		}
+		if at >= 0 {
+			return 0, indexapi.ErrUnsupported
+		}
+		at = i
+		switch o.Tier {
+		case txcore.TierTransparent:
+			if len(o.PublicAssets) != 1 {
+				return 0, indexapi.ErrUnsupported
+			}
+		case txcore.TierAmountHidden, txcore.TierAssetHidden, txcore.TierFullyHidden:
+			// Some receipts carry their authenticated width in recovery data.
+			if o.EntryCount != 0 && o.EntryCount != 1 {
+				return 0, indexapi.ErrUnsupported
+			}
+		default:
+			return 0, indexapi.ErrUnsupported
+		}
+	}
+	if at < 0 {
+		return 0, indexapi.ErrRequest
+	}
+	return uint32(at), nil
 }
 
 // A private receipt does not appear in any public ticker query. Match
@@ -209,7 +262,7 @@ func (c *IndexClient) exportTime(ctx context.Context, v nativeTView, chain uint3
 			break
 		}
 	}
-	if point != v.history.Parent() {
+	if v.history.Observed(chain) {
 		w, err := v.history.At(chain, point)
 		if err != nil {
 			return z, indexapi.ErrChanged
@@ -221,6 +274,7 @@ func (c *IndexClient) exportTime(ctx context.Context, v nativeTView, chain uint3
 	}
 	r := out.Registration
 	if r == nil {
+		out.RegistrationOpen = v.heads.Native.Height+1 >= v.status.Rules.NativeStart
 		return out, nil
 	}
 	if !out.Mature {

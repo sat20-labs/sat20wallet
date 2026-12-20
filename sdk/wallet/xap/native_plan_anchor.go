@@ -38,6 +38,12 @@ func (c *IndexClient) checkAnchor(ctx context.Context, v nativeTView, tx *wire.M
 	if !ok {
 		return indexapi.ErrRequest
 	}
+	if r == nil && v.heads.Native.Height+1 < v.status.Rules.NativeStart {
+		return indexapi.ErrNotReady
+	}
+	if r != nil && r.Block.Height < v.status.Rules.NativeStart {
+		return indexapi.ErrChanged
+	}
 	var terms accountbtc.ExportTerms
 	var receipts []indexapi.PlanReceipt
 	if ref.Chain == accounteth.Chain {
