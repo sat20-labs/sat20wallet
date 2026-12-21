@@ -103,7 +103,7 @@ const main = async () => {
     }
     await run('build wallet WASM', [
       '-C', path.resolve(root, '../sdk/wasm'), profile === 'regtest' ? 'pwa-xap-wasm' : 'pwa-wallet-wasm', 'PWA_WASM_DIR=' + wasmDir,
-      ...(profile === 'regtest' ? ['XAP_PROOFS=' + proofs] : []),
+      ...(profile === 'regtest' ? ['XAP_PROOFS=' + proofs, 'XAP_PROOF_DIR=' + path.join(localData, 'plan/proofs').replace(/\$/g, () => '$$')] : []),
     ], process.env, 'make')
     await run('write version metadata', [path.join(root, 'scripts', 'write-version.cjs')])
     await run('write WASM integrity metadata', [path.join(root, 'scripts', 'write-integrity-manifest.cjs')])

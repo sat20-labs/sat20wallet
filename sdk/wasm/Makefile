@@ -2,6 +2,7 @@
 
 WASM_DIR ?= html/wasm
 PWA_WASM_DIR ?= ../../pwa/public/wasm
+XAP_PROOF_DIR ?= ../../../xap-indexer/data/plan/proofs
 export WASM_DIR PWA_WASM_DIR
 
 all: wallet-wasm
@@ -30,7 +31,7 @@ pwa-wallet-wasm:
 		trap 'exit 1' HUP INT TERM; \
 		go run -mod=readonly ../scripts/xap-wasm-pgo.go > "$$tmp/xap.pgo"; \
 		prover=$$(go list -mod=readonly -m -f '{{.Dir}}' github.com/sat20-labs/xaplib)/research/wasmprover; \
-		(cd .. && node "$$prover/overlay.mjs" "$$tmp" wallet); \
+		(cd .. && node "$$prover/overlay.mjs" "$$tmp" wallet "$(XAP_PROOFS)" "$(abspath $(XAP_PROOF_DIR))"); \
 		set -- -mod=readonly -trimpath -pgo="$$tmp/xap.pgo" -modfile="$$tmp/browser.mod" -overlay="$$tmp/prover.json"; \
 	fi; \
 	GOOS=js GOARCH=wasm go build "$$@" -tags=$(wallet_tags) -ldflags="-s -w $(wallet_pin)" -o "$$PWA_WASM_DIR/sat20wallet.wasm" .
