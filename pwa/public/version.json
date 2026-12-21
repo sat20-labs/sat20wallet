@@ -1,14 +1,14 @@
 {
   "version": "0.2.0",
-  "buildId": "20261221T084636Z",
-  "commit": "835d76b9b799",
+  "buildId": "20261221T133157Z",
+  "commit": "c6bab6254e96",
   "releaseNotes": "Check for updates using the network; let slow downloads finish; reload once the new version is active.",
   "forceUpdate": false,
   "minVersion": "0.1.0",
-  "publishedAt": "2026-12-21T08:46:36.518Z",
+  "publishedAt": "2026-12-21T13:31:57.860Z",
   "serviceWorker": {
     "schemaVersion": 1,
-    "releaseId": "0.2.0-20261221T084636Z",
+    "releaseId": "0.2.0-20261221T133157Z",
     "killSwitch": false
   }
 }

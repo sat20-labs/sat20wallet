@@ -360,7 +360,7 @@ func (p *rgb11Manager) signRGB11ChannelBatch(batch []*rgb11wallet.PendingTransfe
 		if err := json.Unmarshal(data.MoreData, &more); err != nil {
 			return err
 		}
-		if err := owner.RecordRGB11ContractBroadcast(more.ContractURL, []*wire.MsgTx{tx}, []*swire.MsgTx{descend}, proof, context.wallet.GetNodePubKey()); err != nil {
+		if err := owner.recordRGB11ContractBroadcast(context.wallet, more.ContractURL, []*wire.MsgTx{tx}, []*swire.MsgTx{descend}, proof, context.wallet.GetNodePubKey()); err != nil {
 			return err
 		}
 	}

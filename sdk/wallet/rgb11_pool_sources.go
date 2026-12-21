@@ -295,6 +295,11 @@ func (p *Manager) publishPoolAdmission(wallet common.Wallet, source *RGB11Channe
 	}
 	rgb11ChannelInventoryMu.Lock()
 	defer rgb11ChannelInventoryMu.Unlock()
+	if p.IsServerMode() {
+		if _, err := p.GetDB().Read(rgbPoolSpendKey(owner.scope, source.ChannelID, point)); !errors.Is(err, indexer.ErrKeyNotFound) {
+			return
+		}
+	}
 	stored, err := p.GetDB().Read(rgb11ChannelInventoryKey(source.ChannelID, point))
 	if err != nil || !bytes.Equal(raw, stored) {
 		return
@@ -339,6 +344,24 @@ func (p *Manager) checkRGBPoolPoint(ctx context.Context, job *rgbPoolCheck) (boo
 	}
 	if _, _, err := p.channelOwnerWitness(account.Wallet, e.query.channel); err != nil {
 		return false, false, err
+	}
+	if p.IsServerMode() {
+		point := e.output.OutPointStr
+		_, err := p.GetDB().Read(rgbPoolSpendKey(e.owner.scope, e.query.channel, point))
+		if err == nil {
+			// After signing or restart a cosigner may have no pending send to
+			// wake the normal monitor. Reconcile this carrier before admission.
+			manager, err := p.newScopedRGB11Manager(account)
+			if err != nil {
+				return false, false, err
+			}
+			ctx = context.WithValue(ctx, rgb11ChainObservationKey{}, true)
+			_, err = manager.runRGB11Refresh(ctx, []string{point}, nil)
+			return false, false, err
+		}
+		if !errors.Is(err, indexer.ErrKeyNotFound) {
+			return false, false, err
+		}
 	}
 	material, err := nativeproof.Decode(src.PublicProof)
 	if err != nil {

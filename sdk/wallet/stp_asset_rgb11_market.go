@@ -268,7 +268,7 @@ func (rgb11STPProtocol) validateAssetSignRequest(p *Manager, req *wwire.SignReq)
 			if err := signing.VerifyContract(contract); err != nil {
 				return err
 			}
-			return p.RecordRGB11ContractBroadcast(envelope.ContractURL, bitcoin, satsnet, dependency.Proof, contract.GetRuntimeBase().GetCoreNodePubKey())
+			return p.recordRGB11ContractBroadcast(contract.GetRuntimeBase().GetLocalWallet(), envelope.ContractURL, bitcoin, satsnet, dependency.Proof, contract.GetRuntimeBase().GetCoreNodePubKey())
 		}
 	}
 	return signing, nil

@@ -1176,6 +1176,31 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 		}
 		proofs = selected
 	}
+	// A public cosigner has no sender transfer. Supply the signed history
+	// before core validates consumers, also for a one-carrier refresh.
+	signedInputs := make(map[string]*rgbPoolSpend)
+	if p.accountManagementOwner().IsServerMode() {
+		for _, proof := range proofs {
+			point := proof.OutPoint
+			script := outputs[point].OutValue.PkScript
+			if !txscript.IsPayToWitnessScriptHash(script) {
+				continue
+			}
+			channel, err := GetP2WSHaddressFromScript(script)
+			if err != nil {
+				return nil, err
+			}
+			spend, err := p.rgbPoolSpend(channel, proofContractIDs[proof], proof)
+			if err != nil {
+				return nil, &rgb11CarrierFault{fault: rgb11wallet.ProofFault{OutPoint: point, AssetName: proof.AssetName, Cause: err}}
+			}
+			if spend != nil {
+				signedInputs[point] = spend
+				hash := rgb11ContractDealID(spend.history)
+				objects[hash], histories[hash] = spend.history, spend.history
+			}
+		}
+	}
 	consumers, validatedHistories, err := rgb11SnapshotConsignmentConsumers(ctx, validator, evidence, histories)
 	if err != nil {
 		return nil, err
@@ -1560,6 +1585,7 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 				}
 				return nil, err
 			}
+			signed := signedInputs[proof.OutPoint]
 			if outspend.Spent {
 				spenderID := outspend.SpendingTx
 				rows := consumersByInput[rgb11ProofIndexKey(
@@ -1608,6 +1634,15 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 					}
 					spenderID = candidateWitness
 				}
+				if signed != nil {
+					if spenderID != signed.txid {
+						return nil, fmt.Errorf("RGB11 carrier %s spent by a different transaction", proof.OutPoint)
+					}
+					raw, err := evidence.GetRawTx(spenderID)
+					if err != nil || !bytes.Equal(raw, signed.bitcoin) {
+						return nil, fmt.Errorf("RGB11 carrier %s signed transaction mismatch: %w", proof.OutPoint, errRGB11ProjectionEvidence(err))
+					}
+				}
 				spenderStatus, spenderErr := evidence.GetTxStatus(spenderID)
 				if spenderErr != nil || spenderStatus == nil || spenderStatus.TxID != spenderID ||
 					(!spenderStatus.Confirmed && !spenderStatus.InMempool) ||
@@ -1638,6 +1673,9 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 					}
 					consumerOperation = row.ConsumerOperationID
 					hashes[row.ConsignmentHash] = true
+				}
+				if signed != nil && !hashes[rgb11ContractDealID(signed.history)] {
+					return nil, fmt.Errorf("RGB11 carrier %s has no validated signed consumer", proof.OutPoint)
 				}
 				if consumerOperation == "" || len(hashes) == 0 {
 					if !spenderStatus.Confirmed {
@@ -1726,6 +1764,10 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 					if assignmentStatus.Confirmations >= required {
 						state.currentStatus = "settled"
 					}
+				}
+				// A valid signature can be broadcast again after mempool eviction.
+				if signed != nil {
+					state.currentStatus = "spending"
 				}
 			}
 		} else {

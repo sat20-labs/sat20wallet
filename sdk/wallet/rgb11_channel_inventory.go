@@ -161,33 +161,30 @@ func (facts *rgb11CarrierFacts) check(rgb *rgb11Manager, evidence rgb11wallet.Bi
 			// can only exist on its consumed ancestors; those are checked.
 			continue
 		}
-		output, err := lookup(point)
-		if err != nil {
-			// Historical RGB validation proves the exact consuming witness.
-			// A UTXO-only indexer may report a spent output using its own error
-			// vocabulary. Accept absence only after independently observing that
-			// exact Bitcoin spend, never on a missing row or RPC failure alone.
-			spent, evidenceErr := evidence.GetOutspend(point)
-			if confirmedSpender != "" && *historicalPoint == facts.terminal {
-				if evidenceErr == nil && spent != nil && spent.Spent &&
-					(spent.SpendingTx == "" || spent.SpendingTx == confirmedSpender) {
-					if _, observed := verifyRGB11ExpectedSpend(evidence, point, confirmedSpender); observed {
-						continue
-					}
-				}
+		if confirmedSpender != "" && *historicalPoint == facts.terminal {
+			spender = confirmedSpender
+		}
+		// A mined consumer is already identified by the validated history.
+		// Verify its exact input before skipping the live-only UTXO index.
+		if spender != "" {
+			spent, err := evidence.GetOutspend(point)
+			if err != nil {
+				return fmt.Errorf("RGB11 historical spend evidence unavailable: %w", err)
+			}
+			if spent == nil || !spent.Spent || (spent.SpendingTx != "" && spent.SpendingTx != spender) {
 				return fmt.Errorf("RGB11 historical source is not spent by its confirmed consumer")
 			}
+			if _, observed := verifyRGB11ExpectedSpend(evidence, point, spender); !observed {
+				return fmt.Errorf("RGB11 historical source is not spent by its confirmed consumer")
+			}
+			continue
+		}
+		output, err := lookup(point)
+		if err != nil {
+			spent, evidenceErr := evidence.GetOutspend(point)
 			if evidenceErr == nil && spent != nil && spent.Spent &&
 				rgb11KnownObservedChannelSpend(evidence, point, spent.SpendingTx) {
 				continue
-			}
-			// Core's outspend RPC only names mempool spenders. Once mined,
-			// use the exact consumer from the validated RGB history, then
-			// independently recheck its confirmed transaction and input.
-			if evidenceErr == nil && spent != nil && spent.Spent && spent.SpendingTx == "" {
-				if _, observed := verifyRGB11ExpectedSpend(evidence, point, spender); observed {
-					continue
-				}
 			}
 			return fmt.Errorf("RGB11 history co-asset evidence unavailable: %w", err)
 		}

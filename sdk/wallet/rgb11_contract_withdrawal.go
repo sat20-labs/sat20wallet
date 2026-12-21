@@ -237,6 +237,10 @@ func (p *rgb11Manager) rgb11ContractDescendPlan(first *rgb11wallet.PendingTransf
 // chain can see it. The same function is used by both pool owners. Retries may
 // only replay the identical bytes; a fresh fee/input selection is forbidden.
 func (p *Manager) RecordRGB11ContractBroadcast(contractURL string, bitcoin []*wire.MsgTx, descend []*swire.MsgTx, proof *RGB11SigningProof, core *btcec.PublicKey) error {
+	return p.recordRGB11ContractBroadcast(p.GetWallet(), contractURL, bitcoin, descend, proof, core)
+}
+
+func (p *Manager) recordRGB11ContractBroadcast(local common.Wallet, contractURL string, bitcoin []*wire.MsgTx, descend []*swire.MsgTx, proof *RGB11SigningProof, core *btcec.PublicKey) error {
 	if len(bitcoin) != 1 || len(descend) != 1 || bitcoin[0] == nil || descend[0] == nil {
 		return fmt.Errorf("RGB11 withdrawal requires exactly one Bitcoin transaction and one descend")
 	}
@@ -276,6 +280,13 @@ func (p *Manager) RecordRGB11ContractBroadcast(contractURL string, bitcoin []*wi
 	if err != nil {
 		return err
 	}
+	var refs map[string][]byte
+	if p.IsServerMode() {
+		refs, err = p.rgbPoolSpendRefs(local, &pair, bitcoin[0])
+		if err != nil {
+			return fmt.Errorf("index RGB11 signed inputs: %w", err)
+		}
+	}
 	key := rgb11ContractWithdrawKey("signed", bitcoin[0].TxID())
 	rgb11ChannelInventoryMu.Lock()
 	defer rgb11ChannelInventoryMu.Unlock()
@@ -286,13 +297,30 @@ func (p *Manager) RecordRGB11ContractBroadcast(contractURL string, bitcoin []*wi
 	if err != nil && !errors.Is(err, indexer.ErrKeyNotFound) {
 		return err
 	}
+	invalidate := errors.Is(err, indexer.ErrKeyNotFound)
+	for k, ref := range refs {
+		stored, readErr := p.GetDB().Read([]byte(k))
+		if readErr == nil {
+			if !bytes.Equal(stored, ref) {
+				return fmt.Errorf("RGB11 input already committed to a different withdrawal or allocation")
+			}
+			continue
+		}
+		if !errors.Is(readErr, indexer.ErrKeyNotFound) {
+			return readErr
+		}
+		invalidate = true
+		if putErr := batch.Put([]byte(k), ref); putErr != nil {
+			return putErr
+		}
+	}
 	if err := batch.Put(key, raw); err != nil {
 		return err
 	}
 	if flushErr := batch.Flush(); flushErr != nil {
 		return flushErr
 	}
-	if errors.Is(err, indexer.ErrKeyNotFound) {
+	if invalidate {
 		for _, input := range bitcoin[0].TxIn {
 			p.invalidatePoolPoint(input.PreviousOutPoint.String())
 		}
@@ -476,5 +504,5 @@ func (p *rgb11Manager) recoverRGB11ContractBroadcast(first *rgb11wallet.PendingT
 		}
 		proof.ChangeSeals = append(proof.ChangeSeals, raw)
 	}
-	return owner.RecordRGB11ContractBroadcast(more.ContractURL, []*wire.MsgTx{bitcoin}, []*swire.MsgTx{observed}, proof, p.scopeAccount().Wallet.GetPaymentPubKey())
+	return owner.recordRGB11ContractBroadcast(p.scopeAccount().Wallet, more.ContractURL, []*wire.MsgTx{bitcoin}, []*swire.MsgTx{observed}, proof, p.scopeAccount().Wallet.GetPaymentPubKey())
 }
