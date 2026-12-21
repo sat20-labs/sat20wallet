@@ -1,16 +1,17 @@
 #!/bin/bash
-# From the SDK, run bash scripts/wasmprover/check.sh [gpu [samples]]. Local regtest only.
+# From the SDK, run bash scripts/wasmprover/check.sh [pwa|gpu [samples]]. Local regtest only.
 set -euo pipefail
 mode=${1:-cpu}
 case "$mode" in
     cpu) variants=(go gc mcl) ;;
+    pwa) variants=(pwa) ;;
     g1|gpu)
         samples=${2:-1}
         [[ "$samples" =~ ^[1-9][0-9]*$ ]] || { echo 'expected a positive sample count' >&2; exit 2; }
         variants=("$mode-check")
         for ((i=0; i<samples; i++)); do variants+=("$mode"); done
         ;;
-    *) echo 'usage: check.sh [cpu|g1|gpu] [GPU samples]' >&2; exit 2 ;;
+    *) echo 'usage: check.sh [cpu|g1|gpu|pwa] [GPU samples]' >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")/../.."
 sdk=$(pwd -P)
@@ -42,6 +43,12 @@ go test -p 2 -modfile="$mod" -mod=readonly -tags="$host" -overlay="$tmp/host.jso
 "$tmp/prepare" -prepare -layouts "$bench/layouts.json" -dir "$tmp/plan"
 pin=$(shasum -a 256 "$tmp/plan/proofs/parameters.json" | cut -d' ' -f1)
 [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+if [[ "$mode" == pwa ]]; then
+    cd wallet/xap
+    "$tmp/xap.test" -test.run '^TestWebMF$' -test.v -test.timeout=25m \
+        -web.variant=pwa -web.dir="$tmp" -web.pin="$pin"
+    exit
+fi
 ln -s "$sdk/wasm/xap_proof_files.go" "$tmp/xap_proof_files.go"
 ln -s "$bench/browser.go" "$tmp/browser.go"
 ln -s "$prover/mcl.mjs" "$tmp/mcl.mjs"

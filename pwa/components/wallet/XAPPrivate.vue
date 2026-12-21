@@ -75,8 +75,7 @@ const asset = ref('')
 const merge = ref(false)
 const { t } = useI18n()
 const configured = !!__XAP_DEV_VERIFY__.proofs
-// Only the isolated browser build supplies a hardware prover. Balance
-// recovery never waits for it and never requests a proving key.
+// Balance recovery never waits for the prover or requests a proving key.
 const warmProofs = import.meta.env.MODE === 'regtest' ? inject<(() => void) | null>('xapWarmProofs', null) : null
 const modes: XAPMode[] = ['C', 'M', 'F']
 const mode = ref<XAPMode>('C')

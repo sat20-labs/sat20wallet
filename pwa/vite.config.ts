@@ -1,5 +1,6 @@
 import { defineConfig, loadEnv } from 'vite'
 import { solcModulePlugin } from './build-plugins/solcModule'
+import { xapGpu } from './build-plugins/xapGpu'
 import vue from '@vitejs/plugin-vue'
 import path from 'path'
 import fs from 'node:fs'
@@ -231,9 +232,11 @@ export default defineConfig(({ command, mode }) => {
   const releaseId = `${versionInfo.version || '0.0.0'}-${versionInfo.buildId || ''}`
   const productionBuild = command === 'build' && mode === 'production'
   const regtestBuild = mode === 'regtest'
+  const localData = buildDir && fs.existsSync(path.join(buildDir, 'xap'))
+    ? path.join(buildDir, 'xap') : path.resolve(__dirname, '../../xap-indexer/data')
   const localPin = (name: string) => {
     if (!regtestBuild) return ''
-    const file = path.resolve(__dirname, '../../xap-indexer/data', name)
+    const file = path.join(localData, name)
     if (!fs.existsSync(file)) return ''
     const value = fs.readFileSync(file, 'utf8').trim()
     if (!/^[0-9a-f]{64}$/.test(value)) throw new Error('Invalid local network pin in ' + name)
@@ -242,7 +245,7 @@ export default defineConfig(({ command, mode }) => {
   const instance = localPin('plan-dev.instance')
   const localVerifiers = () => {
     const files: Record<string, string> = {}
-    const dir = path.resolve(__dirname, '../../xap-indexer/data/plan')
+    const dir = path.join(localData, 'plan')
     const config = path.join(dir, 'plan.json')
     if (!instance || !fs.existsSync(config)) return { proofs: '', files }
     const pins = JSON.parse(fs.readFileSync(config, 'utf8'))
@@ -282,6 +285,7 @@ export default defineConfig(({ command, mode }) => {
       __SAT20_BUILD_ID__: JSON.stringify(versionInfo.buildId || ''),
     },
     plugins: [
+      xapGpu(regtestBuild),
       solcModulePlugin(),
       solcBrowserNodeShims(),
       vue(),

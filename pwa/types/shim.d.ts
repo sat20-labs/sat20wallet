@@ -8,3 +8,13 @@ interface WindowEventMap {
 declare const __ETH_DEV_GENESIS__: string
 declare const __XAP_DEV_INSTANCE__: string
 declare const __XAP_DEV_VERIFY__: { proofs: string; files: Record<string, string> }
+
+declare module 'virtual:xap-webgpu' {
+  export function prepare(): Promise<{
+    info: {
+      errors: number; initMs: number; pipelineMs: number; high: number; alloc: number; ntt: number
+      vendor: string; architecture: string; size: number; proofMs: number
+    }
+    close(): void
+  }>
+}

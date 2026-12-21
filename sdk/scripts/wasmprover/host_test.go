@@ -31,7 +31,7 @@ import (
 	"github.com/sat20-labs/xaplib/txcore"
 )
 
-var webVariant = flag.String("web.variant", "", "go, gc, mcl, g1-check, g1, gpu-check or gpu")
+var webVariant = flag.String("web.variant", "", "go, gc, mcl, g1-check, g1, gpu-check, gpu or pwa")
 var webDir = flag.String("web.dir", "", "temporary build folder")
 var webPin = flag.String("web.pin", "", "catalog digest")
 
@@ -106,7 +106,7 @@ type webReply struct {
 }
 
 func TestWebMF(t *testing.T) {
-	if *webDir == "" || !slices.Contains([]string{"go", "gc", "mcl", "g1-check", "g1", "gpu-check", "gpu"}, *webVariant) {
+	if *webDir == "" || !slices.Contains([]string{"go", "gc", "mcl", "g1-check", "g1", "gpu-check", "gpu", "pwa"}, *webVariant) {
 		t.Fatal("run via scripts/wasmprover/check.sh")
 	}
 	dir := *webDir + "/plan/proofs"
@@ -132,6 +132,9 @@ func TestWebMF(t *testing.T) {
 	}
 	f := r.f
 	cmd := exec.CommandContext(ctx, "node", "../../scripts/wasmprover/run.cjs", *webDir, status.Instance, *webVariant, dir, *webPin)
+	if *webVariant == "pwa" {
+		cmd = exec.CommandContext(ctx, "node", "../../scripts/wasmprover/pwa.mjs", *webDir, status.Instance, status.Rules.ETHGenesis, *webPin)
+	}
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	planOK(t, err)
@@ -158,6 +161,9 @@ func TestWebMF(t *testing.T) {
 		return m
 	}
 	user := read("fund")
+	if *webVariant == "pwa" {
+		user.F.Universe = r.x.Universe
+	}
 	network := &chaincfg.RegressionNetParams
 	addr := user.M.Address
 	lock := acctScript(t, addr, network)
@@ -213,7 +219,7 @@ func TestWebMF(t *testing.T) {
 	}
 	checkT(acctReady(t, f, r.c, int64(h)), 1000)
 	t.Log("BTC 122 funded M and F")
-	planOK(t, writer.Encode(map[string]any{"Action": "funded", "Plain": plain}))
+	planOK(t, writer.Encode(map[string]any{"Action": "funded", "Plain": plain, "Script": lock}))
 	left := int64(1000)
 	events := make(map[string]indexapi.AccountEvent)
 	for _, mode := range []string{"M", "F"} {

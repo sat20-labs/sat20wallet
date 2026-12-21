@@ -25,11 +25,13 @@ pwa-wallet-wasm:
 	mkdir -p "$$PWA_WASM_DIR"
 	@set -eu; set --; \
 	if [ "$(xap_profile)" = yes ]; then \
-		tmp=$$(mktemp -d "$$PWA_WASM_DIR/.xap-pgo.XXXXXXXX"); \
-		trap 'rm -f "$$tmp/xap.pgo"; rmdir "$$tmp"' EXIT; \
+		tmp=$$(mktemp -d "$$(cd "$$PWA_WASM_DIR" && pwd -P)/.xap-pgo.XXXXXXXX"); \
+		trap 'rm -rf -- "$$tmp"' EXIT; \
 		trap 'exit 1' HUP INT TERM; \
 		go run -mod=readonly ../scripts/xap-wasm-pgo.go > "$$tmp/xap.pgo"; \
-		set -- -trimpath -pgo="$$tmp/xap.pgo"; \
+		prover=$$(go list -mod=readonly -m -f '{{.Dir}}' github.com/sat20-labs/xaplib)/research/wasmprover; \
+		(cd .. && node "$$prover/overlay.mjs" "$$tmp" wallet); \
+		set -- -mod=readonly -trimpath -pgo="$$tmp/xap.pgo" -modfile="$$tmp/browser.mod" -overlay="$$tmp/prover.json"; \
 	fi; \
 	GOOS=js GOARCH=wasm go build "$$@" -tags=$(wallet_tags) -ldflags="-s -w $(wallet_pin)" -o "$$PWA_WASM_DIR/sat20wallet.wasm" .
 	if command -v wasm-opt >/dev/null; then wasm-opt -Oz "$$PWA_WASM_DIR/sat20wallet.wasm" -o "$$PWA_WASM_DIR/sat20wallet.wasm" --enable-bulk-memory; fi

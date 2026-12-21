@@ -93,7 +93,9 @@ const main = async () => {
     const wasmDir = path.join(buildDir || root, 'public', 'wasm').replace(/\$/g, () => '$$')
     // The WASM loader must not accept a trust anchor supplied by a download
     // or a JavaScript payment request. Use the same local pin as Vite.
-    const pins = path.resolve(root, '../../xap-indexer/data/plan/plan.json')
+    const localData = buildDir && fs.existsSync(path.join(buildDir, 'xap'))
+      ? path.join(buildDir, 'xap') : path.resolve(root, '../../xap-indexer/data')
+    const pins = path.join(localData, 'plan/plan.json')
     const proofs = profile === 'regtest' && fs.existsSync(pins)
       ? JSON.parse(fs.readFileSync(pins, 'utf8')).Proofs ?? '' : ''
     if (typeof proofs !== 'string' || (proofs && !/^[a-f0-9]{64}$/.test(proofs))) {
