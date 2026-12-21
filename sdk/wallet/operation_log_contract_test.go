@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"sync/atomic"
 	"testing"
 
@@ -20,13 +21,14 @@ import (
 
 type depositLogNode struct {
 	NodeRPCClient
-	contract string
-	item     InvokeItem
-	status   string
-	deposit  RGB11ContractDeposit
-	queries  atomic.Int64
-	probes   atomic.Int64
-	acks     atomic.Int64
+	contract   string
+	item       InvokeItem
+	status     string
+	deposit    RGB11ContractDeposit
+	prepareErr error
+	queries    atomic.Int64
+	probes     atomic.Int64
+	acks       atomic.Int64
 }
 
 func (n *depositLogNode) GetContractStatusReq(url string) (string, error) {
@@ -44,7 +46,10 @@ func (n *depositLogNode) SendActionResultNfty(_ common.Wallet, _ int64, action s
 		return nil // Peer availability probe.
 	case RGB11DepositPrepareAction:
 		n.acks.Add(1)
-		return json.Unmarshal([]byte(data), &n.deposit)
+		if err := json.Unmarshal([]byte(data), &n.deposit); err != nil {
+			return err
+		}
+		return n.prepareErr
 	default:
 		return errOperationLogTestFailure{}
 	}
@@ -282,6 +287,60 @@ func setupDepositBridge(t *testing.T, mgr *Manager, chainAsset indexer.AssetName
 	require.NoError(t, err)
 	node.status = string(status)
 	return node
+}
+
+func TestRGB11DepositRejected(t *testing.T) {
+	mgr, recipient, issued, evidence, rpc := newRGB11GenericSendFixture(t)
+	previous := indexer.CHAIN
+	indexer.CHAIN = "testnet"
+	t.Cleanup(func() { indexer.CHAIN = previous })
+	mgr.rgbManager.scopeStates.stopReconciliations()
+	observed := &depositLogEvidence{rgb11AcceptedEvidence: newRGB11AcceptedEvidence(evidence, rpc)}
+	mgr.rgbManager.evidence = observed
+	mgr.l1IndexerClient = &IndexerRPCClientMgr{active: &depositLogIndexer{rgb11FlowIndexer: rpc}}
+	mgr.l2IndexerClient = &IndexerRPCClientMgr{active: rpc}
+	node := setupDepositBridge(t, mgr, seedRGB11Name(t, mgr, issued.AssetName, "SEND"))
+	asset, dest := issued.AssetName.String(), recipient.wallet.GetAddress()
+	before, _, err := mgr.GetAssetAmountForJS(mgr.wallet.GetAddress(), asset)
+	require.NoError(t, err)
+	require.Positive(t, before.Sign())
+
+	// Releasing a rejected deposit must not depend on rebuilding all RGB locks.
+	db := &rgb11SnapshotReadFailureDB{KVDB: mgr.db, armed: true,
+		prefix: []byte("rgb11-" + mgr.rgbManager.rgb11ScopeKey() + "-"), failure: errors.New("unexpected RGB snapshot read")}
+	mgr.db = db
+	node.prepareErr = errors.New("RGB11 history co-asset evidence unavailable")
+	txid, err := mgr.DepositWithContract(dest, asset, "100", 2)
+	mgr.db = db.KVDB
+	require.ErrorIs(t, err, node.prepareErr)
+	require.Zero(t, db.hits)
+	require.Empty(t, txid)
+	require.NotEmpty(t, node.deposit.TransferID)
+	require.Zero(t, observed.submissions.Load())
+	available, locked, err := mgr.GetAssetAmountForJS(mgr.wallet.GetAddress(), asset)
+	require.NoError(t, err)
+	require.Equal(t, before.String(), available.String())
+	require.Zero(t, locked.Sign())
+	_, err = mgr.db.Read(rgb11DepositKey("send", node.deposit.TransferID))
+	require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+	logs, err := mgr.GetOperationLogs()
+	require.NoError(t, err)
+	require.True(t, hasFailedDeposit(logs))
+
+	node.prepareErr = nil
+	txid, err = mgr.DepositWithContract(dest, asset, "100", 2)
+	require.NoError(t, err)
+	require.NotEmpty(t, txid)
+	require.EqualValues(t, 1, observed.submissions.Load())
+}
+
+func hasFailedDeposit(logs []*OperationLogRecord) bool {
+	for _, record := range logs {
+		if record.Parameters["action"] == INVOKE_API_DEPOSIT && record.Status == OperationLogFailed && record.TxID == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func TestRGB11DepositLog(t *testing.T) {

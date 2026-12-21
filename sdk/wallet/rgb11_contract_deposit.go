@@ -225,7 +225,7 @@ func (p *Manager) prepareRGB11DepositWithBinding(ctx context.Context, contract C
 		return nil, err
 	}
 	return runRGB11ManagedOperationWithManager(p, ctx, rgb11ManagedOperationNew,
-		func() (*rgb11Manager, error) { return p.stpRGB11Scope(owner) }, func(rgb *rgb11Manager) (*RGB11ContractDeposit, error) {
+		func() (*rgb11Manager, error) { return p.stpRGB11Scope(owner) }, func(rgb *rgb11Manager) (_ *RGB11ContractDeposit, err error) {
 			id, err := rgb.rgb11ContractIDForAssetName(*local)
 			if err != nil {
 				return nil, err
@@ -262,6 +262,13 @@ func (p *Manager) prepareRGB11DepositWithBinding(ctx context.Context, contract C
 			if err != nil {
 				return nil, err
 			}
+			// Until the deposit journal is written, only this scope knows the
+			// reserved transfer. Release it if building the deposit fails.
+			defer func() {
+				if err != nil && !directPeer {
+					err = errors.Join(err, rgb.cancelRGB11OutOfBand(prepared.State.TransferID, false))
+				}
+			}()
 			pending, err := rgb.projectionStore.LoadPendingTransfer(prepared.State.TransferID)
 			if err != nil {
 				return nil, err
@@ -307,6 +314,10 @@ func (p *Manager) prepareRGB11DepositWithBinding(ctx context.Context, contract C
 }
 
 func (p *Manager) ResumeRGB11ContractDeposit(ctx context.Context, transferID string) (string, error) {
+	return p.resumeRGB11ContractDeposit(ctx, transferID, false)
+}
+
+func (p *Manager) resumeRGB11ContractDeposit(ctx context.Context, transferID string, oneStep bool) (string, error) {
 	raw, err := p.GetDB().Read(rgb11DepositKey("send", transferID))
 	if err != nil {
 		return "", err
@@ -378,7 +389,7 @@ func (p *Manager) ResumeRGB11ContractDeposit(ctx context.Context, transferID str
 			if err != nil || !sameRGB11UnsignedTx(fixed, current) {
 				return "", fmt.Errorf("RGB11 deposit pending transaction changed")
 			}
-			return rgb.broadcastRGB11OutOfBand([]string{transferID}, func(status *rgb11wallet.BitcoinTxStatus) ([]byte, error) {
+			return rgb.broadcastRGB11OutOfBand([]string{transferID}, oneStep, func(status *rgb11wallet.BitcoinTxStatus) ([]byte, error) {
 				return validateRGB11DepositWitness(rgb.evidence, fixed, status, false)
 			})
 		})

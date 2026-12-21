@@ -2012,10 +2012,10 @@ func rgb11RecipientTransferPackage(pending *rgb11wallet.PendingTransfer, recipie
 }
 
 func (p *rgb11Manager) BroadcastRGB11OutOfBand(transferIDs []string) (string, error) {
-	return p.broadcastRGB11OutOfBand(transferIDs, nil)
+	return p.broadcastRGB11OutOfBand(transferIDs, false, nil)
 }
 
-func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rgb11BroadcastObservedValidator) (string, error) {
+func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, oneStep bool, validate rgb11BroadcastObservedValidator) (string, error) {
 	if p == nil || p.projectionStore == nil ||
 		p.evidence == nil || len(transferIDs) == 0 {
 		return "", ErrRGB11BatchAckRequired
@@ -2080,12 +2080,17 @@ func (p *rgb11Manager) broadcastRGB11OutOfBand(transferIDs []string, validate rg
 		}
 		return first.State.WitnessTxID, nil
 	}
+	// A one-step deposit already journaled the peer ACK. Commit the transfer's
+	// ACK with the broadcast intent so a failed preflight remains cancellable.
+	if oneStep {
+		return p.broadcastRGB11WithObservation(pendingList, baseline, nil, validate)
+	}
 	// Persist the user's out-of-band acceptance before the irreversible
 	// broadcast intent. A storage failure here remains safely retryable.
 	if err := p.projectionStore.CompareAndSavePendingTransferStates(baseline, pendingList); err != nil {
 		return "", err
 	}
-	return p.broadcastRGB11WithObservation(pendingList, nil, validate)
+	return p.broadcastRGB11WithObservation(pendingList, nil, nil, validate)
 }
 
 // Recheck the saved invoice and its bindings before accepting a zero deadline.
@@ -2104,6 +2109,10 @@ func rgb11CheckNoExpiryOOB(pending *rgb11wallet.PendingTransfer, decoded *coreco
 }
 
 func (p *rgb11Manager) CancelRGB11OutOfBandTransfer(transferID string) error {
+	return p.cancelRGB11OutOfBand(transferID, true)
+}
+
+func (p *rgb11Manager) cancelRGB11OutOfBand(transferID string, rebuildLocks bool) error {
 	if p == nil || p.projectionStore == nil || transferID == "" {
 		return ErrRGB11OutOfBandRequired
 	}
@@ -2133,7 +2142,7 @@ func (p *rgb11Manager) CancelRGB11OutOfBandTransfer(transferID string) error {
 	// and only exists in this sender store, so cancellation is entirely local.
 	// Once broadcast has been attempted the status check above rejects the
 	// operation and chain reconciliation owns the outcome.
-	return p.cancelRGB11PendingBatch(pendingList, RGB11RejectReasonUser, nil)
+	return p.cancelRGB11PendingBatchMode(pendingList, RGB11RejectReasonUser, nil, false, rebuildLocks)
 }
 
 const rgb11RejectReasonInvoiceExpired = "invoice-expired"
@@ -2431,18 +2440,18 @@ func (p *rgb11Manager) CancelExpiredRGB11Transfer(transferID string) error {
 
 func (p *rgb11Manager) cancelRGB11PendingBatch(pendingList []*rgb11wallet.PendingTransfer,
 	reason string, rejectedOpouts []string) error {
-	return p.cancelRGB11PendingBatchMode(pendingList, reason, rejectedOpouts, false)
+	return p.cancelRGB11PendingBatchMode(pendingList, reason, rejectedOpouts, false, true)
 }
 
 // Only verified recipient rejection handlers may cancel a batch containing
 // accepted recipients. Ordinary user/expiry cancellation remains conservative.
 func (p *rgb11Manager) cancelRGB11RejectedPendingBatch(pendingList []*rgb11wallet.PendingTransfer,
 	reason string, rejectedOpouts []string) error {
-	return p.cancelRGB11PendingBatchMode(pendingList, reason, rejectedOpouts, true)
+	return p.cancelRGB11PendingBatchMode(pendingList, reason, rejectedOpouts, true, true)
 }
 
 func (p *rgb11Manager) cancelRGB11PendingBatchMode(pendingList []*rgb11wallet.PendingTransfer,
-	reason string, rejectedOpouts []string, recipientRejected bool) error {
+	reason string, rejectedOpouts []string, recipientRejected, rebuildLocks bool) error {
 	if len(pendingList) == 0 {
 		return ErrRGB11BatchAckRequired
 	}
@@ -2546,8 +2555,12 @@ func (p *rgb11Manager) cancelRGB11PendingBatchMode(pendingList []*rgb11wallet.Pe
 	if err := p.projectionStore.CompactRejectedTransfers(ids); err != nil {
 		return err
 	}
-	if err := p.rebuildRGB11Locks(); err != nil {
-		return err
+	// A failed deposit just reserved these inputs and change. ReleaseReservation
+	// already restored their previous locks without touching other transfers.
+	if rebuildLocks {
+		if err := p.rebuildRGB11Locks(); err != nil {
+			return err
+		}
 	}
 	p.accountManagementOwner().NotifyAccountChanged()
 	return nil

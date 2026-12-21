@@ -476,6 +476,11 @@ func (p *NodeClient) SendSplicingInCommitSigReq(info *SplicingReservation) error
 }
 
 func (p *NodeClient) SendSplicingInRevokeAndAckReq(info *SplicingReservation) error {
+	_, err := p.sendSpliceInAck(info, nil)
+	return err
+}
+
+func (p *NodeClient) sendSpliceInAck(info *SplicingReservation, before func() error) (*wwire.SplicingInRevokeAndAckResp, error) {
 	txId := ""
 	if info.NeedSendSplicingTx && info.SplicingTx != nil {
 		txId = info.SplicingTx.TxID()
@@ -489,12 +494,13 @@ func (p *NodeClient) SendSplicingInRevokeAndAckReq(info *SplicingReservation) er
 	}
 	sig, err := signRPCMessage(info.LocalWallet(), req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Sig = sig
 
-	_, err = p.SendChannelSplicingInRevokeAndAckReq(req)
-	return err
+	var resp wwire.SplicingInRevokeAndAckResp
+	err = p.postChannelProtocolBefore(wwire.STP_SPLICING_IN_REVOKEANDACK, req, &resp, "SendChannelSplicingInRevokeAndAckReq", before)
+	return &resp, err
 }
 
 func (p *NodeClient) SendSplicingOutReq(info *SplicingReservation) error {

@@ -111,7 +111,11 @@ func (p *rgb11Manager) publishRGBRows(scope string, rows map[string][]byte, stag
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.revisions[scope]++
+	// Observing the same pending witness must not invalidate an overlapping
+	// refresh. Keep all publication callbacks and the normal commit checks.
+	if stage == nil || !stage.samePending || len(rows) != 0 {
+		r.revisions[scope]++
+	}
 	if len(rows) == 0 && (committed == nil || committed.records == nil) && (stage == nil || len(stage.spendPoints) == 0) {
 		if l := r.ledgers[scope]; l != nil && stage != nil {
 			l.recordBlock(stage)

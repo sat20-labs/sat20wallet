@@ -370,7 +370,7 @@ func (p *rgb11Manager) broadcastRGB11PendingBatch(
 	pendingList []*rgb11wallet.PendingTransfer,
 	onBroadcast func(*rgb11wallet.PendingTransfer),
 ) (string, error) {
-	return p.broadcastRGB11WithObservation(pendingList, onBroadcast, nil)
+	return p.broadcastRGB11WithObservation(pendingList, nil, onBroadcast, nil)
 }
 
 func ordinaryRGB11DirectBatch(batch []*rgb11wallet.PendingTransfer) bool {
@@ -384,7 +384,7 @@ func ordinaryRGB11DirectBatch(batch []*rgb11wallet.PendingTransfer) bool {
 }
 
 func (p *rgb11Manager) broadcastRGB11WithObservation(
-	pendingList []*rgb11wallet.PendingTransfer,
+	pendingList, intentBaseline []*rgb11wallet.PendingTransfer,
 	onBroadcast func(*rgb11wallet.PendingTransfer),
 	validate rgb11BroadcastObservedValidator,
 ) (string, error) {
@@ -400,7 +400,9 @@ func (p *rgb11Manager) broadcastRGB11WithObservation(
 	p.traceRGB11Broadcast("managed-operation-admitted", expectedTxID, nil)
 	allComplete := true
 	intentChanged := false
-	intentBaseline := cloneRGB11PendingBatch(pendingList)
+	if intentBaseline == nil {
+		intentBaseline = cloneRGB11PendingBatch(pendingList)
+	}
 	for _, pending := range pendingList {
 		if pending == nil || pending.State.TransferID == "" ||
 			pending.State.WitnessTxID != expectedTxID ||

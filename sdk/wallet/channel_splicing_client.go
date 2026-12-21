@@ -246,7 +246,7 @@ func (p *Manager) funderInitSpliceInWithEvidence(channel *Channel, assetName *sw
 			break
 		}
 
-		err = channel.PeerRPC.SendSplicingInRevokeAndAckReq(&resv)
+		err = p.sendSpliceInAck(channel.PeerRPC, &resv)
 		mark("peer_revoke_and_ack")
 		if err != nil {
 			if !isBroadcastResultUnknown(err) {

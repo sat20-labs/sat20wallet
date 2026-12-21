@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	db "github.com/sat20-labs/indexer/common"
+	"github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
@@ -98,6 +99,38 @@ func (p *Manager) MarkSpliceSettlement(resv *SplicingReservation) error {
 	}
 	resv.SettlementRef = ref
 	return nil
+}
+
+// Core may broadcast before returning the final ACK. Protect only the
+// signed RGB change until settlement promotes its marker to a confirmed one.
+func (p *Manager) sendSpliceInAck(peer NodeRPCClient, resv *SplicingReservation) error {
+	change := resv.SplicingChangeOutput
+	if !p.clientRGB11SpliceIn(resv) || change == nil || change.GetAsset(&resv.AssetName.AssetName).Sign() <= 0 {
+		return peer.SendSplicingInRevokeAndAckReq(resv)
+	}
+	point := change.OutPointStr
+	if point == "" {
+		return ErrRGB11AssetPreservation
+	}
+	protect := func() error {
+		if p.utxoLockerL1.IsLocked(point) {
+			return ErrUtxoReserved
+		}
+		return p.utxoLockerL1.LockUtxo(point, common.UtxoLockRGBPending)
+	}
+	if native, ok := peer.(*NodeClient); ok {
+		resp, err := native.sendSpliceInAck(resv, protect)
+		if resp != nil && resp.Code != 0 {
+			return errors.Join(err, p.utxoLockerL1.UnlockUtxo(point))
+		}
+		return err
+	}
+	// Other transports don't expose a parsed rejection. A lost response
+	// cannot prove that the peer didn't broadcast.
+	if err := protect(); err != nil {
+		return err
+	}
+	return peer.SendSplicingInRevokeAndAckReq(resv)
 }
 
 func ordinaryPrivateSpliceOut(resv *SplicingReservation) bool {

@@ -756,6 +756,7 @@ type rgb11SnapshotReservations struct {
 	observedTx            map[string]*rgb11wallet.BitcoinTxStatus
 	spendPoints           map[string]int64
 	localMutation         bool
+	samePending           bool
 	forkSpends            map[string]*rgb11wallet.BitcoinTxStatus
 	finishFork            func(bool)
 	depositHandoff        bool
@@ -967,6 +968,20 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 	}
 	if err := stage.writeReservations(batch, guard); err != nil {
 		return err
+	}
+	// localMutation enables the engine + projection comparison above. Empty
+	// projection rows alone would miss an engine-only or reservation write.
+	stage.samePending = local != nil && expected.IsWindow() && localMutation && !stage.localMutation &&
+		local.forkCommit == nil && !stage.firstAnchor && !stage.depositHandoff && len(local.faults) == 0 &&
+		len(stage.previous) == len(stage.records) && len(stage.unchanged) == len(stage.records) &&
+		len(stage.observedTx) != 0 && len(stage.spendPoints) == 0
+	if stage.samePending {
+		for _, tx := range stage.observedTx {
+			if tx == nil || tx.Confirmed || !tx.InMempool {
+				stage.samePending = false
+				break
+			}
+		}
 	}
 	committer, ok := batch.(rgb11wallet.ReservationCommitBatch)
 	if !ok {

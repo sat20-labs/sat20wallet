@@ -6,7 +6,74 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	"github.com/stretchr/testify/require"
 )
+
+type rgbRefreshOverlap struct {
+	rgb11wallet.BitcoinEvidenceProvider
+	tick func() error
+}
+
+func (e rgbRefreshOverlap) GetTip() (*rgb11wallet.BitcoinTip, error) {
+	if err := e.tick(); err != nil {
+		return nil, err
+	}
+	return e.BitcoinEvidenceProvider.GetTip()
+}
+
+func TestRGB11PendingRefreshOverlap(t *testing.T) {
+	ctx := context.Background()
+	f := newRGB11PendingReceiveFixture(t)
+	worker, err := f.manager.rgbManager.fixedRGB11NetworkScope()
+	require.NoError(t, err)
+	require.NoError(t, worker.refreshRGB11OnHealthyTip(ctx))
+	revision := func() uint64 {
+		worker.scopeStates.mu.RLock()
+		defer worker.scopeStates.mu.RUnlock()
+		return worker.scopeStates.revisions[worker.rgb11ScopeKey()]
+	}
+	before := revision()
+	// The resolver samples the tip before and after reading evidence.
+	// Complete an unchanged background observation at the final tip check.
+	reads, ticks := 0, 0
+	f.manager.rgbManager.evidence = rgbRefreshOverlap{f.flow, func() error {
+		reads++
+		if reads%3 != 0 {
+			return nil
+		}
+		ticks++
+		return worker.refreshRGB11OnHealthyTip(ctx)
+	}}
+	balance := func() (string, string) {
+		available, locked, err := f.manager.GetAssetAmountForJS(f.manager.wallet.GetAddress(), f.state.Asset.Name.String())
+		require.NoError(t, err)
+		return available.String(), locked.String()
+	}
+	want := f.state.Asset.Amount.String()
+	_, err = f.manager.RefreshRGB11State(ctx)
+	t.Logf("background observations=%d, revision %d -> %d", ticks, before, revision())
+	require.Positive(t, ticks)
+	require.NoError(t, err)
+	require.Equal(t, before, revision())
+	state, err := worker.projectionStore.LoadTransferState(f.state.TransferID)
+	require.NoError(t, err)
+	require.Equal(t, "pending", state.Status)
+	available, locked := balance()
+	require.Equal(t, "0", available)
+	require.Equal(t, want, locked)
+
+	f.setConfirmations(6)
+	require.NoError(t, worker.refreshRGB11OnHealthyTip(ctx))
+	state, err = worker.projectionStore.LoadTransferState(f.state.TransferID)
+	require.NoError(t, err)
+	require.Equal(t, "settled", state.Status)
+	require.Greater(t, revision(), before)
+	available, locked = balance()
+	require.Equal(t, want, available)
+	require.Equal(t, "0", locked)
+}
 
 type rgb11RefreshLockWait struct {
 	context.Context

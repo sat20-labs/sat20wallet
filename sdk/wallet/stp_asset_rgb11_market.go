@@ -72,11 +72,34 @@ func (rgb11STPProtocol) registerAssetMarketName(p *Manager, name *indexer.AssetN
 func (p *Manager) submitRGB11Deposit(contract ContractRuntime, recipient, asset, amount string, feeRate int64,
 	binding *rgb11VerifiedChainAsset) (string, error) {
 	ctx := context.Background()
-	deposit, err := p.prepareRGB11DepositWithBinding(ctx, contract, recipient, asset, amount, feeRate, nil, false, binding)
+	owner, err := p.captureWalletIdentity()
 	if err != nil {
 		return "", err
 	}
-	return p.ResumeRGB11ContractDeposit(ctx, deposit.TransferID)
+	deposit, err := p.prepareRGB11DepositWithBinding(ctx, contract, recipient, asset, amount, feeRate, owner, false, binding)
+	if err != nil {
+		return "", err
+	}
+	txid, err := p.resumeRGB11ContractDeposit(ctx, deposit.TransferID, true)
+	if err == nil || txid != "" {
+		return txid, err
+	}
+	// Cancel only the original account's prepared transfer, even after a UI switch.
+	_, cancelErr := runRGB11ManagedOperationWithManager(p, ctx, rgb11ManagedOperationContinue,
+		func() (*rgb11Manager, error) { return p.stpRGB11Scope(owner) },
+		func(rgb *rgb11Manager) (struct{}, error) {
+			return struct{}{}, rgb.cancelRGB11OutOfBand(deposit.TransferID, false)
+		})
+	if errors.Is(cancelErr, ErrRGB11OutOfBandRequired) || errors.Is(cancelErr, ErrRGB11BatchAckRequired) {
+		return "", err
+	}
+	if cancelErr == nil {
+		cancelErr = p.GetDB().Delete(rgb11DepositKey("send", deposit.TransferID))
+	}
+	if cancelErr != nil {
+		return "", errors.Join(err, fmt.Errorf("cancel RGB11 deposit: %w", cancelErr))
+	}
+	return "", err
 }
 
 var (
