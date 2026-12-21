@@ -297,6 +297,9 @@ const confirm = () => run(async () => {
   confirming.delete(id)
   if (confirmedGeneration === generation && isOpen.value) {
     transfer.value = value; uncertain.value = false
+    if (value.tx_id && !value.broadcast_result_unknown && ['pending_chain', 'completed'].includes(value.status)) {
+      toast({ variant: 'success', title: t('rgb11Transfer.taskBroadcasted', { txid: value.tx_id }), duration: 3000 })
+    }
   }
   emit('completed')
 })

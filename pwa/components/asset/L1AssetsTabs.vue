@@ -35,14 +35,6 @@
             </Button>
           </div>
         </section>
-        <details v-if="exportableTransfers.length" class="space-y-2">
-          <summary class="cursor-pointer font-medium">{{ $t('rgb11Transfer.completedFiles') }}</summary>
-          <div v-for="task in exportableTransfers" :key="task.id" class="space-y-2 rounded border border-zinc-700 p-2">
-            <p v-for="(recipient, index) in task.recipients" :key="index" class="break-all">{{ recipient.amount.amount }} · {{ assetNameLabel(recipient.amount.asset, rgb11Store.state.assets) }}</p>
-            <p class="break-all font-mono text-muted-foreground">{{ task.tx_id || task.id }}</p>
-            <Button size="sm" variant="outline" @click="resumeRGB11Task(task)">{{ $t('rgb11Transfer.viewTransfer') }}</Button>
-          </div>
-        </details>
       </div>
       <BitcoinAssetCard v-for="asset in filteredAssets" :key="asset.id" :data-asset-key="asset.key"
         :label="asset.protocol === 'rgb11' ? asset.label : asset.label.toLocaleUpperCase()" :amount="formatAmount(asset)">
@@ -196,10 +188,6 @@ const { t } = useI18n()
 const actionTransfers = computed(() => rgbScopeMatches.value ? rgb11State.value.transfers.filter(task =>
   task.can_confirm && (task.next_action === 'provide_receipts' || task.next_action === 'confirm')
 ) : [])
-const exportableTransfers = computed(() => rgbScopeMatches.value ? rgb11State.value.transfers.filter(task =>
-  task.status === 'completed' && task.can_export
-) : [])
-
 const mempoolUrl = computed(() => {
   return generateMempoolUrl({
     network: network.value,
