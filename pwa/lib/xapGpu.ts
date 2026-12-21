@@ -31,14 +31,18 @@ export async function withXapGpu<T>(hw: Prover | null, confirm: () => Promise<T>
   if (host.xapHardware) throw new Error('XAP prover already active')
   hw.info.high = hw.info.alloc
   hw.info.proofMs = 0
+  hw.info.uploadBytes = hw.info.uploadCalls = hw.info.uploadAllocs = 0
   host.xapHardware = hw
   const start = performance.now()
   try {
     return await confirm()
   } finally {
     delete host.xapHardware
-    const { high, alloc, ntt, errors, size, proofMs } = hw.info
+    hw.release()
+    const { high, alloc, ntt, errors, size, proofMs, uploadBytes, uploadCalls, uploadAllocs } = hw.info
     performance.clearMeasures('xap-gpu-confirm')
-    performance.measure('xap-gpu-confirm', { start, detail: { high, alloc, ntt, errors, size, proofMs } })
+    performance.measure('xap-gpu-confirm', { start, detail: {
+      high, alloc, ntt, errors, size, proofMs, uploadBytes, uploadCalls, uploadAllocs,
+    } })
   }
 }

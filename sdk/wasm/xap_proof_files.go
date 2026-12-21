@@ -42,8 +42,8 @@ func (m verifierFiles) Open(name string) (fs.File, error) {
 }
 
 // Only one key accompanies a private preview. LoadPlanKeys selects its
-// digest from the pinned catalog and verifies the private Go buffer before
-// reuse or decoding. Never decode or retain a view of mutable JS memory.
+// expected digests from the pinned build and authenticates each private
+// Go buffer before decoding. Never decode a view of mutable JS memory.
 type proofFiles struct {
 	verifierFiles
 	data js.Value
@@ -84,11 +84,8 @@ func (r *proofReader) Read(dst []byte) (int, error) {
 	if r.data.Length() != r.size {
 		return 0, indexapi.ErrRequest
 	}
-	// planFile normally supplies the full destination on its first read.
-	src := r.data
-	if r.offset != 0 {
-		src = src.Call("subarray", r.offset)
-	}
+	end := r.offset + min(len(dst), r.size-r.offset)
+	src := r.data.Call("subarray", r.offset, end)
 	n := js.CopyBytesToGo(dst, src)
 	if n != min(len(dst), r.size-r.offset) {
 		return 0, indexapi.ErrRequest

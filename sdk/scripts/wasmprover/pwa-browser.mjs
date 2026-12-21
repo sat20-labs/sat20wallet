@@ -154,6 +154,7 @@ async function checkStale(payer, code, index, next) {
   assert.match(await alert.innerText(), /Account or network state changed/)
   const stats = await page.evaluate(() => performance.getEntriesByName('xap-gpu-confirm')[0].detail)
   assert.equal(stats.proofMs, 0, 'a stale quote must fail before proving')
+  assert.equal(stats.uploadBytes, 0, 'a stale quote must not stage proof inputs')
   assert.equal(stats.ntt, index)
   assert.equal(requests.bytes.length, index)
   await button(view, 'Cancel').click()
@@ -273,6 +274,11 @@ async function pay(payer, mode, code, index, priorAlloc, timing, next) {
   assert.ok(stats.proofMs > 0 && stats.proofMs <= stats.confirmMs + 5)
   // Both proofs share three public tables and a four-byte unused input.
   assert.equal(stats.size, 65536)
+  // One transform and five group sums share a single host upload buffer
+  // for these specific circuits. No driver allocations are counted here.
+  assert.equal(stats.uploadCalls, 6)
+  assert.equal(stats.uploadAllocs, 1)
+  assert.equal(stats.uploadBytes, 3 * 32 * stats.size)
   assert.equal(stats.alloc, 4 + 80 * stats.size)
   if (index > 0) assert.equal(stats.alloc, priorAlloc, 'F must reuse the M allocation')
   console.log(JSON.stringify({ Step: 'sent', Mode: mode, TxID: txid, Bytes: requests.bytes[index] }))

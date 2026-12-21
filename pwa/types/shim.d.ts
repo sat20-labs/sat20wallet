@@ -14,7 +14,9 @@ declare module 'virtual:xap-webgpu' {
     info: {
       errors: number; initMs: number; pipelineMs: number; high: number; alloc: number; ntt: number
       vendor: string; architecture: string; size: number; proofMs: number
+      uploadBytes: number; uploadCalls: number; uploadAllocs: number
     }
+    release(): void
     close(): void
   }>
 }
