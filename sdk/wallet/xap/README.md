@@ -1,25 +1,31 @@
 # 钱包 XAP 子包
 
-## 2026-12-17 本地开发实例
+## 2026-12-20 本地开发实例
 
-- 在启用 C 的本地实例中，`SignBTCC` 和 `PrepareETHC` 支持将普通 T 收款与 C 收付放在同一笔 `TRANSFER`。在首项或 `More` 中选择 T 收款目标并保持 `FromC` 为假、`Input` 为空。至少有一项涉及 C。只有 T 收款的交易继续使用原 T 入口。M、F 前序转 C 时按实际条目数和本实例 C 参数核验，找零包含未支付的所有资产。
+**钱包付款采用 B 组，待统一验收。** 每笔只选 C、M、F 中的一种 X。允许 X→X、T→X 和 X→T，可选本链或其他链。T→T 继续使用透明转账。附加收款、跨出、多人出资和找零都计入同一笔。直接跨私密模式或同笔混用两种私密模式时，SDK 返回 `indexapi.ErrUnsupported`。PWA 只显示可选目标，不自动经 T 拆单。已有其他模式收款仍可核验、重导和再花。
+
+**按需选钥。** 新建本地实例启用 `Universal` 时，钱包依照实际前序和输出先匹配小参数，其余合规篮子使用同一套通用参数。独立 C 前序按实宽选择。普通用户仍按 B 组发起付款。Indexer 验算及钱包恢复不受该构造范围限制。PWA 在选择文件前按可信清单的 `BundleBytes` 检查 64 MiB 上限，超限时改用本地 Go SDK。证明包留在本地，不能交给 Indexer 代开隐私资产。新清单仅用于独立的新实例，旧实验目录不自动升级。
+
+**C 参数。** BTC 和 ETH 的普通 C→C、T→C、C→T 分别使用独立证明包。[加载入口](plan_parameters.go)按实例固定清单和全部验证钥，恢复不需要证明包。PWA 先获取本次所需的参数文件名，用户选择该文件后再核对视图和参数。多方向付款的 Go 调用方可向 `WithPlanKeys` 一次传入去重后的多个关系。聪网单个 C 前序跨出到 C 仍需整笔消费和找零约束。未启用 `xap_rules_20261216` 时，钱包不加载 C 恢复代码，篮子付款不能用 C 账户扣款。参数对应关系见[技术实现 §7.4](../../../../xaplib/docs/xap-implementation-latest.md#74-参数与新增宿主)。
+
+- 在启用 C 的本地实例中，`SignBTCC` 和 `PrepareETHC` 支持将普通 T 收款与 C 收付放在同一笔 `TRANSFER`。在首项或 `More` 中选择 T 收款目标并保持 `FromC` 为假、`Input` 为空。至少有一项涉及 C。只有 T 收款的交易继续使用原 T 入口。
 - BTC M 收款在 E 块末核对指定的 P2TR 输出。`TrackETHExport` 和 `BTCMFromETH` 的 `InvalidTarget` 为真时，`Delivered()` 为假，`FirstSpend` 为零。独立聪网转出查看 `TrackNativeT` 的 `Confirmed.InvalidTarget` 或 `BTCMFromNative` 对应行。此时源交易仍已确认，钱包不会生成可花的虚拟输出。E 之后正常花费仍可追踪原到账。
 
 按[白皮书第 3 至 7 节](../../../../xaplib/docs/xap-whitepaper-latest.md)使用 T 账户和 M 未花篮子。固定 C 验证钥的开发实例还支持 BTC 和 ETH 本链单项 C 收付，以及从 C 直接跨到另一条链的 T。C 可单独启用，也可和新版 M 篮子在同一实例启用。当前开发实例的启动方式见 [SDK 集中验收](E2E.md)。以下旧实验章节按各自构建标签读取，累计凭据和历史根不参与新篮子付款。
 
 - 本链转账和跨出共用 `0x03 TRANSFER`，逐项按目标链结算。构造时可省略操作，原件必须显式编码。BTC 使用 `BuildBTCAccountExport` 构造混合收款，签名前按同一视图和候选包含高度预检。ETH 公开 T 指令使用 `accounteth.Instruction.Exports` 混合收款时，宿主收款地址为本人，按原始顺序列出本链及外链收款项。每项使用实际目标链和收款条件。只有外链收款可以登记。重新收录按实际位置验证，不自动重签。
 - BTC 用 `RestoreBTCBaskets` 分页读取未花篮子，在本地解密并核对整篮后用 `SignBTCBasket` 签名。ETH 对应 `RestoreETHBaskets`、`PrepareETHBasket` 和 `SignETHBasket`。两条链均需用已有本链 T GAS 支付一次费用。提交复用对应的账户广播入口。
-- BTC 多人支付 M、F 篮子用 [SignBTCBasketJoint](bitcoin_basket_joint.go)。钱包须在同一可信进程，各自核对同一份 `BTCBasketJoint` 和 `Heads`。`Parts` 按钱包各填一份 `AccountBasketPart`，列出本人 `Points`、`FPoints` 及实际出资 `Assets`。只选 M 的钱包找回 M，有 F 输入的钱包找回 F。最后一个钱包还可在 `Debit` 填本人 T 本金。所有出资和 T 本金须逐资产等于 `Outputs`，跨出项各限一种资产。最后一个钱包承担 `GasFee`、宿主矿工费和本地收款输出所需聪数。其他钱包的物理输入聪数按钱包原额退回。F 引用不增加 BTC 输入。
+- BTC 多人支付同一种 M 或 F 篮子用 [SignBTCBasketJoint](bitcoin_basket_joint.go)。钱包须在同一可信进程，各自核对同一份 `BTCBasketJoint` 和 `Heads`。`Parts` 按钱包各填一份 `AccountBasketPart`，列出本人 `Points`、`FPoints` 及实际出资 `Assets`。只选 M 的钱包找回 M，有 F 输入的钱包找回 F。最后一个钱包还可在 `Debit` 填本人 T 本金。所有出资和 T 本金须逐资产等于 `Outputs`，跨出项各限一种资产。最后一个钱包承担 `GasFee`、宿主矿工费和本地收款输出所需聪数。其他钱包的物理输入聪数按钱包原额退回。F 引用不增加 BTC 输入。
 - 没有 T 本金时，若付费钱包实际花费的 M 前序足额覆盖宿主支出，可省略 `Funding`。有 T 本金时，首个输入必须由该钱包提供普通前序。若还要花费其他人的 M 且付费钱包没有 M 输入，则还须留一个普通前序作最后一入。签名后只用 `BroadcastBTCAccount` 提交一份原件。
 - 只查看本链尚未花费的 M 时，BTC 调用 `ViewBTCBaskets(ctx, address, keys, limit)`，地址使用 regtest P2TR。ETH 调用 `ViewETHBaskets(ctx, owner, keys, limit)`，传 20 字节地址。与聪网 `ViewNativeBaskets` 一样，`keys` 只需同一实例的 `Universe` 和接收方的 `ViewSecret`。请在本机保管，使用后清理。SDK 按地址分页查询，在本地解密并逐项核对原件，返回与同一客户端完整钱包恢复相同的未花引用、可花量和待成熟量。缺少查看权限或无法核对任一页时不返回部分余额。F 请使用下文的本地扫描入口。
-- ETH 多钱包合付用 [PrepareETHBasketJoint](ethereum_basket_sign.go)。每人批准同一份 `ETHBasketJoint`，包括 `Heads`、`Parts` 和 `Request`。只在 `Parts` 逐钱包填写 `AccountBasketPart`，不重复填 `Request.Points` 或 `Request.FPoints`。最后一个钱包是 `from`，独自提供 T、M 和费用，其他人只能提供本人 F 前序。每个持有人的余额独立核算，原出资以外的资产按钱包顺序找回。有 F 输入的钱包收 F 找零。账本不会收到钱包分组。
+- ETH 多钱包合付用 [PrepareETHBasketJoint](ethereum_basket_sign.go)。每人批准同一份 `ETHBasketJoint`，包括 `Heads`、`Parts` 和 `Request`。只在 `Parts` 逐钱包填写 `AccountBasketPart`，不重复填 `Request.Points` 或 `Request.FPoints`。最后一个钱包是 `from`，提供 T 和费用。多人共同出资时仅使用 F 前序。每个持有人的余额独立核算，原出资以外的资产按钱包顺序找回。有 F 输入的钱包收 F 找零。账本不会收到钱包分组。
 
 - 每个跨出收款项只允许一种资产，分别按原序号登记。可在同一笔 `TRANSFER` 中跨出不同资产，逐项加收跨出费用。这个限制也适用于独立 DeAnchor。本链收款和找零可以是多资产篮子。
 - M 篮子向外链 T 付款时，BTC 的 `BTCBasketRecipient` 按项目填写 `ToETH` 或 `ToNative`，`Assets` 只给一个条目。ETH 的 `ETHBasketRequest.Exports` 每项填写目标链、P2TR 脚本和一种资产。同笔向本链付款时，首项在 `Assets` 填本链分配，并选 `ToT`、`ToM`、`ToF` 之一。其余本链收款按顺序加入 `ETHBasketRequest.Additional`，每个 `ETHBasketRecipient` 同样只选一种收款条件。默认先列本链收款，再列 `Exports`。可选 `ExportSlots` 为每个跨出项指定从 0 起算、严格递增的位置，其余位置按顺序放入本链收款。比如两笔跨出夹着一笔本链付款，填写 `[]uint32{0, 2}`，分别登记第 0、2 项。找零始终排在各收款之后。首项为跨出或 F 时宿主交易发给本人，首项为本链 T 或 M 时发给该项收款人。每笔 M 收款都要核对收款码。启用 `xap_rules_20261216` 时，签名前从载体中去掉可由宿主确定的固定字段、第 0 项本链 T 或 M 的收款条件及跨出后 M 找零的地址。独立的其他收款条件保留。报价使用实际提交的 calldata。F 不按地址列入公开账单。直接发行只允许一个收款项。两端均可保留本链 M 找零。转为 T 的收款项公开资产和数量。实际可用的输入和输出组合取决于该实例加载的证明参数。
 - BTC 转入 ETH M 时，收方用 `ETHMInvoice` 生成本实例收款码，付款方把它放入 `BTCBasketRecipient.ToETHM`，`Assets` 填一种资产。可与其他独立收款项和本链多资产找零同笔签名。收方用 `ETHMDeposits` 按原始收款项分页查进度，按 `Index` 逐项调用 `Anchor` 构造登记。`RestoreETHBaskets` 在 E 块末返回未成熟输出，在 E+1 起可以用 `PrepareETHBasket` 选择其完整引用。已花后仍能按原序号追踪到账，不能再次选中。
 - ETH 转入 BTC M 时，收方提供 `BTCMInvoice` 和本人控制的未花 P2TR 输出。付款方把 `BTCBasketDestination{Point, Invoice}` 交给 `ETHBasketExport.ToBTCM`，目标链填 BTC，`PkScript` 留空。每个收款项使用不同的实际输出。登记前及等待到账期间，请保留该 UTXO。SDK 会核对地址、可用性及已有 XAP 绑定，但不能阻止其他钱包提前花掉它。`BTCMFromETH` 按地址发现收款，`TrackETHExport` 按 ETH 原件和序号跟踪，`RestoreBTCBaskets` 恢复目标未花输出。`SignBTCBasket` 再花时使用目标的 BTC `TxID:vout` 和独立的普通手续费输入。
 - BTC 或 ETH 转入聪网 M 时，收方用 `NativeMInvoice` 签署收款脚本与查看公钥。付款方填写 `BTCBasketRecipient.ToNativeM` 或 `ETHBasketExport.ToNativeM`。ETH 的 `Target` 指向聪网，`PkScript` 留空。两端共用一组启用聪网槽位的篮子参数。收方分别用 `NativeMDeposits`、`NativeMFromETH` 发现跨出原件，按 `Index` 调用 `Anchor`，再用 `BroadcastBTCAnchor` 或 `BroadcastETHAnchor` 提交一次。`RestoreNativeM` 恢复实际的 `R:0`。登记块有一个确认后继后，才能为再下一个块签名消费。收款项序号由 SDK 从登记恢复。
-- 聪网向外链 M 付款时选择一个原生 T、C、M 或 F 输出，可在调用末尾传一个 `txcore.SemiEntry` 指明跨出的资产及最小单位数量。省略时整额转出单资产前序。剩余资产在聪网第 1 项按原模式找回本人。分别用 `NativeTOutputs`、`RestoreNativeC`、`RestoreNativeM` 或 `RestoreNativeF` 核对找零。BTC 收款人提供 `BTCBasketDestination`，调用 `SignNativeBasketToBTC`。ETH 使用 `ETHMInvoice` 和 `SignNativeMToETH`。两者都用 `BroadcastNativeM` 提交一次，调用 `TrackNativeT` 确认状态。收方用 `BTCMFromNative` 或 `ETHMFromNative` 按地址追踪。到 E 块末分别用 `RestoreBTCBaskets`、`RestoreETHBaskets` 重导，E+1 起可花。BTC 引用指定的真实未花输出，ETH 引用聪网交易 ID 的第 0 项。
+- 聪网向外链 M 付款时选择一个原生 T 或 M 输出，可在调用末尾传一个 `txcore.SemiEntry` 指明跨出的资产及最小单位数量。省略时整额转出单资产前序。剩余资产在聪网第 1 项按原模式找回本人。分别用 `NativeTOutputs` 或 `RestoreNativeM` 核对找零。BTC 收款人提供 `BTCBasketDestination`，调用 `SignNativeBasketToBTC`。ETH 使用 `ETHMInvoice` 和 `SignNativeMToETH`。两者都用 `BroadcastNativeM` 提交一次，调用 `TrackNativeT` 确认状态。收方用 `BTCMFromNative` 或 `ETHMFromNative` 按地址追踪。到 E 块末分别用 `RestoreBTCBaskets`、`RestoreETHBaskets` 重导，E+1 起可花。BTC 引用指定的真实未花输出，ETH 引用聪网交易 ID 的第 0 项。
 - 聪网 C、M、F 向 BTC 或 ETH 的 T 账户付款时，用 [SignNativePrivateToT](native_plan_m_exit.go) 传入一个成熟前序和与 `PrepareNativeTExit` 相同的 D3 目标。可选一个 `txcore.SemiEntry` 指定跨出的资产和数量，省略时整额支付单资产前序。T 目的地公开本次支付的资产和数量。原生找零保留原模式及原收款人，按第 1 项恢复。F 付款人使用 `RestoreNativeF` 恢复找零。通过 `BroadcastNativeM` 提交，收方用 `BTCFromNative` 或 `ETHFromNative` 查询。
 - 聪网 M 余额用 `RestoreNativeBaskets` 按未花输出分页恢复，`ViewNativeBaskets` 只需收款地址和查看能力。两者按下一候选块判断成熟度，`Immature` 单列暂不能用于该块的登记。核对已花历史及累计收付笔数时用 `RestoreNativeM`、`ViewNativeM`。聪网 M 的本链付款和独立跨出共用一份占用记录，调用 `ReleaseBasket` 时链填 `account.PlanNativeChain`。
 - `BasketWallet.Spendable` 是链上已成熟余额。`Frozen` 是其中被当前 SDK 客户端占用的部分，`Available` 是本机可选余额。付款时冻结每个选中引用的整篮资产。未签的 ETH 草稿可调用 `Cancel()`。已签原件状态未知时保留冻结，请先查原件。确认放弃提交后可用 `ReleaseBasket(ctx, chain, hostTxID)` 解除本地占用，交易池仍可见时拒绝释放。解除占用无法撤销已有签名。冻结记录只在本客户端及其派生客户端共享，重启后不保留。
@@ -30,11 +36,14 @@
 
 ### BTC 和 ETH 的 F 篮子（本地开发构建）
 
-`AccountFRecipient` 以本实例的 BTC 上下文派生隐私收款资料，两条外链共用。私下给付款人收款资料即可。BTC 用 `SignBTCBasket`，ETH 用 `PrepareETHBasket` 和 `SignETHBasket`。收款填 `ToF`。T 本金填 `Debit`，M 前序填 `Points`，F 虚拟输出 `P:n` 填 `FPoints`。三者可以合付，同一前序只能列一次。BTC 仍需在 `Funding` 填写普通 BTC 出资输入，F 引用不占 BTC 输入。ETH 纯 F 收款的宿主交易发给本人。两条外链分别从付款人本链 T GAS 余额支付一次费用。
+`AccountFRecipient` 以本实例的 BTC 上下文派生隐私收款资料，两条外链共用。私下给付款人收款资料即可。BTC 用 `SignBTCBasket`，ETH 用 `PrepareETHBasket` 和 `SignETHBasket`。收款填 `ToF`。T 本金填 `Debit`，F 虚拟输出 `P:n` 填 `FPoints`。T、F 可以合付，同一前序只能列一次。BTC 仍需在 `Funding` 填写普通 BTC 出资输入，F 引用不占 BTC 输入。ETH 纯 F 收款的宿主交易发给本人。两条外链分别从付款人本链 T GAS 余额支付一次费用。
 
-`ToF` 可接收来自 T 或 M 的本金。F 转 M 使用收款人原有的 M 收款描述。F 转 T 按公开脚本或 EOA 收款。含 F 输入时，未分配的本金以 F 找零退回付款人。只用 T 付给 F 时也找回 F。只要有 M 输入且无 F 输入，余量找回 M。F 直接发行用 `Mint=true` 和一个完整的公开批额，省略 `Points`、`FPoints`、`Debit`。实例须预装匹配布局的参数。固定 GAS 只能发行到 T。F 收款人无需公开长期收款地址。
+`ToF` 可接收来自 T 或 F 的本金。F 转 T 按公开脚本或 EOA 收款。含 F 输入时，未分配的本金以 F 找零退回付款人。只用 T 付给 F 时也找回 F。F 直接发行用 `Mint=true` 和一个完整的公开批额，省略 `Points`、`FPoints`、`Debit`。实例须预装匹配布局的参数。固定 GAS 只能发行到 T。F 收款人无需公开长期收款地址。
 
-`RestoreAccountF` 从重导的钱包恢复。仅查看时用 `ViewAccountF`，提供本地查看能力与预期的持有人公钥根。两者都按链扫描同一视图的未花页，核对签名原件和输出序号，再在本地识别、开封和汇总。不会向 Indexer 发送查看密钥或长期收款标识。宿主出资、费用与显式的消费引用仍可见。本批开发代码待统一验收。单资产 C 与 F 互转可用下文的 C 入口。
+`RestoreAccountF` 从重导的钱包恢复。仅查看时用 `ViewAccountF`，提供本地查看能力与预期的持有人公钥根。两者都按链扫描同一视图的未花页，核对签名原件和输出序号，再在本地识别、开封和汇总。不会向 Indexer 发送查看密钥或长期收款标识。宿主出资、费用与显式的消费引用仍可见。本批开发代码待统一验收。
+
+<details>
+<summary>旧开发样例，仅供核对历史交易和 Indexer 验算，B 组钱包不构造以下组合</summary>
 
 **C 账户参加整篮付款。** 在 `BTCBasketRequest`、`BTCBasketJoint` 或 `ETHBasketRequest` 的 `DebitC` 中填写 `BasketCFunds`。用 `Verifier` 指定当前实例的 C 验证参数，`Assets` 按 ticker 升序列出本次实际扣款的数量和精度。每种资产最多列一次。BTC 的第一个真实输入须属于该 C 账户，ETH 使用 `from`。同一账户的 C 付款计 20 T GAS，可与 T 的 `Debit` 和明确选中的 M、F 前序合付。链上的余额承诺由同一实例提供。钱包只在本地恢复这些资产的开封。
 
@@ -47,6 +56,8 @@
 **BTC、ETH 之间的整篮转 C。** BTC 向 ETH 支付时，在 `BTCBasketRecipient.ToETHC` 填目标链的 `ETHMInvoice`。ETH 向 BTC 支付时，在 `ETHBasketExport.ToBTCC` 填 `BTCMInvoice`，`Target` 选 BTC，无需预留 BTC 前序。每个跨出项限一种资产，按原始序号独立登记，各加收 1,000 本链 T GAS。用 `TrackBTCExport` 或 `TrackETHExport` 核对该项登记和到账，目标链 E 块末入账，E+1 可花。重导后仍用目标链的 C 余额入口。待集中验收。
 
 **BTC、ETH 的整篮转入聪网 C。** 在 `BTCBasketRecipient.ToNativeC` 或 `ETHBasketExport.ToNativeC` 填收款人的 `NativeMInvoice`。ETH 同时指定 `Target=account.PlanNativeChain`。每项一种资产，和其他收款、找零共用整篮证明。收方用 `NativeCDeposits` 或 `NativeCFromETH` 查询，按外链原始收款序号调用 `Anchor(n)`，经同一实例提交登记。重导后用 `RestoreNativeC` 恢复，登记高度加二起可消费聪网登记交易的第 0 号输出。发送人做单项披露时，若同笔有 F 收款或找零，须在本地按原件顺序提供这些 F 项的查看公钥。待集中验收。
+
+</details>
 
 跨到 ETH 的 F 收款填 `BTCBasketRecipient.ToETHF`，跨到 BTC 的 F 收款填 `ETHBasketExport.ToBTCF` 和 BTC 目标链，不填脚本或 BTC 前序。每个跨出项只放一项资产。每条记录另收 1,000 本链 T GAS，私密找零留在来源链。发送人可用 `TrackBTCExport` 或 `TrackETHExport` 按宿主交易和原始序号追踪，使用已有登记提交入口。收款钱包在目标链 E 块末能恢复对应的 `P:n`，最早 E+1 花费。
 
@@ -72,13 +83,16 @@ BTC 转入 ETH C 时给 `BTCCRequest.ToETHC` 传入目标实例的 `ETHMInvoice`
 
 本链收款时，`SignBTCC` 接受一个 `BTCCRequest`。`FromC` 选择付款余额，`ToC` 使用收款人事先签好的 `BTCMInvoice`，`ToT` 填实际地址，二者只选一项。T→C、C→C、C→T 的最低费用依次为 20、30、25 T GAS。签名后复用 `BroadcastBTCAccount`。C→C 隐藏数量，T 端的数量公开。钱包不把本地的开封、查看密钥或发送恢复密钥发给 Indexer。
 
-BTC 多钱包向 C 付款用 [SignBTCCJoint](bitcoin_c_sign.go)。同一可信进程的每个钱包批准相同的 `BTCCJoint`，包括 `Heads`、完整 `Request`、`Owners` 和可选的 `Accounts`。按首项和 `More` 的顺序，带 `Input` 的 M、F 项在 `Owners` 中填钱包序号，其余 T、C 项按顺序在 `Accounts` 中填钱包序号，从 0 起算。例如甲以 M 付款、乙以 C 付款、甲再用 T 付款，填 `Owners=[0]` 和 `Accounts=[1,0]`。甲可直接用 M 前序授权 T。乙需在 `Funding` 中提供本人的实际输入。省略 `Accounts` 时各账户项沿用第一个输入。最后一个钱包承担 BTC 费用、收款与找零输出所需的聪和一次总 `GasFee`。最后一笔 M 输入属于费用付款人且聪数足够时，单钱包和多钱包均可省略 `Funding`。其他钱包的物理输入聪数按原额退还。每笔 M、F 的资产余量归还实际持有人。两个钱包序号列表都留在 SDK 内。仅在使用非零输入授权账户时，付款项增加实际输入序号。
+BTC 多钱包向 C 付款用 [SignBTCCJoint](bitcoin_c_sign.go)。每人批准相同的 `Heads` 和 `Request`。按首项和 `More` 顺序在 `Accounts` 中指定各 T、C 项的钱包序号。`Owners` 和各项的 `Input` 留空。每个账户按实际 BTC 输入授权，最后一个钱包支付费用。
 
-ETH 多钱包向 C 付款用 [PrepareETHCJoint](ethereum_c_sign.go)。`ETHCJoint` 中的 `Heads`、`Request` 和 `Owners` 按 BTC 相同顺序填写。M 前序只能归最后一个钱包，其他钱包可以用各自的 F 前序向 C 付款。两种 ETH 合付均由最后一个钱包沿用 `SignETHBasket` 核对费用和签名，按原流程只提交一次。放弃未签草稿时调用 `Cancel()`。
+ETH 由同一 `from` 提供 T、C 本金和费用。`PrepareETHC` 返回草稿，签名用 `SignETHBasket`。放弃未签草稿时调用 `Cancel()`。
 
-本链与跨链多项收付共用 `SignBTCC` 或 `PrepareETHC`。在首项之外，向 `BTCCRequest.More` 填入 `[]BTCCPayment`，或向 `ETHCRequest.More` 填入 `[]ETHCPayment`。每项填 `Ticker`、最小单位的 `Amount`、`FromC` 和一个收款目标。本链填 `ToC`、`ToT`、`ToM` 或 `ToF`。同一付款人的 T→C、C→C、C→T、C→M、C→F 可以混排。C→C、C→M、C→F 隐藏数量。多项共用总额 `GasFee` 和一次宿主签名流程。钱包按顺序计算每次扣减后的余额，某项不足则整笔拒签。BTC 的 T、C 对同一脚本复用宿主收款输出。每项本链 BTC M 都分配独立的实际输出，ETH 的 M 按原收款序号定位。相邻的本链 C 或 M 收款后，再付给同一份 M 收款授权时，可复用查看公钥和授权。ETH 额外地址也须通过普通账户核对。
+本链与跨链多项收付共用 `SignBTCC` 或 `PrepareETHC`。在首项之外，向 `BTCCRequest.More` 填入 `[]BTCCPayment`，或向 `ETHCRequest.More` 填入 `[]ETHCPayment`。每项填 `Ticker`、最小单位的 `Amount`、`FromC` 和一个收款目标。本链填 `ToC` 或 `ToT`。T→C、C→C、C→T 可以混排。C→C 隐藏数量。多项共用总额 `GasFee` 和一次宿主签名流程。钱包从前一笔交易生效后的可用余额出发，先扣本笔所有输入，再入账。即使同一地址付给自己，本笔收款也不能补足本笔输入。某项余额不足则整笔拒签。BTC 的 T、C 对同一脚本复用宿主收款输出。ETH 额外地址也须通过普通账户核对。
 
-跨链时，BTC 用 `ToETH`、`ToETHC`、`ToNative` 或 `ToNativeC`。ETH 向 BTC、聪网的 C 付款用 `ToBTCC`、`ToNativeC`，向 T 付款用 `Target` 和 `PkScript`。从 C 直接跨出到 M 时设置 `FromC`，BTC 用 `ToETHM` 或 `ToNativeM`，ETH 用 `ToBTCM` 或 `ToNativeM`。C 转入 F 时设置 `FromC`，BTC 用 `ToETHF` 或 `ToNativeF`，ETH 用 `ToBTCF` 或 `ToNativeF`。这些字段在首项和 `More` 中含义相同。跨出项各自加收 1,000 GAS。收款项按整笔原件从 0 编号，包含本链收款。只对跨出项调用 `Anchor(i)`，同一地址的两笔收款须分别登记。每份登记只落地一种资产。
+跨链时，BTC 用 `ToETH`、`ToETHC`、`ToNative` 或 `ToNativeC`。ETH 向 BTC、聪网的 C 付款用 `ToBTCC`、`ToNativeC`，向 T 付款用 `Target` 和 `PkScript`。这些字段在首项和 `More` 中含义相同。每个跨出项只含一种资产。
+
+<details>
+<summary>旧开发样例，仅供核对历史交易和 Indexer 验算，B 组钱包不构造以下组合</summary>
 
 BTC、ETH 的 C 多项收付可以同时填写 `Input` 和 `More`。首项和每个 `More[i]` 均可选择一份 M 或 F 前序，用 `Ticker` 选择其中一种资产，在 `Amount` 填转给 C 的数量。F 还须设置 `Input.Full`。其余项可由 T 或 C 支付。BTC 联合签名可指定多个账户，ETH 账户扣款均由 `from` 授权。每个前序只可选一次，整份消费，余量在本链按原模式找回。所有找零排在收款项之后，从收款项总数开始按付款顺序连续编号。BTC M 按实际输出花费。SDK 整笔预留前序，不自动拆单。
 
@@ -98,13 +112,15 @@ BTC 或 ETH 的 C 转入聪网 F 时，在相应请求中设置 `FromC` 和 `ToN
 
 BTC C 转入 ETH F 时设置 `FromC` 和 `BTCCRequest.ToETHF`。反向使用 `ETHCRequest.ToBTCF`，均不再填本链 `ToF`。最低费 1,070 本链 T GAS。付款人按交易 ID 和原序号跟踪并登记。收款方在目标链用 `RestoreAccountF` 扫描，E 块末可见，E+1 可用 `P:n` 支付。只在开发构建使用，沿用同一套待独立审查的恢复算法。
 
+</details>
+
 `RestoreBTCC` 用同一个 Indexer 分页读取该地址和 ticker 的历史，核对签名原件和证明，在本地用查看和发送恢复能力重算余额，最后核对当前承诺。未有 C 收款的已部署资产从零开始。缺页导致承诺不符、证明不符或视图变化时不返回部分余额。ETH 使用 `PrepareETHC` 和 `ETHCRequest`，`ToC` 使用已有的 `ETHMInvoice`。返回的草稿复用 `SignETHBasket` 和 `BroadcastETHAccount`，重导使用 `RestoreETHC`。每条链分别用本链 T GAS 付费，宿主费独立核算。
 
 直接发行到 C 时先用 `BTCMintBatch` 或 `ETHMintBatch` 核对下一块的一批，再在对应的 C 请求中设置 `Mint: true`、`ToC` 和完整批额，保留 `FromC` 为假，最低支付 110 T GAS。钱包分别核对收款授权和铸造人的独立签名。原件从部署条款确定批额与精度。`RestoreBTCC` 和 `RestoreETHC` 返回 `CAccountBalance`，其中 `Spendable` 和 `Immature` 分列当前已成熟与待成熟金额。签名前另计下一块开始时到期的增量。
 
-两条外链的 C 支持本链与跨链 T、C 多项收付、直接铸造、转出到异链 T 以及 BTC 与 ETH 之间的 T、C、M、F 转 C。每项只处理一种原生 XAP 资产。转入聪网 C 时，`BTCCRequest.ToNativeC` 或 `ETHCRequest.ToNativeC` 只填收款人的 `NativeMInvoice`。默认从 T 转入，设置 `FromC` 则从 C 转入。两者分别至少支付 1,020、1,030 本链 T GAS。也可用 `Input` 指定本链一个单资产 M 或 F，按 `Amount` 转入。目标分别用 `ToETHC`、`ToBTCC` 或 `ToNativeC`，不填本链 `ToC`。M、F 整额跨出到 C 的最低费分别为 1,060、1,110 本链 T GAS。部分支付最低分别为 1,085、1,160。各跨出项按原序号逐项登记，找零留在本链。BTC M 绑定各自实际找零输出，ETH M 和两链 F 均使用 `P:n`，n 按合付找零顺序确定。收方用 `NativeCDeposits` 查 BTC 来源，用 `NativeCFromETH` 查 ETH 来源。对原序号调用 `Anchor` 后经同一 Indexer 提交。用 `RestoreNativeC` 核对到账，登记高度加二起可以实际消费该输出。外部映射资产的 C 收付仍待接入。开发参数、生成元及电路仍待独立审查。
+两条外链的 C 支持本链与跨链 T、C 多项收付及直接铸造。转入聪网 C 时，`BTCCRequest.ToNativeC` 或 `ETHCRequest.ToNativeC` 填收款人的 `NativeMInvoice`。默认从 T 转入，设置 `FromC` 则从 C 转入。两者分别至少支付 1,020、1,030 本链 T GAS。跨出项按原序号逐项登记。
 
-聪网转入外链 C 用 `SignNativeToBTCC` 或 `SignNativeToETHC`。选择一个原生 T、C、M 或 F 输出，提供本实例的 C 证明参数和收款人签发的 `BTCMInvoice` 或 `ETHMInvoice`。默认整额转出一个单资产前序。可在末尾传一个 `txcore.SemiEntry` 指定资产和最小单位数量。M、F 多资产前序必须选定一种跨出，其余资产原额留在聪网。当前 C 证明默认按三种资产准备参数。F 找零还会在授权前检查对应宽度可再次花费。有余额时，找零保持原模式，位于聪网 `vout 1`。T、C、M 沿用原收款脚本，C、M 还保留查看公钥。登记 C 也可直接找回 C。本地 M、F 找零分别用 `RestoreNativeBaskets`、`RestoreNativeF` 恢复。每次独立 DeAnchor 只转出一种资产，免收原生费用。BTC 目标无需预备 UTXO。沿用 `BroadcastNativeM` 提交原件，按 `TrackNativeT` 查进度。`mined` 表示聪网已收录，`CReceipt` 非空才表示目标账户已入账。收款人可用 `BTCCFromNative` 或 `ETHCFromNative` 分页查待到账和已到账的原件。目标高度分别见 `BTCAt`、`ETHAt`。达到该块末后，`RestoreBTCC`、`RestoreETHC` 才会计入这笔收入。开发配置须加载同一套新版 C 参数，收发端都要绑定含相应验证钥的原生配置。
+聪网转入外链 C 用 `SignNativeToBTCC` 或 `SignNativeToETHC`。选择一个原生 T 或 C 输出，提供本实例的 C 证明参数和收款人签发的 `BTCMInvoice` 或 `ETHMInvoice`。多个同模式前序可用 `SignNativeCreditExit`。按实际前序及找零选择证明布局。
 
 ## Bitcoin 透明账户
 
@@ -282,23 +298,21 @@ ETH 普通账户用 `ETHBalance` 查询已部署资产的可花与待成熟余�
 
 **聪网本链 M 合并支付。** 在 `Source` 后用 `MoreInputs` 指定同一钱包、同一种资产的其他单资产 M 前序。先填 `ToM` 和 `Amount`，再用 `Additional` 依次填入各自的收款描述和正数金额。合计不足时拒签，多余部分找回本人。仅有一个收款人时可省略 `Amount` 付清合计。各前序独立开封验证，每个收款项和找零独立加密。按实际输入输出选择已安装的证明参数，费用用独立的 T GAS、聪或两者支付。该例仅说明本链 M→M。新费表下的多资产混合收款见下文的聪网本链合并与拆分。
 
-**聪网 T、C、M、F 转入外链 M。** `SignNativeMToETH` 和 `SignNativeBasketToBTC` 可消费一个本链 T、C、M 或 F 输出。默认全额转出单资产前序。指定一个 `txcore.SemiEntry` 可部分转出，找零回本人原模式的 `vout 1`。ETH 目标使用收款账户，BTC 目标使用实际未花输出。选择 BTC T 或 C 账户收款时不适用这个入口。独立 DeAnchor 收费为零。用 `BroadcastNativeM` 提交，收方等 E 块末恢复，E+1 起可花。
+**聪网 T 或 M 转入外链 M。** 使用 `SignNativeMToETH` 或 `SignNativeBasketToBTC`。默认全额转出单资产前序。指定一个 `txcore.SemiEntry` 可部分支付，余量按来源模式退回本人。
 
-**聪网转入外链 F。** 在 `NativeFRequest` 中选一个可花的原生 T、C、M 或 F 前序，`Target` 填目标 BTC 或 ETH 链号，`ToF` 填收款资料。整额转出一个单资产前序时省略 `Assets`。四种来源都可用 `Assets` 指定一种资产和数量。C 来源持有单项资产。M 来源使用一至两种资产的前序。开发配置已给 F 来源增加三资产前序。多资产前序须明确指定跨出哪一项。若有余量，输出 1 按原模式退回原持有人。T、C、M 沿用原脚本，C、M、F 分别用 `RestoreNativeC`、`RestoreNativeBaskets`、`RestoreNativeF` 恢复。M 可用 `ViewNativeBaskets` 只查未花输出。C、M 找零与 F 收款共用临时公钥，钱包从原件重新核对找零承诺。独立转出免费，不填 `Gas` 或 `MoreInputs`。签名、提交及跟踪沿用下述本地入口，目标钱包在 E 块末用 `RestoreAccountF` 恢复，最早 E+1 可花。
+**聪网转入外链 F。** 在 `NativeFRequest` 中选一个可花的原生 T 或 F 前序，`Target` 填目标 BTC 或 ETH 链号，`ToF` 填收款资料。整额转出一个单资产前序时省略 `Assets`，否则在 `Assets` 指定一种资产和数量。
 
 **聪网本链 F。** 本地构建加载 F 参数后，收款人用 `NativeFRecipient` 生成收款资料，私下交给付款人。用 `RestoreNativeF` 重导，或向 `ViewNativeF` 提供本地查看能力与预期持有人公钥根。所有人读取同一组未花 F 页，识别、解密和按资产汇总均在本地完成。无需把长期身份和查看密钥交给 Indexer。
 
-`SignNativeF` 使用 `NativeFRequest.Source` 指定实际前序。T、C、M 输入只选 `ToF`。F 输入在 `ToT`、`ToC`、`ToM`、`ToF` 中选一个。省略 `Assets` 时将扣除另列收款和费用后的余额转出。单个本链 F→F 收款可在 `Assets` 按 ticker 顺序填写正数金额，单位为该资产的最小单位。输出 0 付给收方，余量默认在输出 1 找回本人。本地 T、M 整篮转 F 按前序资产项数选择 `PlanFull.Conversions` 中的参数，开发配置登记到三项。F 整篮转 M 可按已登记的布局处理一至三项资产。默认从篮子内扣费，须有足够的 GAS，且转换后每项仍为正。本链整篮付款也可以在 `Gas` 指定本人独立的 T GAS 前序。输出 0 原额转出，有正数 T GAS 找零时输出 1 退回该前序的锁定脚本。按 §6.2 计算，两入两出时 F→F、F→M、F→T 的最低费分别为 165、140、120 GAS，M→F 和 T→F 分别为 115、75 GAS。前序刚好支付两入一出的费用时省去找零，以上最低费各减 5 GAS。本金可以只含普通资产。
+用 `NativeFRequest.Source` 指定实际前序。T 输入可选择 `ToF`。F 输入在 `ToT` 和 `ToF` 中选一个。通过 `SignNativeF` 签名。
 
-本链 T、C、M 部分转 F 时，在 `Assets` 指定一种资产和数量。开发配置已覆盖 M 三资产前序。付款和费用各耗尽一种资产时，剩余一项按原顺序找回。输出 0 是 F 收款，输出 1 是按原模式退回原脚本的本金找零。不填 `Gas` 时从原输入扣费，T、C、M 一入两出分别收 65、80、125 GAS。也可在 `Gas` 指定同一钱包的独立 T GAS 前序，本金无需含 GAS。若有费用找零则放在输出 2。若独立费用输入恰好用尽，唯一的 T GAS 找零须来自本金并退回本金脚本。原生 C、M 找零分别通过 `RestoreNativeC`、`RestoreNativeBaskets` 恢复。整篮付款可省略 `Assets`。
+本链 T 部分转 F 时，在 `Assets` 指定一种资产和数量。使用当前实例已有的参数布局。
 
-本链 F 部分转 T、M 或 C 时，分别填写 `ToT` 地址、`ToM` 或 `ToC` 收款资料，三者选一。在 `Assets` 按 ticker 顺序填写正数，C 只填一种资产。输出 0 是自己的 F 找零，输出 1 是对方收款。省略 `Gas` 时由原 F 篮子付费。用 `Gas` 指定独立的 T GAS 前序时，恰好付清只生成两个输出。有正数费用找零时在输出 2 退回原脚本。收方用相应模式恢复第 1 项，付款人用 `RestoreNativeF` 恢复第 0 项，再按该输出引用付款。
+本链 F 部分转 T 时填写 `ToT` 地址，余量找回 F。
 
 | 有 F 找零的本链付款 | 篮子付费，一入两出 | 独立 T 付清，两入两出 | 独立 T 有找零，两入三出 |
 |---|---:|---:|---:|
 | F→T | 155 GAS | 165 GAS | 170 GAS |
-| F→M | 175 GAS | 185 GAS | 190 GAS |
-| F→C | 160 GAS | 170 GAS | 175 GAS |
 
 整篮转 T 时省略 `Assets`，不创建 F 找零。由篮子付费时一入一出收 105 GAS，独立付费时两入一出收 115 GAS，有 T GAS 找零时两入两出收 120 GAS。
 
@@ -306,17 +320,25 @@ ETH 普通账户用 `ETHBalance` 查询已部署资产的可花与待成熟余�
 
 用原 F 篮子付费时，一个 F 输出收 150 GAS，两个收 200 GAS。双资产 F 篮子内的 GAS 恰好付清费用时，只把另一种资产交给收款人，不保留零额 GAS 项。三个 F 输出收 250 GAS。另填 `Gas` 时只从该 T 输入扣费，恰好付清不产生 T 找零，有正数余量时最后一个输出退回原脚本。一个 F 输出加 T 找零收 165 GAS，两个 F 输出加 T 找零收 215 GAS。
 
+<details>
+<summary>旧开发样例，仅供核对历史交易和 Indexer 验算，B 组钱包不构造以下组合</summary>
+
 C 与 F 的本链整额互转使用一个单资产前序。F→C 在 `ToC` 填收方的 `NativeMInvoice`，收款项公开 ticker。C→F 在 `ToF` 填 `NativeFRecipient` 返回的资料。使用独立 `Gas` 前序且有 T GAS 找零时分别收 125、85 GAS，无找零时分别收 120、80 GAS。仅持有 GAS 的 F 转 C 可从本金扣 110 GAS。本地 C 和已成熟的外链登记 C 转 F 均可从 GAS 本金扣 70 GAS。两种方式均省略 `Gas`，扣费后收款须为正。C 端用 `RestoreNativeC` 恢复，F 端用 `RestoreNativeF` 恢复。
+
+</details>
 
 在本链 F→F 付款中，用 `Source` 和 `MoreInputs` 依序列出本人选择的 F 前序。省略 `Assets` 时将合并扣费后的资产全部付给 `ToF`。指定数量时可用 `Additional` 依次添加收款人，每项填入 `ToF` 和按 ticker 排序的正额资产。余量回到本人的 F 输出，恰好付清时省略找零。实例通过 `PlanFull.Baskets.AddMerge` 预先指定每个 F 输入的资产项数，以及每项收款的模式与资产项数。开发配置可将单资产和双资产合并成三资产，再整篮支付、拆为两份或分别支付给三人。例如一份含 A、B、C 的 F 输出，可把全部 A 付给另一人，B 和 C 找回本人。独立 T GAS 有余量时，最后一项仍退回付费脚本。三种资产是本地参数的覆盖范围。各接收宽度都需配置同宽再花，签名前核对实际收款和找零。本链三资产篮子可在已登记布局下由 T 整篮转入 F，F 也可向 T 付款。M 整篮转入 F 须先具备对应的 M 前序和恢复参数。三资产 F 可选一项付给 C 或 M，余量保持 F，也可整篮付给 M。向外链转出时，每次只选一种资产。转入外链 T、M 使用 `PlanFull.Baskets.AddExit` 固定的参数，转入外链 C 使用 C 证明，转入外链 F 使用原有 F 转账证明。缺少参数时拒签，不自动拆单。使用 `BroadcastNativeF` 提交一次，回包不明时用 `TrackNativeT` 查询。
 
 **聪网 T 多人付款。** 在同一本地 SDK 进程中，先用 `PrepareNativeTransfer` 按真实顺序排好前序、收款和找零。每个参与钱包核对整笔原件，在一份 `NativeTApproval` 中填写 `Wallet`、同一组 `Heads`、未签的 `Base`、实际 `GasFee` 和 `SatFee`。不付 GAS 时显式填零。调用 [SignNativeTJoint](native_plan_t_joint.go) 前，最后一个输入的持有人须有足够的本人输入支付两种费用。同一钱包的输入可以分散。核对所有签名后只返回一份完整原件，仍由调用方通过 `BroadcastNativeT` 提交一次。单钱包沿用 `SignNativeXAPTransparent`。
 
-**聪网本链合并与拆分。** 在新费表的开发构建中，`SignNativeM` 的 `Source` 和 `MoreInputs` 按实际顺序选择同一钱包的 T、C、M 资产前序。每项只出现一次。可在同一笔付款中穿插 T、C、M 收款。公开项填 `ToT`，不填 `Invoice`。额外收款项在 `Additional` 中按顺序列出，C 项填 `Invoice` 并选择 `PublicTicker`，M 项只填 `Invoice`。纯 T 输入和纯 T 输出沿用普通 T 转账。多项收款时，各项指定正额，单资产可用 `Amount`，多资产用按 ticker 排序的 `Assets`。未分配部分回到本人，单个 C 输入的余量留在 C，其余生成 M 找零。独立的 `Gas` 不参加本金分配。指定收款额且不另选 `Gas` 时，聪未付足的差额只能从本人余量中的 GAS 支付。若余量只含恰好付清的 GAS，就按没有找零的输出数计费，不生成找零。若余量另有资产，GAS 用尽时仅找回其他资产。省略分配金额并只指定一名收款人时，收方得到扣费后的整篮。需要匹配实际输入顺序和输出的证明参数，缺少时不拆单。跨链登记仍限一个资产。
+**聪网本链合并与拆分。** `SignNativeM` 通过 `Source` 和 `MoreInputs` 按实际顺序选取前序，在 `Additional` 中增加收款项。可使用 T 和 C，或 T 和 M。每个 C 输出只含一种资产。
 
-**聪网多人 C、M 合付。** 在同一可信 SDK 进程用 [SignNativeMJoint](native_plan_m_joint.go) 提交各钱包核对过的同一份 `NativeMJoint`。按实际顺序列出 `Parts`，每个钱包一项，填写前序 `Inputs`、各资产出资额 `Assets`，余额找回本人 M，选择 `ChangeC` 时只允许单资产 C 找零。`Payments` 按同样的 T、C、M 收款规则列出收款条件、模式和金额，合计须与各人的出资相等。费用另列 `Fee` 与 `SatFee`，由最后一个钱包从本人找零、独立 T GAS 或普通聪输入支付。各钱包核对同一组 `Heads`。按收款顺序出账，再按付款人顺序找零，独立 GAS 和普通聪找零放在最后。签名后用 `BroadcastNativeM` 提交一笔原件。需预先加载实际布局的证明参数。
+**聪网多人合付。** 在同一可信 SDK 进程用 [SignNativeMJoint](native_plan_m_joint.go) 提交各钱包核对过的同一份 `NativeMJoint`。所有参与者共同选择一种私密模式。C 找零填 `ChangeC`，T 找零填 `ChangeT`，默认私密找零为 M。转入 F 只允许 T 本金和 T 找零。
 
-**聪网 T、C、M 合并转入 F。** 单前序普通转换沿用 `SignNativeF`。有多笔出资、分给多个 F 收款人或使用聪付费时，用 [SignNativeMJoint](native_plan_m_joint.go) 的 `Full` 指定一个或多个 `NativeFPayment`。此时也可只传一个钱包和一份约定。各钱包在 `Parts` 分别列出所选 T、C、M 前序和出资额，不含费用。先按 `Full` 内指定的资产和正数金额分配，其余出资分给 `Payments` 指定的 T、C、M 收款人，合计必须相等。找零默认 M，单资产可选 `ChangeC`，公开找零选 `ChangeT`。两项互斥。最后一个钱包承担 `Fee` 和 `SatFee`，签名前对照实际输入输出重新核价。
+**聪网 T 与 F。** T 转入 F 可以使用 `SignNativeF` 或 `SignNativeMJoint`。F 本金可在 `SignNativeF` 中通过 `Payments` 追加 T 收款，或用 `Additional` 指定更多 F 收款。联合付款时用 `SignNativeFJoint` 在 `Inputs` 声明 F 前序，`Signed` 只允许 T 前序。
+
+<details>
+<summary>旧开发样例，仅供核对历史交易和 Indexer 验算，B 组钱包不构造以下组合</summary>
 
 实际输出按 T、C、M 收款、各钱包找零、独立 T GAS 找零、F 收款和普通聪找零排列。没有余额的项直接省略。例如 T、M 各一笔，另有独立 T GAS 输入，收款是一份双资产 F 和一笔 T GAS 找零，按费表需 125 GAS。两名付款人分别签署同一份原件，用 `BroadcastNativeM` 提交一次。开发实例用 `PlanFull.Baskets.AddCreation` 预先配置实际布局。首笔登记 C 使用外链增量证明，后续本地 C 使用普通承诺，费用都按 C 算。
 
@@ -326,11 +348,13 @@ C 与 F 的本链整额互转使用一个单资产前序。F→C 在 `ToC` 填�
 
 **聪网 F 与其他前序合付。** [SignNativeFJoint](native_plan_f_merge.go) 按输入顺序接收钱包列表和等长的 `NativeFJoint` 约定列表。各钱包核对同一份完整约定和 `Heads`。按钱包顺序在 `Parts` 中各填一份 `NativeFPart`，`Inputs` 列出该钱包的 F 前序，`Signed` 列出须逐一签名的 T、C、M 前序。每个钱包至少提供一个前序，整笔至少有一个 F 前序。单人同时使用两类前序也走这个入口。先按钱包顺序排 `Inputs`，再按钱包顺序排 `Signed`。`Assets` 列出该钱包的总出资，不含费用。每个钱包只能用各自的余额支付。从总出资中依次分配 `Payments` 和 `Additional`，其余给 `ToF`。有 T、C 或 M 收款且出资恰好分完时，`ToF` 留空。每人的剩余持仓按钱包顺序找回本人的 F 篮子。最后一个钱包承担网络费，`Fee` 填本次实际 GAS 总额。有 `Signed` 且未另选付费前序时，最后一个钱包须提供最后一项 `Signed`。
 
-**聪与 GAS 合付。** 本链 F 付给 T、C、M、F 时，`SignNativeF` 和 `SignNativeFJoint` 可在 `SatInputs` 选择普通 P2TR 前序，并在 `SatFee` 填实际支付的聪数。若还需要 GAS，可填入单项 T GAS 前序 `Gas`。未另选时，从最后一位付款人的可用 GAS 中扣除差额。支付足额聪时不选 `Gas`，联合付款的 `Fee` 填零。按真实输入和输出计价，正数 GAS 和聪找零各自退给付费钱包。此处的合付适用于已登记的本链 F 输入与相应收款组合。
+</details>
+
+**聪与 GAS 合付。** 本链 F 付给 T 或 F 时，`SignNativeF` 和 `SignNativeFJoint` 可在 `SatInputs` 选择普通 P2TR 前序，并在 `SatFee` 填实际支付的聪数。若还需要 GAS，可填入单项 T GAS 前序 `Gas`。未另选时，从最后一位付款人的可用 GAS 中扣除差额。支付足额聪时不选 `Gas`，联合付款的 `Fee` 填零。按真实输入和输出计价，正数 GAS 和聪找零各自退给付费钱包。此处的合付适用于已登记的本链 F 输入与相应收款组合。
 
 联合付款时，所有钱包须同时在一个可信进程中可用，证明生成会接触本次选中的私密明细。节点和 Indexer 只接收签名原件。暂不支持跨设备联合证明。同一人合并多个 F 前序使用 `SignNativeF`。
 
-**聪网本链 C。** 在启用新费表和对应证明参数的本地开发实例中，复用 `NativeMInvoice` 和 `SignNativeM`。在 `NativeMRequest` 中用 `ToC` 指定收款人，和 `ToT`、`ToM` 三选一。C 每个输出只含一个资产，公开 ticker，隐藏数量。附加收款项可用 `PublicTicker` 选择 C。单个 C 前序的找零留在 C，M 前序的找零留在 M。原生 C 输入、输出分别计 20、10 GAS。通过 `BroadcastNativeM` 提交原件。
+**聪网本链 C。** 在启用新费表和对应证明参数的本地开发实例中，复用 `NativeMInvoice` 和 `SignNativeM`。在 `NativeMRequest` 中用 `ToC` 指定收款人，或用 `ToT` 指定公开收款人。C 每个输出只含一个资产，公开 ticker，隐藏数量。附加收款项可用 `PublicTicker` 选择 C。C 前序的私密找零留在 C。原生 C 输入、输出分别计 20、10 GAS。通过 `BroadcastNativeM` 提交原件。
 
 `RestoreNativeC` 用重导钱包恢复，`ViewNativeC` 用地址和查看能力核对。两者都按真实原生前序跟踪已花状态，并与同一视图中的未花集合对账。底层查询选用 `private=true` 和 `publicTicker=true`。原有 M 查询只返回 M。聪网的 `NativeTSupply` 使用 `Inventory.NetToPrivate` 统计 C 和 M 的合计净流量，公开信息无法把两者的金额拆开。外链统计保持原口径。
 

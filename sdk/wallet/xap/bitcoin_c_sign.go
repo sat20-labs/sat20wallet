@@ -177,6 +177,13 @@ func (q BTCCRequest) firstM() *account.CInput {
 }
 
 func (c *IndexClient) signBTCC(ctx context.Context, w *HostWallet, p *txcore.CProver, q BTCCRequest, team *basketTeam, accounts []int) (*SignedBTCAccount, error) {
+	if !q.supportedModes() {
+		return nil, indexapi.ErrUnsupported
+	}
+	return c.buildBTCC(ctx, w, p, q, team, accounts)
+}
+
+func (c *IndexClient) buildBTCC(ctx context.Context, w *HostWallet, p *txcore.CProver, q BTCCRequest, team *basketTeam, accounts []int) (*SignedBTCAccount, error) {
 	first := BTCCPayment{FromC: q.FromC, ToF: q.ToF, ToETHF: q.ToETHF, ToNativeF: q.ToNativeF, ToT: q.ToT, ToC: q.ToC, ToETH: q.ToETH, ToETHC: q.ToETHC, ToETHM: q.ToETHM, ToNative: q.ToNative, ToNativeM: q.ToNativeM, ToNativeC: q.ToNativeC}
 	foreign := first.remote()
 	if foreign && q.Mint || len(q.More) >= envelope.MaxTxOutputs || len(q.More) > 0 && q.Mint {

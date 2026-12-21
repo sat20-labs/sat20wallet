@@ -671,3 +671,4 @@ func (c *IndexClient) checkPlanWithdraw(ctx context.Context, v nativeTView, tx *
 }
 
 const planSingleExit = true
+const singlePrivateMode = true

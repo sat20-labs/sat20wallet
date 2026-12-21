@@ -376,7 +376,7 @@ func (x nativeExit) prepare(v txcore.View, p *txscript.PlanM, sources []nativeSe
 		openings = append(openings, back)
 	}
 	defer clear(openings)
-	prover := p.Verifiers().Lookup(layout.Relation())
+	prover := p.Verifiers().PaymentVerifier(layout)
 	if prover == nil {
 		return nil, nil, indexapi.ErrUnsupported
 	}

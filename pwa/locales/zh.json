@@ -21,6 +21,7 @@
     "code": "目标链收款码",
     "bundle": "从本机 proofs 目录选择下方证明包。仅在钱包内加载，不上传。",
     "working": "正在处理，请保持页面打开。",
+    "proofTooLarge": "这笔付款需要的离线证明包超过网页钱包的 64 MiB 上限。请使用本地 SDK 完成付款。",
     "privateInvalid": "请检查目标链、收款模式和未锁定的可用余额。",
     "proofFailed": "无法生成预览。请核对证明包、本链 T GAS、ETH 和账本状态。",
     "satFee": "网络费（聪）",

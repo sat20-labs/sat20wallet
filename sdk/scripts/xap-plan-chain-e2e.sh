@@ -5,10 +5,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 suite=(
   "PlanDeployment PlanIssuance PlanMintLimits PlanMints PlanRune PlanFunding PlanStatement PlanSupply PlanShared PlanETHOutputs BTCRegtestBoundaries BTCRegtestIssuance"
-  "Cross PlanChain PlanExport PlanRoundTrip PlanTargetReplay PlanHistoricalCut PlanFeeDraft PlanRecovery PlanETHFork"
+  "Cross PlanChain PlanExport PlanRoundTrip PlanTargetReplay PlanHistoricalCut PlanFeeDraft PlanRecovery PlanETHFork PlanProcesses"
   "PlanNativeBlock PlanNativeFunds PlanNativeHistory PlanNativePayment PlanNativeExit PlanMixedFee"
-  "BasketBTC BasketETH BasketMint BasketNative BasketFull BasketDebit"
-  "PlanNativeBasket PlanNativeSplit PlanNativeM PlanNativeJoin PlanNativeMFees PlanNativeC PlanNativeF CrossC"
+  "BasketBTC BasketETH BasketMint BasketNative BasketFull BasketDebit Universal UniversalDefault"
+  "PlanNativeBasket PlanNativeSplit PlanNativeM PlanNativeJoin PlanNativeMFees PlanNativeC PlanNativeF PlanNativeOrder CrossC"
 )
 selected=" $* "
 for name in "$@"; do
@@ -19,13 +19,18 @@ for name in "$@"; do
 done
 
 tmp=$(mktemp -d /tmp/xap-plan-chain.XXXXXXXX)
-trap 'rm -f "$tmp/compact-et.sdk.mod" "$tmp/compact-et.sdk.sum" "$tmp/xap.test" "$tmp/xap-indexer" && rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp/compact-et.sdk.mod" "$tmp/compact-et.sdk.sum" "$tmp/xap.test" "$tmp/xap-indexer" "$tmp/plan-service" && rmdir "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 echo "Account E2E $tmp"
 tags=badger,xapnative,xap_plan_chain,xap_account_regtest,xap_rules_20261216
 mod="$tmp/compact-et.sdk.mod"
 python3 scripts/xap-compact-et-modfile.py . "$mod"
 packages=(./wallet/xap)
+service=""
+if [[ $# = 0 || "$selected" = *" PlanProcesses "* ]]; then
+  service=github.com/sat20-labs/xap-indexer/cmd/plan
+  packages+=("$service")
+fi
 indexer=""
 if [[ $# = 0 || "$selected" = *" BTCRegtest"* ]]; then
   indexer=github.com/sat20-labs/xap-indexer
@@ -37,6 +42,9 @@ if [[ -n "$indexer" ]]; then
   echo "Building XAP Indexer with the SDK module graph"
   go build -p 2 -modfile="$mod" -mod=readonly -tags="$tags" -o "$tmp/xap-indexer" "$indexer"
 fi
+if [[ -n "$service" ]]; then
+  go build -p 2 -modfile="$mod" -mod=readonly -tags="$tags" -o "$tmp/plan-service" "$service"
+fi
 cd wallet/xap
 cases=$("$tmp/xap.test" -test.list '^TestAccount')
 result=0
@@ -45,7 +53,8 @@ for i in "${!suite[@]}"; do
   for name in ${suite[i]}; do
     # Precision and size boundaries use the module tests by default.
     # The old Core policy comparison remains available by exact name.
-    if [[ $# = 0 && "$name" = BTCRegtestBoundaries ]]; then
+    # The full-size offline setup has its own acceptance run.
+    if [[ $# = 0 && ( "$name" = BTCRegtestBoundaries || "$name" = UniversalDefault ) ]]; then
       continue
     fi
     if [[ $# = 0 || "$selected" = *" $name "* ]]; then
@@ -61,7 +70,7 @@ for i in "${!suite[@]}"; do
   pattern=$(IFS='|'; echo "^TestAccount(${names[*]})$")
   # Run all independent fixtures, preserving the test binary's exit status.
   # A skipped subcase, missing terminal line or zero matches is incomplete.
-  if ! "$tmp/xap.test" -test.v -test.timeout=240m -test.run "$pattern" -xap.liveindex="$tmp/xap-indexer" 2>&1 |
+  if ! "$tmp/xap.test" -test.v -test.timeout=240m -test.run "$pattern" -xap.liveindex="$tmp/xap-indexer" -xap.plan-service="$tmp/plan-service" 2>&1 |
     awk -v expected="${names[*]}" '
       BEGIN { n = split(expected, names, " "); for (i=1; i<=n; i++) required["TestAccount" names[i]] = 1 }
       { print; fflush() }

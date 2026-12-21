@@ -297,9 +297,8 @@ func (p *Manager) privateBTC(ctx context.Context, s *xapSession, c *xap.IndexCli
 	var z DevPaymentView
 
 	outputs := 0
-	// The basket C credit is carried by the instruction, while the
-	// dedicated C signer creates a real BTC recipient output.
-	recipient := !q.cross() && q.Target != "F" && (q.Target != "C" || q.accountC(k, funds))
+	// The dedicated C signer creates a real BTC recipient output.
+	recipient := !q.cross() && q.Target != "F"
 	if recipient {
 		outputs++
 	}

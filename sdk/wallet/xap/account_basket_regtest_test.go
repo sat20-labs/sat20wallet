@@ -51,7 +51,6 @@ func checkBasketDisclosure(t *testing.T, c *xap.IndexClient, keys *xap.PersonalK
 // One SDK journey over the current BTC account endpoint. No history root,
 // recursive credential or second M ledger is configured in this instance.
 func TestAccountBasketBTC(t *testing.T) {
-	ctx := t.Context()
 	m1 := txcore.SemiInputLayout{Tier: txcore.TierAssetHidden, Entries: 1}
 	m2 := txcore.SemiInputLayout{Tier: txcore.TierAssetHidden, Entries: 2}
 	t1 := txcore.SemiInputLayout{Tier: txcore.TierTransparent, Entries: 1}
@@ -61,12 +60,17 @@ func TestAccountBasketBTC(t *testing.T) {
 		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m2}, Transparent: []int{1}, Groups: [][]int{{1}, {2}}},
 		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m2}, Groups: [][]int{{1}, {1}}},
 		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m1, m1}, Transparent: []int{1}},
-		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m2}, Transparent: []int{1, 1}, Groups: [][]int{{2}}},
+		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m2}, Transparent: []int{2}, Groups: [][]int{{2}}},
 		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m2}, Groups: [][]int{{1}, {2}}},
 		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m2}, Transparent: []int{1}, Groups: [][]int{{2}}},
 		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{t1, m2}, Transparent: []int{2}})
+	runBasketBTC(t, set, set)
+}
+
+func runBasketBTC(t *testing.T, set, verify *txcore.SemiVerifiers) {
+	ctx := t.Context()
 	t.Logf("BTC basket parameter digest %s", set.AccountKey())
-	r := planBaskets(t, nil, 1, newPlanPOS(t), "", nil, set, nil)
+	r := planBaskets(t, nil, 1, newPlanPOS(t), "", nil, verify, nil)
 	f, net := r.f, &chaincfg.RegressionNetParams
 	const ticker = "xapbirch"
 	planLocalMint(t, r, acctTerms(ticker, 5))

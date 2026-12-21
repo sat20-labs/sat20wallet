@@ -59,6 +59,18 @@ func (c *IndexClient) SignNativeM(ctx context.Context, w *HostWallet, q NativeMR
 	return c.signNativeM(ctx, w, q, nil)
 }
 func (c *IndexClient) signNativeM(ctx context.Context, w *HostWallet, q NativeMRequest, exit *nativeExit) (signed *wire.NativeXAPSemiSpendFull, err error) {
+	return c.buildNativeM(ctx, w, q, exit, paymentModes.supported)
+}
+
+func (c *IndexClient) buildNativeM(ctx context.Context, w *HostWallet, q NativeMRequest, exit *nativeExit, accept func(paymentModes) bool) (signed *wire.NativeXAPSemiSpendFull, err error) {
+	modes := paymentModes{c: q.ToC != nil, m: q.ToM != nil}
+	if exit != nil {
+		modes = exit.modes()
+	}
+	modes.nativePayments(q.Additional)
+	if !accept(modes) {
+		return nil, indexapi.ErrUnsupported
+	}
 	burn := len(q.Destroy) > 0
 	if burn {
 		if !xwire.NativeBurnEnabled || exit != nil || q.Amount != nil || q.ToM != nil || q.ToC != nil || q.ToT != "" ||
@@ -135,6 +147,9 @@ func (c *IndexClient) signNativeM(ctx context.Context, w *HostWallet, q NativeMR
 			return nil, indexapi.ErrNotReady
 		}
 		row := r.Outputs[op.Index]
+		if !modes.recordInput(row) || !accept(modes) {
+			return nil, indexapi.ErrUnsupported
+		}
 		if row.Full != nil {
 			if exit == nil || c.semi.Full() == nil || !c.semi.UsesBaskets() || len(exit.pay) == 0 && row.Full.Entries != 1 {
 				return nil, indexapi.ErrUnsupported
@@ -328,7 +343,7 @@ func (c *IndexClient) signNativeM(ctx context.Context, w *HostWallet, q NativeMR
 			return nil, indexapi.ErrRequest
 		}
 		layout := txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{{Tier: txcore.TierAssetHidden, Entries: len(entries)}}, Transparent: []int{len(entries)}}
-		prover := p.Verifiers().Lookup(layout.Relation())
+		prover := p.Verifiers().PaymentVerifier(layout)
 		if prover == nil {
 			return nil, indexapi.ErrUnsupported
 		}
@@ -357,7 +372,7 @@ func (c *IndexClient) signNativeM(ctx context.Context, w *HostWallet, q NativeMR
 		first.PublicTicker = a.Output.NativeTicker != ""
 	}
 	targets := append([]NativeMPayment{first}, q.Additional...)
-	recipients, e := nativeRecipients(v, keys, owner, entries, a.Output.NativeTicker != "" && len(q.MoreInputs) == 0, targets, burn)
+	recipients, e := nativeRecipients(v, keys, owner, entries, modes.c && !modes.m, targets, burn)
 	defer clear(recipients)
 	if e != nil {
 		return nil, e
@@ -366,7 +381,7 @@ func (c *IndexClient) signNativeM(ctx context.Context, w *HostWallet, q NativeMR
 	if explicit {
 		fixed = len(targets)
 	}
-	base, proof, err := prepareNativeSemiPayment(view, p.Slots(), p.Verifiers().Lookup, sources, gas, owner, recipients, keys.SenderRecovery, sats, fixed, burn)
+	base, proof, err := assembleSemiPayment(modes.supported(), view, p.Slots(), p.Verifiers().PaymentVerifier, sources, gas, owner, recipients, keys.SenderRecovery, sats, fixed, burn)
 	if err != nil {
 		return nil, err
 	}
@@ -488,6 +503,9 @@ func nativeRecipients(v nativeTView, keys *PersonalKeys, owner []byte, entries [
 		return out, err
 	}
 	if len(rest) > 0 {
+		if changeC && len(rest) != 1 {
+			return out, indexapi.ErrUnsupported
+		}
 		if len(out) >= envelope.MaxTxOutputs {
 			return out, indexapi.ErrTooLarge
 		}

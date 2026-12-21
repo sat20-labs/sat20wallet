@@ -13,28 +13,16 @@ import (
 	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
+func payMixedM(t *testing.T, r *planChainRun, w *xap.HostWallet, q xap.NativeMRequest, fee int64) wire.OutPoint {
+	t.Helper()
+	return payNativeSigned(t, r, w, fee, func() (*wire.NativeXAPSemiSpendFull, error) { return r.c.ProtocolNativeM(t, w, q) })
+}
+
 // Use the ordinary signed path with real independent registrations.
 // The same holder receives C and M at the same script in a single payment.
 func TestAccountPlanNativeC(t *testing.T) {
 	ctx := t.Context()
-	toC := txcore.NativeTToMLayout()
-	toC.CGroups = []int{0}
-	split := txcore.NativeSemiSplitLayout()
-	split.CGroups = []int{0, 1}
-	mixed := txcore.NativeSemiSplitLayout()
-	mixed.CGroups = []int{0}
-	reveal := txcore.EthereumSemiLocalMoveLayout()
-	reveal.Groups = nil
-	reveal.Transparent = []int{1, 1}
-	// Local C opens like M, while the physical input is still priced as C.
-	pub := txcore.SemiInputLayout{Tier: txcore.TierTransparent, Entries: 1}
-	priv := txcore.SemiInputLayout{Tier: txcore.TierAssetHidden, Entries: 1}
-	fromT := txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{pub, pub}, Transparent: []int{1},
-		Groups: [][]int{{1}, {1}, {1}}, CGroups: []int{0}}
-	toT := txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{priv, priv, pub}, Transparent: []int{1, 1}}
-	join := txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{pub, priv, priv, pub}, Transparent: []int{1}, Groups: [][]int{{1}}}
-	set := basketParameters(t, toC, split, txcore.EthereumSemiLocalMoveLayout(), mixed, reveal, fromT, toT, join)
-	r := planWithNative(t, nil, 1, newPlanPOS(t), "", set)
+	r := paymentPlan(t, paymentKeys(t), 0)
 	terms := acctTerms("xapbirch", 25)
 	planLocalMint(t, r, terms)
 	alice, importA, readA := offlineAccountReader(t)
@@ -91,8 +79,8 @@ func TestAccountPlanNativeC(t *testing.T) {
 	state, err := r.c.RestoreNativeC(ctx, importA())
 	planOK(t, err)
 	check(state, 2, 1, change, 15)
-	hidden := payNativeM(t, r, importA(), xap.NativeMRequest{Source: change, Gas: at(divided, 2), ToM: &a}, 60)
-	both := payNativeM(t, r, importA(), xap.NativeMRequest{Source: hidden, Gas: at(hidden, 1), ToC: &a, Amount: big.NewInt(4)}, 100)
+	hidden := payMixedM(t, r, importA(), xap.NativeMRequest{Source: change, Gas: at(divided, 2), ToM: &a}, 60)
+	both := payMixedM(t, r, importA(), xap.NativeMRequest{Source: hidden, Gas: at(hidden, 1), ToC: &a, Amount: big.NewInt(4)}, 100)
 	state, err = r.c.RestoreNativeC(ctx, importA())
 	planOK(t, err)
 	check(state, 3, 2, both, 4)
@@ -137,7 +125,7 @@ func TestAccountPlanNativeC(t *testing.T) {
 		}
 	}
 	// Spend 4 T as 1 C, 1 M and 2 M change at three distinct vouts.
-	separate := payNativeM(t, r, importA(), xap.NativeMRequest{
+	separate := payMixedM(t, r, importA(), xap.NativeMRequest{
 		Source: public, Gas: at(public, 1), ToC: &a, Amount: big.NewInt(1),
 		Additional: []xap.NativeMPayment{{Invoice: a, Amount: big.NewInt(1)}},
 	}, splitT)
@@ -155,7 +143,7 @@ func TestAccountPlanNativeC(t *testing.T) {
 	opened := payNativeM(t, r, importA(), xap.NativeMRequest{
 		Source: *at(separate, 2), MoreInputs: []wire.OutPoint{*at(separate, 1)}, Gas: at(separate, 3), ToT: alice,
 	}, mergeM)
-	joined := payNativeM(t, r, importA(), xap.NativeMRequest{
+	joined := payMixedM(t, r, importA(), xap.NativeMRequest{
 		Source: opened, MoreInputs: []wire.OutPoint{separate, *at(both, 1)}, Gas: at(opened, 1), ToM: &b,
 	}, combined)
 	peer.native.follow(t, r.native)

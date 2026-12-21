@@ -160,6 +160,13 @@ func (c *IndexClient) PrepareETHCJoint(ctx context.Context, wallets []*HostWalle
 }
 
 func (c *IndexClient) prepareETHC(ctx context.Context, w *HostWallet, p *txcore.CProver, q ETHCRequest, team *basketTeam) (*ETHBasketDraft, error) {
+	if !q.supportedModes() {
+		return nil, indexapi.ErrUnsupported
+	}
+	return c.buildETHC(ctx, w, p, q, team)
+}
+
+func (c *IndexClient) buildETHC(ctx context.Context, w *HostWallet, p *txcore.CProver, q ETHCRequest, team *basketTeam) (*ETHBasketDraft, error) {
 	first := ETHCPayment{FromC: q.FromC, ToF: q.ToF, ToBTCF: q.ToBTCF, ToNativeF: q.ToNativeF, ToT: q.ToT, ToC: q.ToC, ToBTCC: q.ToBTCC, ToBTCM: q.ToBTCM, ToNativeM: q.ToNativeM, ToNativeC: q.ToNativeC, Target: q.Target, PkScript: q.PkScript}
 	foreign := first.remote()
 	if foreign && q.Mint || len(q.More) >= envelope.MaxTxOutputs || len(q.More) > 0 && q.Mint {

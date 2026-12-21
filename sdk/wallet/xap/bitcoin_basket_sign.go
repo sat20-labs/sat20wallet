@@ -292,6 +292,15 @@ func (c *IndexClient) SignBTCBasket(ctx context.Context, w *HostWallet, set *txc
 }
 
 func (c *IndexClient) signBTCBasket(ctx context.Context, w *HostWallet, set *txcore.SemiVerifiers, q BTCBasketRequest, team *basketTeam) (*SignedBTCAccount, error) {
+	if !q.supportedModes() {
+		return nil, indexapi.ErrUnsupported
+	}
+	return c.buildBTCBasket(ctx, w, set, q, team)
+}
+
+// Keep the wallet's mode policy at the entry point. The protocol builder
+// also serves the regtest fixtures for other issuers of signed originals.
+func (c *IndexClient) buildBTCBasket(ctx context.Context, w *HostWallet, set *txcore.SemiVerifiers, q BTCBasketRequest, team *basketTeam) (*SignedBTCAccount, error) {
 	points := slices.Concat(q.Points, q.FPoints)
 	if q.DebitC != nil && q.Mint || q.DebitC == nil && !q.Mint && len(points)+len(q.Debit) == 0 || (len(q.Outputs) == 0) != (len(q.Destroy) > 0) || len(q.Outputs) > envelope.MaxTxOutputs ||
 		len(q.Funding) == 0 && (len(q.Points) == 0 || len(q.Debit) > 0 || q.Mint) ||
@@ -424,9 +433,7 @@ func (c *IndexClient) signBTCBasket(ctx context.Context, w *HostWallet, set *txc
 			return nil, err
 		}
 		s.state.Commitments = make(map[account.Holding][32]byte)
-		err = f.fundC(rules, d, s.owner, s.state, func(name string) (cReplay, error) {
-			return c.btcCOpening(ctx, s, d.Verifier, keys, name, indexapi.MaxItems)
-		})
+		err = c.fundBTCC(ctx, &f, rules, s, d, keys)
 		if err != nil {
 			return nil, err
 		}
@@ -662,8 +669,8 @@ func (c *IndexClient) signBTCBasket(ctx context.Context, w *HostWallet, set *txc
 		intent.Operation = envelope.Burn
 	}
 	intent.Basket = &account.BasketTransfer{Move: move, Owners: owners, Scripts: scripts}
-	if len(move.CDebits) != 0 {
-		intent.Basket.COwner = s.owner
+	for range move.CDebits {
+		intent.Basket.COwners = append(intent.Basket.COwners, s.owner)
 	}
 	if move.UsesFull() {
 		id, err := move.BTCBaseID(host, uint32(len(host.TxOut)-1), limit)

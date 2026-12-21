@@ -32,6 +32,9 @@ func (w *HostWallet) BuildNativeMToF(v txcore.View, slots map[byte]uint32, prove
 	recipient txcore.Recipient, seed, sender [32]byte, limit int) (*snwire.NativeXAPFrame, error) {
 	defer clear(seed[:])
 	defer clear(sender[:])
+	if singlePrivateMode {
+		return nil, indexapi.ErrUnsupported
+	}
 	p, err := txcore.NativeSemiPrevious(envelope.OutPoint{Hash: envelope.TxID(id.Hash), Index: id.Index},
 		birth, ordinal, v.Context.Chain, slots, prev, limit)
 	if err != nil {

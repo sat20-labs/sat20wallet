@@ -1,6 +1,56 @@
 # XAP SDK 验收入口
 
-**当前三链独立进程与钱包接入待统一验收。** 2026-12-18 的[五组完整流程](#新版集中验收范围) 40/40 和[模块和接口](#模块和接口检查) 33/33 是当时版本的本地结果。见[执行记录和适用范围](#集中验收记录)。编译、类型检查和历史用例均不能证明本轮业务通过。
+## 本地功能验收记录
+
+本轮冻结功能，仅在一次性开发实例验收。钱包沿用 B 组发送范围，同一私密模式与 T 可以组合。Indexer 独立验算协议允许的收付。工作量预算、宿主容量、费用、逐资产守恒、授权和跨链单资产规则仍生效。下列记录覆盖实际样本，不声称穷举所有合法排列。
+
+| 项目 | 本轮证据 |
+| --- | --- |
+| 混合付款与跨链找零 | `BasketFull CrossC PlanNativeC PlanNativeF` 定向复验 4/4。每个测试进程使用 350,000 工作量预算、短 C 宽度 2 和一套通用转账参数，未登记任何布局。BTC、ETH、聪网均核对前序、找零、授权、费用及重放 |
+| 聪网交错顺序 | [PlanNativeOrder](account_plan_native_order_test.go) 独立复验通过。输入 T、F、C、F，输出 F、M、T、F、T。普通签名位于输入 0 和 2，共享见证位于输入 1。收款组 0、1、2 对应输出 0、1、3。交换签名、移动证明、调换收款、改动找零均被拒绝。有效原件 1,357 字节，1,600 GAS 中收款 1,235、费用 365。重开后逆序合并两个 F 到 T 得 505 GAS，M 转 T 得 56 GAS，再次重开后旧私密收款均已花 |
+| 默认参数 | [UniversalDefault](account_universal_test.go) 定向执行 4/4，耗时 3,801.60 秒，含参数生成。单独执行 `bash scripts/xap-plan-chain-e2e.sh UniversalDefault`。普通回归的 `Universal` 使用较小预算 |
+| 独立进程 | [PlanProcesses](account_plan_processes_test.go) 定向执行通过。使用真实 Bitcoin Core regtest、Geth dev、独立聪网 ffldb 归档子进程及 `xap-indexer/cmd/plan`。两次停机重启覆盖 Geth 不可用时暂停发布、BTC 116 撤销、117 重收，收方 7 GAS，费用仅计 15 GAS。聪网子进程运行真实区块链、交易池与本地归档接口，未启动含 STP 和 L1 服务的完整节点程序 |
+
+### 参数与恢复
+
+[通用参数](account_universal_test.go)固定 `Bytes=64000`、`CWidth=3`、`Widths=0`、`Universal=true`，`Semi`、`Account`、`Native`、`Exits`、`Moves` 均为空。钱包加载后，删除临时目录中的六份证明包。节点和 Indexer 从清单及验证钥恢复。移除一份验证钥后重新加载按预期失败。默认预算指字节和工作量预算。测试主动关闭所有可选固定布局。
+
+| 工作量 | 六份离线证明包合计 | 验证钥合计 | 通用转账单包 |
+| ---: | ---: | ---: | ---: |
+| 250,000 | 289,583,950 | 118,280 | 234,965,701 |
+| 4,000,000 | 1,365,657,236 | 543,080 | 1,198,680,887 |
+
+表内单位为字节，未含清单。默认预算下，四个短 C 包依次为 C→C 3,424,925、T→C 2,253,465、C→T 1,014,575、通用 C 10,063,457，宽前序 C 为 150,219,927。通用转账和宽前序 C 均超过 [PWA](../../../pwa/components/wallet/XAPPrivateSend.vue) 和 [WASM](../../wasm/xap_private_dev.go) 的单包 64 MiB 上限。以上为本地 Go 验收，未对浏览器可用性、内存峰值或用户等待时间作通过判断。
+
+| 子组 | 验收记录 |
+| --- | --- |
+| WideC | 真实 F 前序包含 GAS、xapbirch、xapcedar、xapelm。把 12 枚 xapcedar 转入 C，另外三项随 F 找零恢复。两档预算的完整签名原件分别为 767 和 768 字节。重开并从空库重放后逐项核对 |
+| NativeF | 双资产 T 有 1,000 GAS 和 25 枚 xapbirch。转成 F，拆成一项单资产和一项双资产，按原始输出序号 1、0 合并到 T。三笔费用分别为 60、200、205 GAS，签名原件分别为 553、753、371 字节。第 36 块重开后两项合计 740 GAS，合并后 535 GAS，25 枚 xapbirch 全额保留 |
+| MultiInput | 复用 [BasketBTC](account_basket_regtest_test.go)。拆分、合付、换支、重导、空库重放。BTC 第 146 和 147 块的收入在聪网第 34 块登记，ETH 第 258 块末到账，第 259 块合并花费，扣费 105 T GAS。BTC 第 129 块样本的宿主部分 248 字节，XAP 新增输出 794 字节，含证明 128 字节，完整签名原件 1,042 字节 |
+| Mixed | 复用 [BasketDebit](account_basket_debit_test.go)。BTC C→F、ETH C→M、ETH M→T、BTC F 分付 T、跨出 C、本地 M 和 F 找零。换支后撤回 70 GAS 费用再按原件收录。聪网登记 27 GAS，成熟后转回 T，扣 25 GAS 余 2 GAS。重开并核对两条外链和聪网余额 |
+
+### 执行与范围
+
+首次运行四个组合流程时，旧测试要求 B 组钱包直接发起跨私密模式付款，四项均在签名前返回 `ErrUnsupported`。复验分两步。[外链](basket_protocol_test.go)和[聪网](native_protocol_test.go)测试先断言普通 SDK 拒签，再以包内构造器生成实际协议原件。[交错原件](native_order_test.go)直接用协议构造接口，从真实前序取得各项。接收、签名、扣费、验证、提交和恢复沿用现有实现。未改变 SDK 公开发送范围。
+
+2026-12-21 02:32 至 05:49（北京时间），在 `sat20wallet_dev/sdk` 无参数执行 `bash scripts/xap-plan-chain-e2e.sh`。本地运行标识 `7VvzIaaQ`。五组分别通过 11/11、10/10、6/6、7/7、9/9。共 43 个顶层用例各通过一次，失败、跳过和缺失均为 0，退出码 0。用例耗时相加 11,772.54 秒。此前的 42 项整轮与单独的默认预算验收分开记录，均不累加到本轮。
+
+运行前后四仓工作树中 Go 源码及模块文件（钱包仓只计 SDK）的摘要均为 `1599c66be3d5c791`，脚本摘要 `36256286f6283077`，临时模块生成器摘要 `f9fb4e4d06f00ab4`。基线为 xaplib `40500b7`、xap-indexer `a090f44`、satoshinet_dev `babd77a`、sat20wallet_dev `6e195ab1`。临时服务已退出，运行目录已清理。
+
+独立的[模块及接口检查](#模块和接口检查)命中 33/33，xaplib 23 项、聪网编码 3 项、Indexer ETH 证据 7 项。四仓开发构建和 xaplib、聪网、钱包 SDK 普通构建的相关包已通过。本轮使用本地未提交工作树，未部署或接入公网。
+
+### 其他覆盖边界
+
+以下列为后续专项检查。当前结果不包含 PWA 实机签名、全套常驻节点运维、预算极限、每种错包和全部 D3 多项找零排列。
+
+- 在协议和 Indexer 接口核对多付款人 T、C 合付与 M、F 混合原件，包含仅账户收款、同一实际输入授权两种余额、非首输入授权 C、最后输入付费和 ETH 单一 from。对照错误前序、付款项顺序、整笔拒绝及费用。
+- 交错顺序已有上述实测。独立 GAS 恰好付清、余额退回、普通前序转 F 时用聪补费等分支仍须按具体场景核对。
+- 冷启动后重新查询同一笔原件，按物理序号恢复并再花。覆盖 C 或 M 与 F 合付且仅产生 T 收款的情况，重导后已花项必须从余额消失，历史仍保留一笔交易，手续费只计一次。
+- 聪网接口核对四种 D3 收款、不同来源和多项本地找零。确认公开净本金、同一资产的私密补足、输出序号、原始授权和登记位置。核对每项公开或私密找零可独立恢复再花，跨出项不可本地花费。
+- 复用同一清单覆盖单输入拆分找零。例如一个 M 篮子有 100 A 和 20 B，第 0 项跨出 30 A，第 1、2 项在本链分别找回 70 A 和 20 B。将第 2 项改为第二个外链目标时应拒绝整笔。另核对多个同脚本、同 ticker、同查看密钥的 C 前序在只有一项找零时仍走原有路径。
+- E2E 仅挑完整业务流程。用新清单做本地签名、收录、跨链、冷启动、换支和重导再花。协议层构造钱包发送范围外的原件，接收端走原有钱包入口。按通过、失败、未跑分别记录。
+
+2026-12-18 的 40/40 属于[历史执行记录](#集中验收记录)。本轮覆盖以本文开头的实际用例为准。
 
 ### 本轮白皮书对照与验收分工
 
@@ -14,7 +64,7 @@
 | §5.3–5.4，R01–R10、D01、W02 | [独立进程视图](../../../../xap-indexer/indexer/plan_link.go)、[节点读取](../../../../satoshinet_dev/xaplocal/facts.go)、[发布](../../../../xap-indexer/indexer/plan_publish.go) | 真实分进程核对外链停滞、断开、恢复和换支。不能用缓存续期出块。较晚的 ETH 铸造待核时仍可导入已核实来源的历史块。重开后比较原分支、替换分支和空库结果 |
 | §6，G01–G04、H06 | [费率](../../../../xaplib/amount/)、[聪网付款](../../../../satoshinet_dev/blockchain/plan_payment.go)、[历史费用](../../../../xap-indexer/indexer/plan_service.go) | 费率、成熟区间和单项拒绝用模块或接口验。业务流程核对成功与失败的实际费用、矿工实收、费用池余额、提现和重放 |
 
-本轮集中验收还需按下列边界核对，均待执行。
+以下列出原验收设计中的细分边界。完整流程已验证的部分见本页开头，未逐项记录的变体不计入通过数。
 
 - 接口核对 BTC 已选 M 前序的聪刚好付清、需要补足和找零三种情况，区分独立 C 与篮子 C 的真实输出。聪网用仅登记带 GAS 输入布局的清单核对本金和费用各计一次。
 - 复用 BasketDebit 的双资产 C 扣款、M 再花和 F 分付，另取 BasketFull 的 T、F 合付与 T、M、F 合入 F，使用独立实例清单加载。核对本链 T 在前、唯一跨出 C 在第 1 项时从原件恢复正确序号，掉池后只重提该登记。多跨出项仅按显式序号操作。
@@ -38,12 +88,12 @@ bash scripts/xap-plan-chain-e2e.sh Cross CrossC PlanExport PlanFeeDraft \
 ```
 
 - `TestAccountCross` 核对费率绑定以及 BTC 同一份签名原件从第 115 块换支至第 116 块后最低费仍为 1,015 GAS、只扣一次，以及 ETH 混合收款。第 0 项本地入账，只有 1、2 可登记。核对来源、收费、供应和空库重放。
-- `TestAccountCrossC` 在同一开发实例启用外链 C 和原生 M、F 参数。BTC、ETH 的 C 各向对方的 T 和聪网 T 付款。BTC 第 117 块同笔先收回本链 C 1 GAS，再向 ETH T 支付 6,100 GAS，最低费 1,035 GAS。第 119 块先收回本链 C 1 GAS，再向同一 ETH C 分付 250、350 GAS，最低费 2,050 GAS。少付 1 GAS 拒签。第 120 块另发 300 GAS 的 T→C。按每页一项查询，先登记末笔，再按第 2、1 项的顺序登记前笔。本链第 0 项不能登记。恢复 ETH C 应得到 900 GAS。
+- `TestAccountCrossC` 在同一开发实例启用外链 C 和原生 M、F 参数。BTC、ETH 的 C 各向对方的 T 和聪网 T 付款。BTC 第 117 块从 C 支付本链自身 1 GAS 和 ETH T 6,100 GAS，最低费 1,035 GAS。第 118 块从 C 支付本链自身 1 GAS 和同一 ETH C 的两笔 250、350 GAS，最低费 2,050 GAS。核对各项扣款先于自身收款。合计本金超出可用额 1 GAS 或费用少付 1 GAS 均拒签。第 119 块再从 C 向聪网 T 付款。第 120 块另发 300 GAS 的 T→C。按每页一项查询，先登记末笔，再按第 2、1 项的顺序登记前笔。本链第 0 项不能登记。恢复 ETH C 应得到 900 GAS。
 
-  ETH 同笔先收回本链 C 1 GAS，再向 BTC C 付 500 GAS。下一笔从 T 分别向 BTC C、聪网 C 支付 350、80 GAS，最低费 2,030 GAS。核对两笔登记共用原件，单独生效。BTC C 另向同一聪网 C 收款人转入 65 GAS。以上十一项跨出分别登记。核对未成熟拒签和两笔原生 C 的恢复。先检查直接从登记的 C 扣费转 F。65 GAS 不足 70 GAS 应拒签。80 GAS 应签出一入一出、扣费 70 GAS 的原件。只做签名预检，释放本地占用。实际收录时，65 GAS 从登记直接转 T，80 GAS 从 ETH 登记原额转 F。此后再提交旧原件应在 SDK 内被拒绝。独立 T GAS 分别支付转换费用 85、拆分费用 215。原额拆成同一钱包的 30 和 50 两笔 F，按页恢复。无独立费用时这 80 GAS 不足合并手续费。加入 T GAS 后向另一钱包支付 20，自己找回 60。再由两人分别出资 20 和 10，合付 30，第二人找回 50。两次都只扣 T GAS 各 315，检查三个前序一起消费、双标记与 T 签名、原脚本退回余量、约定不一致拒签。先消费新 F 输出 1，再消费输出 0。两笔均转 C 再转 T，分别核对 125 和 25 GAS 费用。重放后预期 4 个 C 和 7 个 F 均已花，T 收款及找零合计 1,795 GAS，矿工累计 1,280 GAS，隐私净流量 −65 GAS。重开后，用 1,725 GAS 的 T 找零创建一个 F，再拆成 125 和 1,340 两个 F。重复引用和超额支付 1,166 都应被拒绝。按输出 1、0 的顺序合并，向本人和另一钱包分别明确支付 955、210 GAS，费用 300 GAS，恰好用完。第二项多填 1 GAS 时须拒签。核对双方只能恢复各自的收款和对应序号。两个本地钱包分别用 210、955 支付 100、150，最后一个输入另付 350 GAS，两人分别找回 110、455。仅用两笔找零联合支付 140，收 300 GAS，保留 125 找零。核对不同约定、错误钱包、个别出资不足和费用付款人不足均拒签。同为两入两出时，完整原件预期比同一持有人的原件多 32 字节，核对真实签名长度。原有 250 不受影响，再连续两次合并，每笔收费 250。预期全部旧项已花，仅余 15 GAS 的 F，T 收款合计 70 GAS，矿工累计 2,990 GAS，隐私净流量 −50 GAS。再从 BTC C 登记 55 GAS，消费这一项和先前的 T、C、M、F 输出，分十笔转入外链 C、两笔转入 ETH F。每笔只转一种资产。5 GAS 的 T 和 M 前序请求转 6 均应拒签。登记 C 先签一笔部分转 ETH F 的原件，核对 C 找零和单份证明后释放占用。实际付款时，BTC C 按顺序接收本地 C 的 2 和 3、T 的 2 和 3、F 的 4 和 11。登记 C 依次转 ETH C 2、ETH F 1、ETH C 52。M 依次转 ETH F 1、ETH C 2、ETH C 2。每次从钱包恢复同模式找零后再花。检查原持有人重导找回 11 GAS 的 F 并再次支付，另一持有人不能认领这笔找零。按原件核对每笔零费用、未花状态、重复提交和收款授权。两链分别前进到 E，预期 BTC C 从 680 到 705，ETH C 从 0 到 58。另一钱包在 E 前查不到两笔 ETH F，在 E 逐项核对来源和合计 2 GAS，在 E+1 核对可花余额。只有 T 的 2 和 3 进入公开在途，重放后找零应保持已花。核对分页、跟随节点与冷重放，再于各自的 E+1 把两笔余额全部转回 T，各付 25 GAS。按收款地址查找待登记项，并验证 T 和 C 不能互用续页游标。核对源端承诺、费用、在途、目标 E 块末入账、E+1 消费、分页重导、跟随节点和空库重建。只运行 C 账户相关组时用 `bash scripts/xap-plan-chain-e2e.sh BasketMint CrossC`。
+  ETH C 余额为 600 GAS 时，同笔向本链自身付 101、向 BTC C 付 500 应拒绝构造。改为本链自身 1、BTC C 500 后可以付款。下一笔用余下的 100 向聪网 T 支付。随后从 T 分别向 BTC C、聪网 C 支付 350、80 GAS，最低费 2,030 GAS。核对两笔登记共用原件，单独生效。BTC C 另向同一聪网 C 收款人转入 65 GAS。以上十一项跨出分别登记。核对未成熟拒签和两笔原生 C 的恢复。先检查直接从登记的 C 扣费转 F。65 GAS 不足 70 GAS 应拒签。80 GAS 应签出一入一出、扣费 70 GAS 的原件。只做签名预检，释放本地占用。实际收录时，65 GAS 从登记直接转 T，80 GAS 从 ETH 登记原额转 F。此后再提交旧原件应在 SDK 内被拒绝。独立 T GAS 分别支付转换费用 85、拆分费用 215。原额拆成同一钱包的 30 和 50 两笔 F，按页恢复。无独立费用时这 80 GAS 不足合并手续费。加入 T GAS 后向另一钱包支付 20，自己找回 60。再由两人分别出资 20 和 10，合付 30，第二人找回 50。两次都只扣 T GAS 各 315，检查三个前序一起消费、双标记与 T 签名、原脚本退回余量、约定不一致拒签。先消费新 F 输出 1，再消费输出 0。两笔均转 C 再转 T，分别核对 125 和 25 GAS 费用。重放后预期 4 个 C 和 7 个 F 均已花，T 收款及找零合计 1,795 GAS，矿工累计 1,280 GAS，隐私净流量 −65 GAS。重开后，用 1,725 GAS 的 T 找零创建一个 F，再拆成 125 和 1,340 两个 F。重复引用和超额支付 1,166 都应被拒绝。按输出 1、0 的顺序合并，向本人和另一钱包分别明确支付 955、210 GAS，费用 300 GAS，恰好用完。第二项多填 1 GAS 时须拒签。核对双方只能恢复各自的收款和对应序号。两个本地钱包分别用 210、955 支付 100、150，最后一个输入另付 350 GAS，两人分别找回 110、455。仅用两笔找零联合支付 140，收 300 GAS，保留 125 找零。核对不同约定、错误钱包、个别出资不足和费用付款人不足均拒签。同为两入两出时，完整原件预期比同一持有人的原件多 32 字节，核对真实签名长度。原有 250 不受影响，再连续两次合并，每笔收费 250。预期全部旧项已花，仅余 15 GAS 的 F，T 收款合计 70 GAS，矿工累计 2,990 GAS，隐私净流量 −50 GAS。再从 BTC C 登记 55 GAS，消费这一项和先前的 T、C、M、F 输出，分十笔转入外链 C、两笔转入 ETH F。每笔只转一种资产。5 GAS 的 T 和 M 前序请求转 6 均应拒签。登记 C 先签一笔部分转 ETH F 的原件，核对 C 找零和单份证明后释放占用。实际付款时，BTC C 按顺序接收本地 C 的 2 和 3、T 的 2 和 3、F 的 4 和 11。登记 C 依次转 ETH C 2、ETH F 1、ETH C 52。M 依次转 ETH F 1、ETH C 2、ETH C 2。每次从钱包恢复同模式找零后再花。检查原持有人重导找回 11 GAS 的 F 并再次支付，另一持有人不能认领这笔找零。按原件核对每笔零费用、未花状态、重复提交和收款授权。两链分别前进到 E，预期 BTC C 从 680 到 705，ETH C 从 0 到 58。另一钱包在 E 前查不到两笔 ETH F，在 E 逐项核对来源和合计 2 GAS，在 E+1 核对可花余额。只有 T 的 2 和 3 进入公开在途，重放后找零应保持已花。核对分页、跟随节点与冷重放，再于各自的 E+1 把两笔余额全部转回 T，各付 25 GAS。按收款地址查找待登记项，并验证 T 和 C 不能互用续页游标。核对源端承诺、费用、在途、目标 E 块末入账、E+1 消费、分页重导、跟随节点和空库重建。只运行 C 账户相关组时用 `bash scripts/xap-plan-chain-e2e.sh BasketMint CrossC`。
 - `TestAccountCrossC` 继续使用一笔成熟的聪网 C 登记。500 GAS 中先尝试支付 421 GAS 加 80 GAS 费用，应在签名前拒绝。再依次从 C、T、M 向另一钱包的 F 支付 10、20、30 GAS。每次找零继续支付或转换，收方分页重导三项 F。主节点与跟随节点均应得到 60 F GAS、55 T GAS 和 385 GAS 的本链矿工奖励增量。供应应保持不变。
 - `TestAccountCrossC` 还覆盖 BTC 和 ETH 分别从 C 转入聪网 F、M。BTC 同笔按顺序给本链 C、聪网 F、本链 F、两项本链 M、ETH T、ETH M 和聪网 M 付款，预期最低费 4,235 T GAS。先登记第 5 项再登记第 1 项。重导后本链 F 仍持有 `P:2` 的 17 GAS。第 3 和第 4 项共用一份收款授权，分别按 `H:1`、`H:2` 恢复 13、16 GAS。ETH 从 C 转入聪网 F，同笔另付两项本链 M、BTC M 和聪网 M，最低费 3,170 T GAS。本链分别按 `P:1`、`P:2` 恢复 5、10 GAS。检查各自一次扣费、登记未重复写入承诺与密文、主节点和跟随节点各恢复两笔、其他钱包不认领、成熟后分别付款与已花费状态。分别按 BTC 第 7 项、ETH 第 4 项登记聪网 M，检查登记输出未重复写入查看公钥、承诺、临时公钥和密文。两节点从各自的 `R:0` 恢复 79、83 GAS，按 M→T 各实收 55 GAS，复核两项都已花费。按地址查找 BTC 第 6 项和 ETH 第 3 项的异链 M，分别登记。核对 E 块末收到的 19 和 23 GAS 尚未成熟，在各自 E+1 块转回 C。
-- 同一场景继续验证多篮子合付。ETH 重复选取同一 M 时须拒绝草稿，随后从跨链 M 付 19、本链 M 付 1、T 付 2，扣一次 165 T GAS。C 余额为 22，M 找零 4 的序号为 3，再花后 C 余额为 26。BTC 从实际 M 输出付 20，另从 T 付 3，扣一次 105 T GAS，C 余额为 23。M 找回 3，逻辑序号为 2，实际输出为 `H:1`。
+- 同一场景继续验证多篮子合付。ETH 重复选取同一 M 时须拒绝草稿，随后从跨链 M 付 19、本链 M 付 1、T 付 2，扣一次 165 T GAS。C 余额为 22，M 找零 4 的序号为 3，再花后 C 余额为 26。BTC C 保留上笔自己收到的 1 GAS，随后从实际 M 输出付 20，另从 T 付 2，扣一次 105 T GAS，C 余额为 23。M 找回 3，逻辑序号为 2，实际输出为 `H:1`。
 - BTC 同笔从 F 付 10、两个 M 各付 1 和 4 给 C，再从 C 付 7 给 T，扣一次 355 T GAS。F 找回 7，按 `P:4` 恢复。M 找回 2 和 9，逻辑序号为 5、6，实际引用为 `H:1`、`H:2`。再次按 M、F、M 的顺序转回 C，两笔 M 的实际输入顺序与上次相反，扣一次 230 T GAS。两个节点重导后 BTC 的 C 均为 49，未选中的 BTC M 和 ETH M 保持可用。两条链的宿主大小、XAP 增量分别记录。
 - 待补的接口验收项是 BTC 多项转 C 的付款人不一致。使用签名均有效的本地输入，核对费用成立后仅扣一次，不发布任何 C 增量、找零或登记，宿主已消费的 BTC 输出按实际链上状态处理。费用授权不成立时不扣费。
 - 接着从这 49 GAS 中向聪网 C 转 19。登记成熟后向另一持有人转出 7 到 ETH M，原生输出 1 应找回 12 C。再用该输出转 5 到 ETH M。两笔独立转出免收费用。再从 24 GAS 的原生 T 前序给同一收方付 4，找回 20 T。只有 4 计入公开在途，目标入账时转为 ETH 的 `NetToM`。跟随节点和出块节点均应恢复 7 C，收方在同一 E 块末得到 7、5 和 4 三项 M，E+1 起可花。
@@ -68,7 +118,8 @@ bash scripts/xap-plan-chain-e2e.sh Cross CrossC PlanExport PlanFeeDraft \
   - ETH 花掉整项 M 转回 T。BTC 第 138 块花掉该 F，给 T 支付 1 GAS，向聪网 C 跨出 27 GAS，本链 M 收到 2 GAS，原 F 的 10 个代币找回 F。最低费 1,190 T GAS。核对跨出项原序号 1、登记输出序号 0、重复登记拒绝、成熟前拒签。首次消费扣除 25 GAS。重开后查聪网 T 余 2 GAS、ETH T 余 300 GAS 和 10 个 xapbirch、两链 C 余量及 BTC M、F 的各自引用。
 - `TestAccountBasketFull` 冷重放后通过只读入口核对 BTC 的 xapcedar 与 ETH 的 xapelm。只收到 10 的账户可用接收查看能力核对余额。收到 25 后整额转到 M 的账户不能凭接收查看能力得到部分余额。补足发送恢复能力且不持有花费密钥时，两链 C 余额均应为零。
 - `TestAccountBasketFull` 末段新增双资产转 C。BTC M 持有 1 GAS 和 10 xapcedar，ETH F 持有 5 xapbirch 和 10 xapelm。分别从第二种资产先付 4、再付 6，逐次重建账本、重新导入钱包，核对找零引用和余额、64 和 32 字节的找零密文、每项一份 128 字节证明。再用余下的一种资产付给 C，核对各自入账。该段 ETH 费用为 490 T GAS，已计入本轮预算。
-- `TestAccountBasketFull` 同时核对 ETH 同笔 C 自转和 C 转入 BTC F，共付 1,080 T GAS。目标在 E+1 消费 `P:1`。
+- `TestAccountBasketFull` 在 ETH C 有 6 个 xapcedar 时，拒绝同笔自转 1、转入 BTC F 6 的请求。改用已有的 xapelm 自转 1，仍将 6 个 xapcedar 转入 BTC F，共付 1,080 T GAS。目标在 E+1 消费 `P:1`。
+- ETH 的 F、F、M、T 收款使用按 M、F、F、T 准备的混合参数，按实际顺序重建原件和恢复组。BTC 与 ETH 的公开 T 部分分别覆盖两个和三个收款项映射到两个资产小计，核对实际费用和登记序号。
 - `TestAccountBasketFull` 用同一套临时参数核对 BTC、ETH 的 T→F、F→F、F↔M 和 F→T。BTC 包括两个虚拟输入合并时同一持有人只给一份授权、回撤再收录，以及同笔产生物理 M 收款和虚拟 F 找零。ETH 用一个包含 100 GAS 和 5 xapbirch 的 F 输入，首项给自己 70 GAS 和 5 xapbirch 的 F。第 1、2、3 项给另一钱包的 F、M、T 各 10 GAS。最低费 230 T GAS，最后一项超额应拒签。冷重放后 T 账单只应记入 10，另按原序号恢复 M 和 F。先拒绝缺少费用的合并，再补 145 T GAS，用 155 T GAS 支付合并费用，把 M 和 F 两项合计 20 GAS 付回 T。BTC SelfMint、ETH PublicMint 各直接发行一批 25 到 F，按本轮费表各收 150 T GAS，在 h+6 和 h+128 检查成熟再花。随后 ETH 的 F 从 25 elm 中分别向本链 F 支付 2 和 3，并跨出 20。只登记 `P:2`，该笔最低费 1,250 T GAS。BTC 按原序号接收并转回 ETH，最后将三份 F 合并为 25 elm，收取 305 T GAS。核对两次登记的 D3 没有重复收款资料、E 块末入账、E+1 再花、冷重放、费用和已花状态。随后两链各用一笔 F 支付生成 M 20 和 F 找零 5，分别整项转入 C。核对一次扣费和逐项消费，重建账本并重导 C 的 25，整笔转为 M。向另一钱包的 C 支付 10，核对它的 C 收入和付款人的 M 找零 15。重建后按新引用将 15 转入 C，再分别转给对方 F 5 和自己 F 10。重建后两个钱包各自只识别自己的 F 输出，付款人 C 余额为零。将本人 F 的 10 部分转入 C 6。重建后核对本人 F 找零 4 的 `P:1`、另一钱包仍只识别原有 5。按新引用将 4 转入 C，再将 10 转回 T。检查两类公开净流量分别为 +25 和 −10，T 可花 10，累计发行仍为 25。BTC M 和 ETH F 各从 10 中跨出 6 到另一条外链的 C。重建后按 BTC `H:0` 和 ETH `P:1` 将各自的 4 找零在源链转入 C，再按地址查询并登记原件。核对找零再花不影响登记，跨出费用只在源端扣一次，E 前目标余额为零，E 块末冷重放后两端分别为本地 4 和跨入 6。核对公开在途和 T 本金均为零。再从两链的 C 各跨出 6 到原链 F，核对两个 D3 均未重复收款资料，E 块末冷重放恢复原引用，E+1 各转回 T 6，随后把本地 C 4 转回 T。随后两条链各从这 10 个单位中取 8 转 F。用 1 T 和 8 F 合付 6 M，余下 3 找回 F。BTC 同一钱包在两个独立客户端使用不同 BTC 输入签署两笔原件，争用这一个 F。先按提交顺序收录，再换支对调顺序。每个分支只让第一笔成功，第二笔只收 185 GAS，核对撤回后两笔费用和 T 本金均恢复。重开后核对两个原引用，再用最后 1 T、6 M 和 3 F 合付 10 F，全部转回 T。分别核对两次合付费用 185 和 210 GAS。ETH 本轮预置 7,050 T GAS，验收时核对与全部协议费相等。分别记录完整签名长度、宿主长度和 XAP 增量。当前为待验收项。
 - `TestAccountBasketMint` 在同一实例核对 BTC SelfMint 和 ETH PublicMint 的独立授权、待成熟余额、到期转 T、公开发行历史和冷重放。M 直接发行每批收取 125 GAS，C 直接发行每批收取 110 GAS。C 的 BTC 收款提前一块消费应拒签。两条链分别在 h+6、h+128 的首个可花位置将整批 25 转出。另用从 M 转回的 25 个资产，在 BTC 将 16 从 T 转入 C，向离线收款人支付 9。余下 7 先尝试同笔支付 3 和 5，要求累计超额拒签。改为同笔转回 T 3、向离线 C 付款 4，预期收 35 GAS，累计 85 GAS。按每页一条重导，核对 T 12、离线 C 13、付款人 C 0。撤块时两项和费用同时撤回，再重收录和空库重放。
 
@@ -94,15 +145,15 @@ bash scripts/xap-plan-chain-e2e.sh Cross CrossC PlanExport PlanFeeDraft \
 在 `xaplib` 运行模块组，无需启动 Bitcoin Core、Geth 或聪网节点。只有启用对应开发标签才加载新版部署与跨出样本。按实际命中记录结果。
 
 ```sh
-go test -mod=readonly -count=1 -v -tags=badger,xapnative,xap_plan_chain,xap_rules_20261216 \
-  -run '^Test(InstructionCodes|AllExternalOperationBytes|RawIndexFramingContract|Framing|RejectMalformed|ExactDecimalConversion|CompactCanonicalEncoding|NetworkFeeMixedPayment|TieredFeeInputOutputAndSurcharges|CanonicalU128BodyAmount|FeeUpgradeRequiresCompleteTariff|FeeRatesActivationByChain|AccountDeployProfile|ExportSettlement|Identities|NativeWithdrawOpcode|SharedOrdinaryInput|SharedTxInputs|SharedHostedTxIdentity|SharedInputVectorDuplicate|SharedChainSlotAndFullRecovery|SelectedBasketInputs|BasketModeFees)$' \
+go test -mod=readonly -count=1 -v -tags=xapnative,xap_plan_chain,xap_account_regtest,xap_rules_20261216 \
+  -run '^Test(InstructionCodes|AllExternalOperationBytes|RawIndexFramingContract|Framing|RejectMalformed|ExactDecimalConversion|CompactCanonicalEncoding|NetworkFeeMixedPayment|TieredFeeInputOutputAndSurcharges|CanonicalU128BodyAmount|FeeRatesRequireCompleteTariff|FeeRatesByNetwork|AccountDeployProfile|ExportSettlement|Identities|NativeWithdrawOpcode|SharedOrdinaryInput|SharedTxInputs|SharedHostedTxIdentity|SharedInputVectorDuplicate|SharedChainSlotAndFullRecovery|SelectedBasketInputs|BasketModeFees)$' \
   ./envelope ./amount ./txcore ./account ./accounteth ./wire
 ```
 
 在 `satoshinet_dev` 运行[登记原件编解码](../../../../satoshinet_dev/wire/plan_f_anchor_test.go)。对比 BTC 和 ETH 来源的单项 F 引用、完整 F 锁及 T 登记，核对交易和混合区块往返。此处只验证原件格式，来源是否扣款、登记及再花仍由三链流程验收。
 
 ```sh
-go test -mod=readonly -count=1 -v -tags=badger,xapnative,xap_plan_chain,xap_rules_20261216 \
+go test -mod=readonly -count=1 -v -tags=xapnative,xap_plan_chain,xap_account_regtest,xap_rules_20261216 \
   -run '^Test(PlanFAnchorTransport|NativeXAPCommonFullAnchor|NativeXAPCommonTransparentAnchor)$' ./wire
 ```
 
@@ -219,17 +270,17 @@ ETH 证据接口组另有 7 项全部通过。仅在本地开发构建，[连续
 
 ### 新版集中验收范围
 
-12 月 17 日首轮启动了 38 项。审核后[统一入口](../../scripts/xap-plan-chain-e2e.sh)在第一组加入同名部署换支，第四组再加入多资产 C 扣款和混合跨出，目前默认执行 40 项。另有 1 项旧版 BTC 边界对照按需执行，不并入默认通过率。表中省略 `TestAccount` 前缀。单资产收入验收最多 100 笔。旧累计凭据原型和宿主输入数压力用例另列，不改变协议或 SDK 限制。
+[统一入口](../../scripts/xap-plan-chain-e2e.sh)默认执行 43 项。默认工作量的大参数初始化 `UniversalDefault` 和旧版 BTC 边界对照 `BTCRegtestBoundaries` 分别按需运行。表中省略 `TestAccount` 前缀。单资产收入验收最多 100 笔。旧累计凭据原型和宿主输入数压力用例另列，不改变协议或 SDK 限制。
 
-脚本按本地开发标签一次编译 SDK 测试程序。选入任一单链场景时用同一份 SDK 临时模块配置构建本地 `xap-indexer` 的 `btc-account` 服务程序，通过 `-xap.liveindex` 传给夹具。两者使用 SDK 的依赖版本，仓库模块文件保持不变。缺少用例、跳过、没有唯一通过记录或测试程序报错均以非零状态结束。每组 240 分钟是进程超时上限。长历史测试另为单轮重放预留 3 分钟（BasketFull、BasketETH、PlanNativeF）或 8 分钟（CrossC），其余场景默认 40 秒。业务确认高度和账本就绪要求不变。单独运行旧命令或分组复验的结果分开记录。
+脚本按本地开发标签一次编译 SDK 测试程序。选入任一单链场景时用同一份 SDK 临时模块配置构建本地 `xap-indexer` 的 `btc-account` 服务程序，通过 `-xap.liveindex` 传给夹具。运行 `PlanProcesses` 时还会编译 `cmd/plan`，通过 `-xap.plan-service` 传入，需本地 18088、18545 端口空闲。所有程序使用 SDK 的依赖版本，仓库模块文件保持不变。缺少用例、跳过、没有唯一通过记录或测试程序报错均以非零状态结束。每组 240 分钟是进程超时上限。长历史测试另为单轮重放预留 3 分钟（BasketFull、BasketETH、PlanNativeF）或 8 分钟（CrossC），其余场景默认 40 秒。业务确认高度和账本就绪要求不变。单独运行旧命令或分组复验的结果分开记录。
 
 | 验收组 | 现有用例 |
 |---|---|
 | 发行与公开账本 | `PlanDeployment`、`PlanIssuance`、`PlanMintLimits`、`PlanMints`、`PlanRune`、`PlanFunding`、`PlanStatement`、`PlanSupply`、`PlanShared`、`PlanETHOutputs`、`BTCRegtestIssuance` |
-| 跨链、提现与分支恢复 | `Cross`、`PlanChain`、`PlanExport`、`PlanRoundTrip`、`PlanTargetReplay`、`PlanHistoricalCut`、`PlanFeeDraft`、`PlanRecovery`、`PlanETHFork` |
+| 跨链、提现与分支恢复 | `Cross`、`PlanChain`、`PlanExport`、`PlanRoundTrip`、`PlanTargetReplay`、`PlanHistoricalCut`、`PlanFeeDraft`、`PlanRecovery`、`PlanETHFork`、`PlanProcesses` |
 | 聪网 T 与合付 | `PlanNativeBlock`、`PlanNativeFunds`、`PlanNativeHistory`、`PlanNativePayment`、`PlanNativeExit`、`PlanMixedFee` |
-| 外链篮子、发行与跨入 | `BasketBTC`、`BasketETH`、`BasketMint`、`BasketNative`、`BasketFull`、`BasketDebit` |
-| 聪网混合收付与跨链 C | `PlanNativeBasket`、`PlanNativeSplit`、`PlanNativeM`、`PlanNativeJoin`、`PlanNativeMFees`、`PlanNativeC`、`PlanNativeF`、`CrossC` |
+| 外链篮子、发行与跨入 | `BasketBTC`、`BasketETH`、`BasketMint`、`BasketNative`、`BasketFull`、`BasketDebit`、`Universal` |
+| 聪网混合收付与跨链 C | `PlanNativeBasket`、`PlanNativeSplit`、`PlanNativeM`、`PlanNativeJoin`、`PlanNativeMFees`、`PlanNativeC`、`PlanNativeF`、`PlanNativeOrder`、`CrossC` |
 
 定向执行某一组时，将表中的用例名依次传给脚本。脚本自动准备模块、编译测试和所需服务程序，退出时清理。
 

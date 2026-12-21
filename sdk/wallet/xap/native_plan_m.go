@@ -87,7 +87,8 @@ func (c *IndexClient) verifyNativeM(ctx context.Context, v nativeTView, tx *wire
 	if err != nil {
 		return nil, 0, err
 	}
-	if result != nil && len(tx.TxIn) > 1 && (tx.IsJointFullExit() || txscript.NativeCD3(tx) && prev[tx.TxIn[0].PreviousOutPoint].Output.SAssets != nil) {
+	joint := txscript.JointPayment(tx, prev)
+	if result != nil && (joint || tx.IsJointFullExit() || txscript.JointCredit(tx, prev)) {
 		_, frame, err := parseNativePayment(raw, v.native)
 		if err != nil {
 			return nil, 0, err
@@ -111,14 +112,14 @@ func (c *IndexClient) verifyNativeM(ctx context.Context, v nativeTView, tx *wire
 		}
 		return new(big.Int), 0, nil
 	}
-	if txscript.PlanLocalF(tx) {
+	if joint || txscript.PlanLocalF(tx) {
 		fee, sats, verified, e := c.semi.CheckFullPaid(projection, tx, raw, prev)
 		if e != nil {
 			return nil, 0, e
 		}
 		if result != nil {
 			result.full = verified
-			if tx.IsJointFullExit() {
+			if joint || tx.IsJointFullExit() {
 				return fee, sats, nil
 			}
 			if tx.IsNativeFullMerge() || tx.IsNativeFAllocation() {
@@ -517,7 +518,10 @@ func (c *IndexClient) viewNativePrivate(ctx context.Context, v nativeTView, addr
 			if err != nil {
 				return z, err
 			}
-			if r.semi == nil && r.Registration == nil && r.full == nil && r.outC == nil || r.Block.Height < height || r.Block.Height == height && r.Slot <= slot {
+			// nativeTTransaction already verified the complete spend. A mixed
+			// payment may consume an owned C/M input and leave only T outputs.
+			// Match its spent outpoints below even without a receipt to open.
+			if r.Block.Height < height || r.Block.Height == height && r.Slot <= slot {
 				return z, indexapi.ErrChanged
 			}
 			height, slot = r.Block.Height, r.Slot

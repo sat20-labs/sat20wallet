@@ -231,7 +231,7 @@ func (c *IndexClient) loadCCredits(ctx context.Context, r *cReplay, view nativeT
 }
 
 // Called only after the signed host, ordinal and exact replay have
-// been matched. A self-payment authenticates the receipt but nets to zero.
+// been matched. Self-payments use both authenticated directions.
 func (r *cReplay) apply(t *account.Transaction, result account.Result, rules account.Rules, a account.Asset, owner string, domain [32]byte, history *chainview.History, v txcore.CVerifier, k *PersonalKeys, priors map[int]*account.BasketCoin) error {
 	if t == nil || !result.HasCAsset(a.TxID) || !result.MatchesC(*t) {
 		return indexapi.ErrChanged
@@ -254,13 +254,13 @@ func (r *cReplay) apply(t *account.Transaction, result account.Result, rules acc
 			return indexapi.ErrChanged
 		}
 	}
-	for i := 0; i <= len(t.CMore); i++ {
+	for i, credit := range result.CMovements() {
 		effect := result.CAt(i)
 		if effect.DeployID != a.TxID {
 			continue
 		}
 		part := t.CPart(i)
-		if err := r.applyCPart(part, effect, rules, a, owner, domain, v, k, priors[i]); err != nil {
+		if err := r.applyCPart(part, effect, rules, a, owner, domain, v, k, priors[i], credit); err != nil {
 			return err
 		}
 	}
@@ -335,14 +335,12 @@ func (r *cReplay) applyBasket(t *account.Transaction, result account.Result, rul
 	return nil
 }
 
-func (r *cReplay) applyCPart(t account.Transaction, effect *account.CEffect, rules account.Rules, a account.Asset, owner string, domain [32]byte, v txcore.CVerifier, k *PersonalKeys, coin *account.BasketCoin) error {
+func (r *cReplay) applyCPart(t account.Transaction, effect *account.CEffect, rules account.Rules, a account.Asset, owner string, domain [32]byte, v txcore.CVerifier, k *PersonalKeys, coin *account.BasketCoin, credit bool) error {
 	row := t.Confidential
-	debit := row.FromC && row.From == owner
-	credit := row.Destination == 0 && row.ToC && row.To == owner
-	if !debit && !credit {
+	if credit && row.To != owner || !credit && row.From != owner {
 		return nil
 	}
-	if debit && r.point != effect.Before {
+	if !credit && r.point != effect.Before {
 		return indexapi.ErrChanged
 	}
 	if row.Input == nil {
@@ -364,17 +362,11 @@ func (r *cReplay) applyCPart(t account.Transaction, effect *account.CEffect, rul
 		return err
 	}
 	if t.Operation == envelope.Mint {
-		if !credit || debit || delta.Amount.Cmp(a.Terms.MintAmount) != 0 ||
+		if !credit || delta.Amount.Cmp(a.Terms.MintAmount) != 0 ||
 			effect.Before != encryption.EmptyCommitment() || effect.Debit != effect.Before {
 			return indexapi.ErrChanged
 		}
 		r.pending = append(r.pending, cPending{effect.MatureAt, st, delta, effect.Credit})
-		return nil
-	}
-	if debit && credit {
-		if r.point != effect.Debit || r.point != effect.Credit || r.opening.Amount.Cmp(delta.Amount) < 0 {
-			return indexapi.ErrChanged
-		}
 		return nil
 	}
 	expected := effect.Debit
@@ -386,10 +378,47 @@ func (r *cReplay) applyCPart(t account.Transaction, effect *account.CEffect, rul
 		return err
 	}
 	if t.Operation == envelope.Burn {
-		if !debit || credit || !row.IsBurn() || r.burned.Add(r.burned, delta.Amount).Cmp(st.Cap) > 0 {
+		if credit || !row.IsBurn() || r.burned.Add(r.burned, delta.Amount).Cmp(st.Cap) > 0 {
 			return indexapi.ErrChanged
 		}
 	}
 	r.point, r.opening = expected, next
 	return nil
+}
+
+func (p *fullWitness) fundC(rules account.Rules, d *BasketCFunds, owner string, state account.StateView, read func(string) (cReplay, error)) error {
+	if owner == "" || len(d.Assets) == 0 || rules.CKey == "" || rules.UseC(d.Verifier) != nil {
+		return indexapi.ErrRequest
+	}
+	last := ""
+	for _, u := range d.Assets {
+		a, ok := state.Assets[u.Ticker]
+		if !ok || u.Ticker <= last || a.Terms.Precision != u.Precision || u.Amount == nil || u.Amount.Sign() <= 0 || u.Amount.BitLen() > 128 {
+			return indexapi.ErrRequest
+		}
+		last = u.Ticker
+		r, err := read(u.Ticker)
+		if err != nil {
+			return err
+		}
+		h := account.Holding{Owner: owner, DeployID: a.TxID}
+		if r.opening.Amount.Cmp(u.Amount) < 0 || state.Commitments[h] != r.point {
+			return indexapi.ErrRequest
+		}
+		p.debits = append(p.debits, txcore.BasketCDraft{Ticker: u.Ticker, Opening: r.opening, Amount: new(big.Int).Set(u.Amount)})
+	}
+	p.payer = owner
+	return nil
+}
+
+func (c *IndexClient) fundBTCC(ctx context.Context, p *fullWitness, rules account.Rules, s btcBasketSession, d *BasketCFunds, keys *PersonalKeys) error {
+	return p.fundC(rules, d, s.owner, s.state, func(name string) (cReplay, error) {
+		return c.btcCOpening(ctx, s, d.Verifier, keys, name, indexapi.MaxItems)
+	})
+}
+
+func (c *IndexClient) fundETHC(ctx context.Context, p *fullWitness, rules account.Rules, s ethBasketSession, d *BasketCFunds, keys *PersonalKeys) error {
+	return p.fundC(rules, d, s.owner, s.state, func(name string) (cReplay, error) {
+		return c.ethCOpening(ctx, s, d.Verifier, keys, name, indexapi.MaxItems)
+	})
 }

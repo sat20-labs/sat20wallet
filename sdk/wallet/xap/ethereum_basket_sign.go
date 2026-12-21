@@ -176,6 +176,15 @@ func (c *IndexClient) PrepareETHBasketJoint(ctx context.Context, wallets []*Host
 }
 
 func (c *IndexClient) prepareETHBasket(ctx context.Context, w *HostWallet, set *txcore.SemiVerifiers, q ETHBasketRequest, team *basketTeam) (*ETHBasketDraft, error) {
+	if !q.supportedModes() {
+		return nil, indexapi.ErrUnsupported
+	}
+	return c.buildETHBasket(ctx, w, set, q, team)
+}
+
+// Keep the wallet's mode policy at the entry point. The protocol builder
+// also serves the regtest fixtures for other issuers of signed originals.
+func (c *IndexClient) buildETHBasket(ctx context.Context, w *HostWallet, set *txcore.SemiVerifiers, q ETHBasketRequest, team *basketTeam) (*ETHBasketDraft, error) {
 	points := slices.Concat(q.Points, q.FPoints)
 	if q.DebitC != nil && q.Mint || q.DebitC == nil && !q.Mint && len(points)+len(q.Debit) == 0 || q.GasFee == nil || q.GasFee.Sign() <= 0 || q.GasFee.BitLen() > 128 {
 		return nil, indexapi.ErrRequest
@@ -375,9 +384,7 @@ func (c *IndexClient) prepareETHBasket(ctx context.Context, w *HostWallet, set *
 	if d := q.DebitC; d != nil {
 		s.state.CDomain = s.domain
 		s.state.Commitments = make(map[account.Holding][32]byte)
-		err = f.fundC(rules, d, s.owner, s.state, func(name string) (cReplay, error) {
-			return c.ethCOpening(ctx, s, d.Verifier, keys, name, indexapi.MaxItems)
-		})
+		err = c.fundETHC(ctx, &f, rules, s, d, keys)
 		if err != nil {
 			return nil, err
 		}

@@ -123,7 +123,7 @@ func (p *Manager) selectDevInputs(ctx context.Context, c *xap.IndexClient, k *tx
 	return q.chooseFunds(ctx, k, coins, item)
 }
 
-// Use only enrolled shapes, in the input order required by the signer.
+// Keep the input order required by the signer.
 // Prefer a sufficient single output, then fewer inputs and less change.
 // A merge is a separate explicit self-payment, never a side effect of send.
 func (q DevPrivatePay) chooseFunds(ctx context.Context, k *txcore.PlanKeys, coins []devCoin, item txcore.TieredPublicAsset) (devFunds, error) {
@@ -188,9 +188,10 @@ func (q DevPrivatePay) chooseFunds(ctx context.Context, k *txcore.PlanKeys, coin
 		return best, nil
 	}
 	native := q.Chain == account.PlanNativeChain
+	budget, universal := k.UniversalBudget()
 	if native && q.cross() && q.Mode == "T" && q.Target == "C" {
-		// Public predecessors are verified by the native signatures. Only
-		// the final net debit uses the C relation, independent of their count.
+		// Native T signatures bind the predecessors. The C proof sees only
+		// the net amount and does not depend on their count.
 		sum := new(big.Int)
 		for i, coin := range coins {
 			sum.Add(sum, coin.value)
@@ -198,6 +199,27 @@ func (q DevPrivatePay) chooseFunds(ctx context.Context, k *txcore.PlanKeys, coin
 				if err := consider(coins[:i+1]); err != nil {
 					return devFunds{}, err
 				}
+				break
+			}
+		}
+	} else if universal {
+		// Spend the largest confirmed holdings first. Input widths come from
+		// real predecessors. The small-key list never limits a valid payment.
+		shape := txcore.Shape{Operation: envelope.Transfer, Outputs: []int{1}}
+		sum := new(big.Int)
+		for i, coin := range coins {
+			shape.Inputs = append(shape.Inputs, coin.row.Entries)
+			if shape.Validate(budget) != nil {
+				break
+			}
+			sum.Add(sum, coin.value)
+			if i == 0 || !q.Merge && sum.Cmp(item.Amount) < 0 {
+				continue
+			}
+			if err := consider(coins[:i+1]); err != nil {
+				return devFunds{}, err
+			}
+			if !q.Merge && best.relation != "" {
 				break
 			}
 		}

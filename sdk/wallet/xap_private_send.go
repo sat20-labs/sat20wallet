@@ -150,6 +150,9 @@ func (p *Manager) PreviewDevPrivate(ctx context.Context, q DevPrivatePay, files 
 		q.Chain == btcDev && q.SatFee <= 0 || q.Chain != btcDev && q.SatFee != 0 {
 		return z, nil, "", indexapi.ErrRequest
 	}
+	if q.Mode != q.Target && q.Mode != "T" && q.Target != "T" {
+		return z, nil, "", indexapi.ErrUnsupported
+	}
 	s, c, k, w, err := p.privateSession(ctx, q.Instance, files, pin)
 	if err != nil {
 		return z, nil, "", err

@@ -262,9 +262,10 @@ export default defineConfig(({ command, mode }) => {
     const manifest = read('parameters.json', 1 << 20)
     if (crypto.createHash('sha256').update(manifest).digest('hex') !== proofs)
       throw new Error('Local XAP catalog digest mismatch')
-    for (const { Verifier } of JSON.parse(manifest.toString('utf8')).Keys) {
+    const catalog = JSON.parse(manifest.toString('utf8'))
+    for (const { Verifier } of catalog.Keys) {
       if (typeof Verifier !== 'string' || !/^[0-9a-f]{64}$/.test(Verifier)) throw new Error('Invalid verifier name')
-      read(Verifier + '.vk', 64 << 10)
+      read(Verifier + '.vk', catalog.Layouts.Universal ? 2 << 20 : 64 << 10)
     }
     return { proofs, files }
   }

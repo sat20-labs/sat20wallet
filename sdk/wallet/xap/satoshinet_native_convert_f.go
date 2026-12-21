@@ -46,6 +46,9 @@ func BuildNativeFConversion(v txcore.View, slots map[byte]uint32, prover *txcore
 	} else if toView != ([32]byte{}) {
 		tier = txcore.TierAssetHidden
 	}
+	if singlePrivateMode && tier != txcore.TierTransparent {
+		return nil, nil, indexapi.ErrUnsupported
+	}
 	fee, err := v.Policy.QuoteTiered(envelope.Transfer, v.Context.Chain, v.Height, []envelope.OutPoint{source.ID},
 		nativeSemiFeeInputs{source.ID: {Tier: txcore.TierFullyHidden, SpendChain: v.Context.Chain, Entries: source.Entries}},
 		[]txcore.TieredFeeRecord{{Tier: tier, SpendChain: v.Context.Chain, Entries: source.Entries}}, new(big.Int))
@@ -272,6 +275,9 @@ func (w *HostWallet) BuildNativeFMixed(v txcore.View, slots map[byte]uint32, pro
 	opening txcore.FullNativeOpening, owner *PersonalKeys, pay NativeSemiRecipient,
 	change *snwire.TxOut) (*snwire.NativeXAPSemiSpendFull, *big.Int, error) {
 	defer clear(pay.Opening.Seed[:])
+	if singlePrivateMode {
+		return nil, nil, indexapi.ErrUnsupported
+	}
 	if w == nil || nilWallet(w.backend) || w.backend.GetWalletId() != w.id || w.backend.GetSubAccount() != w.id.SubAccountId ||
 		prover == nil || owner == nil || owner.Universe != v.Context.Universe || len(previous) != 2 ||
 		pay.Opening.Index > 1 || !snscript.IsPayToTaproot(pay.PkScript) ||

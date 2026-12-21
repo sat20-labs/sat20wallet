@@ -80,7 +80,7 @@ const networks: Record<number, string> = { 2: 'Bitcoin', 258: 'SatoshiNet', 514:
 const chains = [props.chain, ...[2, 258, 514].filter(id => id !== props.chain)]
 const destination = ref(props.chain)
 const target = ref<XAPMode | 'T'>(props.mode === 'T' ? 'C' : props.mode)
-const modes = ['T', 'C', 'M', 'F'].filter(key => props.mode !== 'T' || key !== 'T')
+const modes = props.mode === 'T' ? ['C', 'M', 'F'] : [props.mode, 'T']
 function clearTarget() {
   to.value = ''
   edit()
@@ -110,7 +110,13 @@ async function prepare() {
     if (data?.issue) { issue.value = t('devWallet.' + data.issue); return }
     if (err || !data?.relation) throw new Error()
     const catalog = JSON.parse(atob(__XAP_DEV_VERIFY__.files['parameters.json']))
-    const bundle = catalog.Keys.find((row: { Relation: string }) => row.Relation === data.relation)?.Bundle
+    const entry = catalog.Keys.find((row: { Relation: string }) => row.Relation === data.relation)
+    if (!Number.isSafeInteger(entry?.BundleBytes) || entry.BundleBytes < 1) throw new Error()
+    if (entry.BundleBytes > 64 * 1024 * 1024) {
+      issue.value = t('devWallet.proofTooLarge')
+      return
+    }
+    const bundle = entry.Bundle
     if (!bundle || !/^[0-9a-f]{64}$/.test(bundle)) throw new Error()
     relation = data.relation
     fileName.value = bundle + '.params'

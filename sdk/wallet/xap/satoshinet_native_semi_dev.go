@@ -237,12 +237,12 @@ func (s *nativeSatFee) attach(inputs []*wire.TxIn, outputs []*wire.TxOut, prev [
 }
 
 // Single-layout builders keep the caller's supplied proof parameters.
-func fixedNativeProof(p *txcore.SemiVerifier) func(string) *txcore.SemiVerifier {
+func fixedNativeProof(p *txcore.SemiVerifier) func(txcore.SemiLayout) *txcore.SemiVerifier {
 	if p == nil {
 		return nil
 	}
-	return func(name string) *txcore.SemiVerifier {
-		if p.Relation() != name {
+	return func(layout txcore.SemiLayout) *txcore.SemiVerifier {
+		if p.Relation() != layout.Relation() {
 			return nil
 		}
 		return p
@@ -256,7 +256,13 @@ type nativeSemiInput struct {
 	opening *txcore.SemiOpening
 }
 
-func prepareNativeSemiPayment(v txcore.View, slots map[byte]uint32, lookup func(string) *txcore.SemiVerifier,
+func prepareNativeSemiPayment(v txcore.View, slots map[byte]uint32, lookup func(txcore.SemiLayout) *txcore.SemiVerifier,
+	sources []nativeSemiInput, gas *txcore.SemiPrevious, gasLock []byte, payments []NativeSemiRecipient,
+	sender [32]byte, sats *nativeSatFee, fixed int, burn bool) (*wire.NativeXAPFrame, []byte, error) {
+	return assembleSemiPayment(singlePrivateMode, v, slots, lookup, sources, gas, gasLock, payments, sender, sats, fixed, burn)
+}
+
+func assembleSemiPayment(singleMode bool, v txcore.View, slots map[byte]uint32, lookup func(txcore.SemiLayout) *txcore.SemiVerifier,
 	sources []nativeSemiInput, gas *txcore.SemiPrevious, gasLock []byte, payments []NativeSemiRecipient,
 	sender [32]byte, sats *nativeSatFee, fixed int, burn bool) (*wire.NativeXAPFrame, []byte, error) {
 	chain := v.Context.Chain
@@ -285,6 +291,7 @@ func prepareNativeSemiPayment(v txcore.View, slots map[byte]uint32, lookup func(
 	in := make(nativeSemiFeeInputs)
 	shape := txcore.Shape{Operation: envelope.Transfer}
 	var spends map[envelope.OutPoint]txcore.SemiOpening
+	var hasC, hasM bool
 	for j := range sources {
 		x := &sources[j]
 		source := &x.prev
@@ -303,6 +310,8 @@ func prepareNativeSemiPayment(v txcore.View, slots map[byte]uint32, lookup func(
 			if source.Output.Tier != txcore.TierAssetHidden || len(x.opening.Assets) != entries {
 				return nil, nil, indexapi.ErrRequest
 			}
+			hasC = hasC || source.Output.NativeTicker != ""
+			hasM = hasM || source.Output.NativeTicker == ""
 			if spends == nil {
 				spends = make(map[envelope.OutPoint]txcore.SemiOpening, len(sources))
 				defer clear(spends)
@@ -324,6 +333,13 @@ func prepareNativeSemiPayment(v txcore.View, slots map[byte]uint32, lookup func(
 	openings := make([]txcore.SemiOpening, 0, len(payments))
 	body := txcore.TieredTransfer{Context: v.Context, ExtraFee: new(big.Int)}
 	for i, payment := range payments {
+		if !payment.Transparent {
+			hasC = hasC || payment.PublicTicker
+			hasM = hasM || !payment.PublicTicker
+		}
+		if singleMode && hasC && hasM {
+			return nil, nil, indexapi.ErrUnsupported
+		}
 		opening := payment.Opening
 		if opening.Index != uint32(i) {
 			return nil, nil, indexapi.ErrRequest
@@ -469,7 +485,7 @@ func prepareNativeSemiPayment(v txcore.View, slots map[byte]uint32, lookup func(
 		change.Amount = rest
 		body.Outputs = append(body.Outputs, txcore.TieredTransferOutput{Tier: txcore.TierTransparent, SpendChain: gasChain, PublicCondition: gasCondition, PublicAssets: []txcore.TieredPublicAsset{change}})
 	}
-	prover := lookup(layout.Relation())
+	prover := lookup(layout)
 	if prover == nil {
 		return nil, nil, indexapi.ErrUnsupported
 	}

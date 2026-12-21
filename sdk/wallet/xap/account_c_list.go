@@ -140,8 +140,8 @@ func addCItem(t *account.Transaction, c account.CTransfer, ticker string, q *big
 
 // The prover and the ledger start from the same pinned snapshot. Keep the
 // intermediate opening local even when a ticker occurs more than once.
-// Each account can receive from another participant before its own
-// debit. Only the initial point goes in the ledger snapshot.
+// Advance only the debit side. No output, even to this signer, can
+// fund a later input of the same transaction.
 func proveCList(ctx context.Context, t account.Transaction, state account.StateView, genesis string, prover *txcore.CProver, keys *PersonalKeys, items []cProofItem, spends []cSpend, load func(owner, name string) (cReplay, error)) error {
 	if len(items) != len(t.CMore)+1 || len(spends) != len(items) {
 		return indexapi.ErrRequest
@@ -188,7 +188,6 @@ func proveCList(ctx context.Context, t account.Transaction, state account.StateV
 			continue
 		}
 		from := account.Holding{Owner: row.From, DeployID: a.TxID}
-		to := account.Holding{Owner: row.To, DeployID: a.TxID}
 		src := newCReplay()
 		var err error
 		if row.FromC {
@@ -218,10 +217,7 @@ func proveCList(ctx context.Context, t account.Transaction, state account.StateV
 		if err != nil {
 			return err
 		}
-		credit := row.Destination == 0 && row.ToC
-		debitNext := row.FromC && last[from] > i
-		creditNext := credit && last[to] > i
-		if !debitNext && !creditNext || row.FromC && credit && from == to {
+		if !row.FromC || last[from] <= i {
 			continue
 		}
 		delta, err := prover.Open(st, row.Receipt, spend.signer(keys).SenderRecovery, false)
@@ -232,34 +228,46 @@ func proveCList(ctx context.Context, t account.Transaction, state account.StateV
 		if err != nil {
 			return err
 		}
-		if debitNext {
-			point, err := encryption.SubCommitments(src.point, change)
-			if err != nil {
-				return err
-			}
-			src.opening, err = st.Advance(src.opening, delta, false, point)
-			if err != nil {
-				return err
-			}
-			src.point = point
-			cursors[from] = src
+		point, err := encryption.SubCommitments(src.point, change)
+		if err != nil {
+			return err
 		}
-		if creditNext {
-			dst, err := current(to, name)
-			if err != nil {
-				return err
-			}
-			point, err := encryption.AddCommitments(dst.point, change)
-			if err != nil {
-				return err
-			}
-			dst.opening, err = st.Advance(dst.opening, delta, true, point)
-			if err != nil {
-				return err
-			}
-			dst.point = point
-			cursors[to] = dst
+		src.opening, err = st.Advance(src.opening, delta, false, point)
+		if err != nil {
+			return err
 		}
+		src.point = point
+		cursors[from] = src
 	}
 	return nil
+}
+
+// The C request always involves C. Its optional basket input and
+// non-C private invoice fields represent direct private conversions.
+func (q BTCCRequest) supportedModes() bool {
+	if q.Input != nil || q.ToM != nil || q.ToETHM != nil || q.ToNativeM != nil ||
+		q.ToF != nil || q.ToETHF != nil || q.ToNativeF != nil {
+		return false
+	}
+	for _, item := range q.More {
+		if item.Input != nil || item.ToM != nil || item.ToETHM != nil || item.ToNativeM != nil ||
+			item.ToF != nil || item.ToETHF != nil || item.ToNativeF != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (q ETHCRequest) supportedModes() bool {
+	if q.Input != nil || q.ToM != nil || q.ToBTCM != nil || q.ToNativeM != nil ||
+		q.ToF != nil || q.ToBTCF != nil || q.ToNativeF != nil {
+		return false
+	}
+	for _, item := range q.More {
+		if item.Input != nil || item.ToM != nil || item.ToBTCM != nil || item.ToNativeM != nil ||
+			item.ToF != nil || item.ToBTCF != nil || item.ToNativeF != nil {
+			return false
+		}
+	}
+	return true
 }

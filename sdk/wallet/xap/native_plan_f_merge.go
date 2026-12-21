@@ -82,6 +82,11 @@ func (c *IndexClient) SignNativeFJoint(ctx context.Context, wallets []*HostWalle
 		return nil, indexapi.ErrRequest
 	}
 	q := approvals[0]
+	modes := paymentModes{f: true}
+	modes.nativePayments(q.Payments)
+	if !modes.supported() {
+		return nil, indexapi.ErrUnsupported
+	}
 	if len(q.Parts) != len(wallets) || q.Fee == nil || q.Fee.Sign() < 0 || q.Fee.BitLen() > 128 || q.Fee.Sign() == 0 && (q.SatFee == 0 || q.Gas != nil) ||
 		q.SatFee < 0 || (q.SatFee == 0) != (len(q.SatInputs) == 0) || len(q.Additional) > envelope.MaxTxOutputs-len(q.Payments) {
 		return nil, indexapi.ErrRequest
@@ -194,6 +199,10 @@ func (c *IndexClient) SignNativeFJoint(ctx context.Context, wallets []*HostWalle
 				if e != nil {
 					return nil, e
 				}
+				if !modes.nativeInput(row) {
+					clear(open.Seed[:])
+					return nil, indexapi.ErrUnsupported
+				}
 				plan.prev[j] = row
 				spends[j] = txcore.BasketSpend{Seed: open.Seed, Assets: open.Assets}
 				clear(open.Seed[:])
@@ -270,16 +279,6 @@ type fMergePlan struct {
 	payments []NativeMPayment
 	ordinary []txcore.SemiPrevious
 	signers  []*HostWallet
-}
-
-func (t NativeMPayment) nativeTier() txcore.DisclosureTier {
-	if t.ToT != "" {
-		return txcore.TierTransparent
-	}
-	if t.PublicTicker {
-		return txcore.TierAmountHidden
-	}
-	return txcore.TierAssetHidden
 }
 
 func (plan *fMergePlan) allocatePayments(total basketAmounts, rows []NativeMPayment) error {

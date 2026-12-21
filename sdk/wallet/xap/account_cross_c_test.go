@@ -19,6 +19,7 @@ import (
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accountbtc"
 	"github.com/sat20-labs/xaplib/accounteth"
+	"github.com/sat20-labs/xaplib/encryption"
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/txcore"
@@ -29,24 +30,9 @@ import (
 // Both native credits can fund the same local spend.
 func TestAccountCrossC(t *testing.T) {
 	ctx := t.Context()
-	params, pin, err := txcore.PrepareCDevelopment(liveBudget)
-	planOK(t, err)
-	p, err := txcore.LoadCDevelopment(liveBudget, params, pin)
-	planOK(t, err)
-	reveal := txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{{Tier: txcore.TierAssetHidden, Entries: 1}}, Transparent: []int{1}}
-	firstSpend := txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{{Tier: txcore.TierAmountHidden, Entries: 1}}, Transparent: []int{1}}
-	localC := txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{{Tier: txcore.TierTransparent, Entries: 1}}, Groups: [][]int{{1}}, CGroups: []int{0}}
-	localM := localC
-	localM.CGroups = nil
-	splitC := txcore.SemiLayout{Inputs: firstSpend.Inputs, Groups: [][]int{{1}, {1}}, CGroups: []int{1}}
-	splitLocal := splitC
-	splitLocal.Inputs = reveal.Inputs
-	tReturn := localM
-	tReturn.Transparent = []int{1}
-	publicC := reveal
-	publicC.Groups, publicC.CGroups = [][]int{{1}}, []int{0}
-	set := basketParameters(t, reveal, firstSpend, localC, localM, splitC, splitLocal, tReturn, publicC)
-	r := planBasketsWithin(t, 8*time.Minute, nil, 1, newPlanPOS(t), "", set, set, &p.CVerifier, planFullKeys(t))
+	k := paymentKeys(t)
+	p := k.Prover
+	r := paymentPlan(t, k, 8*time.Minute)
 	n, f := r.native, r.f
 	n.confirm(t, r.replay(t))
 	r.replay(t)
@@ -95,14 +81,29 @@ func TestAccountCrossC(t *testing.T) {
 		q.Ticker, q.Amount, q.GasFee = "gas", acctGas(amount), acctGas(fee)
 		q.Funding = []xap.BitcoinFeeInput{{PreviousTransaction: r.spend.prev, OutputIndex: r.spend.vout}}
 		q.Budget = xap.BitcoinFeeBudget{FeeSat: acctHostFee, MaxFeeSat: acctHostFee}
-		if q.FromC && (h == 117 || h == 119) {
+		if q.FromC && (h == 117 || h == 118) {
 			short := q
 			short.GasFee = acctGas(fee - 1)
 			if bad, err := r.c.SignBTCC(ctx, wallet(), p, short); bad != nil || !errors.Is(err, xap.ErrBTCAccountPreflight) {
 				t.Fatalf("underpriced cross-chain payment: %v", err)
 			}
 		}
-		signed, err := r.c.SignBTCC(ctx, wallet(), p, q)
+		if h == 118 {
+			// The two foreign outputs total 600. A self-payment leaving
+			// only 599 available must not finance the last output.
+			short := q
+			short.Amount = acctGas(1001 + extraF)
+			if bad, err := r.c.SignBTCC(ctx, wallet(), p, short); bad != nil || !errors.Is(err, xap.ErrBTCAccountPreflight) {
+				t.Fatalf("same-transaction BTC C credit financed a debit: %v", err)
+			}
+		}
+		var signed *xap.SignedBTCAccount
+		var err error
+		if q.Input != nil || slices.ContainsFunc(q.More, func(row xap.BTCCPayment) bool { return row.ToNativeF != nil }) {
+			signed, err = r.c.ProtocolBTCC(t, wallet(), p, q)
+		} else {
+			signed, err = r.c.SignBTCC(ctx, wallet(), p, q)
+		}
 		planOK(t, err)
 		if len(q.More) > 0 || q.ToNativeM != nil || q.ToNativeC != nil || q.ToETHC != nil || q.ToETHM != nil || q.ToETH != ([20]byte{}) || len(q.ToNative) != 0 || q.ToNativeF != nil {
 			host, err := indexapi.ReadBTCOriginal(signed.HostTxID(), signed.Bytes())
@@ -118,14 +119,19 @@ func TestAccountCrossC(t *testing.T) {
 		return event
 	}
 	btc(xap.BTCCRequest{ToC: &invoice}, 116, 7700+extraF, 20)
-	// Slot 0 is a local self-payment. It neither exports nor changes
-	// the next proof's starting point. It still costs one C output.
+	// Slot zero is a local self-payment. Its debit is visible to every
+	// later proof, its credit only to subsequent transactions.
 	checkSelf := func(r account.Result, count int) {
 		t.Helper()
 		e := r.CAt(0)
 		if !r.Accepted() || len(r.Changes) != 1 || len(r.CExtras) != count || e == nil || !e.Transfer.FromC || !e.Transfer.ToC ||
-			e.Transfer.Destination != 0 || e.Transfer.From != e.Transfer.To || e.Before != e.Debit || e.Credit != e.Before {
+			e.Transfer.Destination != 0 || e.Transfer.From != e.Transfer.To || e.Before == e.Debit {
 			t.Fatal("wrong local C self-payment or repeated fee")
+		}
+		debit, err := encryption.SubCommitments(e.Before, e.Transfer.Receipt.Delta)
+		planOK(t, err)
+		if debit != e.Debit {
+			t.Fatal("self-payment omitted its debit")
 		}
 		prev := e
 		for i := 1; i <= count; i++ {
@@ -136,15 +142,20 @@ func TestAccountCrossC(t *testing.T) {
 			}
 			prev = x
 		}
+		credit, err := encryption.AddCommitments(prev.Debit, e.Transfer.Receipt.Delta)
+		planOK(t, err)
+		if credit != e.Credit {
+			t.Fatal("self-payment credited before the last debit")
+		}
 	}
 	toEth := btc(xap.BTCCRequest{FromC: true, ToC: &invoice, More: []xap.BTCCPayment{
 		{Ticker: "gas", FromC: true, ToETH: r.g.payer, Amount: acctGas(6100)},
 	}}, 117, 1, cost+10)
-	toNative := btc(xap.BTCCRequest{FromC: true, ToNative: f.script}, 118, 1000+extraF, cost)
 	cETH := btc(xap.BTCCRequest{FromC: true, ToC: &invoice, More: []xap.BTCCPayment{
 		{Ticker: "gas", FromC: true, ToETHC: &code, Amount: acctGas(250)},
 		{Ticker: "gas", FromC: true, ToETHC: &code, Amount: acctGas(350)},
-	}}, 119, 1, 20+3*10+2*wantCrossFee)
+	}}, 118, 1, 20+3*10+2*wantCrossFee)
+	toNative := btc(xap.BTCCRequest{FromC: true, ToNative: f.script}, 119, 1000+extraF, cost)
 	tETH := btc(xap.BTCCRequest{ToETHC: &code}, 120, 300, toC)
 	checkSelf(cETH.Result, 2)
 	if cETH.Result.CAt(1).Transfer.Destination != accounteth.Chain || cETH.Result.CAt(2).Transfer.Destination != accounteth.Chain ||
@@ -253,8 +264,21 @@ func TestAccountCrossC(t *testing.T) {
 	eth := func(q xap.ETHCRequest, nonce uint64, amount, fee int64) indexapi.ETHEvent {
 		t.Helper()
 		q.Ticker, q.Amount, q.GasFee = "gas", acctGas(amount), acctGas(fee)
+		if nextETH == 132 {
+			short := q
+			short.Amount = acctGas(101) // only 600 available for 101 + 500
+			if bad, err := r.c.PrepareETHC(ctx, wallet(), p, short); bad != nil || !errors.Is(err, indexapi.ErrRequest) {
+				t.Fatalf("same-transaction ETH C credit financed a debit: %v", err)
+			}
+		}
 		w := wallet()
-		d, err := r.c.PrepareETHC(ctx, w, p, q)
+		var d *xap.ETHBasketDraft
+		var err error
+		if q.Input != nil || q.ToNativeF != nil {
+			d, err = r.c.ProtocolETHC(t, w, p, q)
+		} else {
+			d, err = r.c.PrepareETHC(ctx, w, p, q)
+		}
 		planOK(t, err)
 		signed, err := w.SignETHBasket(ctx, r.c, r.g.network, d, ethMBudget(nonce))
 		planOK(t, err)
@@ -268,14 +292,14 @@ func TestAccountCrossC(t *testing.T) {
 		return r.sendETHM(t, signed, height, fee, true)
 	}
 	toBTC := eth(xap.ETHCRequest{FromC: true, Target: r.x.Chain, PkScript: f.script}, 0, 800, cost)
-	local := eth(xap.ETHCRequest{FromC: true, Target: account.PlanNativeChain, PkScript: f.script}, 1, 100, cost)
 	checkDebit(toBTC.Result, 800, r.x.Chain)
-	checkDebit(local.Result, 100, account.PlanNativeChain)
-	check(r, 0, 900, 1000+extraF, 600, -600, 4050)
-	eth(xap.ETHCRequest{ToC: &code}, 2, 500, 20)
+	check(r, 0, 800, 1000+extraF, 600, -500, 6100-cost)
+	eth(xap.ETHCRequest{ToC: &code}, 1, 500, 20)
 	cBTC := eth(xap.ETHCRequest{FromC: true, ToC: &code, More: []xap.ETHCPayment{
 		{Ticker: "gas", FromC: true, ToBTCC: &invoice, Amount: acctGas(500)},
-	}}, 3, 1, hidden+10)
+	}}, 2, 1, hidden+10)
+	local := eth(xap.ETHCRequest{FromC: true, Target: account.PlanNativeChain, PkScript: f.script}, 3, 100, cost)
+	checkDebit(local.Result, 100, account.PlanNativeChain)
 	checkSelf(cBTC.Result, 1)
 	if out := cBTC.Result.CAt(1).Transfer; !out.ToC || out.Destination != r.x.Chain {
 		t.Fatal("wrong confidential BTC target")
@@ -415,10 +439,10 @@ func TestAccountCrossC(t *testing.T) {
 	codeF, err := r.c.NativeFRecipient(ctx, wallet())
 	planOK(t, err)
 	beforeSweep := n.submits.Load()
-	if bad, e := r.c.SignNativeF(ctx, wallet(), xap.NativeFRequest{Source: fromBTC, ToF: &codeF}); bad != nil || !errors.Is(e, txcore.ErrProfile) {
+	if bad, e := r.c.FixtureNativeF(t, wallet(), xap.NativeFRequest{Source: fromBTC, ToF: &codeF}); bad != nil || !errors.Is(e, txcore.ErrProfile) {
 		t.Fatalf("65 GAS cannot fund a 70 GAS conversion: %v", e)
 	}
-	sweep, err := r.c.SignNativeF(ctx, wallet(), xap.NativeFRequest{Source: fromETH, ToF: &codeF})
+	sweep, err := r.c.FixtureNativeF(t, wallet(), xap.NativeFRequest{Source: fromETH, ToF: &codeF})
 	planOK(t, err)
 	nativeCtx := wire.NativeXAPContext{Universe: r.x.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
 	swept, _, err := wire.ParseNativeXAPSpendFull(sweep.FullBytes(), nativeCtx, wire.TxVersion, acctMaxData)
@@ -859,7 +883,7 @@ func TestAccountCrossC(t *testing.T) {
 	registered := wire.OutPoint{Hash: reg.TxHash()}
 	// Exercise the external C credit statement before spending the same
 	// deposit to C. The two live F departures below spend local C and M.
-	trial, err := r.c.SignNativeF(ctx, wallet(), toRemoteF(registered))
+	trial, err := r.c.FixtureNativeF(t, wallet(), toRemoteF(registered))
 	planOK(t, err)
 	draftF, _, err := wire.ParseNativeXAPSpendFull(trial.FullBytes(), nativeCtx, wire.TxVersion, acctMaxData)
 	planOK(t, err)
@@ -890,21 +914,21 @@ func TestAccountCrossC(t *testing.T) {
 	if dRest.Inputs[tChange].Output == nil || dRest.BTCAt != dT.BTCAt {
 		t.Fatal("T change did not fund the next C arrival in the same window")
 	}
-	if wrong, e := r.c.SignNativeToETHC(ctx, wallet(), p, hiddenOutput, code, part(6)...); e == nil || wrong != nil {
+	if wrong, e := r.c.ProtocolETHCExit(t, wallet(), p, hiddenOutput, code, part(6)...); e == nil || wrong != nil {
 		t.Fatal("signed more than the M predecessor")
 	}
 	changeM := payPartF(hiddenOutput, "", 4, dE.ETHAt)
-	fromM, err := r.c.SignNativeToETHC(ctx, wallet(), p, changeM, code, part(2)...)
+	fromM, err := r.c.ProtocolETHCExit(t, wallet(), p, changeM, code, part(2)...)
 	planOK(t, err)
 	dM, refM := privatePart(fromM, changeM, "", 2)
-	sweepM, err := r.c.SignNativeToETHC(ctx, wallet(), p, refM, code)
+	sweepM, err := r.c.ProtocolETHCExit(t, wallet(), p, refM, code)
 	planOK(t, err)
 	endM := confirm(sweepM, 0)
 	if endB.Inputs[refB].Output == nil || endE.Inputs[changeC].Output == nil || endM.Inputs[refM].Output == nil ||
 		endB.BTCAt != dB.BTCAt || endE.ETHAt != dE.ETHAt || endM.ETHAt != dM.ETHAt {
 		t.Fatal("private return did not fund the next payment in the same window")
 	}
-	fromF, err := r.c.SignNativeToBTCC(ctx, wallet(), p, combined, invoice, part(4)...)
+	fromF, err := r.c.ProtocolBTCCExit(t, wallet(), p, combined, invoice, part(4)...)
 	planOK(t, err)
 	stacks := fromF.InputWitnesses()
 	if len(stacks) != 1 || len(stacks[0]) != 1 || len(stacks[0][0]) != 32 {
@@ -928,7 +952,7 @@ func TestAccountCrossC(t *testing.T) {
 	if len(foreignReturn.Outputs) != 0 {
 		t.Fatal("another wallet claimed F change")
 	}
-	sweepF, err := r.c.SignNativeToBTCC(ctx, wallet(), p, refF, invoice)
+	sweepF, err := r.c.ProtocolBTCCExit(t, wallet(), p, refF, invoice)
 	planOK(t, err)
 	endFC := confirm(sweepF, 0)
 	if endFC.Inputs[refF].Full == nil || endFC.BTCAt != dF.BTCAt {
@@ -1074,7 +1098,7 @@ func TestAccountCrossC(t *testing.T) {
 	const ethReturn = mReturn + 50 + 10 + 25                            // one more M input, C credit and M change
 	const ethFunding = 1300 + 2*mOut + 23 + 83 + ethReturn + 2 + 60 + 2 // 2 GAS went to the other wallet's F outputs
 	height := int(dB.BTCAt) + 1
-	btc(xap.BTCCRequest{ToC: &invoice}, height+1, 266+ethFunding+19+79, 20)
+	btc(xap.BTCCRequest{ToC: &invoice}, height+1, 267+ethFunding+19+79, 20)
 	localCode, err := wallet().AccountFRecipient(r.x)
 	planOK(t, err)
 	cfB := btc(xap.BTCCRequest{FromC: true, ToC: &invoice, More: []xap.BTCCPayment{
@@ -1090,7 +1114,7 @@ func TestAccountCrossC(t *testing.T) {
 		cfB.Result.CAt(5).Transfer.Public.Cmp(acctGas(ethFunding)) != 0 || cfB.Result.CAt(6).Transfer.Public != nil {
 		t.Fatal("lost local F, ETH T or ETH M payment")
 	}
-	check(r, ethFunding, 0, 1175+extraF, 466+19+79, -158, 63)
+	check(r, ethFunding, 0, 1175+extraF, 467+19+79, -158, 63)
 	acctBlocks(t, f, 6)
 	acctReady(t, f, r.c, int64(height+8))
 	r.replay(t)
@@ -1368,9 +1392,9 @@ func TestAccountCrossC(t *testing.T) {
 		}
 	}
 	payB := btc(xap.BTCCRequest{Input: &account.CInput{Point: targetM.Point}, ToC: &invoice, More: []xap.BTCCPayment{
-		{Ticker: "gas", ToC: &invoice, Amount: acctGas(3)},
+		{Ticker: "gas", ToC: &invoice, Amount: acctGas(2)},
 	}}, int(inB.FirstSpend), 20, mReturn+25)
-	checkMixed(payB.Result, -3, 1, targetM.Point)
+	checkMixed(payB.Result, -2, 1, targetM.Point)
 	backM := payB.Result.Created[0]
 	if !backM.ValidTier(false) || backM.Previous.Num != 2 || backM.Previous.ID.Index != 1 || backM.Previous.ID.Hash.String() != payB.TxID {
 		t.Fatal("mixed BTC M return must use logical slot 2 and physical vout 1")
@@ -1382,7 +1406,7 @@ func TestAccountCrossC(t *testing.T) {
 			{Ticker: "gas", Input: &account.CInput{Point: ethPoint}, ToC: &code, Amount: acctGas(1)},
 			{Ticker: "gas", ToC: &code, Amount: acctGas(2)},
 		}}
-	if draft, err := r.c.PrepareETHC(ctx, wallet(), p, reqE); draft != nil || !errors.Is(err, indexapi.ErrRequest) {
+	if draft, err := r.c.ProtocolETHC(t, wallet(), p, reqE); draft != nil || !errors.Is(err, indexapi.ErrRequest) {
 		t.Fatalf("repeated ETH M input should fail before signing: %v", err)
 	}
 	reqE.More[0].Input.Point = localE
@@ -1501,7 +1525,7 @@ func TestAccountCrossC(t *testing.T) {
 	dueM := map[string]int64{}
 	var dueAt uint64
 	for i, value := range []int64{7, 5} {
-		send, e := r.c.SignNativeMToETH(ctx, wallet(), sourceC, partnerM, part(value)...)
+		send, e := r.c.ProtocolETHMExit(t, wallet(), sourceC, partnerM, part(value)...)
 		planOK(t, e)
 		row := submitD3(send)
 		if row.Inputs[sourceC].Output == nil || len(row.Outputs) != 2 || !row.Spent[0] || !row.Spendable(1) ||
@@ -1677,7 +1701,7 @@ func TestAccountCrossC(t *testing.T) {
 	planOK(t, err)
 	start := wire.OutPoint{Hash: beginF.TxHash()}
 	feeShort := xap.NativeFRequest{Source: start, ToF: &otherF, Assets: part(421)}
-	if bad, e := r.c.SignNativeF(ctx, wallet(), feeShort); bad != nil || !errors.Is(e, indexapi.ErrRequest) {
+	if bad, e := r.c.FixtureNativeF(t, wallet(), feeShort); bad != nil || !errors.Is(e, indexapi.ErrRequest) {
 		t.Fatalf("C principal short of payment and return fee: %v", e)
 	}
 	paySelectedF := func(src wire.OutPoint, value, cost int64) wire.OutPoint {

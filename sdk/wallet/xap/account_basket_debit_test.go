@@ -22,7 +22,6 @@ import (
 // external chain. Keep the same allocation for BTC F and ETH M. Spend
 // each output, including a native C credit between two local recipients.
 func TestAccountBasketDebit(t *testing.T) {
-	ctx := t.Context()
 	t1 := txcore.BasketRow{Tier: txcore.TierTransparent, Entries: 1}
 	c1 := txcore.BasketRow{Tier: txcore.TierAmountHidden, Entries: 1}
 	m1 := txcore.BasketRow{Tier: txcore.TierAssetHidden, Entries: 1}
@@ -49,6 +48,11 @@ func TestAccountBasketDebit(t *testing.T) {
 	p, err := txcore.LoadCDevelopment(liveBudget, params, pin)
 	planOK(t, err)
 	r := planBaskets(t, nil, 1, newPlanPOS(t), "", set, set, &p.CVerifier)
+	runBasketDebit(t, r, set, p, nil)
+}
+
+func runBasketDebit(t *testing.T, r *planChainRun, set *txcore.SemiVerifiers, p *txcore.CProver, cold func()) {
+	ctx := t.Context()
 	f, n := r.f, r.native
 	wallet := func() *xap.HostWallet {
 		w, e := xap.NewHostWallet(f.root, 0)
@@ -126,7 +130,7 @@ func TestAccountBasketDebit(t *testing.T) {
 	debit := &xap.BasketCFunds{Assets: units(30, 10), Verifier: p.CVerifier}
 	req := xap.BTCBasketRequest{DebitC: debit, Funding: host(), Budget: budget, GasFee: acctGas(70),
 		Outputs: []xap.BTCBasketRecipient{{ToF: &full, Assets: units(30, 10)}}}
-	b, err = r.c.SignBTCBasket(ctx, wallet(), set, req)
+	b, err = r.c.ProtocolBTCBasket(t, wallet(), set, req)
 	planOK(t, err)
 	paid := payBTC(b, 137, 70)
 	// Replace the C debit with an empty block, then mine the same signed
@@ -154,7 +158,7 @@ func TestAccountBasketDebit(t *testing.T) {
 		!reflect.DeepEqual(repeat.Result, paid.Result) {
 		t.Fatal("re-inclusion changed the C debit identity, fee or F receipt")
 	}
-	d, err = r.c.PrepareETHBasket(ctx, wallet(), set, xap.ETHBasketRequest{DebitC: debit, ToM: &eth, Assets: units(30, 10), GasFee: acctGas(45)})
+	d, err = r.c.ProtocolETHBasket(t, wallet(), set, xap.ETHBasketRequest{DebitC: debit, ToM: &eth, Assets: units(30, 10), GasFee: acctGas(45)})
 	planOK(t, err)
 	received := payETH(d, 131, 45)
 	checkDebit := func(res account.Result, hidden bool, fee int64) envelope.OutPoint {
@@ -193,7 +197,7 @@ func TestAccountBasketDebit(t *testing.T) {
 	native, err := r.c.NativeMInvoice(ctx, wallet())
 	planOK(t, err)
 	const splitFee = 100 + 5 + 10 + 25 + 50 + wantCrossFee
-	b, err = r.c.SignBTCBasket(ctx, wallet(), set, xap.BTCBasketRequest{FPoints: []envelope.OutPoint{fPoint},
+	b, err = r.c.ProtocolBTCBasket(t, wallet(), set, xap.BTCBasketRequest{FPoints: []envelope.OutPoint{fPoint},
 		Funding: host(), Budget: budget, GasFee: acctGas(splitFee), Outputs: []xap.BTCBasketRecipient{
 			{ToT: f.addr, Assets: units(1, 0)}, {ToNativeC: &native, Assets: units(27, 0)}, {ToM: &btc, Assets: units(2, 0)},
 		}})
@@ -238,6 +242,9 @@ func TestAccountBasketDebit(t *testing.T) {
 	}
 	refund := payNativeM(t, r, wallet(), use, 25)
 	r.dir = t.TempDir()
+	if cold != nil {
+		cold()
+	}
 	r.reopenNative(t)
 	checkC(70, 40)
 	nativeT, err := r.c.NativeTOutputs(ctx, f.addr, nil, 2)

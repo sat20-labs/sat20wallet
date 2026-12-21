@@ -46,8 +46,17 @@ type NativeFRequest struct {
 }
 
 func (c *IndexClient) SignNativeF(ctx context.Context, w *HostWallet, q NativeFRequest) (signed *wire.NativeXAPFrame, err error) {
+	return c.buildNativeF(ctx, w, q, paymentModes.supported)
+}
+
+func (c *IndexClient) buildNativeF(ctx context.Context, w *HostWallet, q NativeFRequest, accept func(paymentModes) bool) (signed *wire.NativeXAPFrame, err error) {
 	p := c.semi.Full()
 	if p == nil {
+		return nil, indexapi.ErrUnsupported
+	}
+	modes := paymentModes{f: true, m: q.ToM != nil, c: q.ToC != nil}
+	modes.nativePayments(q.Payments)
+	if !accept(modes) {
 		return nil, indexapi.ErrUnsupported
 	}
 	burn := len(q.Destroy) > 0
@@ -120,6 +129,9 @@ func (c *IndexClient) SignNativeF(ctx context.Context, w *HostWallet, q NativeFR
 		return nil, indexapi.ErrNotReady
 	}
 	src := status.Outputs[op.Index]
+	if !modes.recordInput(src) || !accept(modes) {
+		return nil, indexapi.ErrUnsupported
+	}
 	if src.Output == nil || (burn || q.ToF == nil) && src.Full == nil {
 		return nil, indexapi.ErrUnsupported
 	}
@@ -322,7 +334,9 @@ func (c *IndexClient) SignNativeF(ctx context.Context, w *HostWallet, q NativeFR
 		return nil, indexapi.ErrChanged
 	}
 	wide := txcore.FundedFKind(src.Full.Entries) == 0
-	if burn || len(q.MoreInputs) != 0 || q.SatFee > 0 || len(q.Payments) > 0 || len(q.Additional) > 1 ||
+	// The general local builder can sweep an F input to an addressed output.
+	// Explicit allocations retain their existing physical change order.
+	if q.ToM != nil && len(q.Assets) == 0 || burn || len(q.MoreInputs) != 0 || q.SatFee > 0 || len(q.Payments) > 0 || len(q.Additional) > 1 ||
 		q.ToC != nil && len(q.Assets) == 0 && src.Full.Entries > 1 ||
 		wide && (q.ToF != nil && q.Gas != nil || q.ToF == nil) {
 		return c.mergeNativeF(ctx, w, v, book.View, src, opening, q, keys, txcore.BasketReceipt{Recipient: target, Seed: seed.Seed, Assets: q.Assets})

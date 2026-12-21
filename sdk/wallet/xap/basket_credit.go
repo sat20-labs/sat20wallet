@@ -23,31 +23,6 @@ type BasketCFunds struct {
 func (*BasketCFunds) String() string   { return "<XAP C principal>" }
 func (*BasketCFunds) GoString() string { return "<XAP C principal>" }
 
-func (p *fullWitness) fundC(rules account.Rules, d *BasketCFunds, owner string, state account.StateView, read func(string) (cReplay, error)) error {
-	if owner == "" || len(d.Assets) == 0 || rules.CKey == "" || rules.UseC(d.Verifier) != nil {
-		return indexapi.ErrRequest
-	}
-	last := ""
-	for _, u := range d.Assets {
-		a, ok := state.Assets[u.Ticker]
-		if !ok || u.Ticker <= last || a.Terms.Precision != u.Precision || u.Amount == nil || u.Amount.Sign() <= 0 || u.Amount.BitLen() > 128 {
-			return indexapi.ErrRequest
-		}
-		last = u.Ticker
-		r, err := read(u.Ticker)
-		if err != nil {
-			return err
-		}
-		h := account.Holding{Owner: owner, DeployID: a.TxID}
-		if r.opening.Amount.Cmp(u.Amount) < 0 || state.Commitments[h] != r.point {
-			return indexapi.ErrRequest
-		}
-		p.debits = append(p.debits, txcore.BasketCDraft{Ticker: u.Ticker, Opening: r.opening, Amount: new(big.Int).Set(u.Amount)})
-	}
-	p.payer = owner
-	return nil
-}
-
 // Do not silently convert an oversized account debit to private
 // change. Only selected M/F predecessors may supply that remainder.
 func basketChangeCovered(left []txcore.SemiEntry, spends map[envelope.OutPoint]txcore.SemiOpening) bool {

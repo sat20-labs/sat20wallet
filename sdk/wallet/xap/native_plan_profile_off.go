@@ -5,5 +5,6 @@ package xap
 type nativePlanProfile struct{}
 
 const planSingleExit = false
+const singlePrivateMode = false
 
 func newPlanProfile() nativePlanProfile { return nativePlanProfile{} }

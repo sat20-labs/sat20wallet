@@ -4,6 +4,7 @@ package xap_test
 
 import (
 	"encoding/hex"
+	"errors"
 	"math/big"
 	"reflect"
 	"slices"
@@ -31,73 +32,8 @@ import (
 // The ETH leg routes T principal only after the BTC baskets have closed.
 func TestAccountBasketFull(t *testing.T) {
 	ctx := t.Context()
-	var verifiers []*txcore.SemiVerifier
-	t1, t2 := txcore.BasketRow{Tier: txcore.TierTransparent, Entries: 1}, txcore.BasketRow{Tier: txcore.TierTransparent, Entries: 2}
-	f1, f2 := txcore.BasketRow{Tier: txcore.TierFullyHidden, Entries: 1}, txcore.BasketRow{Tier: txcore.TierFullyHidden, Entries: 2}
-	m1 := txcore.BasketRow{Tier: txcore.TierAssetHidden, Entries: 1}
-	m2 := txcore.BasketRow{Tier: txcore.TierAssetHidden, Entries: 2}
-	c1 := txcore.BasketRow{Tier: txcore.TierAmountHidden, Entries: 1}
-	m3 := txcore.BasketRow{Tier: txcore.TierAssetHidden, Entries: 3}
-	f3 := txcore.BasketRow{Tier: txcore.TierFullyHidden, Entries: 3}
-	for _, l := range []txcore.BasketLayout{
-		{CDebits: 2, Outputs: []txcore.BasketRow{m2}},
-		{CDebits: 2, Outputs: []txcore.BasketRow{f2}},
-		{CDebits: 1, Inputs: []txcore.BasketRow{t1}, Outputs: []txcore.BasketRow{m2}},
-		{CDebits: 1, Inputs: []txcore.BasketRow{t1}, Outputs: []txcore.BasketRow{f2}},
-		{CDebits: 1, Inputs: []txcore.BasketRow{m1}, Outputs: []txcore.BasketRow{c1, m1}},
-		{CDebits: 1, Inputs: []txcore.BasketRow{f1}, Outputs: []txcore.BasketRow{t1}},
-		{CDebits: 1, Inputs: []txcore.BasketRow{m2}, Outputs: []txcore.BasketRow{m2}},
-		{CDebits: 1, Inputs: []txcore.BasketRow{f2}, Outputs: []txcore.BasketRow{t1, c1, m1, f1}},
-		{CDebits: 2, Inputs: []txcore.BasketRow{t1, m1, f1}, Outputs: []txcore.BasketRow{t1, c1, m1, f1}},
-		{Inputs: []txcore.BasketRow{m1}, Outputs: []txcore.BasketRow{c1, m1}},
-		{Inputs: []txcore.BasketRow{f1}, Outputs: []txcore.BasketRow{c1, f1}},
-		{Inputs: []txcore.BasketRow{m1}, Outputs: []txcore.BasketRow{c1}},
-		{Inputs: []txcore.BasketRow{f1}, Outputs: []txcore.BasketRow{c1}},
-		{Inputs: []txcore.BasketRow{m2}, Outputs: []txcore.BasketRow{c1, c1, m2}},
-		{Inputs: []txcore.BasketRow{f2}, Outputs: []txcore.BasketRow{t1, c1, m1, f1}},
-		{Inputs: []txcore.BasketRow{m3}, Outputs: []txcore.BasketRow{c1, m3}},
-		{Inputs: []txcore.BasketRow{f3}, Outputs: []txcore.BasketRow{c1, f3}},
-		{Inputs: []txcore.BasketRow{t1}, Outputs: []txcore.BasketRow{f1}},
-		{Inputs: []txcore.BasketRow{t1, f1}, Outputs: []txcore.BasketRow{m1, f1}},
-		{Inputs: []txcore.BasketRow{t1, m1, f1}, Outputs: []txcore.BasketRow{f1}},
-		{Inputs: []txcore.BasketRow{t2}, Outputs: []txcore.BasketRow{f2}},
-		{Inputs: []txcore.BasketRow{f2}, Outputs: []txcore.BasketRow{f1, f2}},
-		{Inputs: []txcore.BasketRow{f2}, Outputs: []txcore.BasketRow{f2, f1, m1, t1}},
-		{Inputs: []txcore.BasketRow{m1, f1}, Outputs: []txcore.BasketRow{t1}},
-		{Inputs: []txcore.BasketRow{f1}, Outputs: []txcore.BasketRow{f1, f1, f1}},
-		{Inputs: []txcore.BasketRow{f1, f1, f1}, Outputs: []txcore.BasketRow{t1}},
-		{Inputs: []txcore.BasketRow{f1, f2}, Outputs: []txcore.BasketRow{t2}},
-		{Inputs: []txcore.BasketRow{f1}, Outputs: []txcore.BasketRow{t1}},
-		{Inputs: []txcore.BasketRow{f2}, Outputs: []txcore.BasketRow{t2}},
-		{Inputs: []txcore.BasketRow{f2}, Outputs: []txcore.BasketRow{m2}},
-		{Inputs: []txcore.BasketRow{m2}, Outputs: []txcore.BasketRow{f2}},
-		{Inputs: []txcore.BasketRow{f1}, Outputs: []txcore.BasketRow{m1, f1}},
-		{Inputs: []txcore.BasketRow{m1}, Outputs: []txcore.BasketRow{f1}},
-		// A private burn uses the same one- or two-asset layouts as
-		// a split, reserving the first F row for the destruction.
-		{Inputs: []txcore.BasketRow{m1}, Outputs: []txcore.BasketRow{f1, m1}},
-		{Inputs: []txcore.BasketRow{m2}, Outputs: []txcore.BasketRow{f1, m1}},
-		{Inputs: []txcore.BasketRow{m2}, Outputs: []txcore.BasketRow{f1, m2}},
-		{Inputs: []txcore.BasketRow{m2}, Outputs: []txcore.BasketRow{f2, m1}},
-		{Inputs: []txcore.BasketRow{m2}, Outputs: []txcore.BasketRow{f2, m2}},
-		{Inputs: []txcore.BasketRow{f2}, Outputs: []txcore.BasketRow{f2}},
-		{Inputs: []txcore.BasketRow{f2}, Outputs: []txcore.BasketRow{f1, f1}},
-		{Inputs: []txcore.BasketRow{f2}, Outputs: []txcore.BasketRow{f2, f1}},
-		{Inputs: []txcore.BasketRow{f2}, Outputs: []txcore.BasketRow{f2, f2}},
-		{Inputs: []txcore.BasketRow{f1, f1}, Outputs: []txcore.BasketRow{t1}},
-		{Inputs: []txcore.BasketRow{f1}, Outputs: []txcore.BasketRow{f1, f1}},
-		{Inputs: []txcore.BasketRow{f1}, Outputs: []txcore.BasketRow{f1}},
-	} {
-		v, err := txcore.NewAccountFDevelopment(l, liveBudget)
-		planOK(t, err)
-		verifiers = append(verifiers, v)
-	}
-	set, err := txcore.NewSemiVerifiers(verifiers...)
-	planOK(t, err)
-	params, pin, err := txcore.PrepareCDevelopment(liveBudget)
-	planOK(t, err)
-	prover, err := txcore.LoadCDevelopment(liveBudget, params, pin)
-	planOK(t, err)
+	k := paymentKeys(t)
+	set, prover := k.Set, k.Prover
 	r := planBasketsWithin(t, 3*time.Minute, nil, 1, newPlanPOS(t), "", nil, set, &prover.CVerifier)
 	f, g := r.f, r.g
 	const birch = "xapbirch"
@@ -379,7 +315,7 @@ func TestAccountBasketFull(t *testing.T) {
 		if fromF {
 			q.FPoints, q.Points = q.Points, nil
 		}
-		signed, err := r.c.SignBTCBasket(ctx, alice(), set, q)
+		signed, err := r.c.ProtocolBTCBasket(t, alice(), set, q)
 		planOK(t, err)
 		ev := sendAcct(t, f, r.c, signed, h)
 		checkAcctFee(t, ev, acctGas(fee), true)
@@ -415,7 +351,14 @@ func TestAccountBasketFull(t *testing.T) {
 	pay := func(w *xap.HostWallet, h uint64, fee int64, q xap.ETHBasketRequest) indexapi.ETHEvent {
 		t.Helper()
 		q.GasFee = acctGas(fee)
-		d, err := r.c.PrepareETHBasket(ctx, w, set, q)
+		hasM := len(q.Points) != 0 || q.ToM != nil || slices.ContainsFunc(q.Additional, func(out xap.ETHBasketRecipient) bool { return out.ToM != nil })
+		var d *xap.ETHBasketDraft
+		var err error
+		if hasM && (len(q.FPoints) != 0 || q.ToF != nil) {
+			d, err = r.c.ProtocolETHBasket(t, w, set, q)
+		} else {
+			d, err = r.c.PrepareETHBasket(ctx, w, set, q)
+		}
 		planOK(t, err)
 		nonce, err := indexapi.DecimalUint(d.Quote().Nonce)
 		planOK(t, err)
@@ -448,10 +391,10 @@ func TestAccountBasketFull(t *testing.T) {
 	tooMuch := second
 	tooMuch.Additional = slices.Clone(second.Additional)
 	tooMuch.Additional[2].Assets = units(11, 0)
-	if d, err := r.c.PrepareETHBasket(ctx, alice(), set, tooMuch); d != nil || err != indexapi.ErrRequest {
+	if d, err := r.c.ProtocolETHBasket(t, alice(), set, tooMuch); d != nil || err != indexapi.ErrRequest {
 		t.Fatalf("excess allocation in last receipt: %v", err)
 	}
-	if d, err := r.c.PrepareETHBasket(ctx, bob(), set, second); err == nil || d != nil {
+	if d, err := r.c.ProtocolETHBasket(t, bob(), set, second); err == nil || d != nil {
 		t.Fatal("foreign F opening accepted")
 	}
 	all := pay(alice(), 150, ethSplit, second)
@@ -462,7 +405,7 @@ func TestAccountBasketFull(t *testing.T) {
 		all.Result.Changes[1].Owner != bobAddress || all.Result.Changes[1].Delta.Cmp(acctGas(10)) != 0 {
 		t.Fatal("ETH F split lost a payee or identified an F recipient")
 	}
-	if d, err := r.c.PrepareETHBasket(ctx, alice(), set, second); err == nil || d != nil {
+	if d, err := r.c.ProtocolETHBasket(t, alice(), set, second); err == nil || d != nil {
 		t.Fatal("spent F output accepted")
 	}
 	left := restore(alice(), accounteth.Chain, 1, 70, 5).Outputs[0].Point
@@ -509,7 +452,7 @@ func TestAccountBasketFull(t *testing.T) {
 		t.Fatal("cold replay changed the additional M receipt")
 	}
 	back := xap.ETHBasketRequest{Points: []envelope.OutPoint{bobM}, FPoints: []envelope.OutPoint{paid}, ToT: g.payer, Assets: units(20, 0), GasFee: acctGas(bobRelease)}
-	if d, err := r.c.PrepareETHBasket(ctx, bob(), set, back); err == nil || d != nil {
+	if d, err := r.c.ProtocolETHBasket(t, bob(), set, back); err == nil || d != nil {
 		t.Fatal("private principal paid the T fee")
 	}
 	gas, err := alice().SignETHAccount(ctx, r.c, g.network, x, toBob, accounteth.Instruction{Operation: envelope.Transfer, Assets: units(bobRelease-10, 0), GasFee: acctGas(15)}, ethMBudget(2))
@@ -717,6 +660,9 @@ func TestAccountBasketFull(t *testing.T) {
 		toT
 		otherAsset
 	)
+	mixedC := func(in *account.CInput, route routeC) bool {
+		return in != nil || route == toM || route == toF || route == toOtherF || route == remoteF
+	}
 	var btcCF, ethCF string
 	sendBTC := func(height int, in *account.CInput, q, fee int64, route routeC) account.Result {
 		t.Helper()
@@ -741,7 +687,13 @@ func TestAccountBasketFull(t *testing.T) {
 		case toT:
 			req.FromC, req.ToT, req.ToC = true, f.addr, nil
 		}
-		signed, err := r.c.SignBTCC(ctx, alice(), prover, req)
+		var signed *xap.SignedBTCAccount
+		var err error
+		if mixedC(in, route) {
+			signed, err = r.c.ProtocolBTCC(t, alice(), prover, req)
+		} else {
+			signed, err = r.c.SignBTCC(ctx, alice(), prover, req)
+		}
 		planOK(t, err)
 		host, err := indexapi.ReadBTCOriginal(signed.HostTxID(), signed.Bytes())
 		planOK(t, err)
@@ -766,8 +718,15 @@ func TestAccountBasketFull(t *testing.T) {
 		case otherAsset:
 			req.Ticker = birch
 		case remoteF:
-			req.Ticker, req.FromC, req.Amount = cedar, true, big.NewInt(1)
+			// All six cedar units go to BTC. A seventh unit cannot be
+			// borrowed from this same transaction's self-payment.
+			req.FromC, req.Amount = true, big.NewInt(1)
 			req.More = []xap.ETHCPayment{{Ticker: cedar, FromC: true, Amount: big.NewInt(q), ToBTCF: &a}}
+			short := req
+			short.Ticker = cedar
+			if bad, err := r.c.ProtocolETHC(t, alice(), prover, short); bad != nil || !errors.Is(err, indexapi.ErrRequest) {
+				t.Fatalf("same-transaction C credit financed an F export: %v", err)
+			}
 		case remoteC:
 			req.ToC, req.ToBTCC = nil, &invoice
 		case toOtherC:
@@ -782,7 +741,13 @@ func TestAccountBasketFull(t *testing.T) {
 			req.FromC, req.ToT, req.ToC = true, g.payer, nil
 		}
 		w := alice()
-		d, err := r.c.PrepareETHC(ctx, w, prover, req)
+		var d *xap.ETHBasketDraft
+		var err error
+		if mixedC(in, route) {
+			d, err = r.c.ProtocolETHC(t, w, prover, req)
+		} else {
+			d, err = r.c.PrepareETHC(ctx, w, prover, req)
+		}
 		planOK(t, err)
 		nonce, err := indexapi.DecimalUint(d.Quote().Nonce)
 		planOK(t, err)
@@ -1132,7 +1097,7 @@ func TestAccountBasketFull(t *testing.T) {
 		q.Funding = []xap.BitcoinFeeInput{fund}
 		q.Budget = xap.BitcoinFeeBudget{FeeSat: acctHostFee, MaxFeeSat: acctHostFee}
 		q.GasFee = acctGas(fee)
-		signed, err := c.SignBTCBasket(ctx, alice(), set, q)
+		signed, err := c.ProtocolBTCBasket(t, alice(), set, q)
 		planOK(t, err)
 		host, err := indexapi.ReadBTCOriginal(signed.HostTxID(), signed.Bytes())
 		planOK(t, err)
@@ -1233,7 +1198,7 @@ func TestAccountBasketFull(t *testing.T) {
 	}
 	wrong := eJoin
 	wrong.Points, wrong.FPoints, wrong.GasFee = eJoin.FPoints, eJoin.Points, acctGas(mixedJoin)
-	if d, err := r.c.PrepareETHBasket(ctx, alice(), set, wrong); err == nil || d != nil {
+	if d, err := r.c.ProtocolETHBasket(t, alice(), set, wrong); err == nil || d != nil {
 		t.Fatal("M and F authorizations interchanged")
 	}
 	joinedBTC := signMixed(r.c, xap.BitcoinFeeInput{PreviousTransaction: r.spend.prev, OutputIndex: r.spend.vout}, mixedJoin, bJoin)

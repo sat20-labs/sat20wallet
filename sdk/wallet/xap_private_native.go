@@ -34,7 +34,23 @@ func (q DevPrivatePay) gasRelation(k *txcore.PlanKeys, f devFunds, refund, withS
 	}
 	if q.Target == "F" && len(f.rows) == 1 && len(f.back) == 0 && !refund && !withSats {
 		in := f.rows[0]
-		if in.Entries < 1 || in.Entries > len(k.Conversions) {
+		if in.Entries < 1 {
+			return ""
+		}
+		if in.Entries > len(k.Conversions) {
+			keys, err := k.Baskets.ConversionsFor(in.Entries)
+			if err != nil || keys.ExactFromT == nil || keys.ExactFromM == nil {
+				return ""
+			}
+			if in.Tier == txcore.TierAmountHidden && keys.ExactCredit != nil {
+				return k.TransferRelation(keys.ExactCredit.Relation())
+			}
+			if in.Tier == txcore.TierTransparent {
+				return k.TransferRelation(keys.ExactFromT.Relation())
+			}
+			if in.Tier == txcore.TierAssetHidden {
+				return k.TransferRelation(keys.ExactFromM.Relation())
+			}
 			return ""
 		}
 		keys := k.Conversions[in.Entries-1]
@@ -59,9 +75,9 @@ func (q DevPrivatePay) gasRelation(k *txcore.PlanKeys, f devFunds, refund, withS
 	}
 	l = l.WithNativeGas(refund)
 	if q.Target == "F" {
-		return l.NativeRelation(false)
+		return k.TransferRelation(l.NativeRelation(false))
 	}
-	return txcore.PaymentSemiLayout(l.Inputs, l.Outputs...).Relation()
+	return k.TransferRelation(txcore.PaymentSemiLayout(l.Inputs, l.Outputs...).Relation())
 }
 
 // Prefer one independent T GAS output. Try ordinary sats and then

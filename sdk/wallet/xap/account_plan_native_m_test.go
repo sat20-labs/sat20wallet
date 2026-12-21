@@ -52,11 +52,18 @@ func basketParameters(t *testing.T, layouts ...txcore.SemiLayout) *txcore.SemiVe
 
 func payNativeM(t *testing.T, r *planChainRun, wallet *xap.HostWallet, q xap.NativeMRequest, fee int64) wire.OutPoint {
 	t.Helper()
+	return payNativeSigned(t, r, wallet, fee, func() (*wire.NativeXAPSemiSpendFull, error) {
+		return r.c.SignNativeM(t.Context(), wallet, q)
+	})
+}
+
+func payNativeSigned(t *testing.T, r *planChainRun, wallet *xap.HostWallet, fee int64, sign func() (*wire.NativeXAPSemiSpendFull, error)) wire.OutPoint {
+	t.Helper()
 	ctx, n := t.Context(), r.native
 	page, err := r.c.NativeTOutputs(ctx, wallet.Address(), nil, 2)
 	planOK(t, err)
 	before := n.submits.Load()
-	signed, err := r.c.SignNativeM(ctx, wallet, q)
+	signed, err := sign()
 	if err != nil {
 		t.Fatalf("native M signing at parent %d: %v", n.tip().Height, err)
 	}

@@ -22,182 +22,13 @@ import (
 	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
-// Use the existing development relations. Keep every setup in memory
-// for this instance and share it with the independent follower.
-func planFullKeys(t *testing.T) txscript.PlanFull {
-	t.Helper()
-	f := txscript.PlanFull{Conversions: make([]txcore.NativeFKeys, 3)}
-	for i := range f.Conversions {
-		keys, err := txcore.PrepareNativeFKeys(i+1, liveBudget)
-		planOK(t, err)
-		f.Conversions[i] = keys
-	}
-	add := func(inputs, full []int, prefix ...txcore.BasketRow) {
-		rows := append([]txcore.BasketRow(nil), prefix...)
-		for _, n := range full {
-			rows = append(rows, txcore.BasketRow{Tier: txcore.TierFullyHidden, Entries: n})
-		}
-		planOK(t, f.Baskets.AddMerge(liveBudget, inputs, rows))
-	}
-	// Enroll only layouts used by this local instance. This includes
-	// joining two baskets into three assets, then paying or splitting it.
-	for _, layout := range []struct{ in, out []int }{
-		{[]int{1, 1}, []int{1}}, {[]int{1, 1}, []int{2}},
-		{[]int{1, 2}, []int{2}}, {[]int{2, 1}, []int{2}}, {[]int{2, 2}, []int{2}},
-		{[]int{1, 1}, []int{1, 1}}, {[]int{1, 1}, []int{1, 1, 1}},
-		{[]int{1, 1, 1}, []int{1}}, {[]int{1, 2}, []int{3}}, {[]int{2, 1}, []int{3}},
-		{[]int{3}, []int{1, 1, 1}},
-	} {
-		add(layout.in, layout.out)
-	}
-	for n := 1; n <= len(f.Conversions); n++ {
-		for _, tier := range []txcore.DisclosureTier{txcore.TierTransparent, txcore.TierAssetHidden} {
-			for back := n - 1; back <= n; back++ {
-				planOK(t, f.Baskets.AddExit(liveBudget, n, back, tier))
-			}
-		}
-		add([]int{n}, []int{1, 1, n})
-	}
-	// T principal precedes F receipts. Public output widths exclude any GAS refund.
-	for _, layout := range []struct{ in, out, public []int }{
-		{[]int{1}, nil, []int{1}},
-		{[]int{2}, nil, []int{2}},
-		{[]int{3}, nil, []int{3}},
-		{[]int{3}, nil, []int{1, 2}},
-		{[]int{1, 1}, nil, []int{1}},
-		{[]int{1, 1}, nil, []int{1, 1}},
-		{[]int{1, 2}, nil, []int{3}},
-		{[]int{1}, []int{1}, []int{1}},
-		{[]int{2}, []int{1}, []int{1}},
-		{[]int{3}, []int{2}, []int{1}},
-		{[]int{3}, []int{3}, []int{1}},
-		{[]int{3}, []int{1}, []int{2}},
-		{[]int{3}, []int{1}, []int{1, 1}},
-		{[]int{1, 1}, []int{1}, []int{1}},
-		{[]int{1, 1}, []int{1, 1}, []int{1}},
-		{[]int{1, 2}, []int{1}, []int{1, 1}},
-	} {
-		var prefix []txcore.BasketRow
-		for _, n := range layout.public {
-			prefix = append(prefix, txcore.BasketRow{Tier: txcore.TierTransparent, Entries: n})
-		}
-		add(layout.in, layout.out, prefix...)
-	}
-	// Each local C or M payee has a separate recovery group. T outputs
-	// have no group, even when they precede both C and M.
-	c1 := txcore.BasketRow{Tier: txcore.TierAmountHidden, Entries: 1}
-	m1 := txcore.BasketRow{Tier: txcore.TierAssetHidden, Entries: 1}
-	t1 := txcore.BasketRow{Tier: txcore.TierTransparent, Entries: 1}
-	for _, row := range []txcore.BasketRow{c1, m1} {
-		add([]int{1}, nil, row)
-		add([]int{1}, []int{1}, row)
-		add([]int{2}, nil, row)
-		add([]int{2}, []int{1}, row)
-		add([]int{3}, []int{2}, row)
-		add([]int{3}, []int{3}, row)
-		add([]int{1, 1}, nil, row)
-		add([]int{1, 1}, []int{1}, row)
-		add([]int{1, 1}, []int{1, 1}, row)
-	}
-	for _, n := range []int{2, 3} {
-		add([]int{n}, nil, txcore.BasketRow{Tier: txcore.TierAssetHidden, Entries: n})
-	}
-	add([]int{1, 1}, nil, c1, m1)
-	add([]int{1, 1}, []int{1}, c1, m1)
-	add([]int{1, 2}, nil, t1, c1, m1)
-	add([]int{1, 2}, []int{1}, t1, c1, m1)
-	// T/C/M inputs authorize local creations with ordinary signatures.
-	// A local C source uses the M opening. Registered C uses the credit.
-	f1 := txcore.BasketRow{Tier: txcore.TierFullyHidden, Entries: 1}
-	f2 := txcore.BasketRow{Tier: txcore.TierFullyHidden, Entries: 2}
-	create := func(in []txcore.BasketRow, out ...txcore.BasketRow) {
-		planOK(t, f.Baskets.AddCreation(liveBudget, in, out))
-	}
-	for _, row := range []txcore.BasketRow{t1, m1, c1} {
-		create([]txcore.BasketRow{row}, f1)
-		create([]txcore.BasketRow{row}, f1, f1)
-		create([]txcore.BasketRow{row, t1}, f1)
-		create([]txcore.BasketRow{row, t1}, f2)
-		create([]txcore.BasketRow{row, t1}, t1, f1)
-		create([]txcore.BasketRow{row, t1}, t1, f1, f1)
-	}
-	create([]txcore.BasketRow{t1, m1}, f2)
-	create([]txcore.BasketRow{m1, m1}, f1)
-	create([]txcore.BasketRow{m1, m1}, m1, f1)
-	create([]txcore.BasketRow{c1, m1}, c1, f1)
-	create([]txcore.BasketRow{t1, m1, t1}, t1, f2)
-	create([]txcore.BasketRow{c1, m1, t1}, t1, f2)
-	create([]txcore.BasketRow{m1, m1, t1}, m1, m1, t1, f1)
-	create([]txcore.BasketRow{m1, m1, t1}, t1, c1, m1, t1, f1)
-	// The F tag covers the complete allocation. Each ordinary input
-	// still has its own signature, even when it shares the same owner.
-	for _, row := range []txcore.BasketRow{t1, c1, m1} {
-		in := []txcore.BasketRow{f1, row}
-		for _, out := range [][]txcore.BasketRow{{f1}, {f2}, {t1}, {c1, f1}, {m1, f1}, {f1, f1}} {
-			planOK(t, f.Baskets.AddJoint(liveBudget, in, out))
-		}
-	}
-	planOK(t, f.Baskets.AddJoint(liveBudget, []txcore.BasketRow{f1, m1, t1}, []txcore.BasketRow{t1, c1, m1, f1}))
-	planOK(t, f.Baskets.AddJoint(liveBudget, []txcore.BasketRow{f1, t1, c1, m1}, []txcore.BasketRow{t1, c1, m1, f1}))
-	add([]int{3}, nil, txcore.BasketRow{Tier: txcore.TierAssetHidden, Entries: 2})
-	add([]int{3}, nil, txcore.BasketRow{Tier: txcore.TierTransparent, Entries: 2})
-	add([]int{3}, []int{1}, txcore.BasketRow{Tier: txcore.TierAssetHidden, Entries: 2})
-	// The single-input move proof has the same local widths. D3
-	// always pays one foreign denomination and charges no native fee.
-	moveLayout := func(in, out, change int, exit bool) {
-		s := txcore.Shape{Operation: envelope.Transfer, Inputs: []int{in}, Outputs: []int{out}}
-		if change > 0 {
-			s.Outputs = append(s.Outputs, change)
-		}
-		prepare, load := txcore.PrepareFullNativeMoveDevelopment, txcore.LoadFullNativeMoveProof
-		if exit {
-			prepare, load = txcore.PrepareFullNativeExitDevelopment, txcore.LoadFullNativeExitProof
-		}
-		name, bundle, pin, err := prepare(s, liveBudget)
-		planOK(t, err)
-		if name != txcore.NativeFLayout(in, out, change, exit) {
-			t.Fatal("wrong native F layout")
-		}
-		move, err := load(s, liveBudget, bundle, pin)
-		planOK(t, err)
-		fp, err := move.Fingerprint()
-		planOK(t, err)
-		key, err := txcore.BindDevNativeFToFParameters(move, fp)
-		planOK(t, err)
-		f.Moves = append(f.Moves, key)
-	}
-	local := func(n, pay, back int) {
-		out := []int{pay}
-		if back > 0 {
-			out = append(out, back)
-		}
-		add([]int{n}, out)
-		moveLayout(n, pay, back, false)
-	}
-	for n := 1; n <= len(f.Conversions); n++ {
-		// Only GAS can disappear when the F input pays the network fee.
-		local(n, n, 0)
-		if n > 1 {
-			local(n, n-1, 0)
-		}
-		for pay := 1; pay <= n; pay++ {
-			for back := max(1, n-1-pay); back <= n; back++ {
-				local(n, pay, back)
-			}
-		}
-		moveLayout(n, 1, n-1, true)
-		moveLayout(n, 1, n, true)
-	}
-	return f
-}
-
 func payNativeF(t *testing.T, r *planChainRun, w *xap.HostWallet, q xap.NativeFRequest, fee int64, codes ...xap.PersonalRecipient) wire.OutPoint {
 	t.Helper()
 	ctx := t.Context()
 	page, err := r.c.NativeTOutputs(ctx, w.Address(), nil, 2)
 	planOK(t, err)
 	before := r.native.submits.Load()
-	signed, err := r.c.SignNativeF(ctx, w, q)
+	signed, err := r.c.FixtureNativeF(t, w, q)
 	planOK(t, err)
 	raw := signed.FullBytes()
 	for _, code := range codes {
@@ -217,31 +48,9 @@ func payNativeF(t *testing.T, r *planChainRun, w *xap.HostWallet, q xap.NativeFR
 
 func TestAccountPlanNativeF(t *testing.T) {
 	ctx := t.Context()
-	f1 := txcore.BasketRow{Tier: txcore.TierFullyHidden, Entries: 1}
-	t1 := txcore.BasketRow{Tier: txcore.TierTransparent, Entries: 1}
-	outward, err := txcore.NewAccountFDevelopment(txcore.BasketLayout{Inputs: []txcore.BasketRow{f1}, Outputs: []txcore.BasketRow{t1}}, liveBudget)
-	planOK(t, err)
-	inward, err := txcore.NewAccountFDevelopment(txcore.BasketLayout{Inputs: []txcore.BasketRow{t1}, Outputs: []txcore.BasketRow{f1}}, liveBudget)
-	planOK(t, err)
-	routed, err := txcore.NewAccountFDevelopment(txcore.BasketLayout{Inputs: []txcore.BasketRow{t1}, Outputs: []txcore.BasketRow{t1, f1}}, liveBudget)
-	planOK(t, err)
-	c1 := txcore.BasketRow{Tier: txcore.TierAmountHidden, Entries: 1}
-	creditVerifier, err := txcore.NewAccountFDevelopment(txcore.BasketLayout{Inputs: []txcore.BasketRow{f1}, Outputs: []txcore.BasketRow{t1, c1, f1}}, liveBudget)
-	planOK(t, err)
-	// All three chains must pin the same basket verifier manifest.
-	private := []txcore.SemiInputLayout{{Tier: txcore.TierAssetHidden, Entries: 1}}
-	native := basketVerifiers(t, txcore.NativeMToTBasketLayout(),
-		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{{Tier: txcore.TierTransparent, Entries: 1}}, Groups: [][]int{{1}}, CGroups: []int{0}},
-		txcore.SemiLayout{Inputs: private, Groups: [][]int{{1}}},
-		txcore.SemiLayout{Inputs: private, Transparent: []int{1}},
-		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{private[0], private[0]}, Transparent: []int{1}})
-	external, err := txcore.NewSemiVerifiers(append(native, outward, inward, routed, creditVerifier)...)
-	planOK(t, err)
-	params, pin, err := txcore.PrepareCDevelopment(liveBudget)
-	planOK(t, err)
-	cProver, err := txcore.LoadCDevelopment(liveBudget, params, pin)
-	planOK(t, err)
-	r := planBasketsWithin(t, 3*time.Minute, nil, 1, newPlanPOS(t), "", external, external, &cProver.CVerifier, planFullKeys(t))
+	k := paymentKeys(t)
+	external, cProver := k.Set, k.Prover
+	r := paymentPlan(t, k, 3*time.Minute)
 	terms := acctTerms("xapbirch", 25)
 	planLocalMint(t, r, terms)
 	alice, a, _ := offlineAccountReader(t)
@@ -345,11 +154,11 @@ func TestAccountPlanNativeF(t *testing.T) {
 	// The M input has two assets, but each departure has one target
 	// entry. First review a full debit of one asset without submitting.
 	selectM := xap.NativeFRequest{Source: third, ToF: &codeA, Target: r.x.Chain}
-	if bad, e := r.c.SignNativeF(ctx, b(), selectM); bad != nil || !errors.Is(e, indexapi.ErrUnsupported) {
+	if bad, e := r.c.FixtureNativeF(t, b(), selectM); bad != nil || !errors.Is(e, indexapi.ErrUnsupported) {
 		t.Fatalf("ambiguous M basket departure signed: %v", e)
 	}
 	selectM.Assets = []txcore.SemiEntry{{Name: items[0].Name, Amount: acctGas(1520)}}
-	draftM, e := r.c.SignNativeF(ctx, b(), selectM)
+	draftM, e := r.c.FixtureNativeF(t, b(), selectM)
 	planOK(t, e)
 	mTx, _, e := wire.ParseNativeXAPSpendFull(draftM.FullBytes(), funds.Context, wire.TxVersion, acctMaxData)
 	planOK(t, e)
@@ -365,10 +174,10 @@ func TestAccountPlanNativeF(t *testing.T) {
 		t.Helper()
 		before, e := r.c.NativeTOutputs(ctx, bob, nil, 1)
 		planOK(t, e)
-		if _, e = r.c.SignNativeToBTCC(ctx, b(), cProver, src, toBTC); !errors.Is(e, indexapi.ErrUnsupported) {
+		if _, e = r.c.ProtocolBTCCExit(t, b(), cProver, src, toBTC); !errors.Is(e, indexapi.ErrUnsupported) {
 			t.Fatalf("ambiguous C departure: %v", e)
 		}
-		signed, e := r.c.SignNativeToBTCC(ctx, b(), cProver, src, toBTC, txcore.SemiEntry{Name: items[1].Name, Amount: big.NewInt(1)})
+		signed, e := r.c.ProtocolBTCCExit(t, b(), cProver, src, toBTC, txcore.SemiEntry{Name: items[1].Name, Amount: big.NewInt(1)})
 		planOK(t, e)
 		stacks := signed.InputWitnesses()
 		if len(stacks) != 1 || len(stacks[0]) != 1 || len(stacks[0][0]) != map[bool]int{false: 64, true: 32}[full] || len(signed.ProofBytes()) != 128 {
@@ -860,7 +669,7 @@ func TestAccountPlanNativeF(t *testing.T) {
 	planOK(t, err)
 	page, err := r.c.NativeTOutputs(ctx, alice, nil, 2)
 	planOK(t, err)
-	d3, err := r.c.SignNativeMToETH(ctx, a(), cSource, invoice)
+	d3, err := r.c.ProtocolETHMExit(t, a(), cSource, invoice)
 	planOK(t, err)
 	before := n.submits.Load()
 	ack, err := r.c.BroadcastNativeM(ctx, d3)
@@ -962,7 +771,7 @@ func TestAccountPlanNativeF(t *testing.T) {
 			}
 		}
 	}
-	joined := payNativeM(t, r, a(), xap.NativeMRequest{Source: mCoin, MoreInputs: []wire.OutPoint{cCoin}, ToT: alice}, 75)
+	joined := payMixedM(t, r, a(), xap.NativeMRequest{Source: mCoin, MoreInputs: []wire.OutPoint{cCoin}, ToT: alice}, 75)
 	small := pay(b(), xap.NativeFRequest{Source: partialC, ToT: alice,
 		Assets: []txcore.SemiEntry{{Name: gas[0].Name, Amount: acctGas(3)}}}, 155)
 	peer.native.follow(t, n)
@@ -1052,7 +861,7 @@ func TestAccountPlanNativeF(t *testing.T) {
 	planOK(t, e)
 	beforeF, e := r.c.NativeTOutputs(ctx, bob, nil, 1)
 	planOK(t, e)
-	hiddenD3, e := r.c.SignNativeMToETH(ctx, b(), allF, toRemote, txcore.SemiEntry{Name: gas[0].Name, Amount: big.NewInt(50)})
+	hiddenD3, e := r.c.ProtocolETHMExit(t, b(), allF, toRemote, txcore.SemiEntry{Name: gas[0].Name, Amount: big.NewInt(50)})
 	planOK(t, e)
 	remoteD3 := sendF(beforeF, hiddenD3)
 	if len(remoteD3.Outputs) != 2 || remoteD3.ETHAt == 0 || remoteD3.BTCAt != 0 || !remoteD3.Spent[0] || !remoteD3.Spendable(1) ||

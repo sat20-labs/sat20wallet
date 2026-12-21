@@ -21,6 +21,7 @@
     "code": "Receiving code on destination chain",
     "bundle": "Select this file from your local proofs directory. The wallet reads it locally without uploading it.",
     "working": "Processing. Keep this page open.",
+    "proofTooLarge": "The proving file for this payment exceeds the web wallet’s 64 MiB limit. Use the local SDK to complete the payment.",
     "privateInvalid": "Check the destination network, receiving mode and unlocked balance.",
     "proofFailed": "Could not prepare the payment. Check the proof file, local T GAS, ETH and ledger status.",
     "satFee": "Network fee",

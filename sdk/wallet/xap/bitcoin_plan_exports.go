@@ -99,7 +99,7 @@ func (c *IndexClient) BTCExportHistory(ctx context.Context, address string, afte
 		}
 		// The same history also includes fee sponsors and local recipients.
 		// An asset basket or two equal outputs still refer to one source.
-		sent := fact.Basket != nil && fact.HasExport() && (fact.Basket.COwner == owner || slices.Contains(fact.Basket.Owners, owner))
+		sent := fact.Basket != nil && fact.HasExport() && (slices.Contains(fact.Basket.COwners, owner) || slices.Contains(fact.Basket.Owners, owner))
 		if c := fact.Confidential; c != nil {
 			sent = fact.HasExport() && c.From == owner
 		}

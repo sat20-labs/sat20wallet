@@ -12,6 +12,17 @@ import (
 	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
+func checkFundedModes(plan txcore.TieredTransfer) error {
+	if singlePrivateMode {
+		for _, out := range plan.Outputs {
+			if tier := out.FeeTier(); tier != txcore.TierTransparent && tier != txcore.TierFullyHidden {
+				return indexapi.ErrUnsupported
+			}
+		}
+	}
+	return nil
+}
+
 // BuildNativeFundedF proves the exact approved body and signs its transparent
 // prevout with the ordinary wallet backend, which rechecks the registered lock.
 func (w *HostWallet) BuildNativeFundedF(v txcore.View, slots map[byte]uint32, proof *txcore.NativeFConversion,
@@ -24,6 +35,9 @@ func (w *HostWallet) buildNativeFundedF(v txcore.View, slots map[byte]uint32, pr
 	source txcore.NativeFSource, previous map[snwire.OutPoint]snscript.NativeXAPPrevout, plan txcore.TieredTransfer,
 	opening txcore.FullNativeOpening, owner *PersonalKeys, pay txcore.DevNativeFRecipient, back *txcore.DevNativeFRecipient) (*snwire.NativeXAPSemiSpendFull, error) {
 	defer clear(pay.Seed[:])
+	if err := checkFundedModes(plan); err != nil {
+		return nil, err
+	}
 	if proof == nil || owner == nil || owner.Universe != v.Context.Universe || pay.SpendChain != v.Context.Chain || len(previous) != 2 {
 		return nil, indexapi.ErrRequest
 	}
@@ -88,6 +102,9 @@ func (w *HostWallet) BuildETHFundedF(v txcore.View, proof *txcore.NativeFConvers
 	public txcore.FullNativePublicInput, plan txcore.TieredTransfer, opening txcore.FullNativeOpening,
 	owner *PersonalKeys, pay txcore.DevNativeFRecipient) ([]byte, error) {
 	defer clear(pay.Seed[:])
+	if err := checkFundedModes(plan); err != nil {
+		return nil, err
+	}
 	if w == nil || proof == nil || owner == nil || owner.Universe != v.Context.Universe || pay.SpendChain != v.Context.Chain {
 		return nil, indexapi.ErrRequest
 	}

@@ -40,19 +40,24 @@ func registerPlanGas(t *testing.T, quantity int64, toETH bool, nativeReceiver st
 // Deploy a second asset at 116 and mature the issuer's batch by 128.
 func planLocalMint(t *testing.T, r *planChainRun, terms asset.PublicDeployTerms) *xap.SignedBTCAccount {
 	t.Helper()
+	return planMintAfter(t, r, terms, 115)
+}
+
+func planMintAfter(t *testing.T, r *planChainRun, terms asset.PublicDeployTerms, height int) *xap.SignedBTCAccount {
+	t.Helper()
 	ctx, net, f := t.Context(), &btc.RegressionNetParams, r.f
 	reg, err := r.c.SignBTCAccount(ctx, f.host, net, r.x, acctReq(r.spend,
 		accountbtc.Instruction{Operation: envelope.Deploy, Terms: &terms, GasFee: acctGas(10000)}))
 	planOK(t, err)
-	checkAcctFee(t, sendAcct(t, f, r.c, reg, 116), acctGas(10000), true)
+	checkAcctFee(t, sendAcct(t, f, r.c, reg, height+1), acctGas(10000), true)
 	acctBlocks(t, f, 5)
-	acctReady(t, f, r.c, 121)
+	acctReady(t, f, r.c, int64(height+6))
 	mint, err := r.c.SignBTCAccount(ctx, f.host, net, r.x, acctReq(acctChange(t, f, reg),
 		acctMint(terms.Ticker, terms.MintAmount.Int64(), acctGas(105)), []string{f.addr}))
 	planOK(t, err)
-	checkAcctFee(t, sendAcct(t, f, r.c, mint, 122), acctGas(105), true)
+	checkAcctFee(t, sendAcct(t, f, r.c, mint, height+7), acctGas(105), true)
 	acctBlocks(t, f, 6)
-	acctReady(t, f, r.c, 128)
+	acctReady(t, f, r.c, int64(height+13))
 	r.spend = acctChange(t, f, mint)
 	return reg
 }

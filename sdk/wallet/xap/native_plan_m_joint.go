@@ -93,6 +93,11 @@ func (c *IndexClient) SignNativeMJoint(ctx context.Context, wallets []*HostWalle
 	}
 	q := approvals[0]
 	create := len(q.Full) != 0
+	modes := paymentModes{f: create}
+	modes.nativePayments(q.Payments)
+	if !modes.supported() {
+		return nil, indexapi.ErrUnsupported
+	}
 	if create && c.semi.Full() == nil {
 		return nil, indexapi.ErrUnsupported
 	}
@@ -174,6 +179,9 @@ func (c *IndexClient) SignNativeMJoint(ctx context.Context, wallets []*HostWalle
 			if e != nil {
 				return nil, e
 			}
+			if !modes.nativeInput(r) {
+				return nil, indexapi.ErrUnsupported
+			}
 			src := nativeSemiInput{prev: prior}
 			if r.Output.SAssets != nil {
 				src.opening = &openings[n]
@@ -205,6 +213,11 @@ func (c *IndexClient) SignNativeMJoint(ctx context.Context, wallets []*HostWalle
 		if part.ChangeT {
 			change = append(change, NativeSemiRecipient{PkScript: script, Transparent: true, Opening: txcore.SemiOpening{Index: uint32(len(q.Payments) + len(change)), Assets: rest}})
 			continue
+		}
+		modes.c = modes.c || part.ChangeC
+		modes.m = modes.m || !part.ChangeC
+		if !modes.supported() {
+			return nil, indexapi.ErrUnsupported
 		}
 		self, e := keys.Recipient()
 		if e != nil {
@@ -270,7 +283,7 @@ func (c *IndexClient) SignNativeMJoint(ctx context.Context, wallets []*HostWalle
 		}
 		return c.signJointSemi(ctx, v, book.View, wallets, owners, q, points, prev, base, proof)
 	}
-	base, proof, err := prepareNativeSemiPayment(book.View, c.semi.Slots(), c.semi.Verifiers().Lookup, sources, gas, lock, out, payer.SenderRecovery, sats, fixed, false)
+	base, proof, err := prepareNativeSemiPayment(book.View, c.semi.Slots(), c.semi.Verifiers().PaymentVerifier, sources, gas, lock, out, payer.SenderRecovery, sats, fixed, false)
 	if err != nil {
 		return nil, err
 	}

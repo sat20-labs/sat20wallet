@@ -69,7 +69,7 @@ func TestAccountBasketETH(t *testing.T) {
 	ctx := t.Context()
 	m2 := txcore.SemiInputLayout{Tier: txcore.TierAssetHidden, Entries: 2}
 	set := basketParameters(t, txcore.NativeTToMBasketLayout(), txcore.NativeMToTBasketLayout(),
-		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m2}, Transparent: []int{1, 1, 1}, Groups: [][]int{{2}}},
+		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m2}, Transparent: []int{2}, Groups: [][]int{{2}}},
 		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m2}, Groups: [][]int{{1}, {2}}},
 		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{m2}, Transparent: []int{1}, Groups: [][]int{{1}, {2}}},
 		txcore.SemiLayout{Inputs: []txcore.SemiInputLayout{{Tier: txcore.TierAssetHidden, Entries: 1}}, Transparent: []int{1}})
