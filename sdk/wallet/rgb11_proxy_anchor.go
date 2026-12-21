@@ -15,10 +15,8 @@ func (p *rgb11Manager) loadRGB11ProxyAnchor() (*rgb11L1MonitorCheckpoint, error)
 	if err != nil {
 		return nil, err
 	}
-	for _, block := range checkpoint.Blocks {
-		if !canonicalSettlementTxID(block.Hash) {
-			return nil, fmt.Errorf("%w: invalid RGB11 Proxy checkpoint hash", ErrRGB11Inconsistent)
-		}
+	if !canonicalSettlementTxID(checkpoint.Tip.Hash) {
+		return nil, fmt.Errorf("%w: invalid RGB11 Proxy checkpoint hash", ErrRGB11Inconsistent)
 	}
 	return checkpoint, nil
 }
@@ -155,10 +153,8 @@ func (p *rgb11Manager) publishRGB11ProxyAnchor(ctx context.Context, before *RGB1
 		if err != nil {
 			return err
 		}
-		for _, block := range checkpoint.Blocks {
-			if existing.Tip == block {
-				return nil // an independently published, matching local checkpoint
-			}
+		if existing.Tip == checkpoint.Tip {
+			return nil
 		}
 		return errRGB11StaleLocal
 	}
@@ -181,7 +177,7 @@ func (p *rgb11Manager) publishRGB11ProxyAnchor(ctx context.Context, before *RGB1
 	for point, carrier := range view.carriers {
 		lock := locker.lockmap[point]
 		if lock == nil || lock.Owner != nil || lock.Reason != sdkcommon.UtxoLockRGB || lock.ReservationID != "" ||
-			lock.Value != carrier.value || lock.Value <= 0 || resolved.carrierValues[point] != lock.Value ||
+			carrier.value <= 0 || resolved.carrierValues[point] != carrier.value ||
 			resolved.lockReasons[point] != sdkcommon.UtxoLockRGB || locker.protectedInputActive(point) ||
 			locker.confirmedL1InputSpent(point) {
 			return errRGB11FirstAnchorPending

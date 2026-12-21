@@ -220,9 +220,9 @@ func (p *rgb11Manager) rgb11AlignedColdCandidate(allowMissing bool) (view *l1Ass
 	if err != nil {
 		return nil, false
 	}
-	for point, carrier := range view.carriers {
+	for point := range view.carriers {
 		lock := locks[point]
-		if lock == nil || lock.Value != carrier.value || lock.Reason != sdkcommon.UtxoLockRGB || lock.ReservationID != "" {
+		if lock == nil || lock.Reason != sdkcommon.UtxoLockRGB || lock.ReservationID != "" {
 			return nil, false
 		}
 	}

@@ -849,7 +849,7 @@ type rgb11AlignedEvidence struct {
 	sends        map[string]rgb11ColdSend // exact witness ID
 	changes      map[string]string        // future RGB change to original reservation ID
 	chainPending bool
-	pendingCoins map[string]rgb11ColdCoin
+	pendingCoins map[string]bool
 	retired      map[string]bool
 }
 
@@ -899,7 +899,7 @@ func (p *rgb11Manager) readAlignedCarriers(auth *rgb11ColdAuth, locks map[string
 	}
 	e := &rgb11AlignedEvidence{snapshot: snapshot, frontier: frontier, checkpoint: checkpoint,
 		inputs: make(map[string]rgb11ColdInput), sends: make(map[string]rgb11ColdSend),
-		changes: make(map[string]string), pendingCoins: make(map[string]rgb11ColdCoin), retired: make(map[string]bool)}
+		changes: make(map[string]string), pendingCoins: make(map[string]bool), retired: make(map[string]bool)}
 	view, err := rgb11wallet.SplitLocalProjection(snapshot.ProjectionRecords)
 	if err != nil || len(view.Faults) != 0 {
 		return nil, errRGB11StaleLocal
@@ -975,20 +975,15 @@ func (p *rgb11Manager) readAlignedCarriers(auth *rgb11ColdAuth, locks map[string
 			return nil, errRGB11StaleLocal
 		}
 		if rgb11wallet.ProofCurrent(proof) && !available {
-			lock := locks[point]
-			coin := rgb11ColdCoin{value: out.OutValue.Value, zeroDepth: proof.Confirmations == 0}
-			if old, exists := e.pendingCoins[point]; exists && !old.zeroDepth {
-				coin.zeroDepth = false
-			}
 			if proof.Status != "valid" || proof.Confirmations < 0 || proof.CarrierBinding == nil ||
 				proof.CarrierBinding.OutPoint != point || len(out.OutValue.PkScript) == 0 ||
 				!bytes.Equal(out.OutValue.PkScript, proof.CarrierBinding.ActualPkScript) ||
-				!coldPendingCoin(lock, coin) {
+				!coldPendingCoin(locks[point]) {
 				return nil, errRGB11StaleLocal
 			}
 			// The original Locker and proof-depth checks still protect this
 			// coin whether or not a transfer row has been allocated yet.
-			e.pendingCoins[point] = coin
+			e.pendingCoins[point] = true
 			e.chainPending = true
 			carriers[point] = struct{}{}
 			continue
@@ -1042,7 +1037,7 @@ func (p *rgb11Manager) readAlignedCarriers(auth *rgb11ColdAuth, locks map[string
 			for _, input := range bindings {
 				point := input.point
 				fact, exists := e.inputs[point]
-				if _, pending := e.pendingCoins[point]; pending || pendingInputs[point] || held[point] || input.prev == nil || exists && (fact.prev.Value != input.prev.Value ||
+				if e.pendingCoins[point] || pendingInputs[point] || held[point] || input.prev == nil || exists && (fact.prev.Value != input.prev.Value ||
 					!bytes.Equal(fact.prev.PkScript, input.prev.PkScript)) {
 					return nil, errRGB11StaleLocal
 				}
@@ -1090,17 +1085,9 @@ func (p *Manager) coldSignedAligned(n accountSyncNotice) bool {
 		r.rowGeneration == r.captured && p.alignedNoticeCurrentLocked(n)
 }
 
-type rgb11ColdCoin struct {
-	value     int64
-	zeroDepth bool
-}
-
-func coldPendingCoin(lock *LockedUtxo, coin rgb11ColdCoin) bool {
-	// An original unconfirmed carrier can have a zero-value marker until
-	// firstLockValues fills it. It is never a candidate for spending here.
+func coldPendingCoin(lock *LockedUtxo) bool {
 	return lock != nil && lock.Owner == nil && lock.ManualWalletID == 0 &&
-		lock.Reason == sdkcommon.UtxoLockRGBPending && lock.ReservationID == "" &&
-		(lock.Value == coin.value || coin.zeroDepth && lock.Value == 0)
+		lock.Reason == sdkcommon.UtxoLockRGBPending && lock.ReservationID == ""
 }
 
 func coldReceiveWitness(snapshot *RGB11WalletSnapshot, state *rgb11wallet.TransferState,
@@ -1267,7 +1254,7 @@ func (p *rgb11Manager) completeAlignedCarriers(ctx context.Context, auth *rgb11C
 	checkpoint, cpErr := p.loadRGB11L1MonitorCheckpoint()
 	if e.checkpoint == nil && !errors.Is(cpErr, indexer.ErrKeyNotFound) ||
 		e.checkpoint != nil && (cpErr != nil || checkpoint.Version != e.checkpoint.Version ||
-			checkpoint.Tip != e.checkpoint.Tip || !slices.Equal(checkpoint.Blocks, e.checkpoint.Blocks)) {
+			checkpoint.Tip != e.checkpoint.Tip) {
 		return
 	}
 	actual, err := p.readRGB11LocalLocked(e.snapshot.WalletID)
@@ -1296,14 +1283,14 @@ func (p *rgb11Manager) completeAlignedCarriers(ctx context.Context, auth *rgb11C
 			continue
 		}
 		row := locker.lockmap[point]
-		if row == nil || row.Owner != nil || row.ManualWalletID != 0 || row.Value != fact.prev.Value ||
+		if row == nil || row.Owner != nil || row.ManualWalletID != 0 ||
 			row.Reason != sdkcommon.UtxoLockRGB || row.ReservationID != "" ||
 			locker.protectedInputActive(point) || locker.confirmedL1InputSpent(point) {
 			return
 		}
 	}
-	for point, value := range e.pendingCoins {
-		if !coldPendingCoin(locker.lockmap[point], value) || locker.protectedInputActive(point) ||
+	for point := range e.pendingCoins {
+		if !coldPendingCoin(locker.lockmap[point]) || locker.protectedInputActive(point) ||
 			locker.confirmedL1InputSpent(point) {
 			return
 		}

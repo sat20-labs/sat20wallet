@@ -1562,7 +1562,7 @@ func coreReorgControlledTransaction(t *testing.T, chain *coreE2EChain, txid stri
 		t.Fatal("core-e2e: missing controlled transaction for reorg")
 	}
 	// A normal refresh no longer polls terminal history. Deliver the
-	// branch change through the same detector and candidate resolver as the monitor.
+	// branch change through the same observation check as the monitor.
 	rpc := &coreE2EL1Indexer{chain: chain}
 	hashAt := func(height int64) (string, error) { return rpc.GetBlockHash(int(height)) }
 	before, err := chain.GetTip()
@@ -1595,10 +1595,7 @@ func coreReorgControlledTransaction(t *testing.T, chain *coreE2EChain, txid stri
 	chain.mu.Unlock()
 	after, err := chain.GetTip()
 	coreRequire(t, "read controlled replacement branch", err)
-	event, err := detectRGB11L1Reorg(previous, RGB11L1ChainPoint{Height: after.Height, Hash: after.BlockHash}, hashAt)
-	coreRequire(t, "detect controlled reorg", err)
-	coreAssert(t, event != nil && event.CommonAncestor != nil, "controlled transaction removal must signal a fork")
-	return event
+	return observedRGBChange(t, previous, RGB11L1ChainPoint{Height: after.Height, Hash: after.BlockHash}, hashAt)
 }
 
 func coreRGB11BalanceEquals(balance *Decimal, want uint64) bool {

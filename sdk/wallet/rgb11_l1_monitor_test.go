@@ -230,39 +230,14 @@ func rgb11MonitorHashes(prefix string, end int) map[int]string {
 	return result
 }
 
-func TestDetectRGB11L1ReorgUsesSixBlocksAndAnchor(t *testing.T) {
-	hashes := rgb11MonitorHashes("main-", 10)
-	hashAt := func(height int64) (string, error) { return hashes[int(height)], nil }
-	checkpoint, err := buildRGB11L1MonitorCheckpoint(
-		RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}, hashAt)
-	if err != nil {
-		t.Fatal(err)
+// Controlled block consumers provide the known fork point themselves.
+func observedRGBChange(t *testing.T, old *rgb11L1MonitorCheckpoint, tip RGB11L1ChainPoint,
+	hashAt func(int64) (string, error)) *RGB11L1ReorgEvent {
+	t.Helper()
+	if _, err := compareRGB11ColdBranch(old, tip, hashAt); !errors.Is(err, errL1BranchRecoveryInProgress) {
+		t.Fatalf("expected changed L1 observation: %v", err)
 	}
-	if len(checkpoint.Blocks) != 7 || checkpoint.Blocks[0].Height != 4 {
-		t.Fatalf("checkpoint window=%+v", checkpoint.Blocks)
-	}
-
-	hashes[10] = "fork-10"
-	event, err := detectRGB11L1Reorg(checkpoint,
-		RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}, hashAt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if event == nil || event.Deep || event.CommonAncestor == nil || event.CommonAncestor.Height != 9 {
-		t.Fatalf("unexpected shallow reorg event: %+v", event)
-	}
-
-	for height := 4; height <= 10; height++ {
-		hashes[height] = "deep-" + string(rune('a'+height))
-	}
-	event, err = detectRGB11L1Reorg(checkpoint,
-		RGB11L1ChainPoint{Height: 10, Hash: hashes[10]}, hashAt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if event == nil || !event.Deep || event.CommonAncestor != nil {
-		t.Fatalf("unexpected deep reorg event: %+v", event)
-	}
+	return &RGB11L1ReorgEvent{OldTip: old.Tip, NewTip: tip}
 }
 
 func TestRGB11L1MonitorReconcilesOnHealthyTicksAndReorg(t *testing.T) {
@@ -273,14 +248,18 @@ func TestRGB11L1MonitorReconcilesOnHealthyTicksAndReorg(t *testing.T) {
 	l1.Set(chain)
 	manager.l1IndexerClient = l1
 
+	var reads []int
+	chain.onHash = func(height int) { reads = append(reads, height) }
 	if err := manager.handleRGB11L1MonitorTick(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(reads, []int{10, 10}) {
+		t.Fatalf("first observation fetched historical blocks: %v", reads)
 	}
 	if evidence.statusCalls != 0 {
 		t.Fatal("settled transfers were needlessly checked on a healthy tick")
 	}
-	var reads []int
-	chain.onHash = func(height int) { reads = append(reads, height) }
+	reads = nil
 	if err := manager.handleRGB11L1MonitorTick(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +292,7 @@ func TestRGB11L1MonitorReconcilesOnHealthyTicksAndReorg(t *testing.T) {
 		t.Fatalf("reorg was not reconciled: state=%+v err=%v", stored, err)
 	}
 	checkpoint, err := manager.rgbManager.loadRGB11L1MonitorCheckpoint()
-	if err != nil || checkpoint.Tip.Hash != "fork-11" || len(checkpoint.Blocks) != 7 {
+	if err != nil || checkpoint.Tip.Hash != "fork-11" {
 		t.Fatalf("reorg checkpoint=%+v err=%v", checkpoint, err)
 	}
 	resvs, err := manager.rgbManager.loadRGB11Reservations()
@@ -555,9 +534,7 @@ func TestRGBColdKeepsOriginalAnchor(t *testing.T) {
 		anchor := l1CarrierFixturePoint(12, "first verified RGB checkpoint")
 		mined := l1CarrierFixturePoint(1, "original carrier block")
 		hashes := map[int64]string{mined.Height: mined.Hash, anchor.Height: anchor.Hash}
-		for height := anchor.Height - rgb11L1VolatileBlockCount; height < anchor.Height; height++ {
-			hashes[height] = l1CarrierFixturePoint(height, "first checkpoint history").Hash
-		}
+		hashes[6] = l1CarrierFixturePoint(6, "initial issuance confirmation").Hash
 		txid := allocationOutpointTxID(f.outpoint)
 		f.evidence.mu.Lock()
 		status := f.evidence.txStatuses[txid]
@@ -765,7 +742,9 @@ func TestRGB11L1MonitorRetriesSameForkOnlyUntilRefreshSucceeds(t *testing.T) {
 	if err := manager.handleRGB11L1MonitorTick(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	chain.hashes[10] = "fork-10"
+	// The wallet has been offline through a replacement of the whole
+	// former six-block window. No known common ancestor is available.
+	chain.hashes = rgb11MonitorHashes("replacement-", 10)
 	sentinel := errors.New("synthetic Bitcoin evidence unavailable")
 	evidence.statusError = sentinel
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -828,6 +807,21 @@ func TestRGB11L1MonitorRetriesSameForkOnlyUntilRefreshSucceeds(t *testing.T) {
 	stored, err := manager.rgbManager.projectionStore.LoadTransferState(state.TransferID)
 	if err != nil || stored == nil || stored.Status != "settled" {
 		t.Fatalf("same-tip healthy monitor changed settled transfer: state=%+v err=%v", stored, err)
+	}
+
+	// A transient conflicting tip can disappear before the next observation.
+	// The original tip still needs a successful witness check to release signing.
+	chain.hashes[10] = "temporary-fork"
+	evidence.statusError = sentinel
+	if err := manager.handleRGB11L1MonitorTick(context.Background()); !errors.Is(err, errL1BranchRecoveryInProgress) {
+		t.Fatalf("temporary fork failed to hold signing: %v", err)
+	}
+	chain.hashes[10] = checkpoint.Tip.Hash
+	evidence.statusError = nil
+	beforePairs = evidence.pairs[state.WitnessTxID]
+	if err := manager.handleRGB11L1MonitorTick(context.Background()); err != nil ||
+		evidence.pairs[state.WitnessTxID] != beforePairs+1 || manager.rgbManager.requireRGB11CurrentL1Branch() != nil {
+		t.Fatalf("return to the verified tip left RGB unavailable: %v", err)
 	}
 }
 

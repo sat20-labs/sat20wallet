@@ -347,6 +347,9 @@ func (p *rgb11Manager) publishRGB11CandidateSnapshot(ctx context.Context,
 	lockPlan.carrierValues = resolved.carrierValues
 	lockPlan.ConfirmedMarkers = maps.Clone(resolved.confirmedSpends)
 	lockPlan.LocalObservation = resolved.localObservation
+	if fork, ok := ctx.Value(rgb11ForkCommitKey{}).(*rgb11ForkCommit); ok {
+		resolved.forkCommit = fork
+	}
 	lockPlan.forkCommit = resolved.forkCommit
 	ctx, err = p.pinRGB11RecoverySpends(ctx, current, resolved, &lockPlan, nil)
 	if err != nil {
@@ -411,7 +414,7 @@ func (first *rgb11FirstAnchor) prepareCheckpoint(current *RGB11WalletSnapshot,
 	if len(inconsistent) != 0 || (!first.pending && !sameRGB11AnchorBusiness(current, resolved.snapshot)) {
 		return errRGB11FirstAnchorPending
 	}
-	// Query the usual bounded hash window only after the full resolver
+	// Recheck the observed tip only after the full resolver
 	// proved this attempt could publish a first baseline.
 	first.checkpoint, err = buildRGB11L1MonitorCheckpoint(first.tip.point, first.tip.hashAt)
 	return err

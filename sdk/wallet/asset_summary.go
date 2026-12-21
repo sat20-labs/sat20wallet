@@ -437,8 +437,10 @@ func (p *Manager) classifiedL1WhiteSats(address string, script []byte, source In
 		}
 		seen[row.OutPoint] = struct{}{}
 		if view != nil {
+			// A quarantined output may have only a lock and its bound script.
 			if carrier, exists := view.carriers[row.OutPoint]; exists &&
-				(!bytes.Equal(carrier.script, row.PkScript) || carrier.value != row.Value) {
+				(!bytes.Equal(carrier.script, row.PkScript) ||
+					view.index != nil && view.index.Output(row.OutPoint) != nil && carrier.value != row.Value) {
 				return 0, fmt.Errorf("classified Bitcoin output disagrees with its local carrier"), nil
 			}
 		}

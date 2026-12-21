@@ -971,16 +971,17 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 	}
 	// localMutation enables the engine + projection comparison above. Empty
 	// projection rows alone would miss an engine-only or reservation write.
-	stage.samePending = local != nil && expected.IsWindow() && localMutation && !stage.localMutation &&
+	if local != nil && expected.IsWindow() && localMutation && !stage.localMutation &&
 		local.forkCommit == nil && !stage.firstAnchor && !stage.depositHandoff && len(local.faults) == 0 &&
 		len(stage.previous) == len(stage.records) && len(stage.unchanged) == len(stage.records) &&
-		len(stage.observedTx) != 0 && len(stage.spendPoints) == 0
-	if stage.samePending {
+		len(stage.spendPoints) == 0 {
+		// A pending witness may share this read with its confirmed history.
 		for _, tx := range stage.observedTx {
-			if tx == nil || tx.Confirmed || !tx.InMempool {
+			if tx == nil || tx.Confirmed == tx.InMempool {
 				stage.samePending = false
 				break
 			}
+			stage.samePending = stage.samePending || tx.InMempool
 		}
 	}
 	committer, ok := batch.(rgb11wallet.ReservationCommitBatch)

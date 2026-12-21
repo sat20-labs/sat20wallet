@@ -366,7 +366,7 @@ func validateRGB11Protected(source rgb11OwnerSource) error {
 	if source.protectedProof.OutPoint != rgb11OwnerKeepPoint || source.protectedProof.AssetName != *asset ||
 		source.protectedProof.Status != "settled" || source.protectedAmount.String() != "1" ||
 		source.protectedLock.Reason != common.UtxoLockRGB || source.protectedLock.ReservationID != "" ||
-		source.protectedLock.ReservationPreviousReason != "" || source.protectedLock.Value != 0 ||
+		source.protectedLock.ReservationPreviousReason != "" ||
 		len(source.protectedLock.Assets) != 0 || source.protectedLock.Owner != nil {
 		return errors.New("protected c57 RGB11 state mismatch")
 	}

@@ -2355,9 +2355,9 @@ func testCommittedSpliceInForkWindow(t *testing.T, sender *Manager, endpoint *sp
 		t.Fatal(err)
 	}
 	old := RGB11L1ChainPoint(mined)
-	prior := &rgb11L1MonitorCheckpoint{Version: rgb11L1MonitorCheckpointVersion, Tip: old,
-		Blocks: []RGB11L1ChainPoint{RGB11L1ChainPoint(parent), old}}
-	fork := &RGB11L1ReorgEvent{OldTip: old, CommonAncestor: &prior.Blocks[0]}
+	prior := &rgb11L1MonitorCheckpoint{Version: rgb11L1MonitorCheckpointVersion, Tip: old}
+	ancestor := RGB11L1ChainPoint(parent)
+	fork := &RGB11L1ReorgEvent{OldTip: old, CommonAncestor: &ancestor}
 	beforeReads, beforeWitnesses := endpoint.read, endpoint.witnesses
 	wantID := resv.SplicingTx.TxID()
 	read := func(runtime *rgb11Manager, walletID string, event *RGB11L1ReorgEvent,
@@ -2391,7 +2391,7 @@ func testCommittedSpliceInForkWindow(t *testing.T, sender *Manager, endpoint *sp
 		t.Fatal("the successful original splice was not published to the warm index")
 	}
 	check(read(manager, id, fork, prior, 1))
-	late := RGB11L1ChainPoint{Height: mined.Height + rgb11L1VolatileBlockCount + 1}
+	late := RGB11L1ChainPoint{Height: mined.Height + 7}
 	common := &RGB11L1ReorgEvent{OldTip: RGB11L1ChainPoint{Height: late.Height + 1}, CommonAncestor: &late}
 	// Use the normal ledger publication callback with already confirmed
 	// producer observations. There are no fake status/witness substitutions.
@@ -2496,11 +2496,7 @@ func testCommittedSpliceInForkWindow(t *testing.T, sender *Manager, endpoint *sp
 	if err != nil || savedCheckpoint.Tip != RGB11L1ChainPoint(head) {
 		t.Fatalf("cold fixture did not read the actual persisted checkpoint: %v", err)
 	}
-	ancestor := slices.Index(savedCheckpoint.Blocks, RGB11L1ChainPoint(parent))
-	if ancestor < 0 {
-		t.Fatal("persisted checkpoint omitted the previously accepted parent")
-	}
-	coldFork := &RGB11L1ReorgEvent{OldTip: savedCheckpoint.Tip, CommonAncestor: &savedCheckpoint.Blocks[ancestor]}
+	coldFork := &RGB11L1ReorgEvent{OldTip: savedCheckpoint.Tip, CommonAncestor: &ancestor}
 	if _, err := cold.readRGBWindow(id, rgbSelection{fork: coldFork, refresh: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -2591,7 +2587,7 @@ func checkClientSpliceFork(t *testing.T, sender *Manager, endpoint *spliceFallba
 			}
 			checkpoint, err := m.loadRGB11L1MonitorCheckpoint()
 			if err != nil || checkpoint.Tip != RGB11L1ChainPoint(splice.priorTip) ||
-				!slices.Equal(checkpoint.Blocks, after.Blocks) || m.requireRGB11CurrentL1Branch() == nil {
+				*checkpoint != *after || m.requireRGB11CurrentL1Branch() == nil {
 				t.Fatalf("failed replacement changed the original checkpoint or opened signing: %+v, %v", checkpoint, err)
 			}
 			_, spendErr := store.Read(spendKey)
@@ -2975,10 +2971,9 @@ func checkCoreSpliceRPC(t *testing.T, receiver *Manager, evidence *rgb11Archived
 	siblingBlock, siblingRaw := l1CarrierFixtureBlockWithTx(t, parent, reward, 52)
 	branch := append(slices.Clone(funding), siblingBlock)
 	siblingTip := l1CarrierFixtureTip(siblingBlock, branch, map[string]string{siblingBlock.Hash: siblingRaw})
-	notice, err := detectRGB11L1Reorg(old, siblingTip.point, siblingTip.hashAt)
-	if err != nil || notice == nil || notice.CommonAncestor == nil || *notice.CommonAncestor != RGB11L1ChainPoint(parent) {
-		t.Fatalf("genuine sibling branch was not detected: %v", err)
-	}
+	notice := observedRGBChange(t, old, siblingTip.point, siblingTip.hashAt)
+	ancestor := RGB11L1ChainPoint(parent)
+	notice.CommonAncestor = &ancestor
 	// The confirmed transaction was displaced and has not been readmitted.
 	// Keep the original signed bytes only in the immutable wallet archive.
 	evidence.mu.Lock()
@@ -3226,10 +3221,9 @@ func checkCoreSpliceMempool(t *testing.T, receiver *Manager, evidence *rgb11Arch
 	siblingBlock, siblingRaw := l1CarrierFixtureBlockWithTx(t, parent, reward, 52)
 	branch := append(slices.Clone(funding), siblingBlock)
 	siblingTip := l1CarrierFixtureTip(siblingBlock, branch, map[string]string{siblingBlock.Hash: siblingRaw})
-	notice, err := detectRGB11L1Reorg(old, siblingTip.point, siblingTip.hashAt)
-	if err != nil || notice == nil || notice.CommonAncestor == nil || *notice.CommonAncestor != RGB11L1ChainPoint(parent) {
-		t.Fatalf("genuine sibling branch was not detected: %v", err)
-	}
+	notice := observedRGBChange(t, old, siblingTip.point, siblingTip.hashAt)
+	ancestor := RGB11L1ChainPoint(parent)
+	notice.CommonAncestor = &ancestor
 	// The confirmed transaction was displaced and has not been readmitted.
 	// Keep the original signed bytes only in the immutable wallet archive.
 	evidence.mu.Lock()

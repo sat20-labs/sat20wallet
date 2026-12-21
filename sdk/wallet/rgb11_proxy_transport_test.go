@@ -628,14 +628,9 @@ func seedRGB11ProxyFlowAnchor(t *testing.T, sender *Manager, evidence *rgb11Addr
 	if err != nil || observed == nil || observed.Height != 1 || observed.BlockHash == "" {
 		t.Fatalf("expected a one-block synthetic chain: %v", err)
 	}
-	genesis, err := evidence.GetGenesisHash()
-	if err != nil {
-		t.Fatal(err)
-	}
 	tip := RGB11L1ChainPoint(l1CarrierFixturePoint(observed.Height, observed.BlockHash))
 	if err := sender.rgbManager.saveRGB11L1MonitorCheckpoint(&rgb11L1MonitorCheckpoint{
 		Version: rgb11L1MonitorCheckpointVersion, Tip: tip,
-		Blocks: []RGB11L1ChainPoint{{Height: 0, Hash: genesis}, tip},
 	}); err != nil {
 		t.Fatal(err)
 	}

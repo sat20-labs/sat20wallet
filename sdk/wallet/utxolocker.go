@@ -3,7 +3,6 @@ package wallet
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -947,7 +946,11 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 		if p.rgbSpendPins[outpoint] != "" {
 			return rgb11SpendInFlight(outpoint)
 		}
-		if err := p.stageRGB11CarrierSpend(batch, outpoint, height); err != nil {
+		if height == 0 {
+			if err := batch.Delete([]byte(p.rgb11CarrierSpendPrefix() + outpoint)); err != nil {
+				return err
+			}
+		} else if err := p.stageRGB11CarrierSpend(batch, outpoint, height); err != nil {
 			return err
 		}
 		if spent == nil {
@@ -972,7 +975,13 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 				if p.confirmedCarrierSpends == nil {
 					p.confirmedCarrierSpends = make(map[string]int64)
 				}
-				maps.Copy(p.confirmedCarrierSpends, spent)
+				for point, height := range spent {
+					if height == 0 {
+						delete(p.confirmedCarrierSpends, point)
+					} else {
+						p.confirmedCarrierSpends[point] = height
+					}
+				}
 			}
 			finish(committed)
 		}, err
@@ -1050,15 +1059,13 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 			}
 		}
 		for point, height := range plan.ConfirmedMarkers {
-			previous := p.confirmedCarrierSpends[point]
-			if plan.retained[point] != nil || plan.UnverifiedSpends[point] || plan.FrozenInputs[point] != "" ||
-				plan.DesiredOwners[point].ReservationID != "" || plan.Reasons[point] != "" ||
-				previous > 0 && previous <= fork.ancestor && previous != height {
+			if height <= 0 || plan.retained[point] != nil || plan.UnverifiedSpends[point] || plan.FrozenInputs[point] != "" ||
+				plan.DesiredOwners[point].ReservationID != "" || plan.Reasons[point] != "" {
 				return nil, errRGB11StaleLocal
 			}
 			// The old confirmed marker may outlive its active RGB lock.
 			// Move only the exact VIN verified on the replacement branch.
-			if previous != height {
+			if p.confirmedCarrierSpends[point] != height {
 				if err := stageSpend(point, height); err != nil {
 					return nil, err
 				}
@@ -1199,8 +1206,18 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 			(current[outpoint] != nil && heldOwners[current[outpoint].ReservationID]) {
 			continue
 		}
-		if p.retiredRGB11CarrierLocked(outpoint) {
-			_, active := plan.DesiredOwners[outpoint]
+		// Only a verified replay can replace a confirmed-spend marker
+		// with the original RGB protection or its pending signed owner.
+		_, active := plan.DesiredOwners[outpoint]
+		if fork := plan.forkCommit; fork != nil && fork.replayInputs[outpoint] != "" && p.retiredRGB11CarrierLocked(outpoint) &&
+			(active || plan.Reasons[outpoint] == sdkcommon.UtxoLockRGB) && plan.ConfirmedMarkers[outpoint] == 0 {
+			if p.protectedSpent[outpoint] != 0 || current[outpoint] != nil {
+				return nil, errRGB11StaleLocal
+			}
+			if err := stageSpend(outpoint, 0); err != nil {
+				return nil, err
+			}
+		} else if p.retiredRGB11CarrierLocked(outpoint) {
 			if swap := plan.importSwap; swap != nil {
 				if swap.undo {
 					continue // a wallet snapshot rollback is not a Bitcoin reorg
@@ -1433,9 +1450,9 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 	}
 	if publication != nil && len(publication.firstCarriers) != 0 {
 		publication.firstCarriersOK = true
-		for point, value := range publication.firstCarriers {
+		for point := range publication.firstCarriers {
 			next := puts[point]
-			if next == nil || deleted[point] || next.Value != value || next.Owner != nil ||
+			if next == nil || deleted[point] || next.Owner != nil ||
 				next.Reason != sdkcommon.UtxoLockRGB || next.ReservationID != "" || p.protectedInputActive(point) {
 				publication.firstCarriersOK = false
 				break

@@ -35,7 +35,7 @@ func (p *rgb11Manager) pinRGB11RecoverySpends(ctx context.Context, current *RGB1
 		}
 		guard.observation = recipient.observation
 	}
-	if anchor, ok := ctx.Value(rgb11RecoveryAnchorKey{}).(RGB11L1ChainPoint); ok {
+	if anchor, ok := ctx.Value(rgb11RecoveryAnchorKey{}).(RGB11L1ChainPoint); ok && resolved.forkCommit == nil {
 		point := l1CarrierPoint(anchor)
 		guard.replay = &point
 	}

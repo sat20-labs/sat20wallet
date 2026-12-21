@@ -442,6 +442,15 @@ func TestRGBForkKeepsCommonSpend(t *testing.T) {
 					Confirmations: 1, BlockHeight: 10, BlockHash: hashes[10]})
 			}
 			probe := &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: f.evidence}
+			if tc.stable {
+				// The indexer omits the spender ID for mined transactions.
+				f.evidence.mu.Lock()
+				delete(f.evidence.utxos, f.aPoint)
+				f.evidence.mu.Unlock()
+				probe.BitcoinEvidenceProvider = &historicalUnknownSpendersEvidence{
+					BitcoinEvidenceProvider: f.evidence, points: map[string]bool{f.aPoint: true},
+				}
+			}
 			m.evidence = probe
 			if chain != nil {
 				m.evidence = &rgbHistForkEvidence{rgb11L1MonitorEvidence: probe, chain: chain}

@@ -187,7 +187,7 @@ func TestRGB11ProxyFirstAnchor(t *testing.T) {
 			if tc.badAnchor {
 				point := RGB11L1ChainPoint{Height: 100, Hash: "invalid-block-hash"}
 				require.NoError(t, rgb.saveRGB11L1MonitorCheckpoint(&rgb11L1MonitorCheckpoint{
-					Version: rgb11L1MonitorCheckpointVersion, Tip: point, Blocks: []RGB11L1ChainPoint{point},
+					Version: rgb11L1MonitorCheckpointVersion, Tip: point,
 				}))
 			}
 			before, beforeErr := rgb.projectionStore.LoadLocalMetadata(key)

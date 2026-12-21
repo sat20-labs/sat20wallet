@@ -19,6 +19,7 @@ import (
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
+	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
 const testCarrierCursorKey = "test-" + l1CarrierCursorKey
@@ -593,42 +594,41 @@ func TestCoreL1BranchGateSurvivesRestartUntilAlignedRevalidation(t *testing.T) {
 	}
 }
 
-func TestClientL1ConflictClosesGateBeforeAncestorLookup(t *testing.T) {
+func TestClientL1ConflictClosesGateBeforeWitnessCheck(t *testing.T) {
 	ctx := context.Background()
 	fixture := newRGB11MonitorReceiveFixture(t)
 	rgb := fixture.manager.rgbManager
-	ancestor := RGB11L1ChainPoint(l1CarrierFixturePoint(90, "known common ancestor"))
 	old := RGB11L1ChainPoint(l1CarrierFixturePoint(91, "old fork tip"))
 	replacement := RGB11L1ChainPoint(l1CarrierFixturePoint(91, "observed conflicting tip"))
 	if err := rgb.saveRGB11L1MonitorCheckpoint(&rgb11L1MonitorCheckpoint{
-		Version: rgb11L1MonitorCheckpointVersion, Tip: old, Blocks: []RGB11L1ChainPoint{ancestor, old},
+		Version: rgb11L1MonitorCheckpointVersion, Tip: old,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	unaffected := &rgb11Manager{
 		Manager: fixture.manager, account: &localRGB11Account{WalletID: rgb.scopeAccount().WalletID, AccountIndex: rgb.scopeAccount().AccountIndex + 1}, scopeStates: rgb.scopeStates,
 	}
-	unavailable := errors.New("test ancestor lookup unavailable")
+	fixture.flow.setStatus(fixture.state.WitnessTxID, rgb11wallet.BitcoinTxStatus{
+		TxID: fixture.state.WitnessTxID, Confirmed: true, Confirmations: 1, BlockHeight: replacement.Height, BlockHash: replacement.Hash})
+	checked := false
 	hashAt := func(height int64) (string, error) {
-		if height == old.Height {
-			return replacement.Hash, nil
+		if height != replacement.Height {
+			t.Fatalf("unexpected ancestor lookup %d", height)
 		}
-		if height != ancestor.Height {
-			t.Fatalf("unexpected ancestor height %d", height)
-		}
+		checked = true
 		if err := rgb.requireRGB11CurrentL1Branch(); !errors.Is(err, errL1BranchRecoveryInProgress) {
-			t.Fatalf("signature gate still open during ancestor lookup: %v", err)
+			t.Fatalf("signature gate still open during witness check: %v", err)
 		}
 		if err := unaffected.requireRGB11CurrentL1Branch(); err != nil {
 			t.Fatalf("unaffected scope was blocked: %v", err)
 		}
-		return "", unavailable
+		return "", errors.New("witness block unavailable")
 	}
-	if err := rgb.handleL1MonitorTick(ctx, replacement, hashAt, nil); !errors.Is(err, unavailable) {
-		t.Fatalf("ancestor failure was not retained: %v", err)
+	if err := rgb.handleL1MonitorTick(ctx, replacement, hashAt, nil); !checked || !errors.Is(err, errL1BranchRecoveryInProgress) {
+		t.Fatalf("witness failure was not retained: %v", err)
 	}
 	if saved, err := rgb.loadRGB11L1MonitorCheckpoint(); err != nil || saved.Tip != old {
-		t.Fatalf("unknown ancestor changed the checkpoint: %+v %v", saved, err)
+		t.Fatalf("unverified witness changed the checkpoint: %+v %v", saved, err)
 	}
 	rgb.setRGB11ReconciliationState("idle")
 	if err := rgb.requireRGB11CurrentL1Branch(); !errors.Is(err, errL1BranchRecoveryInProgress) {

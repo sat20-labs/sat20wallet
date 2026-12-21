@@ -339,11 +339,11 @@ func newRGB11ChainConflict(t *testing.T, restore bool) *rgb11ChainConflict {
 				require.Equal(t, original.PkScript, coin.PkScript)
 			}
 		}
-		event, err := detectRGB11L1Reorg(checkpoint, tip(), evidence.blockHashAt)
+		event := observedRGBChange(t, checkpoint, tip(), evidence.blockHashAt)
+		hash, err := evidence.blockHashAt(ancestor.Height)
 		require.NoError(t, err)
-		require.NotNil(t, event)
-		require.False(t, event.Deep)
-		require.Equal(t, &ancestor, event.CommonAncestor)
+		require.Equal(t, ancestor.Hash, hash)
+		event.CommonAncestor = &ancestor
 		t.Logf("reorg ancestor=%s replacement=%s confirmations=%d", ancestor.Hash, replacement, depth)
 		// This controlled client has no background checkpoint monitor.
 		// Return the first managed refresh result for the detected fork.

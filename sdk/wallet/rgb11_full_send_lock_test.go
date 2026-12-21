@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -11,7 +12,15 @@ import (
 	indexer "github.com/sat20-labs/indexer/common"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
+	"github.com/stretchr/testify/require"
 )
+
+type fullSendEvidence struct{ *rgbHistForkEvidence }
+
+func (e fullSendEvidence) spliceTxAbsent(id string) (bool, error) {
+	s, err := e.GetTxStatus(id)
+	return s != nil && !s.Confirmed && !s.InMempool, err
+}
 
 func TestRGB11FullSendRefresh(t *testing.T) {
 	sender, recipient, imported, evidence, rpc := newRGB11GenericSendFixture(t)
@@ -28,7 +37,7 @@ func TestRGB11FullSendRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	prepared, err := sender.PrepareRGB11Transfer(ctx, RGB11SendRequest{
-		Invoice: request.Invoice, FeeRate: 2, MinConfirmations: 1,
+		Invoice: request.Invoice, FeeRate: 2, MinConfirmations: 2,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -40,12 +49,20 @@ func TestRGB11FullSendRefresh(t *testing.T) {
 	if len(pending.ChangeSeals) != 0 {
 		t.Fatalf("full send has change seals: %d", len(pending.ChangeSeals))
 	}
-	pending.State.Status = "broadcast"
-	pending.State.AckStatus = "accepted"
-	if err := sender.rgbManager.projectionStore.SavePendingTransferState(pending); err != nil {
-		t.Fatal(err)
-	}
-
+	sender.rgbManager.scopeStates.stopReconciliations()
+	source := rgb11GenericFixtureSource(t, sender, imported)
+	original := maps.Clone(evidence.utxos)
+	chain := &rgb11L1MonitorIndexer{height: 10, hashes: rgb11MonitorHashes("old-", 10)}
+	chain.hashes[1] = "test-tip"
+	chain.hashes[5] = l1CarrierFixturePoint(5, "full send").Hash
+	chain.hashes[10] = l1CarrierFixturePoint(10, "old tip").Hash
+	probe := fullSendEvidence{&rgbHistForkEvidence{rgb11L1MonitorEvidence: &rgb11L1MonitorEvidence{BitcoinEvidenceProvider: evidence}, chain: chain}}
+	id, err := sender.BroadcastRGB11OutOfBand([]string{pending.State.TransferID})
+	require.NoError(t, err)
+	require.Equal(t, prepared.TxID, id)
+	pending, err = sender.rgbManager.projectionStore.LoadPendingTransfer(prepared.State.TransferID)
+	require.NoError(t, err)
+	sender.rgbManager.evidence = probe
 	tx := wire.NewMsgTx(wire.TxVersion)
 	if err := tx.Deserialize(bytes.NewReader(pending.SignedTx)); err != nil {
 		t.Fatal(err)
@@ -77,7 +94,7 @@ func TestRGB11FullSendRefresh(t *testing.T) {
 	}
 	evidence.mu.Unlock()
 	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{
-		TxID: txid, Confirmed: true, Confirmations: 6,
+		TxID: txid, Confirmed: true, Confirmations: 6, BlockHeight: 5, BlockHash: chain.hashes[5],
 	})
 
 	result, err := sender.RefreshRGB11State(ctx)
@@ -97,4 +114,92 @@ func TestRGB11FullSendRefresh(t *testing.T) {
 	if sender.GetRGB11ConsistencyStatus() != "ok" {
 		t.Fatalf("consistency=%s", sender.GetRGB11ConsistencyStatus())
 	}
+
+	// Even with no current carriers, a confirmed full send remains relevant.
+	// Reopen the original DB and replace the branch beyond the former window.
+	sender.l1IndexerClient = NewIndexerRPCClientMgr()
+	sender.l1IndexerClient.Set(chain)
+	require.NoError(t, sender.handleRGB11L1MonitorTick(ctx))
+	require.Equal(t, int64(5), sender.utxoLockerL1.confirmedCarrierSpends[source])
+	zero, err := sender.GetRGB11AssetBalance(&imported.AssetName)
+	require.NoError(t, err)
+	require.True(t, coreRGB11BalanceIsZero(zero))
+	sender.utxoLockerL1 = NewUtxoLocker(sender.db, chain, L1_NETWORK_BITCOIN)
+	require.NoError(t, sender.utxoLockerL1.Init())
+	m, err := newRGB11Manager(sender, sender.db, sender.utxoLockerL1, probe)
+	require.NoError(t, err)
+	sender.rgbManager = m
+	t.Cleanup(m.scopeStates.stopReconciliations)
+	require.NoError(t, m.selectRGB11Scope())
+
+	checkPending := func() {
+		t.Helper()
+		stored, err := m.projectionStore.LoadPendingTransfer(prepared.State.TransferID)
+		require.NoError(t, err)
+		require.Equal(t, "pending", stored.State.Status)
+		require.Equal(t, pending.ReservationID, stored.ReservationID)
+		lock := sender.utxoLockerL1.GetLockedUtxoList()[source]
+		require.NotNil(t, lock)
+		require.Equal(t, pending.ReservationID, lock.ReservationID)
+		require.Zero(t, sender.utxoLockerL1.confirmedCarrierSpends[source])
+	}
+
+	// A replacement that keeps the original transaction in the mempool
+	// must retain its own input protection until it is mined again.
+	for h := 5; h <= chain.height; h++ {
+		chain.hashes[h] = l1CarrierFixturePoint(int64(h), "pending").Hash
+	}
+	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid, InMempool: true})
+	require.NoError(t, sender.handleRGB11L1MonitorTick(ctx))
+	checkPending()
+	chain.height = 12
+	chain.hashes[11] = l1CarrierFixturePoint(11, "remined").Hash
+	chain.hashes[12] = l1CarrierFixturePoint(12, "tip").Hash
+	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{
+		TxID: txid, Confirmed: true, Confirmations: 2, BlockHeight: 11, BlockHash: chain.hashes[11],
+	})
+	require.NoError(t, sender.handleRGB11L1MonitorTick(ctx))
+	require.Equal(t, int64(11), sender.utxoLockerL1.confirmedCarrierSpends[source])
+
+	// The same signed send is mined later on a replacement branch.
+	// One confirmation no longer meets the original settlement requirement.
+	chain.hashes[11] = l1CarrierFixturePoint(11, "fork").Hash
+	chain.hashes[12] = l1CarrierFixturePoint(12, "late").Hash
+	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{
+		TxID: txid, Confirmed: true, Confirmations: 1, BlockHeight: 12, BlockHash: chain.hashes[12],
+	})
+	require.NoError(t, sender.handleRGB11L1MonitorTick(ctx))
+	checkPending()
+
+	chain.height++
+	chain.hashes[13] = l1CarrierFixturePoint(13, "next").Hash
+	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{
+		TxID: txid, Confirmed: true, Confirmations: 2, BlockHeight: 12, BlockHash: chain.hashes[12],
+	})
+	require.NoError(t, sender.handleRGB11L1MonitorTick(ctx))
+	require.Equal(t, int64(12), sender.utxoLockerL1.confirmedCarrierSpends[source])
+	stored, err = m.projectionStore.LoadPendingTransfer(prepared.State.TransferID)
+	require.NoError(t, err)
+	require.Equal(t, "settled", stored.State.Status)
+
+	evidence.mu.Lock()
+	evidence.utxos = original
+	delete(evidence.rawTx, txid)
+	for _, in := range tx.TxIn {
+		delete(evidence.spendingTx, in.PreviousOutPoint.String())
+	}
+	evidence.mu.Unlock()
+	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid})
+	for h := 2; h <= chain.height; h++ {
+		chain.hashes[h] = l1CarrierFixturePoint(int64(h), "replacement").Hash
+	}
+	require.NoError(t, sender.handleRGB11L1MonitorTick(ctx))
+	restored, err := sender.GetRGB11AssetBalance(&imported.AssetName)
+	require.NoError(t, err)
+	require.Equal(t, balance.String(), restored.String())
+	require.True(t, sender.utxoLockerL1.IsLocked(source))
+	require.Zero(t, sender.utxoLockerL1.confirmedCarrierSpends[source])
+	_, err = sender.db.Read([]byte(sender.utxoLockerL1.rgb11CarrierSpendPrefix() + source))
+	require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+	require.Equal(t, 1, evidence.broadcastCount)
 }

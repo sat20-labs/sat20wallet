@@ -444,7 +444,7 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 		r.mu.Unlock()
 	}
 	r.mu.RLock()
-	clientFork := s.clientForkSplices != nil && s.fork != nil && s.fork.CommonAncestor != nil
+	clientFork := s.clientForkSplices != nil && s.fork != nil
 	if clientFork {
 		l = r.ledgers[scope]
 		if l == nil || r.revisions[scope] != rev {
@@ -459,7 +459,7 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 		// The exact committed private spend is known even if its independent
 		// reservation record can no longer be read. Keep that work explicit.
 		for point, tx := range l.privateSplices {
-			if l.spentBy[point] != tx || l.locations[tx] <= s.fork.CommonAncestor.Height {
+			if l.spentBy[point] != tx || l.locations[tx] <= s.fork.verifiedHeight() {
 				continue
 			}
 			for key := range l.byPoint[point] {
@@ -490,7 +490,7 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 	}
 	r.mu.RUnlock()
 	if clientFork {
-		retired, err := p.rgb11ForkRetiredProofs(l, keys, s.fork.CommonAncestor.Height)
+		retired, err := p.rgb11ForkRetiredProofs(l, keys, s.fork.verifiedHeight())
 		if err != nil {
 			return nil, err
 		}
@@ -785,49 +785,30 @@ func (l *rgbLedger) recordBlock(stage *rgb11SnapshotReservations) {
 	}
 }
 
-// Only local transactions above the common ancestor need fresh facts.
-// Restored records without a known inclusion remain eligible until observed.
-func (l *rgbLedger) selectFork(s *rgbSelection) {
-	event := s.fork
-	ancestor := int64(-1)
-	if event.CommonAncestor != nil {
-		ancestor = event.CommonAncestor.Height
+// Without a consumer-provided height, only existing local records are
+// candidates for revalidation. Never infer a rewind height for Locker.
+func (event *RGB11L1ReorgEvent) verifiedHeight() int64 {
+	if event.CommonAncestor == nil {
+		return -1
 	}
+	return event.CommonAncestor.Height
+}
+
+func (l *rgbLedger) selectFork(s *rgbSelection) {
+	ancestor := s.fork.verifiedHeight()
 	for id := range l.unplaced {
 		s.txs = append(s.txs, id)
 	}
-	add := func(b rgbBlock) {
+	for height, b := range l.blocks {
+		if height <= ancestor {
+			continue
+		}
 		for tx, points := range b.transactions {
 			s.txs = append(s.txs, tx)
 			for _, pt := range points {
 				if l.spentBy[pt] == tx {
 					s.points = append(s.points, pt)
 				}
-			}
-		}
-	}
-	// A client checkpoint also promises a paired observation for live
-	// assignments in its volatile tail, even when only the next block forked.
-	if ancestor >= 0 {
-		for h := ancestor; h >= 0 && h > event.OldTip.Height-rgb11L1VolatileBlockCount; h-- {
-			for tx := range l.blocks[h].transactions {
-				for key := range l.byTx[tx] {
-					if status := l.rows[key].status; status == "valid" || status == "settled" {
-						s.txs = append(s.txs, tx)
-						break
-					}
-				}
-			}
-		}
-	}
-	if ancestor >= 0 && event.OldTip.Height-ancestor <= rgb11L1VolatileBlockCount+1 {
-		for h := event.OldTip.Height; h > ancestor; h-- {
-			add(l.blocks[h])
-		}
-	} else {
-		for h, b := range l.blocks {
-			if h > ancestor {
-				add(b)
 			}
 		}
 	}
