@@ -1,11 +1,16 @@
 #!/bin/bash
-# From the SDK, run bash scripts/wasmprover/check.sh. Local regtest only.
+# From the SDK, run bash scripts/wasmprover/check.sh [gpu [samples]]. Local regtest only.
 set -euo pipefail
 mode=${1:-cpu}
 case "$mode" in
     cpu) variants=(go gc mcl) ;;
-    g1|gpu) variants=("$mode-check" "$mode") ;;
-    *) echo 'usage: check.sh [cpu|g1|gpu]' >&2; exit 2 ;;
+    g1|gpu)
+        samples=${2:-1}
+        [[ "$samples" =~ ^[1-9][0-9]*$ ]] || { echo 'expected a positive sample count' >&2; exit 2; }
+        variants=("$mode-check")
+        for ((i=0; i<samples; i++)); do variants+=("$mode"); done
+        ;;
+    *) echo 'usage: check.sh [cpu|g1|gpu] [GPU samples]' >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")/../.."
 sdk=$(pwd -P)

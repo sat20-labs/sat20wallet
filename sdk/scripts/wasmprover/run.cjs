@@ -96,6 +96,7 @@ async function main() {
         { shaders, useG2, compare },
       )
       console.error(variant, 'WebGPU', init.vendor, init.architecture, 'initMs', init.initMs)
+      console.error(variant, 'parallel pipeline ms', JSON.stringify(init.pipelines))
     }
     const metrics = await ctx.newCDPSession(page)
     await metrics.send('Performance.enable', { timeDomain: 'threadTicks' })
