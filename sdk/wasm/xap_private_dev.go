@@ -16,7 +16,7 @@ import (
 	"github.com/sat20-labs/xaplib/txcore"
 )
 
-// Read-only regtest verifiers plus the user-selected payment bundle.
+// Read-only regtest verifiers plus the selected public proving key.
 type verifierFiles map[string][]byte
 type verifierFile struct {
 	*bytes.Reader
@@ -31,7 +31,7 @@ func (f *verifierFile) ModTime() time.Time         { return time.Time{} }
 func (f *verifierFile) IsDir() bool                { return false }
 func (f *verifierFile) Sys() any                   { return nil }
 func (m verifierFiles) Open(name string) (fs.File, error) {
-	if !fs.ValidPath(name) || name != txcore.PlanCatalogName && !strings.HasSuffix(name, ".vk") && !strings.HasSuffix(name, ".params") {
+	if !fs.ValidPath(name) || name != txcore.PlanCatalogName && !strings.HasSuffix(name, ".vk") && !strings.HasSuffix(name, ".webpk") {
 		return nil, fs.ErrInvalid
 	}
 	data, ok := m[name]
@@ -96,7 +96,7 @@ func (q devWalletRequest) privatePayment(ctx context.Context, m *wallet.Manager,
 		if js.CopyBytesToGo(b, data) != size {
 			return z, nil, "", indexapi.ErrRequest
 		}
-		q.Files[indexapi.Hex(sha256.Sum256(b))+".params"] = b
+		q.Files[indexapi.Hex(sha256.Sum256(b))+".webpk"] = b
 	}
 	r := wallet.DevPrivatePay{Merge: q.Merge, Chain: q.Chain, Destination: q.Destination, Target: q.Target, DeployID: q.DeployID, SatFee: q.SatFee, Instance: q.Instance, Genesis: q.Genesis, Mode: q.Mode, Ticker: q.Ticker, To: q.To, Amount: q.Amount}
 	return m.PreviewDevPrivate(ctx, r, q.Files, pin, q.Relation)

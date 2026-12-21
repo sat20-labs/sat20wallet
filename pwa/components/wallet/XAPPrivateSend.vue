@@ -9,38 +9,30 @@
       <template v-if="!merge">
         <div class="grid grid-cols-2 gap-2">
           <label>{{ t('devWallet.target') }}
-            <select v-model="destination" class="mt-1 w-full rounded-md border bg-background p-2" :disabled="busy || !!fileName" @change="clearTarget">
+            <select v-model="destination" class="mt-1 w-full rounded-md border bg-background p-2" :disabled="busy" @change="clearTarget">
               <option v-for="id in chains" :key="id" :value="id">{{ networks[id] }}</option>
             </select>
           </label>
           <label>{{ t('devWallet.targetMode') }}
-            <select v-model="target" class="mt-1 w-full rounded-md border bg-background p-2" :disabled="busy || !!fileName" @change="clearTarget">
+            <select v-model="target" class="mt-1 w-full rounded-md border bg-background p-2" :disabled="busy" @change="clearTarget">
               <option v-for="key in modes" :key="key" :value="key">{{ key }}</option>
             </select>
           </label>
         </div>
         <p v-if="target !== 'T'" class="text-xs text-muted-foreground">{{ t('devWallet.mode' + target) }}</p>
         <label class="block">{{ t(target === 'T' ? 'devWallet.to' : 'devWallet.code') }}
-          <Input v-if="target === 'T'" v-model="to" :disabled="busy || !!fileName" :placeholder="destination === 514 ? '0x…' : 'bcrt1p…'" />
+          <Input v-if="target === 'T'" v-model="to" :disabled="busy" :placeholder="destination === 514 ? '0x…' : 'bcrt1p…'" />
           <textarea v-else v-model.trim="to" rows="3" maxlength="2048" autocomplete="off" spellcheck="false"
-            class="mt-1 w-full rounded-md border bg-background p-2 font-mono text-xs" :disabled="busy || !!fileName" />
+            class="mt-1 w-full rounded-md border bg-background p-2 font-mono text-xs" :disabled="busy" />
         </label>
         <label class="block">{{ t('devWallet.amount') }}
-          <Input v-model="amount" inputmode="decimal" :disabled="busy || !!fileName" />
+          <Input v-model="amount" inputmode="decimal" :disabled="busy" />
         </label>
       </template>
       <p v-if="chain === 258 && destination === chain" class="text-xs text-muted-foreground">{{ t('devWallet.privateSats') }}</p>
       <label v-if="chain === 2" class="block">{{ t('devWallet.btcBudget') }}
-        <Input v-model="sat" inputmode="numeric" :disabled="busy || !!fileName" />
+        <Input v-model="sat" inputmode="numeric" :disabled="busy" />
       </label>
-      <template v-if="fileName">
-        <p class="text-xs text-muted-foreground">{{ t('devWallet.bundle') }}</p>
-        <div class="flex items-center gap-2">
-          <code class="break-all text-xs">{{ fileName }}</code>
-          <CopyButton :text="fileName" />
-        </div>
-        <input type="file" accept=".params" class="w-full text-xs" :disabled="busy" @change="choose" />
-      </template>
     </template>
     <div v-else class="space-y-2 rounded-lg bg-muted p-3">
       <p class="text-xl">{{ review.payment.amount }} {{ ticker }}</p>
@@ -53,12 +45,12 @@
       <p v-if="review.payment.recipientSat">{{ t('devWallet.recipientSat') }} · {{ review.payment.recipientSat }} sat</p>
       <p v-if="chain === 514">{{ t('devWallet.cap') }} · {{ review.payment.maxFee }} ETH</p>
     </div>
-    <p v-if="busy" role="status">{{ t('devWallet.working') }}</p>
+    <p v-if="busy" role="status">{{ t(loadingKey ? 'devWallet.loadingKey' : 'devWallet.working') }}</p>
+    <p v-if="uncached && review" role="status" class="text-xs text-muted-foreground">{{ t('devWallet.uncachedKey') }}</p>
     <p v-if="issue" role="alert" class="text-amber-300">{{ issue }}</p>
     <div class="grid grid-cols-2 gap-2">
       <Button type="button" variant="outline" :disabled="busy" @click="emit('cancel')">{{ t('common.cancel') }}</Button>
       <Button v-if="review" type="button" :disabled="busy" @click="confirm">{{ t(merge ? 'devWallet.confirmMerge' : 'devWallet.confirm') }}</Button>
-      <Button v-else-if="fileName" type="button" :disabled="busy" @click="edit">{{ t('devWallet.edit') }}</Button>
       <Button v-else type="submit" :disabled="busy || (!merge && (!to || !amount)) || (chain === 2 && !/^[1-9][0-9]{0,15}$/.test(sat))">{{ t('devWallet.preview') }}</Button>
     </div>
   </form>
@@ -69,7 +61,7 @@ import { onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import CopyButton from '@/components/common/CopyButton.vue'
+import { loadXapProof } from '@/lib/xapProofs'
 import sdk, { type XAPMode, type DevPaymentView } from '@/utils/sat20'
 
 const props = defineProps<{ chain: number; mode: XAPMode | 'T'; ticker: string; deployID?: string; merge?: boolean }>()
@@ -83,64 +75,54 @@ const target = ref<XAPMode | 'T'>(props.mode === 'T' ? 'C' : props.mode)
 const modes = props.mode === 'T' ? ['C', 'M', 'F'] : [props.mode, 'T']
 function clearTarget() {
   to.value = ''
-  edit()
+  issue.value = ''
 }
 const sat = ref('')
 const amount = ref('')
 const busy = ref(false)
 const issue = ref('')
-const fileName = ref('')
+const loadingKey = ref(false)
+const uncached = ref(false)
+const lifetime = new AbortController()
 const review = ref<{ id: string; payment: DevPaymentView }>()
-let relation = ''
 let closed = false
-function edit() {
-  relation = fileName.value = issue.value = ''
-}
 function preview(proof = '', bytes?: Uint8Array) {
   return sdk.previewDevPrivate(props.chain, props.mode, destination.value, target.value, props.deployID ?? '',
     props.ticker, amount.value.trim(), to.value.trim(), Number(sat.value), !!props.merge, proof, bytes)
 }
 async function prepare() {
-  if (busy.value || fileName.value || review.value) return
+  if (busy.value || review.value) return
   busy.value = true
   issue.value = ''
+  uncached.value = false
+  let failure = props.merge ? 'mergeUnavailable' : 'privateInvalid'
   try {
     const [err, data] = await preview()
     if (closed) return
     if (data?.issue) { issue.value = t('devWallet.' + data.issue); return }
     if (err || !data?.relation) throw new Error()
-    const catalog = JSON.parse(atob(__XAP_DEV_VERIFY__.files['parameters.json']))
-    const entry = catalog.Keys.find((row: { Relation: string }) => row.Relation === data.relation)
-    if (!Number.isSafeInteger(entry?.BundleBytes) || entry.BundleBytes < 1) throw new Error()
-    if (entry.BundleBytes > 64 * 1024 * 1024) {
-      issue.value = t('devWallet.proofTooLarge')
+    failure = 'keyFailed'
+    loadingKey.value = true
+    const key = await loadXapProof(data.relation, lifetime.signal)
+    loadingKey.value = false
+    if (closed) return
+    if (!key) { issue.value = t('devWallet.proofTooLarge'); return }
+    uncached.value = !key.cached
+    failure = 'proofFailed'
+    // The SDK repeats selection against current holdings before proving.
+    const [problem, result] = await preview(data.relation, key.bytes)
+    if (closed) {
+      if (result?.id) void sdk.discardDevPayment(result.id)
       return
     }
-    const bundle = entry.Bundle
-    if (!bundle || !/^[0-9a-f]{64}$/.test(bundle)) throw new Error()
-    relation = data.relation
-    fileName.value = bundle + '.params'
-  } catch { issue.value = t(props.merge ? 'devWallet.mergeUnavailable' : 'devWallet.privateInvalid') }
-  finally { busy.value = false }
-}
-async function choose(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file || busy.value || !relation) return
-  busy.value = true
-  issue.value = ''
-  try {
-    if (file.name !== fileName.value || file.size < 1 || file.size > 64 * 1024 * 1024) throw new Error()
-    const bytes = new Uint8Array(await file.arrayBuffer())
-    if (closed) return
-    const [err, data] = await preview(relation, bytes)
-    if (data?.issue) { edit(); issue.value = t('devWallet.' + data.issue); return }
-    if (err || !data?.payment || !data.id) throw new Error()
-    if (closed) { void sdk.discardDevPayment(data.id); return }
-    review.value = { id: data.id, payment: data.payment }
-  } catch { issue.value = t('devWallet.proofFailed') }
-  finally { busy.value = false }
+    if (result?.issue) { issue.value = t('devWallet.' + result.issue); return }
+    if (problem || !result?.payment || !result.id) throw new Error()
+    review.value = { id: result.id, payment: result.payment }
+  } catch {
+    if (!closed) issue.value = t('devWallet.' + failure)
+  } finally {
+    loadingKey.value = busy.value = false
+  }
 }
 async function confirm() {
   if (busy.value || !review.value || closed) return
@@ -149,12 +131,13 @@ async function confirm() {
   review.value = undefined
   try {
     const [err, payment] = await sdk.confirmDevPayment(id)
-    if (err || !payment?.txid) { edit(); issue.value = t('devWallet.changed'); return }
+    if (err || !payment?.txid) { issue.value = t('devWallet.changed'); return }
     emit('submitted', payment)
   } finally { busy.value = false }
 }
 onBeforeUnmount(() => {
   closed = true
+  lifetime.abort()
   if (review.value) void sdk.discardDevPayment(review.value.id)
 })
 </script>

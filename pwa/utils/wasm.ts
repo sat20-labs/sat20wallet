@@ -1,3 +1,4 @@
+import { sha256Hex } from '@/lib/verifiedBytes'
 import walletManager from '@/utils/sat20'
 import { getConfig, logLevel } from '@/config/wasm'
 import { Network } from '@/types'
@@ -35,16 +36,6 @@ const wasmRuntimeError = (
     recentOperations: snapshotWasmRuntimeDiagnostics(),
   }
   return error
-}
-
-const sha256Hex = async (bytes: ArrayBuffer) => {
-  if (!globalThis.crypto?.subtle) {
-    throw runtimeError('Web Crypto is unavailable; wallet runtime integrity cannot be verified')
-  }
-  const digest = await crypto.subtle.digest('SHA-256', bytes)
-  return Array.from(new Uint8Array(digest))
-    .map((byte) => byte.toString(16).padStart(2, '0'))
-    .join('')
 }
 
 const assetUrl = (asset: IntegrityAsset) => {

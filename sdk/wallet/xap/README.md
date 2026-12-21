@@ -2,19 +2,21 @@
 
 ## 2026-12-21 浏览器开发构建
 
-PWA 的 regtest 构建调用 [pwa-xap-wasm](../../wasm/Makefile)。从 SDK 目录也可运行 `make -C wasm pwa-xap-wasm PWA_WASM_DIR=/本地输出目录`。构建时用当前 Go 模块选定的 gnark-crypto 源文件生成临时编译提示，完成后移除。普通 `pwa-wallet-wasm` 和原生 SDK 构建不使用这项提示。
+PWA 的 regtest 构建调用 [pwa-xap-wasm](../../wasm/Makefile)。从 SDK 目录单独构建时，将 `make -C wasm pwa-xap-wasm XAP_PROOFS=清单摘要 PWA_WASM_DIR=/本地输出目录` 中的清单摘要替换为本地实例的 64 位小写十六进制 `Proofs` 值，并指定实际输出目录。构建时用当前 Go 模块选定的 gnark-crypto 源文件生成临时编译提示，完成后移除。普通 `pwa-wallet-wasm` 和原生 SDK 构建不使用这项提示。
 
 Go 1.24.13 的 WASM 目标默认将 `math/bits.Mul64` 编译为独立调用。证明钥解码时经常执行这一操作。[生成器](../../scripts/xap-wasm-pgo.go)给 BN254 的 fp 和 fr 两个包中 Mul 和 Square 调用它的位置赋相同权重，供 Go 的 `-pgo` 决定内联。这里的权重是编译提示，不含钱包或用户的性能采样。升级 Go 或 gnark-crypto 后，应重新核对调用位置和浏览器实测。当前版本各有 32 处，合计 128 处。
 
-原开发实例可沿用原有清单、验证钥和压缩证明包，无须重新初始化。浏览器仍须核验文件并执行完整解码和规范字节检查。性能数据及范围见[技术实现 §7.4](../../../../xaplib/docs/xap-implementation-latest.md#74-参数与新增宿主)。
+在 PWA 目录运行 `npm run build:regtest`。先用 Indexer 的 `plan-params -prepare` 为独立开发实例准备参数并完成 `plan -init`。构建脚本将本机 `xap-indexer/data/plan/plan.json` 中的 `Proofs` 固定到 WASM，Vite 校验同一份清单并打包验证钥。未配置清单摘要时禁止装入预处理证明钥。更换实例或参数后重新构建钱包。无需部署 XAP 解压 Worker。
+
+付款和归集预览先由 SDK 选择关系。PWA 从单独的 IndexedDB 数据库 `sat20-wallet-pwa-xap-public-regtest-v1` 按 SHA-256 查找公开证明钥，未命中或内容不符时从同一台本地 Indexer 下载。每次核对长度和摘要，WASM 还会核对固定清单、电路及验证钥。浏览器不能写缓存时可用已核验的内存数据完成本次预览。下载、缓存中均不含开封、余额、付款见证或私钥。Indexer 能观察所请求的参数哈希，可能推断证明关系。预览后仍由用户明确确认。详见[技术实现 §7.4](../../../../xaplib/docs/xap-implementation-latest.md#74-参数与新增宿主)。
 
 ## 2026-12-20 本地开发实例
 
 **钱包付款采用 B 组，待统一验收。** 每笔只选 C、M、F 中的一种 X。允许 X→X、T→X 和 X→T，可选本链或其他链。T→T 继续使用透明转账。附加收款、跨出、多人出资和找零都计入同一笔。直接跨私密模式或同笔混用两种私密模式时，SDK 返回 `indexapi.ErrUnsupported`。PWA 只显示可选目标，不自动经 T 拆单。已有其他模式收款仍可核验、重导和再花。
 
-**按需选钥。** 新建本地实例启用 `Universal` 时，钱包依照实际前序和输出先匹配小参数，其余合规篮子使用同一套通用参数。独立 C 前序按实宽选择。普通用户仍按 B 组发起付款。Indexer 验算及钱包恢复不受该构造范围限制。PWA 在选择文件前按可信清单的 `BundleBytes` 检查 64 MiB 上限，超限时改用本地 Go SDK。证明包留在本地，不能交给 Indexer 代开隐私资产。新清单仅用于独立的新实例，旧实验目录不自动升级。
+**按需选钥。** 新建本地实例启用 `Universal` 时，钱包依照实际前序和输出先匹配小参数，其余合规篮子使用同一套通用参数。独立 C 前序按实宽选择。普通用户仍按 B 组发起付款。Indexer 验算及钱包恢复不受该构造范围限制。PWA 按可信清单的 `WebBytes` 对展开文件执行 64 MiB 上限，超限时使用原生 Go SDK。新清单仅用于独立的新实例，旧实验目录不自动升级。
 
-**C 参数。** BTC 和 ETH 的普通 C→C、T→C、C→T 分别使用独立证明包。[加载入口](plan_parameters.go)按实例固定清单和全部验证钥，恢复不需要证明包。PWA 先获取本次所需的参数文件名，用户选择该文件后再核对视图和参数。多方向付款的 Go 调用方可向 `WithPlanKeys` 一次传入去重后的多个关系。聪网单个 C 前序跨出到 C 仍需整笔消费和找零约束。未启用 `xap_rules_20261216` 时，钱包不加载 C 恢复代码，篮子付款不能用 C 账户扣款。参数对应关系见[技术实现 §7.4](../../../../xaplib/docs/xap-implementation-latest.md#74-参数与新增宿主)。
+**C 参数。** BTC 和 ETH 的普通 C→C、T→C、C→T 分别使用独立证明包。[加载入口](plan_parameters.go)按实例固定清单和全部验证钥，恢复不需要证明包。PWA 自动获取本次需要的证明钥后，SDK 再核对视图和参数。多方向付款的 Go 调用方可向 `WithPlanKeys` 一次传入去重后的多个关系。聪网单个 C 前序跨出到 C 仍需整笔消费和找零约束。未启用 `xap_rules_20261216` 时，钱包不加载 C 恢复代码，篮子付款不能用 C 账户扣款。参数对应关系见[技术实现 §7.4](../../../../xaplib/docs/xap-implementation-latest.md#74-参数与新增宿主)。
 
 - 在启用 C 的本地实例中，`SignBTCC` 和 `PrepareETHC` 支持将普通 T 收款与 C 收付放在同一笔 `TRANSFER`。在首项或 `More` 中选择 T 收款目标并保持 `FromC` 为假、`Input` 为空。至少有一项涉及 C。只有 T 收款的交易继续使用原 T 入口。
 - BTC M 收款在 E 块末核对指定的 P2TR 输出。`TrackETHExport` 和 `BTCMFromETH` 的 `InvalidTarget` 为真时，`Delivered()` 为假，`FirstSpend` 为零。独立聪网转出查看 `TrackNativeT` 的 `Confirmed.InvalidTarget` 或 `BTCMFromNative` 对应行。此时源交易仍已确认，钱包不会生成可花的虚拟输出。E 之后正常花费仍可追踪原到账。

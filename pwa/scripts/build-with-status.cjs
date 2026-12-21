@@ -91,8 +91,17 @@ const main = async () => {
       typecheckArgs.push('--project', typecheckConfig)
     }
     const wasmDir = path.join(buildDir || root, 'public', 'wasm').replace(/\$/g, () => '$$')
+    // The WASM loader must not accept a trust anchor supplied by a download
+    // or a JavaScript payment request. Use the same local pin as Vite.
+    const pins = path.resolve(root, '../../xap-indexer/data/plan/plan.json')
+    const proofs = profile === 'regtest' && fs.existsSync(pins)
+      ? JSON.parse(fs.readFileSync(pins, 'utf8')).Proofs ?? '' : ''
+    if (typeof proofs !== 'string' || (proofs && !/^[a-f0-9]{64}$/.test(proofs))) {
+      throw new Error('Invalid local XAP proof catalog pin')
+    }
     await run('build wallet WASM', [
       '-C', path.resolve(root, '../sdk/wasm'), profile === 'regtest' ? 'pwa-xap-wasm' : 'pwa-wallet-wasm', 'PWA_WASM_DIR=' + wasmDir,
+      ...(profile === 'regtest' ? ['XAP_PROOFS=' + proofs] : []),
     ], process.env, 'make')
     await run('write version metadata', [path.join(root, 'scripts', 'write-version.cjs')])
     await run('write WASM integrity metadata', [path.join(root, 'scripts', 'write-integrity-manifest.cjs')])

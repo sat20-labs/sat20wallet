@@ -5,6 +5,7 @@ const DB_VERSION = 1
 const STORE_NAME = 'wallet-state'
 const PREFS_DB = 'sat20-wallet-pwa-prefs-v1'
 const ASSET_CACHE_DB = 'sat20-wallet-pwa-asset-cache-v1'
+const PROOF_CACHE_DB = 'sat20-wallet-pwa-xap-public-regtest-v1'
 const authKeys = new Set(['local:wallet_biometric_credentials', 'local:dapp_grants_v2'])
 const dbPromises = new Map<string, Promise<IDBDatabase>>()
 
@@ -67,20 +68,19 @@ const storedString = (value: unknown): string | null => {
   return value
 }
 
-const readIndexedDb = async (name: string, key: string): Promise<string | null> => {
+const readRecord = async (name: string, key: string): Promise<unknown> => {
   const db = await openDatabase(name)
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_NAME, 'readonly')
     const request = transaction.objectStore(STORE_NAME).get(key)
     transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB read aborted'))
-    transaction.oncomplete = () => {
-      try { resolve(storedString(request.result)) }
-      catch (error) { reject(error) }
-    }
+    transaction.oncomplete = () => resolve(request.result)
   })
 }
 
-const writeIndexedDb = async (name: string, key: string, value: string | null): Promise<void> => {
+const readIndexedDb = async (name: string, key: string) => storedString(await readRecord(name, key))
+
+const writeIndexedDb = async (name: string, key: string, value: string | Blob | null): Promise<void> => {
   const db = await openDatabase(name)
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_NAME, 'readwrite')
@@ -90,6 +90,12 @@ const writeIndexedDb = async (name: string, key: string, value: string | null): 
     if (value === null) store.delete(key)
     else store.put(value, key)
   })
+}
+
+// Public, content-addressed proving material is separate from wallet state.
+export const proofCache = {
+  get: (hash: string) => readRecord(PROOF_CACHE_DB, hash),
+  put: (hash: string, bytes: Blob) => writeIndexedDb(PROOF_CACHE_DB, hash, bytes),
 }
 
 // Read and merge within one transaction so pages cannot overwrite one
