@@ -10,19 +10,22 @@ import (
 
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/accounteth"
+	"github.com/sat20-labs/xaplib/chainview"
 	"github.com/sat20-labs/xaplib/indexapi"
 )
 
 // Only public, confirmed reads belong here. A session publishes one immutable
 // snapshot. Each approval has its own working set, never shared across signers.
 type paymentPages struct {
-	status        indexapi.AccountStatus
-	heads         accounteth.Heads
-	proofs        string
-	plain         map[wire.OutPoint]bool
-	active, mixed bool
-	data          map[string][]byte
-	bytes         int
+	status  indexapi.AccountStatus
+	heads   accounteth.Heads
+	proofs  string
+	plain   map[wire.OutPoint]bool
+	active  bool
+	scan    *balanceScan
+	history *chainview.History
+	data    map[string][]byte
+	bytes   int
 }
 
 func (p *paymentPages) query() indexapi.PlanViewRequest {
@@ -53,14 +56,6 @@ func pageKey(path string, q any) string {
 	return path + string(b)
 }
 
-// CaptureBalance records a single successful holdings scan. Until the scan
-// is complete it uses the normal live reads, including all replay fences.
-func (c *IndexClient) CaptureBalance() *IndexClient {
-	copy := *c
-	copy.pages = &paymentPages{proofs: c.catalog, data: make(map[string][]byte)}
-	return &copy
-}
-
 // PaymentHeads returns only the snapshot identity, without enumerating T
 // holdings for a private payment. The signer still checks its own gas funds.
 func (c *IndexClient) PaymentHeads() (accounteth.Heads, bool) {
@@ -68,29 +63,6 @@ func (c *IndexClient) PaymentHeads() (accounteth.Heads, bool) {
 		return accounteth.Heads{}, false
 	}
 	return c.pages.heads, true
-}
-
-func (c *IndexClient) KeepBalance() {
-	p := c.pages
-	if p == nil || p.active {
-		return
-	}
-	c.pages = nil
-	if c.balances == nil || p.mixed || !p.status.Ready || p.heads.ReplayEpoch == "" ||
-		p.status.Head.Height < 0 || uint64(p.status.Head.Height) != p.heads.Bitcoin.Height ||
-		p.status.Head.Hash != indexapi.Hex(p.heads.Bitcoin.Hash) || p.status.Rules.ETHGenesis != p.heads.Genesis {
-		return
-	}
-	old := c.balances.Load()
-	if old != nil && old.heads == p.heads && reflect.DeepEqual(old.status, p.status) {
-		if p.proofs == "" {
-			p.proofs = old.proofs
-		}
-		for key, b := range old.data {
-			p.put(key, b)
-		}
-	}
-	c.balances.Store(p)
 }
 
 func (c *IndexClient) usingBalance() bool { return c.pages != nil && c.pages.active }
@@ -173,7 +145,7 @@ func (c *IndexClient) accountStatus(ctx context.Context) (indexapi.AccountStatus
 	s, err := c.client.AccountStatus(ctx)
 	if p != nil && err == nil {
 		if p.status.Instance != "" && !reflect.DeepEqual(s, p.status) {
-			p.mixed = true
+			return indexapi.AccountStatus{}, indexapi.ErrChanged
 		}
 		p.status = s
 	}
@@ -238,7 +210,8 @@ func (c *IndexClient) planPage(ctx context.Context, q indexapi.PlanViewRequest, 
 		return c.call(ctx, indexapi.PlanViewPath, q, out)
 	}
 	var key string
-	if !q.FeeFacts && q.Funding == nil && (!q.Track || pinned && q.TxID != "") {
+	frames := p.scan != nil && q.Limit > 1 && q.Owner == "" && q.Baskets == nil && !q.ETHM
+	if !frames && !q.FeeFacts && q.Funding == nil && (!q.Track || pinned && q.TxID != "") {
 		key = pageKey(indexapi.PlanViewPath, q)
 	}
 	if p.active {
@@ -251,17 +224,23 @@ func (c *IndexClient) planPage(ctx context.Context, q indexapi.PlanViewRequest, 
 			}
 			return ctx.Err()
 		}
+		if p.scan != nil && pinned && (q.BTCID != "" || q.TxID != "" && q.Track) {
+			found, err := c.recoverOriginal(ctx, q, out)
+			if err != nil {
+				return err
+			}
+			if found {
+				p.remember(key, out)
+				return ctx.Err()
+			}
+		}
 	}
 	if err := c.call(ctx, indexapi.PlanViewPath, q, out); err != nil {
 		return err
 	}
 	if p.heads.ReplayEpoch != "" && out.Heads != p.heads {
-		if p.active {
-			return indexapi.ErrChanged
-		}
-		p.mixed = true
+		return indexapi.ErrChanged
 	}
-	p.heads = out.Heads
 	// The ETH origin reader asks for inclusion even during recovery.
 	// Only a confirmed original with a matching ledger event can be
 	// reused. Pending, unknown and reverted observations stay live.

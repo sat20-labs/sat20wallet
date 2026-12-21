@@ -51,7 +51,12 @@ func (p *Manager) ReadDevHoldings(ctx context.Context, instance string, files fs
 	if err = p.checkXAPScope(s); err != nil {
 		return nil, nil, err
 	}
-	c.KeepBalance()
+	if err = c.KeepBalance(ctx); err != nil {
+		return nil, nil, err
+	}
+	if err = p.checkXAPScope(s); err != nil {
+		return nil, nil, err
+	}
 	var balance *DevBTCBalance
 	if chain == btcDev && (mode == txcore.TierAssetHidden || mode == txcore.TierFullyHidden) && len(view.Totals) > 0 {
 		balance = &DevBTCBalance{session: s, client: c, keys: k, pin: pin, mode: mode, address: host.Address(), view: view}

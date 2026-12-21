@@ -288,7 +288,7 @@ func checkBTCConversions(t *testing.T, r *planChainRun, p *txcore.CProver, issue
 			planOK(t, err)
 			_, err = scan.BTCTHoldings(ctx, f.addr, nil, indexapi.MaxItems)
 			planOK(t, err)
-			scan.KeepBalance()
+			planOK(t, scan.KeepBalance(ctx))
 			begin()
 			c = base.ForTPayment()
 			check = done

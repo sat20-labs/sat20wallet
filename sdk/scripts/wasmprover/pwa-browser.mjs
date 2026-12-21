@@ -12,7 +12,7 @@ async function createWallet(browser, coins) {
   const context = await browser.newContext({ locale: 'en-US', serviceWorkers: 'block' })
   const page = await context.newPage()
   page.setDefaultTimeout(45000)
-  const requests = { bytes: [], keys: 0, discardErrors: 0, calls: [], atSend: [] }
+  const requests = { bytes: [], originals: 0, keys: 0, discardErrors: 0, calls: [], atSend: [] }
   await context.route('**/*', route => {
     const req = route.request()
     const url = req.url()
@@ -28,6 +28,9 @@ async function createWallet(browser, coins) {
         const q = req.postDataJSON()
         requests.calls.push(q.funding ? 'funding' : q.inputs ? 'fees' : 'heads')
       } else if (url.startsWith(api)) {
+        if (url === api + 'account/plan-view' && req.method() === 'POST' && req.postDataJSON().btc_id) {
+          requests.originals++
+        }
         requests.calls.push('other')
       }
       return route.continue()
@@ -161,11 +164,21 @@ async function checkStale(payer, code, index, next) {
 async function pay(payer, mode, code, index, priorAlloc, timing, next) {
   const { page, requests, memory } = payer
   const view = panel(page)
+  const before = requests.originals
   const open = performance.now()
   await holdings(page, mode, 100)
   const balanceMs = Math.round(performance.now() - open)
   assert.equal(requests.keys, index)
   if (timing === 'review') {
+    const firstOriginals = requests.originals - before
+    const previous = requests.originals
+    const start = performance.now()
+    await holdings(page, mode, 100)
+    const repeatMs = Math.round(performance.now() - start)
+    const repeatOriginals = requests.originals - previous
+    assert.equal(repeatOriginals, 0, 'same-view recovery fetched BTC originals again')
+    assert.equal(requests.keys, index)
+    console.error('PWA', mode, 'recovery', JSON.stringify({ balanceMs, repeatMs, firstOriginals, repeatOriginals }))
     // Cancel a fully prepared transfer with a different amount. Reuse
     // the same visible balance and verified public key, never the approval.
     await fillTransfer(view, code, '76')

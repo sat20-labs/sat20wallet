@@ -119,7 +119,7 @@ func TestAccountBasketETH(t *testing.T) {
 			if len(held.Outputs) != 1 || held.Outputs[0].Point != req.Points[0] {
 				t.Fatal("wrong restored ETH input")
 			}
-			scan.KeepBalance()
+			planOK(t, scan.KeepBalance(ctx))
 			begin()
 			c, err = base.ForPayment(ctx)
 			planOK(t, err)
@@ -214,7 +214,7 @@ func TestAccountBasketETH(t *testing.T) {
 	scan := base.CaptureBalance()
 	funds, err := scan.ETHTHoldings(ctx, a.Address, nil, indexapi.MaxItems)
 	planOK(t, err)
-	scan.KeepBalance()
+	planOK(t, scan.KeepBalance(ctx))
 	begin()
 	payer := base.ForTPayment()
 	action := accounteth.Instruction{Operation: envelope.Transfer, Assets: units(backFee, 0), GasFee: acctGas(15)}

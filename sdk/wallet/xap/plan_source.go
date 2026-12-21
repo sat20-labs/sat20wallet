@@ -117,6 +117,16 @@ func (c *IndexClient) scanNativeFrames(ctx context.Context, s indexapi.AccountSt
 	var heads accounteth.Heads
 	var history *chainview.History
 	q := indexapi.PlanViewRequest{HostQuery: s.HostQuery, Head: s.Head, ReplayEpoch: epoch, Limit: indexapi.MaxItems}
+	var prefix *chainview.History
+	if visit == nil && c.usingBalance() && s.HostQuery == c.pages.status.HostQuery && s.Head == c.pages.status.Head && epoch == c.pages.heads.ReplayEpoch {
+		if h := c.pages.history; h != nil && h.Head() == c.pages.heads.Native {
+			return h.Snapshot(), c.pages.heads, ctx.Err()
+		}
+		if scan := c.pages.scan; scan != nil && scan.prefix != nil {
+			prefix = scan.prefix
+			q.Offset = prefix.Head().Height - prefix.Parent().Height
+		}
+	}
 	for {
 		p, err := c.accountPlanView(ctx, s, q, nil)
 		if err != nil {
@@ -126,9 +136,26 @@ func (c *IndexClient) scanNativeFrames(ctx context.Context, s indexapi.AccountSt
 			if err := checkNativeBase(s, p); err != nil {
 				return nil, heads, err
 			}
-			history, err = chainview.NewHistory(p.Base, p.Chains)
-			if err != nil {
-				return nil, heads, err
+			if prefix != nil {
+				if len(p.Frames) == 0 {
+					return nil, heads, indexapi.ErrChanged
+				}
+				if prefix.Parent() != p.Base || !slices.Equal(prefix.Chains(), p.Chains) {
+					return nil, heads, indexapi.ErrInstance
+				}
+				if p.Frames[0].Parent != prefix.Head().Hash {
+					// A different branch can be taller than the cached one.
+					// Start at genesis and verify the replacement in full.
+					prefix = nil
+					q.Offset = 0
+					continue
+				}
+				history = prefix.Snapshot()
+			} else {
+				history, err = chainview.NewHistory(p.Base, p.Chains)
+				if err != nil {
+					return nil, heads, err
+				}
 			}
 			heads = p.Heads
 		} else if heads != p.Heads || history.Parent() != p.Base || !slices.Equal(history.Chains(), p.Chains) {
@@ -157,6 +184,13 @@ func (c *IndexClient) scanNativeFrames(ctx context.Context, s indexapi.AccountSt
 		if history.Head().Height == heads.Native.Height {
 			if history.Head() != heads.Native {
 				return nil, heads, indexapi.ErrChanged
+			}
+			if visit == nil && c.usingBalance() && c.pages.scan != nil {
+				// Keep only a bounded two-chain header history in memory.
+				const maxFrames = 16384
+				if history.Head().Height-history.Parent().Height <= maxFrames {
+					c.pages.history = history.Snapshot()
+				}
 			}
 			return history, heads, nil
 		}
@@ -195,5 +229,10 @@ func (c *IndexClient) planRead(ctx context.Context) (indexapi.AccountStatus, ind
 		return s, q, err
 	}
 	q = indexapi.PlanViewRequest{HostQuery: s.HostQuery, Head: s.Head, ReplayEpoch: pin.ExpectedView.ReplayEpoch}
+	if c.pages != nil && c.pages.scan != nil {
+		if err := c.pinBalance(ctx, s, q); err != nil {
+			return s, q, err
+		}
+	}
 	return s, q, nil
 }

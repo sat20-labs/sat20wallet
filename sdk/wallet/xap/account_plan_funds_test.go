@@ -167,6 +167,31 @@ func TestAccountPlanFunding(t *testing.T) {
 	if _, err := r.c.ExternalEvent(ctx, r.x.Chain, coin.TxID, observed); !errors.Is(err, indexapi.ErrNotFound) {
 		t.Fatalf("a funding-only transaction acquired an XAP event: %v", err)
 	}
+	originals, cuts := 0, 0
+	observer := func(p *indexapi.PlanViewPage) error {
+		if p.Request.BTCID != "" {
+			originals++
+		}
+		if p.Request.Cut != nil {
+			cuts++
+		}
+		return nil
+	}
+	reuse := planViewClient(t, r, observer)
+	recoverGas := func(want int64, wantOriginals int) {
+		t.Helper()
+		originals, cuts = 0, 0
+		reader := reuse.CaptureBalance()
+		h, err := reader.BTCTHoldings(ctx, address, nil, indexapi.MaxItems)
+		planOK(t, err)
+		planOK(t, reader.KeepBalance(ctx))
+		if len(h.Rows) != 1 || h.Rows[0].Spendable.Cmp(acctGas(want)) != 0 || originals != wantOriginals {
+			t.Fatalf("BTC recovery at %d expected %d GAS and %d original reads, got %d rows, %d reads, %d cuts", h.Heads.Bitcoin.Height, want, wantOriginals, len(h.Rows), originals, cuts)
+		}
+		t.Logf("BTC recovery height=%d balance=%d originals=%d cuts=%d", h.Heads.Bitcoin.Height, want, originals, cuts)
+	}
+	recoverGas(100, 1)
+	recoverGas(100, 0)
 	req := request(coin, 42, f.addr)
 	base, begin, checkCalls := paymentClient(t, r)
 	scan := base.CaptureBalance()
@@ -175,7 +200,7 @@ func TestAccountPlanFunding(t *testing.T) {
 	if len(holdings.Rows) != 1 || holdings.Rows[0].Spendable.Cmp(acctGas(100)) != 0 {
 		t.Fatal("missing BTC balance")
 	}
-	scan.KeepBalance()
+	planOK(t, scan.KeepBalance(ctx))
 	begin()
 	pay := base.ForTPayment()
 	coinsNow := page(pay, address, nil, indexapi.MaxItems)
@@ -224,8 +249,14 @@ func TestAccountPlanFunding(t *testing.T) {
 		}
 	}
 	pending(117)
+	inFlight := reuse.CaptureBalance()
+	_, err = inFlight.BTCTHoldings(ctx, address, nil, indexapi.MaxItems)
+	planOK(t, err)
 	acctBlocks(t, f, 1)
 	acctReady(t, f, r.c, 118)
+	if err := inFlight.KeepBalance(ctx); !errors.Is(err, indexapi.ErrChanged) {
+		t.Fatalf("recovery crossed a block boundary: %v", err)
+	}
 	if _, err := base.ForPayment(ctx); !errors.Is(err, indexapi.ErrChanged) {
 		t.Fatalf("old payment snapshot survived new block %v", err)
 	}
@@ -265,14 +296,18 @@ func TestAccountPlanFunding(t *testing.T) {
 		return e
 	}
 	old := mined(r.c, 118)
+	recoverGas(43, 0)
 	mined(peer.c, 118)
 	f.node.call(t, ctx, "", "invalidateblock", []any{old.Block.Hash}, nil)
 	f.node.call(t, ctx, "", "generateblock", []any{f.addr, []string{}}, nil)
 	pending(118)
+	recoverGas(100, 1)
 	acctBlocks(t, f, 1)
 	current := mined(peer.c, 119)
 	r.dir = t.TempDir()
 	r.start(t)
+	reuse = planViewClient(t, r, observer)
+	recoverGas(43, 1)
 	if !reflect.DeepEqual(mined(r.c, 119), current) || current.Block.Hash == old.Block.Hash {
 		t.Fatal("cold replay lost the replacement")
 	}

@@ -53,7 +53,12 @@ func (p *Manager) balanceView(ctx context.Context, chain uint32, session *xapSes
 	scan := c.CaptureBalance()
 	h, err := p.loadTHoldings(ctx, chain, session, scan, true)
 	if err == nil && h.Ready {
-		scan.KeepBalance()
+		if err = scan.KeepBalance(ctx); err != nil {
+			return XAPTAccount{}, err
+		}
+		if err = p.checkXAPScope(session); err != nil {
+			return XAPTAccount{}, err
+		}
 	}
 	return h, err
 }

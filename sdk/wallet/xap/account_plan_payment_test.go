@@ -291,8 +291,30 @@ func TestAccountPlanNativePayment(t *testing.T) {
 	if n.tip().Height != 32 || !errors.As(err, &rule) || rule.ErrorCode != sn.ErrImmatureSpend || len(rows) != 0 || pool.Count() != 0 {
 		t.Fatalf("expected immature R:0 at candidate 33: %v", err)
 	}
+	frames := 0
+	reuse := planViewClient(t, r, func(p *indexapi.PlanViewPage) error {
+		if p.Request.Limit == indexapi.MaxItems {
+			frames += len(p.Frames)
+		}
+		return nil
+	})
+	recoverSource := func(want int, spendable bool) {
+		t.Helper()
+		frames = 0
+		scan := reuse.CaptureBalance()
+		view, err := scan.NativeTTransaction(ctx, op.Hash.String())
+		planOK(t, err)
+		planOK(t, scan.KeepBalance(ctx))
+		if view.Heads.Native != n.tip() || view.Spendable(0) != spendable || frames != want {
+			t.Fatalf("native tip=%d spendable=%t frames=%d, want %d", view.Heads.Native.Height, view.Spendable(0), frames, want)
+		}
+		t.Logf("native recovery tip=%d spendable=%t history frames=%d", view.Heads.Native.Height, spendable, frames)
+	}
+	recoverSource(32, false)
+	recoverSource(0, false)
 	n.confirm(t, r.replay(t))
 	ledger := r.replay(t)
+	recoverSource(1, true)
 	mature, err := c.NativeTTransaction(ctx, op.Hash.String())
 	planOK(t, err)
 	if !mature.Spendable(0) || mature.Heads.Native != n.tip() || mature.Spent[0] || !bytes.Equal(mature.Original, source.Original) {
@@ -317,7 +339,7 @@ func TestAccountPlanNativePayment(t *testing.T) {
 	if funds.Heads != mature.Heads || len(funds.Coins) == 0 {
 		t.Fatal("missing native input")
 	}
-	reader.KeepBalance()
+	planOK(t, reader.KeepBalance(ctx))
 	begin()
 	pay, err := baseClient.ForPayment(ctx)
 	planOK(t, err)

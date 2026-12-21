@@ -276,6 +276,15 @@ func (c *IndexClient) btcTransaction(ctx context.Context, s indexapi.AccountStat
 // Read every public deployment in the same pinned view. Never select a
 // registry query from a locally recovered asset or a disclosed opening.
 func (c *IndexClient) publicMRegistry(ctx context.Context, s indexapi.AccountStatus, heads accounteth.Heads) ([]account.Asset, error) {
+	// Restore and summarization share one verified deployment list.
+	// Never carry it forward into a different ledger view.
+	var scan *balanceScan
+	if c.usingBalance() && c.pages.scan != nil && c.pages.heads == heads && c.pages.status.HostQuery == s.HostQuery && c.pages.status.Head == s.Head {
+		scan = c.pages.scan
+		if scan.registry != nil {
+			return scan.registry, ctx.Err()
+		}
+	}
 	assets, err := c.accountRegistry(ctx, s)
 	if err != nil {
 		return nil, err
@@ -284,6 +293,9 @@ func (c *IndexClient) publicMRegistry(ctx context.Context, s indexapi.AccountSta
 		if err := c.checkBTCDeployment(ctx, s, heads, &assets[j]); err != nil {
 			return nil, err
 		}
+	}
+	if scan != nil {
+		scan.registry = assets
 	}
 	return assets, ctx.Err()
 }
