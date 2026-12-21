@@ -15,11 +15,21 @@ wallet-wasm:
 	cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" "$$WASM_DIR/wasm_exec.js"
 
 .PHONY: pwa-xap-wasm
+pwa-xap-wasm: xap_profile := yes
 pwa-xap-wasm: wallet_tags := pwa_wallet,xapnative,xap_plan_chain,xap_account_regtest,xap_rules_20261216
 pwa-xap-wasm: pwa-wallet-wasm
+xap_profile := no
 wallet_tags := pwa_wallet
 pwa-wallet-wasm:
 	mkdir -p "$$PWA_WASM_DIR"
-	GOOS=js GOARCH=wasm go build -tags=$(wallet_tags) -ldflags="-s -w" -o "$$PWA_WASM_DIR/sat20wallet.wasm" .
+	@set -eu; set --; \
+	if [ "$(xap_profile)" = yes ]; then \
+		tmp=$$(mktemp -d "$$PWA_WASM_DIR/.xap-pgo.XXXXXXXX"); \
+		trap 'rm -f "$$tmp/xap.pgo"; rmdir "$$tmp"' EXIT; \
+		trap 'exit 1' HUP INT TERM; \
+		go run -mod=readonly ../scripts/xap-wasm-pgo.go > "$$tmp/xap.pgo"; \
+		set -- -trimpath -pgo="$$tmp/xap.pgo"; \
+	fi; \
+	GOOS=js GOARCH=wasm go build "$$@" -tags=$(wallet_tags) -ldflags="-s -w" -o "$$PWA_WASM_DIR/sat20wallet.wasm" .
 	if command -v wasm-opt >/dev/null; then wasm-opt -Oz "$$PWA_WASM_DIR/sat20wallet.wasm" -o "$$PWA_WASM_DIR/sat20wallet.wasm" --enable-bulk-memory; fi
 	cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" "$$PWA_WASM_DIR/wasm_exec.js"

@@ -1,5 +1,13 @@
 # 钱包 XAP 子包
 
+## 2026-12-21 浏览器开发构建
+
+PWA 的 regtest 构建调用 [pwa-xap-wasm](../../wasm/Makefile)。从 SDK 目录也可运行 `make -C wasm pwa-xap-wasm PWA_WASM_DIR=/本地输出目录`。构建时用当前 Go 模块选定的 gnark-crypto 源文件生成临时编译提示，完成后移除。普通 `pwa-wallet-wasm` 和原生 SDK 构建不使用这项提示。
+
+Go 1.24.13 的 WASM 目标默认将 `math/bits.Mul64` 编译为独立调用。证明钥解码时经常执行这一操作。[生成器](../../scripts/xap-wasm-pgo.go)给 BN254 的 fp 和 fr 两个包中 Mul 和 Square 调用它的位置赋相同权重，供 Go 的 `-pgo` 决定内联。这里的权重是编译提示，不含钱包或用户的性能采样。升级 Go 或 gnark-crypto 后，应重新核对调用位置和浏览器实测。当前版本各有 32 处，合计 128 处。
+
+原开发实例可沿用原有清单、验证钥和压缩证明包，无须重新初始化。浏览器仍须核验文件并执行完整解码和规范字节检查。性能数据及范围见[技术实现 §7.4](../../../../xaplib/docs/xap-implementation-latest.md#74-参数与新增宿主)。
+
 ## 2026-12-20 本地开发实例
 
 **钱包付款采用 B 组，待统一验收。** 每笔只选 C、M、F 中的一种 X。允许 X→X、T→X 和 X→T，可选本链或其他链。T→T 继续使用透明转账。附加收款、跨出、多人出资和找零都计入同一笔。直接跨私密模式或同笔混用两种私密模式时，SDK 返回 `indexapi.ErrUnsupported`。PWA 只显示可选目标，不自动经 T 拆单。已有其他模式收款仍可核验、重导和再花。
