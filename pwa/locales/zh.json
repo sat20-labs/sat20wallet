@@ -1191,7 +1191,6 @@
     "continueTask": "继续获取 ACK 并广播",
     "retryTask": "打开转账",
     "actionTransfers": "待操作的转账",
-    "completedFiles": "已完成转账的文件",
     "viewTransfer": "查看转账",
     "broadcastUnknown": "广播状态待核实",
     "taskReceiptHint": "待操作。将转账文件发给收款方。收到验证回执后，打开这笔转账，粘贴回执并确认广播。",

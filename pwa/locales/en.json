@@ -1191,7 +1191,6 @@
     "continueTask": "Fetch ACK and continue",
     "retryTask": "Open transfer",
     "actionTransfers": "Transfers needing your action",
-    "completedFiles": "Files for completed transfers",
     "viewTransfer": "View transfer",
     "broadcastUnknown": "Broadcast status unverified",
     "taskReceiptHint": "Action required. Send the transfer file to the recipient. When they return the validation receipt, open this transfer to paste it and confirm broadcast.",
