@@ -480,6 +480,9 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, current RGB11L1C
 		if state.coldAligned != nil {
 			return nil
 		}
+		if state.coldStartup == 0 && state.ColdCarrierCheck == "error" {
+			defer p.accountManagementOwner().retryRGB11ColdCheck()
+		}
 		if err := p.refreshRGB11OnHealthyTip(healthy); err != nil {
 			return err
 		}
@@ -499,6 +502,10 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, current RGB11L1C
 	_, err = compareRGB11ColdBranch(previous, current, hashAt)
 	if err != nil && !errors.Is(err, errL1BranchRecoveryInProgress) {
 		return err
+	}
+	if state.coldStartup == 0 && state.coldAligned == nil && state.ColdCarrierCheck == "error" {
+		// Retry after this tick releases the checkpoint gate, even at the same tip.
+		defer p.accountManagementOwner().retryRGB11ColdCheck()
 	}
 	if err != nil || state.ReconciliationState == "reorging" {
 		p.markRGB11ClientFork()
@@ -588,12 +595,15 @@ func (p *rgb11Manager) finishRGB11PendingStartup(ctx context.Context, checkpoint
 		return nil
 	}
 	view := p.rgb11AlignedColdView()
-	if view == nil || view.pendingChain {
+	if view == nil {
 		return nil
 	}
 	owner := p.accountManagementOwner()
 	auth := p.rgb11ScopeState().firstAnchor
 	if auth != nil {
+		if view.pendingChain {
+			return nil
+		}
 		owner.mutex.RLock()
 		if !p.firstRGB11AnchorCurrent(&rgb11FirstAnchor{auth: auth, scope: p.rgb11ScopeKey()}) {
 			owner.mutex.RUnlock()
@@ -605,7 +615,8 @@ func (p *rgb11Manager) finishRGB11PendingStartup(ctx context.Context, checkpoint
 	ready := state.coldStartup == rgb11ColdObservePending && state.ReconciliationState == "idle" &&
 		state.firstAnchor == auth && (ctx == nil || ctx.Err() == nil)
 	var err error
-	if ready && checkpoint != nil {
+	// The cold batch needs the original checkpoint to assess blind assignments.
+	if ready && checkpoint != nil && !view.pendingChain {
 		err = p.saveRGB11L1MonitorCheckpoint(checkpoint)
 	}
 	if ready && err == nil {
@@ -616,7 +627,11 @@ func (p *rgb11Manager) finishRGB11PendingStartup(ctx context.Context, checkpoint
 		owner.mutex.RUnlock()
 	}
 	if ready && err == nil {
-		p.notifyRGB11ChainUpdate()
+		if view.pendingChain {
+			owner.startReadyRGB11ColdCheck()
+		} else {
+			p.notifyRGB11ChainUpdate()
+		}
 	}
 	return err
 }
@@ -1890,6 +1905,18 @@ func (p *rgb11Manager) refreshRGB11OnHealthyTip(ctx context.Context) error {
 	if view.pendingChain || len(pending) != 0 {
 		if ctx == nil {
 			ctx = context.Background()
+		}
+		if state.firstAnchor == nil && (state.ReconciliationState == "idle" || state.ReconciliationState == "syncing") {
+			if hits, ok := manager.rgb11MonitorHits(view, pending); ok {
+				if len(hits.txs)+len(hits.points) == 0 {
+					if state.ReconciliationState == "syncing" {
+						p.setRGB11ReconciliationState("idle")
+					}
+					return nil
+				}
+				pending = hits.points
+				ctx = context.WithValue(ctx, rgb11MonitorRefreshKey{}, hits)
+			}
 		}
 		// The builder uses only already saved transfer/consignment data in
 		// this mode. In particular, don't expire unrelated unused requests.

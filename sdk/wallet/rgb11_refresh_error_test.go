@@ -24,6 +24,169 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Both indexer entry points use the same per-transaction wire response.
+type rgbMissingTxRPC struct {
+	*rgbPendingRPC
+	missingError string
+	batchError   string
+}
+
+func (r *rgbMissingTxRPC) GetBitcoinTxStatuses(ids []string) (map[string]*indexerwire.BitcoinTxStatus, error) {
+	rows, err := r.rgbPendingRPC.GetBitcoinTxStatuses(ids)
+	for _, row := range rows {
+		if !row.Exists {
+			row.Error = r.missingError
+			if len(ids) > 1 && r.batchError != "" {
+				row.Error = r.batchError
+			}
+		}
+	}
+	return rows, err
+}
+
+func (r *rgbMissingTxRPC) GetBitcoinTxStatus(id string) (*indexerwire.BitcoinTxStatus, error) {
+	rows, err := r.GetBitcoinTxStatuses([]string{id})
+	return rows[id], err
+}
+
+func (r *rgbMissingTxRPC) GetBitcoinUTXOStatus(point string) (*indexerwire.BitcoinUTXOStatus, error) {
+	return r.cold.GetBitcoinUTXOStatus(point)
+}
+
+func TestRGB11MonitorMissingSendDoesNotBlockSettlement(t *testing.T) {
+	old := _chain
+	_chain = "testnet"
+	t.Cleanup(func() { _chain = old })
+	ctx := context.Background()
+	chain := newCoreE2EChain()
+	rpc := &coreE2EL1Indexer{chain: chain}
+	sender := newRGB11FlowManager(t, NewInternalWalletWithMnemonic(coreE2ESenderMnemonic, "", GetChainParam()), rpc, chain, 950)
+	receiver := newRGB11FlowManager(t, NewInternalWalletWithMnemonic(coreE2EReceiverMnemonic, "", GetChainParam()), rpc, chain, 951)
+	m := sender.rgbManager
+	m.scopeStates.stopReconciliations()
+	receiver.rgbManager.scopeStates.stopReconciliations()
+	chain.fund(t, sender.wallet.GetAddress(), 4)
+	hash, err := rpc.GetBlockHash(95)
+	require.NoError(t, err)
+	for id, status := range chain.status {
+		status.BlockHeight, status.BlockHash = 95, hash
+		chain.status[id] = status
+	}
+	issued, err := sender.IssueRGB11Asset(ctx, RGB11IssueRequest{Schema: "NIA", Ticker: "SEND", Name: "Independent sends", Amounts: []uint64{100, 100}})
+	require.NoError(t, err)
+	send := func() *RGB11PreparedTransfer {
+		t.Helper()
+		invoice, err := receiver.rgbManager.CreateRGB11Invoice(RGB11InvoiceRequest{
+			Mode: "witness", TransportMode: "out-of-band", ContractID: issued.ContractID,
+			AmountRaw: "100", WitnessVout: 1, Expiry: time.Now().Add(time.Hour).Unix(),
+		})
+		require.NoError(t, err)
+		tx, err := sender.PrepareRGB11Transfer(ctx, RGB11SendRequest{Invoice: invoice.Invoice, FeeRate: 2, MinConfirmations: 1})
+		require.NoError(t, err)
+		id, err := sender.BroadcastRGB11OutOfBand([]string{tx.State.TransferID})
+		require.NoError(t, err)
+		require.Equal(t, tx.TxID, id)
+		return tx
+	}
+	first, second := send(), send()
+	_, err = sender.RefreshRGB11State(ctx)
+	require.NoError(t, err)
+	check := func(tx *RGB11PreparedTransfer, want string) {
+		t.Helper()
+		journal, err := m.projectionStore.LoadPendingTransfer(tx.State.TransferID)
+		require.NoError(t, err)
+		require.Equal(t, want, journal.State.Status)
+		require.Equal(t, tx.TxID, journal.State.WitnessTxID)
+		if want == "pending" {
+			require.NotEmpty(t, journal.ReservationID)
+			locks := sender.utxoLockerL1.GetLockedUtxoList()
+			for _, point := range journal.State.InputOutPoints {
+				require.NotNil(t, locks[point])
+				require.Equal(t, journal.ReservationID, locks[point].ReservationID)
+			}
+		}
+	}
+	check(first, "pending")
+	check(second, "pending")
+	tip, err := sender.readBitcoinMonitorTip()
+	require.NoError(t, err)
+	e := &rgb11ArchivedSpliceFixtureEvidence{coreE2EChain: chain, tip: l1CarrierPoint(tip.point)}
+	source := &rgbMissingTxRPC{rgbPendingRPC: &rgbPendingRPC{
+		spliceFallbackRPC: &spliceFallbackRPC{IndexerRPCClient: rpc, e: e, tip: tip},
+		cold:              &coreColdL1Indexer{coreE2EL1Indexer: rpc},
+	}, missingError: "-5: No such mempool or blockchain transaction. Use gettransaction for wallet transactions."}
+	m.evidence = newIndexerBitcoinEvidenceProvider(source)
+	tip.source = source
+	tick := func() error { return m.handleL1MonitorTick(ctx, tip.point, tip.hashAt, nil, tip) }
+	// Evict the first witness and mine the other. Only the Bitcoin fixture changes.
+	raw := chain.raw[first.TxID]
+	delete(chain.raw, first.TxID)
+	chain.status[first.TxID] = rgb11wallet.BitcoinTxStatus{TxID: first.TxID}
+	for _, point := range first.State.InputOutPoints {
+		delete(chain.spent, point)
+	}
+	e.confirmAt(second.TxID, l1CarrierPoint(tip.point))
+	// A backend failure during batch revalidation must abort publication.
+	const loading = "-28: Loading block index"
+	source.batchError = loading
+	require.ErrorContains(t, tick(), loading)
+	check(first, "pending")
+	check(second, "pending")
+	source.batchError = ""
+	require.NoError(t, tick())
+	check(first, "pending")
+	check(second, "settled")
+	require.NoError(t, m.requireRGB11CurrentL1Branch())
+
+	key := m.rgb11ScopeKey()
+	revision := m.scopeStates.revisions[key]
+	for range 3 {
+		require.NoError(t, tick())
+		require.Equal(t, revision, m.scopeStates.revisions[key], "repeated absence must not invalidate the snapshot")
+	}
+
+	source.missingError = loading
+	_, err = m.evidence.GetTxStatus(first.TxID)
+	require.ErrorContains(t, err, loading)
+	check(first, "pending")
+	check(second, "settled")
+	chain.raw[first.TxID] = raw
+	for _, point := range first.State.InputOutPoints {
+		chain.spent[point] = first.TxID
+	}
+	e.confirmAt(first.TxID, l1CarrierPoint(tip.point))
+	require.NoError(t, tick())
+	check(first, "settled")
+	require.Greater(t, m.scopeStates.revisions[key], revision)
+	require.Equal(t, 2, chain.broadcastCount())
+}
+
+func TestRGB11BlockMatchesPendingWitness(t *testing.T) {
+	f := newRGB11PendingReceiveFixture(t)
+	m := f.manager.rgbManager
+	r, key := m.scopeStates, m.rgb11ScopeKey()
+	r.resumeReconciliations()
+	worker, started := r.startReconciliation(key)
+	require.True(t, started)
+	defer r.finishReconciliation(key, worker)
+	apply := func(tx *wire.MsgTx, height int64) {
+		block := wire.NewMsgBlock(&wire.BlockHeader{MerkleRoot: tx.TxHash()})
+		require.NoError(t, block.AddTransaction(tx))
+		require.NoError(t, f.manager.CheckL1BlockForCheckpoint(context.Background(), btcutil.NewBlock(block), height))
+	}
+	raw, err := f.flow.GetRawTx(f.state.WitnessTxID)
+	require.NoError(t, err)
+	tx, err := decodeRGB11BroadcastTx(raw)
+	require.NoError(t, err)
+	unrelated := tx.Copy()
+	unrelated.TxIn[0].PreviousOutPoint.Index++
+	apply(unrelated, 100)
+	require.Empty(t, worker.wake)
+	apply(tx, 101)
+	require.Len(t, worker.wake, 1)
+	require.Zero(t, f.probe.rawCalls+f.probe.statusCalls)
+}
+
 type historicalErrorEvidence struct {
 	rgb11wallet.BitcoinEvidenceProvider
 	outpoint        string
@@ -1168,6 +1331,37 @@ func TestRGB11ColdRestoreProtectsOnlyProvenHistoryOutsideBitcoinWindow(t *testin
 	if selected, err := chooseStale(); err == nil || len(selected) != 0 {
 		t.Fatalf("ordinary selection accepted the stale protected carrier: %v %v", selected, err)
 	}
+	t.Run("repeat-observation", func(t *testing.T) {
+		// The alternate witness stays on chain across both refreshes.
+		original.mu.Lock()
+		saved := original.rawTx[id]
+		original.rawTx[id] = different.Bytes()
+		original.mu.Unlock()
+		defer func() {
+			original.mu.Lock()
+			original.rawTx[id] = saved
+			original.mu.Unlock()
+		}()
+		m := unverified.rgbManager
+		ctx := context.Background()
+		require.NoError(t, m.refreshRGB11OnHealthyTip(ctx))
+		key := m.rgb11ScopeKey()
+		revision := m.scopeStates.revisions[key]
+		worker, err := m.fixedRGB11NetworkScope()
+		require.NoError(t, err)
+		ticks := 0
+		m.evidence = rgbRefreshOverlap{probe, func() error {
+			ticks++
+			return worker.refreshRGB11OnHealthyTip(ctx)
+		}}
+		defer func() { m.evidence = probe }()
+		_, err = m.refreshRGB11State(ctx)
+		t.Logf("observations=%d revision=%d -> %d", ticks, revision, m.scopeStates.revisions[key])
+		require.NoError(t, err)
+		require.Positive(t, ticks)
+		require.Equal(t, revision, m.scopeStates.revisions[key])
+		require.Equal(t, lock, unverified.utxoLockerL1.GetLockedUtxoList()[carrier])
+	})
 	view, err := unverified.GetRGBView()
 	if err != nil {
 		t.Fatal(err)

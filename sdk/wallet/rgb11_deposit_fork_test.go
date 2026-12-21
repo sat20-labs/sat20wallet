@@ -3,10 +3,228 @@ package wallet
 import (
 	"context"
 	"testing"
+	"time"
 
 	indexer "github.com/sat20-labs/indexer/common"
+	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	"github.com/stretchr/testify/require"
 )
+
+type rgbPendingRPC struct {
+	*spliceFallbackRPC
+	cold    *coreColdL1Indexer
+	timeout bool
+}
+
+func (r *rgbPendingRPC) GetBitcoinUTXOStatuses(points []string) (map[string]*indexerwire.BitcoinUTXOStatus, error) {
+	rows, err := r.cold.GetBitcoinUTXOStatuses(points)
+	if r.timeout && r.cold.batches.Load() == 1 {
+		return nil, context.DeadlineExceeded
+	}
+	return rows, err
+}
+
+func (r *rgbPendingRPC) GetBitcoinTxStatuses(ids []string) (map[string]*indexerwire.BitcoinTxStatus, error) {
+	r.read++
+	rows := make(map[string]*indexerwire.BitcoinTxStatus)
+	for _, id := range ids {
+		row, err := r.cold.GetBitcoinTxStatus(id)
+		if err != nil {
+			return nil, err
+		}
+		rows[id] = row
+	}
+	return rows, nil
+}
+
+func (r *rgbPendingRPC) GetBitcoinRawTxs([]string) (map[string]*indexerwire.BitcoinRawTx, error) {
+	return nil, errRGB11BulkUnsupported
+}
+
+func (r *rgbPendingRPC) GetBitcoinOutspends(points []string) (map[string]*indexerwire.BitcoinOutspend, error) {
+	r.read++
+	rows := make(map[string]*indexerwire.BitcoinOutspend)
+	for _, point := range points {
+		row, err := r.cold.GetBitcoinOutspend(point)
+		if err != nil {
+			return nil, err
+		}
+		rows[point] = row
+	}
+	return rows, nil
+}
+
+func TestRGB11PendingDepositColdBalance(t *testing.T) {
+	for _, scenario := range []string{"single", "two", "extension", "timeout", "timeout-no-checkpoint"} {
+		t.Run(scenario, func(t *testing.T) { testPendingDeposits(t, scenario) })
+	}
+}
+
+func testPendingDeposits(t *testing.T, scenario string) {
+	two := scenario == "two"
+	ctx := context.Background()
+	prev, old := _chain, indexer.CHAIN
+	_chain, indexer.CHAIN = "testnet", "testnet"
+	t.Cleanup(func() { _chain, indexer.CHAIN = prev, old })
+	chain := newCoreE2EChain()
+	rpc := &coreE2EL1Indexer{chain: chain}
+	remote := newRGB11MemoryDKVSHTTP()
+	mgr := newRGB11ActivatedFlowAccount(t, coreE2EReceiverMnemonic, remote, newRGB11MessageNodeClient(remote), chain, rpc)
+	mgr.rgbManager.scopeStates.stopReconciliations()
+	address := mgr.wallet.GetAddress()
+	chain.fund(t, address, 6)
+	hash, err := rpc.GetBlockHash(95)
+	require.NoError(t, err)
+	for id, status := range chain.status {
+		status.BlockHash, status.BlockHeight = hash, 95
+		chain.status[id] = status
+	}
+	amounts := []uint64{1000, 200, 200}
+	wantLocked := "500"
+	if two {
+		amounts = []uint64{1000, 1000, 200, 200}
+		wantLocked = "1000"
+	}
+	issued, err := mgr.IssueRGB11Asset(ctx, RGB11IssueRequest{Schema: "NIA", Ticker: "SEND", Name: "Pending deposit", Amounts: amounts})
+	require.NoError(t, err)
+	installRGB11PublicContractFixture(t, mgr, remote, issued.ContractID)
+	mgr.l2IndexerClient = &IndexerRPCClientMgr{active: rpc}
+	node := setupDepositBridge(t, mgr, seedRGB11Name(t, mgr, issued.AssetName, "SEND"))
+	id, err := mgr.DepositWithContract(address, issued.AssetName.String(), "500", 2)
+	require.NoError(t, err)
+	_, err = mgr.RefreshRGB11State(ctx)
+	require.NoError(t, err)
+	first := node.deposit.TransferID
+	var second string
+	if two {
+		second, err = mgr.DepositWithContract(address, issued.AssetName.String(), "500", 2)
+		require.NoError(t, err)
+		require.NotEqual(t, id, second)
+		_, err = mgr.RefreshRGB11State(ctx)
+		require.NoError(t, err)
+	}
+	tip, err := mgr.readBitcoinMonitorTip()
+	require.NoError(t, err)
+	before := tip.point
+	if scenario == "extension" {
+		before.Height--
+		before.Hash, err = tip.hashAt(before.Height)
+		require.NoError(t, err)
+	}
+	noCheckpoint := scenario == "timeout-no-checkpoint"
+	if !noCheckpoint {
+		cp, err := buildRGB11L1MonitorCheckpoint(before, tip.hashAt)
+		require.NoError(t, err)
+		require.NoError(t, mgr.rgbManager.saveRGB11L1MonitorCheckpoint(cp))
+	}
+	e := &rgb11ArchivedSpliceFixtureEvidence{coreE2EChain: chain, tip: l1CarrierPoint(tip.point)}
+	source := &rgbPendingRPC{
+		spliceFallbackRPC: &spliceFallbackRPC{IndexerRPCClient: rpc, e: e, tip: tip},
+		cold:              &coreColdL1Indexer{coreE2EL1Indexer: rpc}, timeout: scenario == "timeout" || noCheckpoint,
+	}
+	mgr.l1IndexerClient = &IndexerRPCClientMgr{active: source}
+	mgr.utxoLockerL1 = NewUtxoLocker(mgr.db, source, L1_NETWORK_BITCOIN)
+	require.NoError(t, mgr.utxoLockerL1.Init())
+	m, err := newRGB11Manager(mgr, mgr.db, mgr.utxoLockerL1, newIndexerBitcoinEvidenceProvider(source))
+	require.NoError(t, err)
+	mgr.rgbManager = m
+	t.Cleanup(m.scopeStates.stopReconciliations)
+	require.NoError(t, m.selectRGB11Scope())
+	key := m.rgb11ScopeKey()
+	m.scopeStates.startColdStartup(key)
+	tip.source = source
+	tick := func() error { return m.handleL1MonitorTick(ctx, tip.point, tip.hashAt, nil, tip) }
+	if noCheckpoint {
+		// An applied backup starts the carrier check before the first local checkpoint.
+		require.True(t, m.scopeStates.moveColdStartup(key, rgb11ColdAwaitAccount, rgb11ColdReady))
+		mgr.startReadyRGB11ColdCheck()
+	} else {
+		require.True(t, m.scopeStates.finishAlignedColdStartup(key, m.rgb11AlignedColdView(), rgb11ColdAwaitAccount, nil))
+		require.NoError(t, tick())
+	}
+	wantBatches := int32(1)
+	if source.timeout {
+		require.Eventually(t, func() bool {
+			m.scopeStates.mu.RLock()
+			defer m.scopeStates.mu.RUnlock()
+			job := m.scopeStates.reconciliations["cold-carriers"]
+			return job != nil && !job.running
+		}, time.Second, 10*time.Millisecond)
+		require.Equal(t, "error", m.rgb11ScopeState().ColdCarrierCheck)
+		require.True(t, m.coldCarrierCheckPending())
+		require.Equal(t, int32(1), source.cold.batches.Load())
+		if noCheckpoint {
+			_, err := m.loadRGB11L1MonitorCheckpoint()
+			require.ErrorIs(t, err, indexer.ErrKeyNotFound)
+			require.ErrorIs(t, m.requireRGB11CurrentL1Branch(), errL1BranchRecoveryInProgress)
+		}
+		// A regular monitor tick must recover without a manual refresh.
+		require.NoError(t, tick())
+		wantBatches++
+	}
+	require.Eventually(t, func() bool { return !m.coldCarrierCheckPending() }, time.Second, 10*time.Millisecond, "unrelated carriers must not wait for the deposit to confirm")
+	saved, err := m.loadRGB11L1MonitorCheckpoint()
+	if noCheckpoint {
+		require.ErrorIs(t, err, indexer.ErrKeyNotFound, "only a later monitor tick may save the first checkpoint")
+	} else {
+		require.NoError(t, err)
+		require.Equal(t, before, saved.Tip, "cold check must retain the pre-startup checkpoint")
+	}
+	t.Run("cold", func(t *testing.T) {
+		// Drain the startup reconciliation before measuring ordinary ticks.
+		m.scopeStates.stopReconciliations()
+		m.scopeStates.resumeReconciliations()
+		require.NoError(t, m.requireRGB11CurrentL1Branch())
+		_, err = m.localL1AssetView()
+		require.NoError(t, err)
+		available, locked, err := mgr.GetAssetAmountForJS(address, issued.AssetName.String())
+		require.NoError(t, err)
+		require.Equal(t, "400", available.String())
+		require.Equal(t, wantLocked, locked.String())
+		require.Equal(t, wantBatches, source.cold.batches.Load())
+	})
+	t.Run("unchanged", func(t *testing.T) {
+		start, reads, raw := time.Now(), source.read, e.readTxCount()
+		for range 3 {
+			require.NoError(t, tick())
+		}
+		t.Logf("3 mempool ticks: requests=%d, individual tx reads=%d, elapsed=%v", source.read-reads, e.readTxCount()-raw, time.Since(start))
+		require.Equal(t, 6, source.read-reads)
+		require.Equal(t, raw, e.readTxCount())
+		require.Equal(t, wantBatches, source.cold.batches.Load())
+		saved, err := m.loadRGB11L1MonitorCheckpoint()
+		require.NoError(t, err)
+		require.Equal(t, tip.point, saved.Tip)
+	})
+	pending, err := m.projectionStore.LoadPendingTransfer(first)
+	require.NoError(t, err)
+	require.Equal(t, id, pending.State.WitnessTxID)
+	require.Equal(t, "pending", pending.State.Status)
+	if two {
+		chain.probePoint = second + ":0"
+	}
+	e.confirmAt(id, l1CarrierPoint(tip.point))
+	require.NoError(t, tick())
+	pending, err = m.projectionStore.LoadPendingTransfer(first)
+	require.NoError(t, err)
+	require.Equal(t, "settled", pending.State.Status)
+	_, err = m.localL1AssetView()
+	require.NoError(t, err)
+	available, locked, err := mgr.GetAssetAmountForJS(address, issued.AssetName.String())
+	require.NoError(t, err)
+	require.Equal(t, "900", available.String())
+	if two {
+		require.Equal(t, "500", locked.String())
+		require.Equal(t, 1, chain.pointReads, "only the batch probe should query the other pending transaction")
+		next, err := m.projectionStore.LoadPendingTransfer(node.deposit.TransferID)
+		require.NoError(t, err)
+		require.Equal(t, "pending", next.State.Status)
+		require.Equal(t, 2, chain.broadcastCount())
+		return
+	}
+	require.Zero(t, locked.Sign())
+	require.Equal(t, 1, chain.broadcastCount())
+}
 
 func TestRGB11DepositFork(t *testing.T) {
 	for _, scenario := range []string{"client-deposit-live", "client-deposit-restart"} {

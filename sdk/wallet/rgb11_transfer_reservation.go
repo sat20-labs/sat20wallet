@@ -974,14 +974,16 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 	if local != nil && expected.IsWindow() && localMutation && !stage.localMutation &&
 		local.forkCommit == nil && !stage.firstAnchor && !stage.depositHandoff && len(local.faults) == 0 &&
 		len(stage.previous) == len(stage.records) && len(stage.unchanged) == len(stage.records) &&
-		len(stage.spendPoints) == 0 {
-		// A pending witness may share this read with its confirmed history.
+		stage.spent == nil && lockPlan != nil {
+		// An unconfirmed witness stays pending even outside the mempool.
+		// Actual lock changes are checked below, including historical spends.
+		stage.samePending = len(stage.spendPoints) != 0
 		for _, tx := range stage.observedTx {
-			if tx == nil || tx.Confirmed == tx.InMempool {
+			if tx == nil || tx.Confirmed && tx.InMempool {
 				stage.samePending = false
 				break
 			}
-			stage.samePending = stage.samePending || tx.InMempool
+			stage.samePending = stage.samePending || !tx.Confirmed
 		}
 	}
 	committer, ok := batch.(rgb11wallet.ReservationCommitBatch)
@@ -1159,7 +1161,7 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 			recovery, _ = ctx.Value(rgb11RecoveryFrontierKey{}).(*rgb11RecoveryFrontier)
 		}
 		var lockPublication *rgb11LockPublication
-		if publication != nil || local != nil && len(local.directValues) != 0 {
+		if publication != nil || stage.samePending || local != nil && len(local.directValues) != 0 {
 			lockPublication = &rgb11LockPublication{}
 			if first != nil {
 				lockPublication.firstCarriers = local.carrierValues
@@ -1199,6 +1201,12 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 			finishLocks, err = p.Manager.utxoLockerL1.stageRGB11LockPlanForPublish(batch, plan, lockPublication)
 			if err != nil {
 				return nil, err
+			}
+			if stage.samePending {
+				stage.samePending = !lockPublication.changed
+				if stage.samePending {
+					stage.spendPoints = nil
+				}
 			}
 		} else if len(lockReasons) != 0 || len(retainedLocks) != 0 {
 			var err error

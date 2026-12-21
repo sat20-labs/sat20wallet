@@ -56,7 +56,37 @@ func (p *Manager) CheckL1Block(ctx context.Context, transactions []*btcutil.Tx, 
 // CheckL1BlockForCheckpoint lets the single Core consumer couple successful
 // application of the exact block to an outstanding effects obligation.
 func (p *Manager) CheckL1BlockForCheckpoint(ctx context.Context, block *btcutil.Block, height int64) error {
-	return p.checkL1Block(ctx, block.Transactions(), block, l1CarrierPoint{Height: height, Hash: block.Hash().String()}, height)
+	txs := block.Transactions()
+	err := p.checkL1Block(ctx, txs, block, l1CarrierPoint{Height: height, Hash: block.Hash().String()}, height)
+	if err == nil && p.rgbManager != nil && p.rgbManager.scopeStates != nil {
+		p.rgbManager.scopeStates.wakeRGB11Block(txs)
+	}
+	return err
+}
+
+// Locker already matched the inputs. A receive can have no wallet inputs.
+// Wake only an existing observer; a block hit alone never credits an output.
+func (r *rgb11ScopeStateRegistry) wakeRGB11Block(txs []*btcutil.Tx) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+scopes:
+	for scope, worker := range r.reconciliations {
+		l := r.ledgers[scope]
+		if !worker.running || worker.stopped || l == nil || len(l.active) == 0 {
+			continue
+		}
+		for _, tx := range txs {
+			for key := range l.byTx[tx.Hash().String()] {
+				if l.active[key] {
+					select {
+					case worker.wake <- struct{}{}:
+					default:
+					}
+					continue scopes
+				}
+			}
+		}
+	}
 }
 
 func (p *Manager) checkL1Block(ctx context.Context, transactions []*btcutil.Tx, block *btcutil.Block,

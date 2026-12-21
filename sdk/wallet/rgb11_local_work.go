@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"maps"
+	"slices"
 	"strings"
 
-	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
@@ -19,6 +19,92 @@ type rgb11LocalWork struct {
 
 type rgb11ReplayKey struct{}
 type rgb11SplicePointKey struct{}
+
+// Ordinary tip observations only need the witnesses and seals in flight.
+// A hit selects work; it never authorizes a balance or releases an input.
+func (p *rgb11Manager) rgb11MonitorHits(view *l1AssetView, pending []string) (rgbSelection, bool) {
+	source, ok := p.evidence.(*indexerBitcoinEvidenceProvider)
+	if !ok || len(view.faults) != 0 {
+		return rgbSelection{}, false
+	}
+	batch, ok := source.bitcoinBatchRPC()
+	if !ok {
+		return rgbSelection{}, false
+	}
+	r, scope := p.scopeStates, p.rgb11ScopeKey()
+	r.mu.RLock()
+	l := r.ledgers[scope]
+	if l == nil || r.assetViews[scope] != view || len(l.uncertain) != 0 || view.pendingChain && len(l.active) == 0 {
+		r.mu.RUnlock()
+		return rgbSelection{}, false
+	}
+	txs := make(map[string]bool)
+	spends := make(map[string]string)
+	for key := range l.active {
+		e := l.rows[key]
+		if e.tx == "" || e.direction != "" && e.status != "pending" || e.depth != 0 {
+			r.mu.RUnlock()
+			return rgbSelection{}, false // first observation or a depth transition
+		}
+		txs[e.tx] = true
+		if e.direction == "send" {
+			for _, point := range e.inputs {
+				spends[point] = e.tx
+			}
+		} else if e.direction == "" && spends[e.outputs[0]] == "" {
+			// Each active proof has exactly one seal. A pending child may already spend it.
+			spends[e.outputs[0]] = ""
+		}
+	}
+	// An outspend without a txid is ambiguous. Only a previously observed
+	// settled consumer can leave that historical protection unchanged.
+	var hits rgbSelection
+	points := slices.Collect(maps.Keys(spends))
+	for _, point := range pending {
+		if _, tracked := spends[point]; tracked {
+			continue
+		}
+		known := false
+		for key := range l.byPoint[point] {
+			e := l.rows[key]
+			if e.direction == "send" && e.status == "settled" && l.locations[e.tx] != 0 && slices.Contains(e.inputs, point) {
+				known = true
+				break
+			}
+		}
+		if !known {
+			hits.points = append(hits.points, point)
+			continue
+		}
+		points = append(points, point)
+	}
+	r.mu.RUnlock()
+	ids := slices.Collect(maps.Keys(txs))
+	status, err := batch.GetBitcoinTxStatuses(ids)
+	if err != nil {
+		return rgbSelection{}, false
+	}
+	out, err := batch.GetBitcoinOutspends(points)
+	if err != nil {
+		return rgbSelection{}, false
+	}
+	for _, id := range ids {
+		row := status[id]
+		if row == nil || row.TxID != id || row.Error != "" || !row.Exists || !row.InMempool || row.Confirmed || row.Confirmations != 0 {
+			hits.txs = append(hits.txs, id)
+		}
+	}
+	for _, point := range points {
+		row := out[point]
+		tx, tracked := spends[point]
+		if row == nil || row.Outpoint != point || !row.Exists || row.Error != "" ||
+			tracked && (row.Spent != (tx != "") || row.SpendingTx != tx) ||
+			!tracked && (!row.Spent || row.SpendingTx != "") {
+			hits.points = append(hits.points, point)
+		}
+	}
+	return hits, true
+}
 
 // Even a manual refresh can normally finish on the published generation.
 // Expiring invoices and explicit recovery have separate local obligations.
@@ -51,8 +137,8 @@ func (p *rgb11Manager) rgb11PendingSpends(view *l1AssetView) []string {
 	locker.mutex.RLock()
 	defer locker.mutex.RUnlock()
 	var points []string
-	for point, lock := range locker.lockmap {
-		if lock.Reason != sdkcommon.UtxoLockRGBPending || lock.ReservationID != "" || locker.confirmedCarrierSpends[point] != 0 {
+	for point := range locker.pendingRGB {
+		if locker.confirmedCarrierSpends[point] != 0 {
 			continue
 		}
 		for _, proof := range view.index.Allocations(point) {

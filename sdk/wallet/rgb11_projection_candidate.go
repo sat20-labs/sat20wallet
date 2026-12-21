@@ -308,7 +308,63 @@ func (e *rgb11CandidateEvidence) spliceTxAbsent(txid string) bool {
 	return true
 }
 
+// Fetch a fresh set for the commit barrier. Never reuse the monitor's
+// selection evidence or combine it with a different indexer's response.
+func (e *rgb11CandidateEvidence) monitorRecheck(ctx context.Context) (rgb11wallet.BitcoinEvidenceProvider, error) {
+	source, ok := e.BitcoinEvidenceProvider.(*indexerBitcoinEvidenceProvider)
+	if !ok || ctx.Value(rgb11MonitorRefreshKey{}) == nil || e.spliceIn != nil || len(e.spliceAbsent) != 0 {
+		return e.BitcoinEvidenceProvider, nil
+	}
+	batch, ok := source.bitcoinBatchRPC()
+	if !ok {
+		return source, nil
+	}
+	fresh := newRGB11CandidateEvidence(source)
+	if len(e.outspends) > 1 {
+		rows, err := batch.GetBitcoinOutspends(sortedRGB11EvidenceKeys(e.outspends))
+		if err != nil {
+			return nil, err
+		}
+		for point := range e.outspends {
+			row := rows[point]
+			if row == nil || row.Outpoint != point || row.Error != "" || !row.Exists {
+				return nil, fmt.Errorf("Bitcoin outspend unavailable for %s", point)
+			}
+			fresh.outspends[point] = &rgb11wallet.BitcoinOutspend{Spent: row.Spent, SpendingTx: row.SpendingTx}
+		}
+	}
+	if len(e.utxos) > 1 {
+		rows, err := source.getUTXOsCtx(ctx, sortedRGB11EvidenceKeys(e.utxos))
+		if err != nil {
+			return nil, err
+		}
+		fresh.utxos = rows
+	}
+	if len(e.statuses) > 1 {
+		rows, err := batch.GetBitcoinTxStatuses(sortedRGB11EvidenceKeys(e.statuses))
+		if err != nil {
+			return nil, err
+		}
+		for id := range e.statuses {
+			fresh.statuses[id], err = decodeRGB11TxStatus(id, rows[id])
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return fresh, nil
+}
+
 func (e *rgb11CandidateEvidence) verifyStable(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	check, err := e.monitorRecheck(ctx)
+	if errors.Is(err, errRGB11BulkUnsupported) {
+		check = e.BitcoinEvidenceProvider
+	} else if err != nil {
+		return err
+	}
 	for _, outpoint := range sortedRGB11EvidenceKeys(e.outspends) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -318,7 +374,7 @@ func (e *rgb11CandidateEvidence) verifyStable(ctx context.Context) error {
 				continue // the signed, mined transaction contains this exact input
 			}
 		}
-		value, err := e.BitcoinEvidenceProvider.GetOutspend(outpoint)
+		value, err := check.GetOutspend(outpoint)
 		if err != nil {
 			return err
 		}
@@ -330,7 +386,7 @@ func (e *rgb11CandidateEvidence) verifyStable(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		value, err := e.BitcoinEvidenceProvider.GetUTXO(outpoint)
+		value, err := check.GetUTXO(outpoint)
 		if err != nil {
 			return err
 		}
@@ -358,7 +414,7 @@ func (e *rgb11CandidateEvidence) verifyStable(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		value, err := e.BitcoinEvidenceProvider.GetTxStatus(txid)
+		value, err := check.GetTxStatus(txid)
 		if err != nil {
 			return err
 		}

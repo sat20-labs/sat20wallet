@@ -1438,20 +1438,31 @@ func (p *indexerBitcoinEvidenceProvider) GetRawTx(txid string) ([]byte, error) {
 	return hex.DecodeString(raw)
 }
 
+// A missing witness can still appear later. A failed query cannot establish absence.
+func decodeRGB11TxStatus(txid string, row *indexerwire.BitcoinTxStatus) (*rgb11wallet.BitcoinTxStatus, error) {
+	if row == nil || row.TxID != txid {
+		return nil, fmt.Errorf("Bitcoin status unavailable for %s", txid)
+	}
+	if row.Error != "" {
+		err := errors.New(row.Error)
+		if !bitcoinOutputIsAbsent(err) || row.Exists || row.InMempool || row.Confirmed ||
+			row.Confirmations != 0 || row.BlockHeight != 0 || row.BlockHash != "" || row.BlockTime != 0 {
+			return nil, fmt.Errorf("Bitcoin status unavailable for %s: %w", txid, err)
+		}
+	}
+	return &rgb11wallet.BitcoinTxStatus{
+		TxID: txid, InMempool: row.InMempool, Confirmed: row.Confirmed,
+		BlockHeight: row.BlockHeight, BlockHash: row.BlockHash, Confirmations: row.Confirmations,
+	}, nil
+}
+
 func (p *indexerBitcoinEvidenceProvider) GetTxStatus(txid string) (*rgb11wallet.BitcoinTxStatus, error) {
 	if client, ok := p.client.(rgb11BitcoinEvidenceRPC); ok {
 		item, err := client.GetBitcoinTxStatus(txid)
 		if err != nil {
 			return nil, err
 		}
-		if item == nil {
-			return &rgb11wallet.BitcoinTxStatus{TxID: txid}, nil
-		}
-		return &rgb11wallet.BitcoinTxStatus{
-			TxID: item.TxID, InMempool: item.InMempool, Confirmed: item.Confirmed,
-			BlockHeight: item.BlockHeight, BlockHash: item.BlockHash,
-			Confirmations: item.Confirmations,
-		}, nil
+		return decodeRGB11TxStatus(txid, item)
 	}
 	info, err := p.client.GetTxInfo(txid)
 	if err != nil {

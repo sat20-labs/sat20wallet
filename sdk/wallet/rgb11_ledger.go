@@ -169,7 +169,7 @@ func (l *rgbLedger) replace(key string, value []byte, points map[string]bool) er
 			s = states[0]
 		}
 		e.inputs, e.outputs = s.InputOutPoints, s.OutputOutPoints
-		e.direction = s.Direction
+		e.direction, e.status = s.Direction, s.Status
 		if s.AddressMode && s.Direction == "send" {
 			if !rgb11BroadcastCompleteStatus(s.Status) && s.Status != "rejected" && s.Status != "cancelled" && s.Status != "conflicted" {
 				l.outbound[key] = true

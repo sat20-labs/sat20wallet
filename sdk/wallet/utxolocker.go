@@ -107,6 +107,7 @@ type UtxoLocker struct {
 	network                    string
 	address                    string                 // 暂时不区分地址，降低复杂性
 	leased                     assetOwners            // reservation ID -> active outpoints, maintained with lockmap
+	pendingRGB                 map[string]bool        // pending RGB markers without a reservation
 	lockmap                    map[string]*LockedUtxo // utxo -> lock time
 	refreshTime                int64
 	loaded                     bool
@@ -201,7 +202,9 @@ func (p *UtxoLocker) reload() (err error) {
 		}
 		p.lockmap, p.satsNetAccepted, p.satsNetAcceptedScopes = locks, accepted, scopes
 		p.leased = make(assetOwners)
+		p.pendingRGB = nil
 		for point, lock := range locks {
+			p.indexPendingRGB(point, lock)
 			if lock != nil && lock.ReservationID != "" {
 				p.leased.set(lock.ReservationID, point, true)
 			}
@@ -679,6 +682,7 @@ func (p *UtxoLocker) persistLockChangesLocked(puts map[string]*LockedUtxo, delet
 // no-op stage, which can release the lock immediately.
 type rgb11LockPublication struct {
 	newCarrier      bool
+	changed         bool
 	firstCarriers   map[string]int64
 	firstCarriersOK bool
 	directValues    map[string]int64
@@ -961,6 +965,9 @@ func (p *UtxoLocker) stageRGB11LockPlanForPublish(batch db.WriteBatch, plan rgb1
 	}
 	// Stage both directions through the same atomic persistence/RAM callback.
 	stage := func(puts map[string]*LockedUtxo, deletes []string) (func(bool), error) {
+		if publication != nil {
+			publication.changed = len(puts)+len(deletes)+len(spent) != 0
+		}
 		finish, err := p.stageRGB11LockRows(batch, puts, deletes, len(spent) != 0)
 		if finish == nil {
 			if err == nil && len(plan.spliceUnspent) != 0 {
@@ -2458,8 +2465,20 @@ func (p *UtxoLocker) readRGBLockRows(plan rgb11LockPlan, read func([]byte, []byt
 	return nil
 }
 
+func (p *UtxoLocker) indexPendingRGB(point string, lock *LockedUtxo) {
+	if lock == nil || lock.Reason != sdkcommon.UtxoLockRGBPending || lock.ReservationID != "" {
+		delete(p.pendingRGB, point)
+		return
+	}
+	if p.pendingRGB == nil {
+		p.pendingRGB = make(map[string]bool)
+	}
+	p.pendingRGB[point] = true
+}
+
 // Called with the Locker mutex, after the durable batch succeeds.
 func (p *UtxoLocker) publishLockedPoint(point string, next *LockedUtxo) {
+	p.indexPendingRGB(point, next)
 	if old := p.lockmap[point]; old != nil && old.ReservationID != "" {
 		p.leased.set(old.ReservationID, point, false)
 	}

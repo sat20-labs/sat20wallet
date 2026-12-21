@@ -513,9 +513,8 @@ func (p *Manager) startRGB11ColdCheck(accounts []localRGB11Account) {
 	p.startRGB11CarrierCheck(accounts, false, false)
 }
 
-// Only explicitly requested RGB reconciliation can retry a previously failed
-// cold observation. Rendering balances, unlock/lock and healthy scopes do not
-// start network reads. A disconnected backend gets bounded retries.
+// Explicit refresh and the L1 monitor share the same rate limit for failed
+// cold observations. Balance reads and lock/unlock never start a retry.
 func (p *Manager) retryRGB11ColdCheck() {
 	if p == nil || p.rgbManager == nil || p.rgbManager.scopeStates == nil {
 		return

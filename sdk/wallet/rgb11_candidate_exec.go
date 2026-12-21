@@ -113,6 +113,9 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 			current, err = p.readRGB11Local(walletID)
 		} else {
 			seed := rgbSelection{fork: fork, points: op.points, refresh: op.kind == rgb11RefreshCandidate && op.expectedTxID == "", requests: []string{op.requestID}, txs: []string{op.expectedTxID}, transfers: []string{op.localTransferID}}
+			if hits, ok := ctx.Value(rgb11MonitorRefreshKey{}).(rgbSelection); monitor && ok {
+				seed = hits
+			}
 			if point, ok := ctx.Value(rgb11SplicePointKey{}).(string); ok {
 				seed.points = []string{point}
 				seed.refresh = false

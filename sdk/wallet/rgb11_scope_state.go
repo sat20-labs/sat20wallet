@@ -266,11 +266,15 @@ func (r *rgb11ScopeStateRegistry) finishAlignedColdStartup(key string, view *l1A
 		view == nil || r.assetViews[key] != view || state.ColdCarrierCheck != "" ||
 		state.ReconciliationState != "" && state.ReconciliationState != "idle" ||
 		len(state.ProofFaults) != 0 || len(state.ReservationConflicts) != 0 ||
-		firstAnchor == nil && view.pendingChain && from != rgb11ColdAwaitAccount {
+		firstAnchor == nil && view.pendingChain && state.firstAnchor != nil {
 		return false
 	}
 	state.firstAnchor = firstAnchor
-	if firstAnchor != nil || view.pendingChain {
+	if view.pendingChain && from == rgb11ColdObservePending && firstAnchor == nil {
+		// The monitor matched our checkpoint. Check independent carriers
+		// once, leaving the pending transaction to the regular monitor.
+		state.coldStartup = rgb11ColdReady
+	} else if firstAnchor != nil || view.pendingChain {
 		state.coldStartup = rgb11ColdObservePending
 	} else {
 		state.coldStartup = 0
