@@ -195,6 +195,12 @@ func (q DevPrivatePay) signPrivateBTC(ctx context.Context, c *xap.IndexClient, k
 		}
 		return c.SignBTCC(ctx, w, k.Prover, r)
 	}
+	r := q.btcBasket(item, f, t, gas)
+	r.Funding, r.Budget = funding, budget
+	return c.SignBTCBasket(ctx, w, k.Set, r)
+}
+
+func (q DevPrivatePay) btcBasket(item txcore.TieredPublicAsset, f devFunds, t privateTarget, gas *big.Int) xap.BTCBasketRequest {
 	items := []txcore.TieredPublicAsset{item}
 	out := xap.BTCBasketRecipient{ToM: t.tap, ToETHM: t.eth, ToNativeM: t.native, Assets: items}
 	switch q.Destination {
@@ -208,7 +214,7 @@ func (q DevPrivatePay) signPrivateBTC(ctx context.Context, c *xap.IndexClient, k
 			out.ToT = t.to
 		}
 	}
-	r := xap.BTCBasketRequest{Funding: funding, Budget: budget, GasFee: gas, Outputs: []xap.BTCBasketRecipient{out}}
+	r := xap.BTCBasketRequest{GasFee: gas, Outputs: []xap.BTCBasketRecipient{out}}
 	switch q.Mode {
 	case "T":
 		r.Debit = items
@@ -217,5 +223,5 @@ func (q DevPrivatePay) signPrivateBTC(ctx context.Context, c *xap.IndexClient, k
 	case "F":
 		r.FPoints = f.points
 	}
-	return c.SignBTCBasket(ctx, w, k.Set, r)
+	return r
 }

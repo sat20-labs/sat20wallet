@@ -310,8 +310,25 @@ func TestAccountPlanNativePayment(t *testing.T) {
 		len(unseen.Pending) != 0 || unseen.ProposedFee != nil || n.submits.Load() != before {
 		t.Fatal("unsubmitted native payment was reported or sent")
 	}
-	result, err := c.BroadcastNativeT(ctx, full)
+	baseClient, begin, checkCalls := paymentClient(t, r)
+	reader := baseClient.CaptureBalance()
+	funds, err := reader.NativeTOutputs(ctx, f.addr, nil, indexapi.MaxItems)
 	planOK(t, err)
+	if funds.Heads != mature.Heads || len(funds.Coins) == 0 {
+		t.Fatal("missing native input")
+	}
+	reader.KeepBalance()
+	begin()
+	pay, err := baseClient.ForPayment(ctx)
+	planOK(t, err)
+	parent, err := pay.NativeTTransaction(ctx, op.Hash.String())
+	planOK(t, err)
+	if parent.Heads != mature.Heads || !parent.Spendable(0) {
+		t.Fatal("unavailable native input")
+	}
+	result, err := pay.BroadcastNativeT(ctx, full)
+	planOK(t, err)
+	checkCalls("native T already signed", 3)
 	rows = pool.TxDescs()
 	if result.Chain != nativeTag || result.HostTxID != frame.TxID().String() || result.Result != "submitted" || n.submits.Load() != before+1 ||
 		len(rows) != 1 || *rows[0].Tx.Hash() != frame.TxID() || *rows[0].Tx.WitnessHash() != frame.WitnessID() || rows[0].Fee != 0 || !gas(rows[0].FeeAssets, 15) {

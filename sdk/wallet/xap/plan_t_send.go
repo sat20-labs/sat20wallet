@@ -214,10 +214,16 @@ func (c *IndexClient) SignBTCTPlan(ctx context.Context, w *HostWallet, d *BTCTPl
 }
 
 func (c *IndexClient) planCoins(ctx context.Context, w *HostWallet, heads accounteth.Heads, plain map[string]int64, selected map[wire.OutPoint]int64) ([]BTCFundingCoin, error) {
+	return collectFeeCoins(heads, plain, selected, func(after *indexapi.BTCFundCursor) (BTCFundingPage, error) {
+		return c.BTCFunding(ctx, w.Address(), after, indexapi.MaxItems)
+	})
+}
+
+func collectFeeCoins(heads accounteth.Heads, plain map[string]int64, selected map[wire.OutPoint]int64, read func(*indexapi.BTCFundCursor) (BTCFundingPage, error)) ([]BTCFundingCoin, error) {
 	var coins []BTCFundingCoin
 	var after *indexapi.BTCFundCursor
 	for {
-		page, e := c.BTCFunding(ctx, w.Address(), after, indexapi.MaxItems)
+		page, e := read(after)
 		if e != nil {
 			return nil, e
 		}
@@ -240,7 +246,7 @@ func (c *IndexClient) planCoins(ctx context.Context, w *HostWallet, heads accoun
 				selected[op] = u.ValueSat
 				continue
 			}
-			if plain[op.String()] != u.ValueSat {
+			if u.reserved || plain[op.String()] != u.ValueSat {
 				continue
 			}
 			coins = append(coins, u)
@@ -284,6 +290,12 @@ func (c *IndexClient) PlanBTCFees(ctx context.Context, w *HostWallet, heads acco
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	return pickFeeCoins(coins, selected, fee, outputs, func(op wire.OutPoint) error {
+		return c.checkPlainCoins(ctx, s, []wire.OutPoint{op})
+	})
+}
+
+func pickFeeCoins(coins []BTCFundingCoin, selected map[wire.OutPoint]int64, fee int64, outputs int, check func(wire.OutPoint) error) ([]BitcoinFeeInput, []wire.OutPoint, int64, error) {
 	var picked []BitcoinFeeInput
 	var points []wire.OutPoint
 	var total int64
@@ -304,10 +316,12 @@ func (c *IndexClient) PlanBTCFees(ctx context.Context, w *HostWallet, heads acco
 			return nil, nil, 0, e
 		}
 		op := wire.OutPoint{Hash: tx.TxHash(), Index: coin.Input.OutputIndex}
-		if e = c.checkPlainCoins(ctx, s, []wire.OutPoint{op}); errors.Is(e, ErrBTCAccountPreflight) {
-			continue
-		} else if e != nil {
-			return nil, nil, 0, e
+		if check != nil {
+			if e = check(op); errors.Is(e, ErrBTCAccountPreflight) {
+				continue
+			} else if e != nil {
+				return nil, nil, 0, e
+			}
 		}
 		if coin.ValueSat > btcutil.MaxSatoshi-total {
 			return nil, nil, 0, indexapi.ErrChanged

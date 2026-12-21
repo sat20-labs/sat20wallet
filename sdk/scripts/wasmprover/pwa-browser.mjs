@@ -12,20 +12,31 @@ async function createWallet(browser, coins) {
   const context = await browser.newContext({ locale: 'en-US', serviceWorkers: 'block' })
   const page = await context.newPage()
   page.setDefaultTimeout(45000)
-  const requests = { bytes: [], keys: 0, discardErrors: 0 }
+  const requests = { bytes: [], keys: 0, discardErrors: 0, calls: [], atSend: [] }
   await context.route('**/*', route => {
     const req = route.request()
     const url = req.url()
     if (url.startsWith(origin + '/') || url.startsWith(api)) {
-      if (url === api + 'broadcast' && req.method() === 'POST')
+      if (url === api + 'broadcast' && req.method() === 'POST') {
+        // Stop before the independent receipt and balance refresh.
+        requests.atSend.push(requests.calls.length)
         requests.bytes.push(Buffer.byteLength(req.postDataJSON().signed_transaction, 'base64'))
-      if (url.startsWith(api + 'account/proving-key/') && req.method() === 'GET') requests.keys++
+      } else if (url.startsWith(api + 'account/proving-key/') && req.method() === 'GET') {
+        requests.keys++
+        requests.calls.push('download')
+      } else if (url === api + 'account/btc-payment' && req.method() === 'POST') {
+        const q = req.postDataJSON()
+        requests.calls.push(q.funding ? 'funding' : q.inputs ? 'fees' : 'heads')
+      } else if (url.startsWith(api)) {
+        requests.calls.push('other')
+      }
       return route.continue()
     }
     // Only the L1 plain-sat classification is fixture data. The SDK still
     // resolves the signed funding transactions against the real regtest.
     if (coins.address && decodeURIComponent(url) ===
         'http://127.0.0.1:30143/btc/regtest/v3/address/asset/' + coins.address + '/::') {
+      requests.calls.push('plain')
       return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin },
         json: { code: 0, start: 0, total: coins.rows.length, data: coins.rows } })
     }
@@ -124,7 +135,30 @@ async function preparation(page, reuse) {
   return stats
 }
 
-async function pay(payer, mode, code, index, priorAlloc, timing) {
+async function checkStale(payer, code, index, next) {
+  const { page, requests } = payer
+  const view = panel(page)
+  await fillTransfer(view, code, '75')
+  await button(view, 'Review transfer').click()
+  await check(view, view.getByText('75 gas', { exact: true }))
+  await awaitPrepared(view)
+  await preparation(page, true)
+  console.log(JSON.stringify({ Step: 'advance' }))
+  await next('advanced')
+  await button(view, 'Confirm send').click()
+  const alert = view.getByRole('alert')
+  await alert.waitFor()
+  assert.match(await alert.innerText(), /Account or network state changed/)
+  const stats = await page.evaluate(() => performance.getEntriesByName('xap-gpu-confirm')[0].detail)
+  assert.equal(stats.proofMs, 0, 'a stale quote must fail before proving')
+  assert.equal(stats.ntt, index)
+  assert.equal(requests.bytes.length, index)
+  await button(view, 'Cancel').click()
+  await holdings(page, 'F', 100)
+  console.error('PWA F stale review rejected before proof and broadcast')
+}
+
+async function pay(payer, mode, code, index, priorAlloc, timing, next) {
   const { page, requests, memory } = payer
   const view = panel(page)
   const open = performance.now()
@@ -146,6 +180,7 @@ async function pay(payer, mode, code, index, priorAlloc, timing) {
     await button(view, 'Send').waitFor()
     assert.equal(requests.bytes.length, index)
     console.error('PWA', mode, 'cancelled before signing', JSON.stringify({ firstReadyMs, ...cold }))
+    if (mode === 'F') await checkStale(payer, code, index, next)
   }
   await fillTransfer(view, code, '75')
   // Measure in the page, independently of Playwright action and polling time.
@@ -165,6 +200,7 @@ async function pay(payer, mode, code, index, priorAlloc, timing) {
     })
     observer.observe(form, { childList: true, subtree: true, attributes: true, characterData: true })
   })
+  const firstCall = requests.calls.length
   const preview = performance.now()
   await button(view, 'Review transfer').click()
   const confirm = button(view, 'Confirm send')
@@ -186,14 +222,29 @@ async function pay(payer, mode, code, index, priorAlloc, timing) {
   const txid = await receipt.textContent()
   assert.equal(requests.bytes.length, index + 1)
   assert.equal(requests.keys, index + 1)
+  const network = requests.calls.slice(firstCall, requests.atSend[index])
+  const queries = network.filter(x => x !== 'download')
+  console.error('PWA', mode, 'preview through submission', JSON.stringify({ network, queries: queries.length, broadcasts: 1 }))
+  assert.deepEqual(queries, ['plain', 'funding', 'fees', 'plain', 'heads'],
+    'one page includes GAS balance and supply, selected inputs and originals, without a full holdings scan')
+  assert.equal(network.length - queries.length, timing === 'review' ? 0 : 1)
   const { stats, ready, timings } = await page.evaluate(() => {
     const [r] = performance.getEntriesByName('xap-gpu-confirm')
     if (window.xapHardware || !r) throw Error('incorrect prover lifecycle')
     const ready = performance.getEntriesByName('xap-gpu-ready').map(g => ({ ...g.detail, totalMs: g.duration }))
     const { start, quote, frame, click } = window.paymentTimes
-    const reads = performance.getEntriesByType('resource').filter(e =>
-      e.startTime >= start && e.startTime < quote && /^http:\/\/127\.0\.0\.1:(18088|30143)\//.test(e.name))
-    return { stats: { ...r.detail, confirmMs: r.duration }, ready,
+    const local = performance.getEntriesByType('resource').filter(e =>
+      /^http:\/\/127\.0\.0\.1:(18088|30143)\//.test(e.name))
+    const reads = local.filter(e => e.startTime >= start && e.startTime < quote)
+    const calls = local.filter(e => e.startTime >= r.startTime && e.startTime <= r.startTime + r.duration)
+    return { stats: { ...r.detail, confirmMs: r.duration, otherMs: r.duration - r.detail.proofMs,
+      resources: calls.map(e => {
+        const u = new URL(e.name)
+        const kind = u.port === '30143' ? (u.pathname.includes('/address/asset/') ? 'plain' : 'other-l1')
+          : u.pathname.endsWith('/btc-payment') ? 'payment' : u.pathname.endsWith('/broadcast') ? 'send' : 'other-xap'
+        return [kind, Math.round(e.startTime - r.startTime), Math.round(e.duration), e.responseStatus]
+      }),
+      httpCount: calls.length, httpMs: calls.reduce((sum, e) => sum + e.duration, 0) }, ready,
       timings: { localMs: quote - start, frameMs: frame - start, readCount: reads.length,
         reviewMs: click - quote, afterClickMs: r.startTime - click } }
   })
@@ -252,7 +303,7 @@ export async function run(chromium, instance, timing) {
     let priorAlloc
     for (const [i, mode] of modes.entries()) {
       const code = await invoice(receiver.page, mode, instance)
-      priorAlloc = await pay(payer, mode, code, i, priorAlloc, timing)
+      priorAlloc = await pay(payer, mode, code, i, priorAlloc, timing, next)
       await next('settle' + mode)
       await button(payer.page, 'Check receipt').click()
       await payer.page.getByText('Local transfer settled', { exact: true }).waitFor()

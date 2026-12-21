@@ -45,6 +45,9 @@ type PlanBalance struct {
 	Totals []PlanHolding          `json:"-"`
 	Coins  BasketWallet           `json:"-"`
 	Status indexapi.AccountStatus `json:"-"`
+	// Public terms and signed deployment identities already checked during
+	// recovery. Reuse only at this exact instance, replay and three heads.
+	registry []account.Asset
 }
 
 func (c *IndexClient) RecoverPlanView(ctx context.Context, w *HostWallet, keys *txcore.PlanKeys, chain uint32, mode txcore.DisclosureTier, ticker string) (*PlanBalance, error) {
@@ -133,7 +136,7 @@ func (c *IndexClient) RecoverPlanView(ctx context.Context, w *HostWallet, keys *
 		return nil, err
 	}
 	slices.SortFunc(totals, func(a, b PlanHolding) int { return strings.Compare(a.Ticker, b.Ticker) })
-	return &PlanBalance{Totals: totals, Coins: BasketWallet{Heads: wallet.Heads, Outputs: wallet.Outputs}, Status: s}, nil
+	return &PlanBalance{Totals: totals, Coins: BasketWallet{Heads: wallet.Heads, Outputs: wallet.Outputs}, Status: s, registry: registry}, nil
 }
 
 func (c *IndexClient) recoverPublicName(ctx context.Context, w *HostWallet, v txcore.CVerifier, chain uint32, ticker string) ([]PlanHolding, error) {

@@ -5,6 +5,7 @@ package xap_test
 import (
 	"bytes"
 	"errors"
+	"net/http"
 	"reflect"
 	"testing"
 
@@ -12,6 +13,39 @@ import (
 	"github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
 	"github.com/sat20-labs/xaplib/indexapi"
 )
+
+// Count the SDK's actual requests, excluding initial recovery and receipt
+// polling. Preserve the fixture's pinned instance and verification profile.
+func paymentClient(t *testing.T, r *planChainRun) (*xap.IndexClient, func(), func(string, int)) {
+	t.Helper()
+	st := liveReady(t, r.f, r.c)
+	var paths []string
+	running := false
+	sent := 0
+	client, err := xap.NewIndexClient(r.endpoint, st.Instance, xapRoundTrip(func(req *http.Request) (*http.Response, error) {
+		if running && req.URL.Path == "/v1/xap/broadcast" {
+			sent++
+		}
+		if running && sent == 0 {
+			paths = append(paths, req.URL.Path)
+		}
+		return http.DefaultTransport.RoundTrip(req)
+	}))
+	planOK(t, err)
+	if r.native.semi != nil {
+		client, err = client.WithNativeM(r.native.semi)
+		planOK(t, err)
+	}
+	begin := func() { running = true }
+	check := func(label string, limit int) {
+		t.Helper()
+		t.Logf("%s queries=%d broadcasts=%d %v", label, len(paths), sent, paths)
+		if sent != 1 || len(paths) == 0 || len(paths) > limit {
+			t.Fatal("unexpected payment network calls")
+		}
+	}
+	return client, begin, check
+}
 
 // The payer and the offline recipient recover BTC funding from the same
 // endpoint as the account ledger. Core is used by the fixture for funding,
@@ -134,7 +168,21 @@ func TestAccountPlanFunding(t *testing.T) {
 		t.Fatalf("a funding-only transaction acquired an XAP event: %v", err)
 	}
 	req := request(coin, 42, f.addr)
-	signed, err := r.c.SignBTCAccount(ctx, restore(), net, r.x, req)
+	base, begin, checkCalls := paymentClient(t, r)
+	scan := base.CaptureBalance()
+	holdings, err := scan.BTCTHoldings(ctx, address, nil, indexapi.MaxItems)
+	planOK(t, err)
+	if len(holdings.Rows) != 1 || holdings.Rows[0].Spendable.Cmp(acctGas(100)) != 0 {
+		t.Fatal("missing BTC balance")
+	}
+	scan.KeepBalance()
+	begin()
+	pay := base.ForTPayment()
+	coinsNow := page(pay, address, nil, indexapi.MaxItems)
+	if coinsNow.Heads != holdings.Heads || len(coinsNow.Coins) != 2 {
+		t.Fatal("missing fee input")
+	}
+	signed, err := pay.SignBTCAccount(ctx, restore(), net, r.x, req)
 	planOK(t, err)
 	id := signed.HostTxID()
 	unmined := func(c *xap.IndexClient, state string) {
@@ -154,11 +202,12 @@ func TestAccountPlanFunding(t *testing.T) {
 		}
 	}
 	unmined(r.c, "unknown")
-	result, err := r.c.BroadcastBTCAccount(ctx, signed)
+	result, err := pay.BroadcastBTCAccount(ctx, signed)
 	planOK(t, err)
 	if result.HostTxID != id || result.Result != "submitted" {
 		t.Fatal("broadcast changed original")
 	}
+	checkCalls("BTC T", 3)
 	stale(address, cursor)
 	pending := func(height int64) {
 		t.Helper()
@@ -176,6 +225,10 @@ func TestAccountPlanFunding(t *testing.T) {
 	}
 	pending(117)
 	acctBlocks(t, f, 1)
+	acctReady(t, f, r.c, 118)
+	if _, err := base.ForPayment(ctx); !errors.Is(err, indexapi.ErrChanged) {
+		t.Fatalf("old payment snapshot survived new block %v", err)
+	}
 	mined := func(c *xap.IndexClient, height int64) indexapi.AccountEvent {
 		t.Helper()
 		s := balance(c, height, 43, 30)

@@ -292,6 +292,9 @@ func (p *Manager) privateNative(ctx context.Context, s *xapSession, c *xap.Index
 			}
 			return ctx.Err()
 		}
+		if e = c.RefreshPayment(ctx); e != nil {
+			return z, e
+		}
 		if e = check(); e != nil {
 			return z, e
 		}

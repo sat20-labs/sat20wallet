@@ -64,6 +64,9 @@ func (w *HostWallet) SignETHAccount(ctx context.Context, reader *IndexClient,
 	if err != nil {
 		return nil, err
 	}
+	if err := reader.RefreshPayment(ctx); err != nil {
+		return nil, err
+	}
 	after, err := review()
 	if err != nil {
 		return nil, err

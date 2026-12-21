@@ -224,6 +224,14 @@ func TestWebMF(t *testing.T) {
 	left := int64(1000)
 	events := make(map[string]indexapi.AccountEvent)
 	for _, mode := range []string{"M", "F"} {
+		if *webVariant == "pwa" && *webPWA == "review" && mode == "F" {
+			// Only the head changes. The reviewed inputs and fees are still valid.
+			read("advance")
+			acctBlocks(t, f, 1)
+			h++
+			checkT(acctReady(t, f, r.c, int64(h)), left)
+			planOK(t, writer.Encode(map[string]any{"Action": "advanced"}))
+		}
 		receipt := read("sent")
 		begin := time.Now()
 		if receipt.Mode != mode || len(receipt.TxID) != 64 {
@@ -300,5 +308,5 @@ func TestWebMF(t *testing.T) {
 	err = cmd.Wait()
 	closed = true
 	planOK(t, err)
-	t.Log("M and F restored after replay to BTC 124")
+	t.Logf("M and F restored after replay to BTC %d", h)
 }

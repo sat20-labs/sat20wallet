@@ -37,6 +37,7 @@ type XAPTRequest struct {
 }
 
 type xapETHReview struct {
+	client      *xap.IndexClient
 	request     XAPTRequest
 	instruction accounteth.Instruction
 	target      eth.Address
@@ -69,7 +70,15 @@ func (p *Manager) PreviewXAPETH(ctx context.Context, q XAPTRequest) (DevPaymentV
 		return z, nil, err
 	}
 	c := s.client
-	holdings, err := p.XAPTHoldings(ctx, accounteth.Chain, q.Instance)
+	if q.Source == q.Destination {
+		c = c.ForTPayment()
+	}
+	return p.previewETH(ctx, s, c, q)
+}
+
+func (p *Manager) previewETH(ctx context.Context, s *xapSession, c *xap.IndexClient, q XAPTRequest) (DevPaymentView, *DevApproval, error) {
+	var z DevPaymentView
+	holdings, err := p.readTHoldings(ctx, accounteth.Chain, s, c)
 	if err != nil {
 		return z, nil, err
 	}
@@ -161,7 +170,7 @@ func (p *Manager) PreviewXAPETH(ctx context.Context, q XAPTRequest) (DevPaymentV
 	if err := p.checkXAPScope(s); err != nil {
 		return z, nil, err
 	}
-	d := &xapETHReview{q, op, target, budget, view}
+	d := &xapETHReview{c, q, op, target, budget, view}
 	return v, &DevApproval{scope: s, from: holdings.Address, genesis: q.Genesis, expires: time.Now().Add(2 * time.Minute), payment: d}, nil
 }
 
@@ -189,7 +198,7 @@ func (p *Manager) sendXAPETH(ctx context.Context, a *DevApproval) (DevPaymentVie
 		return z, err
 	}
 	// Rebuild before signing, never replace the approved fee or recipient.
-	_, next, err := p.PreviewXAPETH(ctx, d.request)
+	_, next, err := p.previewETH(ctx, s, d.client, d.request)
 	if err != nil {
 		return z, err
 	}
@@ -204,7 +213,7 @@ func (p *Manager) sendXAPETH(ctx context.Context, a *DevApproval) (DevPaymentVie
 		return z, err
 	}
 	network := xap.EthereumNetwork{ChainID: big.NewInt(1337), Genesis: a.genesis}
-	signed, err := host.SignETHAccount(ctx, s.client, network, d.view.Context, d.target, d.instruction, d.budget)
+	signed, err := host.SignETHAccount(ctx, d.client, network, d.view.Context, d.target, d.instruction, d.budget)
 	if err != nil {
 		return z, err
 	}
@@ -212,7 +221,7 @@ func (p *Manager) sendXAPETH(ctx context.Context, a *DevApproval) (DevPaymentVie
 		return z, err
 	}
 	out := DevPaymentView{Address: a.from, TxID: signed.HostTxID(), State: "unknown"}
-	ack, err := s.client.BroadcastETHAccount(ctx, network, signed)
+	ack, err := d.client.BroadcastETHAccount(ctx, network, signed)
 	if err == nil && "0x"+ack.HostTxID == out.TxID {
 		out.State = ack.Result
 	}

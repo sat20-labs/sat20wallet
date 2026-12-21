@@ -17,7 +17,7 @@ func (c *IndexClient) AccountStatus(ctx context.Context) (indexapi.AccountStatus
 	if c == nil || ctx == nil {
 		return indexapi.AccountStatus{}, indexapi.ErrRequest
 	}
-	return c.client.AccountStatus(ctx)
+	return c.accountStatus(ctx)
 }
 
 // AccountRead reads T account balances, deployment facts, transaction results,
@@ -28,7 +28,7 @@ func (c *IndexClient) AccountRead(ctx context.Context, path string, q indexapi.A
 	if c == nil || ctx == nil {
 		return zero, indexapi.ErrRequest
 	}
-	page, err := c.client.AccountRead(ctx, path, q)
+	page, err := c.accountPage(ctx, path, q)
 	if err != nil {
 		return zero, err
 	}

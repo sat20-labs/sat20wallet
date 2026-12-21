@@ -54,6 +54,9 @@ func (c *IndexClient) checkPlainCoins(ctx context.Context, s indexapi.AccountSta
 		return nil
 	}
 	for _, id := range points {
+		if c.usingBalance() && c.pages.plain[id] {
+			continue
+		}
 		_, err := c.basketCoin(ctx, s, id)
 		if errors.Is(err, indexapi.ErrNotFound) {
 			continue
@@ -107,7 +110,8 @@ func (c *IndexClient) btcBasketAt(ctx context.Context, script []byte) (btcBasket
 	if err != nil {
 		return z, err
 	}
-	return btcBasketSession{status: s, read: q, heads: page.Heads, owner: hex.EncodeToString(script), script: script, state: v, view: view}, nil
+	return btcBasketSession{status: s, read: q, heads: page.Heads, owner: hex.EncodeToString(script),
+		script: script, state: v, view: view}, nil
 }
 
 // Exports check every input. A local C replay needs only the inputs
@@ -455,6 +459,10 @@ func (c *IndexClient) basketRegistry(ctx context.Context, s indexapi.AccountStat
 	if err != nil {
 		return v, txcore.View{}, err
 	}
+	return basketState(s, host, height, registry)
+}
+func basketState(s indexapi.AccountStatus, host envelope.Context, height uint64, registry []account.Asset) (account.StateView, txcore.View, error) {
+	var v account.StateView
 	v.Assets = make(map[string]account.Asset)
 	v.Balances = make(map[account.Holding]*big.Int)
 	v.Coins = make(map[wire.OutPoint]account.BasketCoin)

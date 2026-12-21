@@ -6,6 +6,7 @@ import (
 	"context"
 	"reflect"
 
+	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accounteth"
 	"github.com/sat20-labs/xaplib/indexapi"
 )
@@ -78,22 +79,29 @@ func (c *IndexClient) supplyPage(ctx context.Context, s indexapi.AccountStatus, 
 	if err != nil {
 		return z, err
 	}
-	b := *p.Supply
-	if err := b.Validate(ticker, s.Rules); err != nil {
+	if err := matchPlanSupply(s, ticker, a.Asset, p.Supply); err != nil {
 		return z, err
 	}
-	d := a.Asset
+	if err := c.checkBTCDeployment(ctx, s, p.Heads, a.Asset); err != nil {
+		return z, err
+	}
+	return p, ctx.Err()
+}
+
+// The basket signer already checked the registry against the signed
+// deployment originals. Share the remaining supply and fee checks.
+func matchPlanSupply(s indexapi.AccountStatus, ticker string, d *account.Asset, b *indexapi.AccountSupply) error {
+	if err := b.Validate(ticker, s.Rules); err != nil {
+		return err
+	}
 	chain, err := d.Terms.MintChainFor(s.Chain)
 	if err != nil || !s.Rules.Enabled[chain] || b.Asset.TxID != d.TxID || b.Asset.Height != d.Height ||
 		b.Asset.Issuer != d.Issuer || !reflect.DeepEqual(b.Asset.Terms, d.Terms) ||
 		chain == s.Chain && d.Issued.Cmp(b.Asset.Issued) != 0 || chain == accounteth.Chain && d.Issued.Sign() != 0 {
-		return z, indexapi.ErrChanged
-	}
-	if err := c.checkBTCDeployment(ctx, s, p.Heads, d); err != nil {
-		return z, err
+		return indexapi.ErrChanged
 	}
 	if ticker == "gas" && b.Bitcoin.CollectedFees().Cmp(s.Fees) != 0 {
-		return z, indexapi.ErrChanged
+		return indexapi.ErrChanged
 	}
-	return p, ctx.Err()
+	return nil
 }

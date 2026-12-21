@@ -36,10 +36,11 @@ type DevBTCBalance struct {
 }
 
 func (p *Manager) ReadDevHoldings(ctx context.Context, instance string, files fs.FS, pin [32]byte, chain uint32, mode txcore.DisclosureTier, ticker string) ([]xap.PlanHolding, *DevBTCBalance, error) {
-	s, c, k, host, err := p.privateSession(ctx, instance, files, pin)
+	s, c, k, host, err := p.privateSession(ctx, instance, files, pin, snapshotNone)
 	if err != nil {
 		return nil, nil, err
 	}
+	c = c.CaptureBalance()
 	view, err := c.RecoverPlanView(ctx, host, k, chain, mode, ticker)
 	if err != nil {
 		return nil, nil, err
@@ -50,6 +51,7 @@ func (p *Manager) ReadDevHoldings(ctx context.Context, instance string, files fs
 	if err = p.checkXAPScope(s); err != nil {
 		return nil, nil, err
 	}
+	c.KeepBalance()
 	var balance *DevBTCBalance
 	if chain == btcDev && (mode == txcore.TierAssetHidden || mode == txcore.TierFullyHidden) && len(view.Totals) > 0 {
 		balance = &DevBTCBalance{session: s, client: c, keys: k, pin: pin, mode: mode, address: host.Address(), view: view}
@@ -57,12 +59,30 @@ func (p *Manager) ReadDevHoldings(ctx context.Context, instance string, files fs
 	return view.Totals, balance, nil
 }
 
-func (p *Manager) privateSession(ctx context.Context, instance string, files fs.FS, pin [32]byte) (*xapSession, *xap.IndexClient, *txcore.PlanKeys, *xap.HostWallet, error) {
+type paymentScan uint8
+
+const (
+	snapshotNone paymentScan = iota
+	snapshotLocal
+	snapshotLive
+)
+
+func (p *Manager) privateSession(ctx context.Context, instance string, files fs.FS, pin [32]byte, payment paymentScan) (*xapSession, *xap.IndexClient, *txcore.PlanKeys, *xap.HostWallet, error) {
 	s, err := p.planSession(instance)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	c, k, err := s.client.WithPlanKeys(ctx, files, pin, false)
+	base := s.client
+	switch payment {
+	case snapshotLocal:
+		base = base.ForTPayment()
+	case snapshotLive:
+		base, err = base.ForPayment(ctx)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+	}
+	c, k, err := base.WithPlanKeys(ctx, files, pin, false)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -93,7 +113,7 @@ func (p *Manager) DevRecipient(ctx context.Context, instance string, files fs.FS
 	if chain != accounteth.Chain && chain != account.PlanNativeChain && chain != uint32(envelope.Regtest) {
 		return "", indexapi.ErrRequest
 	}
-	s, c, k, w, err := p.privateSession(ctx, instance, files, pin)
+	s, c, k, w, err := p.privateSession(ctx, instance, files, pin, snapshotNone)
 	if err != nil {
 		return "", err
 	}

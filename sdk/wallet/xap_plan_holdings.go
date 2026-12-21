@@ -46,7 +46,16 @@ func (p *Manager) XAPTHoldings(ctx context.Context, chain uint32, instance strin
 	if err != nil {
 		return zero, err
 	}
-	return p.loadTHoldings(ctx, chain, session, session.client, true)
+	return p.balanceView(ctx, chain, session, session.client)
+}
+
+func (p *Manager) balanceView(ctx context.Context, chain uint32, session *xapSession, c *xapsdk.IndexClient) (XAPTAccount, error) {
+	scan := c.CaptureBalance()
+	h, err := p.loadTHoldings(ctx, chain, session, scan, true)
+	if err == nil && h.Ready {
+		scan.KeepBalance()
+	}
+	return h, err
 }
 
 // A signing check reads settled balances only. Pending arrivals never fund a debit.

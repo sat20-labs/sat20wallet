@@ -36,6 +36,17 @@ func (c *IndexClient) bindPlan(ctx context.Context, pin [32]byte, load func() (*
 	if s.Rules.BasketKey == "" && s.Rules.CKey == "" {
 		return nil, nil, indexapi.ErrInstance
 	}
+	if c.usingBalance() {
+		if c.pages.proofs == "" {
+			if err := c.RefreshPayment(ctx); err != nil {
+				return nil, nil, err
+			}
+		}
+		if c.pages.proofs != indexapi.Hex(pin) {
+			return nil, nil, indexapi.ErrInstance
+		}
+		return c.bindAccountPlan(ctx, s, load)
+	}
 	progress, err := c.PlanProgress(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -43,6 +54,17 @@ func (c *IndexClient) bindPlan(ctx context.Context, pin [32]byte, load func() (*
 	if progress.HostQuery != s.HostQuery || progress.Proofs != indexapi.Hex(pin) {
 		return nil, nil, indexapi.ErrInstance
 	}
+	client, keys, err := c.bindAccountPlan(ctx, s, load)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Keep the verified catalog identity with the public read session.
+	bound := *client
+	bound.catalog = progress.Proofs
+	return &bound, keys, nil
+}
+
+func (c *IndexClient) bindAccountPlan(ctx context.Context, s indexapi.AccountStatus, load func() (*txcore.PlanKeys, error)) (*IndexClient, *txcore.PlanKeys, error) {
 	keys, err := load()
 	if err != nil {
 		return nil, nil, err

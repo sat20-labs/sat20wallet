@@ -109,7 +109,23 @@ func TestAccountBasketETH(t *testing.T) {
 	r.replay(t)
 	pay := func(w *xap.HostWallet, req xap.ETHBasketRequest, h uint64, fee int64) indexapi.ETHEvent {
 		t.Helper()
-		draft, err := r.c.PrepareETHBasket(ctx, w, set, req)
+		c := r.c
+		var check func(string, int)
+		if h == 131 {
+			base, begin, done := paymentClient(t, r)
+			scan := base.CaptureBalance()
+			held, err := scan.RestoreETHBaskets(ctx, w, indexapi.MaxItems)
+			planOK(t, err)
+			if len(held.Outputs) != 1 || held.Outputs[0].Point != req.Points[0] {
+				t.Fatal("wrong restored ETH input")
+			}
+			scan.KeepBalance()
+			begin()
+			c, err = base.ForPayment(ctx)
+			planOK(t, err)
+			check = done
+		}
+		draft, err := c.PrepareETHBasket(ctx, w, set, req)
 		if err != nil {
 			t.Fatalf("ETH %d prepare: %v", h, err)
 		}
@@ -118,10 +134,10 @@ func TestAccountBasketETH(t *testing.T) {
 		planOK(t, err)
 		gas, err := indexapi.DecimalUint(q.EstimatedGas)
 		planOK(t, err)
-		if bad, err := w.SignETHBasket(ctx, r.c, g.network, draft, ethMBudget(nonce+1)); bad != nil || !errors.Is(err, indexapi.ErrChanged) {
+		if bad, err := w.SignETHBasket(ctx, c, g.network, draft, ethMBudget(nonce+1)); bad != nil || !errors.Is(err, indexapi.ErrChanged) {
 			t.Fatal("changed nonce accepted")
 		}
-		tx, err := w.SignETHBasket(ctx, r.c, g.network, draft, ethMBudget(nonce))
+		tx, err := w.SignETHBasket(ctx, c, g.network, draft, ethMBudget(nonce))
 		planOK(t, err)
 		var host types.Transaction
 		planOK(t, host.UnmarshalBinary(tx.Bytes()))
@@ -134,7 +150,10 @@ func TestAccountBasketETH(t *testing.T) {
 				t.Fatal("wrong P:n")
 			}
 		}
-		event := r.sendETHM(t, tx, h, fee, true)
+		event := r.sendViaETH(t, c, tx, h, fee, true)
+		if check != nil {
+			check("ETH M", 5)
+		}
 		if event.GasUsed != gas || event.Result.Private != nil || len(event.Result.Consumed) != len(req.Points) {
 			t.Fatal("ETH basket effects or gas mismatch")
 		}
@@ -191,9 +210,27 @@ func TestAccountBasketETH(t *testing.T) {
 	if d, err := r.c.PrepareETHBasket(ctx, bob(), set, back); d != nil || !errors.Is(err, indexapi.ErrRequest) {
 		t.Fatalf("M GAS paid fees: %v", err)
 	}
-	plain, err := alice().SignETHAccount(ctx, r.c, g.network, x, b.Address, accounteth.Instruction{Operation: envelope.Transfer, Assets: units(backFee, 0), GasFee: acctGas(15)}, ethMBudget(2))
+	base, begin, checkCalls := paymentClient(t, r)
+	scan := base.CaptureBalance()
+	funds, err := scan.ETHTHoldings(ctx, a.Address, nil, indexapi.MaxItems)
 	planOK(t, err)
-	r.sendETHM(t, plain, 132, 15, true)
+	scan.KeepBalance()
+	begin()
+	payer := base.ForTPayment()
+	action := accounteth.Instruction{Operation: envelope.Transfer, Assets: units(backFee, 0), GasFee: acctGas(15)}
+	for i := 0; i < 2; i++ {
+		quote, err := payer.ETHAccountFees(ctx, action, a.Address, b.Address)
+		planOK(t, err)
+		preview, err := payer.PreviewETH(ctx, action, a.Address, b.Address)
+		planOK(t, err)
+		if quote.Heads != funds.Heads || preview.Heads != funds.Heads || quote.Nonce != "2" || !preview.Result.Accepted() {
+			t.Fatal("ETH preview changed")
+		}
+	}
+	plain, err := alice().SignETHAccount(ctx, payer, g.network, x, b.Address, action, ethMBudget(2))
+	planOK(t, err)
+	r.sendViaETH(t, payer, plain, 132, 15, true)
+	checkCalls("ETH T", 5)
 	r.dir = t.TempDir()
 	r.reopenNative(t)
 	if restore(alice(), 70, 5) != left || restore(bob(), 30, 0) != bobCoin {

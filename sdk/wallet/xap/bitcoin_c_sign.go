@@ -550,7 +550,14 @@ func (c *IndexClient) buildBTCC(ctx context.Context, w *HostWallet, p *txcore.CP
 	if !effect.Accepted() {
 		return nil, fmt.Errorf("%w: %s %v", ErrBTCAccountPreflight, effect.FeeFailure, effect.Outcomes)
 	}
-	if _, err = c.readPlanView(ctx, s.read, &s.heads); err != nil {
+	// Proof generation can take longer than a block. Recheck the live
+	// snapshot before signing, even when the inputs came from a balance.
+	if c.usingBalance() {
+		err = c.RefreshPayment(ctx)
+	} else {
+		_, err = c.readPlanView(ctx, s.read, &s.heads)
+	}
+	if err != nil {
 		return nil, err
 	}
 	var final *wire.MsgTx

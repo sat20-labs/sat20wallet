@@ -60,8 +60,13 @@ func ethMBudget(nonce uint64) xap.EthereumFeeBudget {
 
 func (r *planChainRun) sendETHM(t *testing.T, tx *xap.SignedEthereumCarrier, height uint64, fee int64, accept bool) indexapi.ETHEvent {
 	t.Helper()
+	return r.sendViaETH(t, r.c, tx, height, fee, accept)
+}
+
+func (r *planChainRun) sendViaETH(t *testing.T, c *xap.IndexClient, tx *xap.SignedEthereumCarrier, height uint64, fee int64, accept bool) indexapi.ETHEvent {
+	t.Helper()
 	ctx, g := t.Context(), r.g
-	ack, err := r.c.BroadcastETHAccount(ctx, g.network, tx)
+	ack, err := c.BroadcastETHAccount(ctx, g.network, tx)
 	planOK(t, err)
 	if ack.Result != "submitted" || "0x"+ack.HostTxID != tx.HostTxID() || g.receipt(t, tx.HostTxID()) != height {
 		t.Fatalf("unexpected Geth inclusion at %d", height)

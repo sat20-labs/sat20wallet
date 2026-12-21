@@ -279,10 +279,27 @@ func checkBTCConversions(t *testing.T, r *planChainRun, p *txcore.CProver, issue
 	}
 	send := func(q xap.BTCCRequest) *xap.SignedBTCAccount {
 		t.Helper()
-		signed, err := r.c.SignBTCC(ctx, issuer(), p, q)
+		c := r.c
+		var check func(string, int)
+		if q.FromC && q.ToC != nil && len(q.More) == 0 {
+			base, begin, done := paymentClient(t, r)
+			scan := base.CaptureBalance()
+			_, err := scan.RestoreBTCC(ctx, issuer(), p.CVerifier, ticker, indexapi.MaxItems)
+			planOK(t, err)
+			_, err = scan.BTCTHoldings(ctx, f.addr, nil, indexapi.MaxItems)
+			planOK(t, err)
+			scan.KeepBalance()
+			begin()
+			c = base.ForTPayment()
+			check = done
+		}
+		signed, err := c.SignBTCC(ctx, issuer(), p, q)
 		planOK(t, err)
 		height++
-		e := sendAcct(t, f, r.c, signed, int(height))
+		e := sendAcct(t, f, c, signed, int(height))
+		if check != nil {
+			check("BTC C with funding selected", 5)
+		}
 		checkAcctFee(t, e, q.GasFee, true)
 		if e.Result.Confidential == nil || e.Result.Private != nil || len(e.Result.Departed) != 0 {
 			t.Fatal("missing local C effect")

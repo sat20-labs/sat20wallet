@@ -39,6 +39,15 @@ func (c *IndexClient) ETHAccountFees(ctx context.Context, i accounteth.Instructi
 	}
 	q.Owner, q.To = hex.EncodeToString(from[:]), hex.EncodeToString(to[:])
 	q.FeeFacts = true
+	if c.usingBalance() && i.Operation == envelope.Transfer && len(i.Assets) == 1 {
+		t := i.Assets[0].Ticker
+		q.Tickers = []string{"gas"}
+		if t < "gas" {
+			q.Tickers = []string{t, "gas"}
+		} else if t > "gas" {
+			q.Tickers = append(q.Tickers, t)
+		}
+	}
 	p, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return z, err

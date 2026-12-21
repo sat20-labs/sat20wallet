@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accountbtc"
 	"github.com/sat20-labs/xaplib/accounteth"
@@ -18,6 +19,18 @@ import (
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
 )
+
+func checkPaymentGas(s indexapi.AccountStatus, g *indexapi.AccountPage) error {
+	if g == nil || g.HostQuery != s.HostQuery || g.Head != s.Head || g.Next != "" || len(g.Balances) != 1 || g.Private != nil || g.Asset != nil ||
+		g.CPoint != nil || len(g.Events)+len(g.Registry)+len(g.Baskets) != 0 {
+		return ErrBTCAccountPreflight
+	}
+	b := g.Balances[0]
+	if b.Ticker != "gas" || !validAccountAmount(b.Spendable) || !validAccountAmount(b.Immature) {
+		return indexapi.ErrChanged
+	}
+	return nil
+}
 
 type BTCFundingCoin struct {
 	TxID          string
@@ -27,6 +40,7 @@ type BTCFundingCoin struct {
 	Coinbase      bool
 	SpentBy       string
 	HostReady     bool
+	reserved      bool // Confirmed XAP output in the same funding page.
 }
 
 type BTCFundingPage struct {
@@ -55,17 +69,57 @@ func (c *IndexClient) BTCFunding(ctx context.Context, address string, after *ind
 	}
 	f := &indexapi.BTCFundQuery{Script: hex.EncodeToString(recipient.PkScript), Limit: limit}
 	q.Funding = f
-	start := 0
-	var prevID string
-	var prevVout uint32
-	if after != nil {
-		a := *after
-		f.After = &a
-		start, prevID, prevVout = a.Offset, a.TxID, a.Vout
+	f.After = after
+	if c.usingBalance() {
+		page, e := c.paymentRead(ctx, indexapi.BTCPaymentQuery{Funding: f})
+		if e != nil {
+			return z, e
+		}
+		if page.Funding == nil || len(page.Reserved) != len(page.Funding.Coins) {
+			return z, indexapi.ErrChanged
+		}
+		out, e := fundingPage(ctx, s, indexapi.PlanViewPage{Request: q, Heads: page.Heads, Funding: page.Funding}, recipient.PkScript)
+		if e != nil {
+			return z, e
+		}
+		if after == nil {
+			if e := checkPaymentGas(s, page.Gas); e != nil {
+				return z, e
+			}
+			gas := indexapi.AccountQuery{HostQuery: s.HostQuery, Head: s.Head, Owner: f.Script, Ticker: "gas", Limit: 2}
+			c.pages.remember(pageKey(indexapi.AccountBalancePath, gas), page.Gas)
+		}
+		if c.pages.plain == nil {
+			c.pages.plain = make(map[wire.OutPoint]bool)
+		}
+		for i, u := range out.Coins {
+			out.Coins[i].reserved = page.Reserved[i]
+			tx, e := indexapi.ReadBTCOriginal(u.TxID, u.Input.PreviousTransaction)
+			if e != nil {
+				return z, e
+			}
+			op := wire.OutPoint{Hash: tx.TxHash(), Index: u.Input.OutputIndex}
+			c.pages.plain[op] = !page.Reserved[i]
+		}
+		return out, ctx.Err()
 	}
 	p, err := c.accountPlanView(ctx, s, q, nil)
 	if err != nil {
 		return z, err
+	}
+	return fundingPage(ctx, s, p, recipient.PkScript)
+}
+
+func fundingPage(ctx context.Context, s indexapi.AccountStatus, p indexapi.PlanViewPage, script []byte) (BTCFundingPage, error) {
+	var z BTCFundingPage
+	f := p.Request.Funding
+	net := &chaincfg.RegressionNetParams
+	limit := f.Limit
+	start := 0
+	var prevID string
+	var prevVout uint32
+	if a := f.After; a != nil {
+		start, prevID, prevVout = a.Offset, a.TxID, a.Vout
 	}
 	r := p.Funding
 	if a := f.After; a != nil && (a.Heads != p.Heads || a.Sequence != r.Sequence || a.Total != r.Total) {
@@ -86,7 +140,7 @@ func (c *IndexClient) BTCFunding(ctx context.Context, address string, after *ind
 			return z, indexapi.ErrChanged
 		}
 		coin := tx.TxOut[u.Vout]
-		if coin.Value != u.ValueSat || !bytes.Equal(coin.PkScript, recipient.PkScript) {
+		if coin.Value != u.ValueSat || !bytes.Equal(coin.PkScript, script) {
 			return z, indexapi.ErrChanged
 		}
 		confirmations := p.Heads.Bitcoin.Height - u.Height + 1
@@ -129,9 +183,15 @@ func (c *IndexClient) BTCTransaction(ctx context.Context, id string) (BTCAccount
 func (c *IndexClient) btcTransaction(ctx context.Context, s indexapi.AccountStatus, epoch, id string, heads *accounteth.Heads) (BTCAccountStatus, *account.Transaction, error) {
 	var z BTCAccountStatus
 	q := indexapi.PlanViewRequest{HostQuery: s.HostQuery, Head: s.Head, ReplayEpoch: epoch, BTCID: id}
-	p, err := c.accountPlanView(ctx, s, q, heads)
-	if err != nil {
-		return z, nil, err
+	var p indexapi.PlanViewPage
+	if heads != nil && c.originals != nil && c.originals.heads == *heads && c.originals.rows[id] != nil && epoch == heads.ReplayEpoch && s.Instance == c.instance {
+		p = indexapi.PlanViewPage{Request: q, Heads: *heads, BTC: c.originals.rows[id]}
+	} else {
+		var err error
+		p, err = c.accountPlanView(ctx, s, q, heads)
+		if err != nil {
+			return z, nil, err
+		}
 	}
 	h := p.BTC
 	b, e := h.Block, h.Event

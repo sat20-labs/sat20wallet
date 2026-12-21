@@ -40,7 +40,13 @@ func (c *IndexClient) BroadcastETHAccount(ctx context.Context, network EthereumN
 	// snapshot before releasing any signed bytes to the configured host.
 	q.Owner, q.To = hex.EncodeToString(from[:]), hex.EncodeToString(to[:])
 	q.Tickers = []string{"gas"}
-	p, err := c.accountPlanView(ctx, s, q, nil)
+	live := *c
+	var heads *accounteth.Heads
+	if c.usingBalance() {
+		heads = &c.pages.heads
+		live.pages = nil
+	}
+	p, err := live.accountPlanView(ctx, s, q, heads)
 	if err != nil {
 		return z, err
 	}
@@ -56,7 +62,7 @@ func (c *IndexClient) BroadcastETHAccount(ctx context.Context, network EthereumN
 	if err != nil {
 		return z, indexapi.ErrRequest
 	}
-	if err := c.checkETHRecipients(ctx, q, p.Heads, resolved); err != nil {
+	if err := live.checkETHRecipients(ctx, q, p.Heads, resolved); err != nil {
 		return z, err
 	}
 	host := indexapi.HostQuery{Instance: s.Instance, Chain: x.Chain, Genesis: network.Genesis}

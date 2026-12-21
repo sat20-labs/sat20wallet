@@ -176,7 +176,14 @@ func (p *Manager) PreviewDevPrivate(ctx context.Context, q DevPrivatePay, files 
 	if q.Mode != q.Target && q.Mode != "T" && q.Target != "T" {
 		return z, nil, "", indexapi.ErrUnsupported
 	}
-	s, c, k, w, err := p.privateSession(ctx, q.Instance, files, pin)
+	scan := snapshotNone
+	if !q.cross() && !q.Merge && q.Mode == q.Target {
+		scan = snapshotLocal
+		if selected != "" && q.Chain != btcDev {
+			scan = snapshotLive
+		}
+	}
+	s, c, k, w, err := p.privateSession(ctx, q.Instance, files, pin, scan)
 	if err != nil {
 		return z, nil, "", err
 	}
@@ -200,7 +207,18 @@ func (p *Manager) PreviewDevPrivate(ctx context.Context, q DevPrivatePay, files 
 	if err != nil {
 		return z, nil, "", err
 	}
-	h, err := p.readTHoldings(ctx, q.Chain, s, c)
+	var h XAPTAccount
+	if heads, ok := c.PaymentHeads(); ok {
+		if indexapi.Hex(st.Rules.Bitcoin.Universe) != s.scope.Universe {
+			return z, nil, "", indexapi.ErrInstance
+		}
+		h = XAPTAccount{Chain: q.Chain, Ready: true, Address: w.Address(), Heads: heads}
+		if q.Chain == accounteth.Chain {
+			h.Address, err = w.EthereumAddress()
+		}
+	} else {
+		h, err = p.readTHoldings(ctx, q.Chain, s, c)
+	}
 	if err != nil {
 		return z, nil, "", err
 	}
@@ -264,7 +282,7 @@ func (p *Manager) PreviewDevPrivate(ctx context.Context, q DevPrivatePay, files 
 	if selected != relation {
 		return z, nil, "", indexapi.ErrChanged
 	}
-	c, k, err = s.client.WithPlanKeys(ctx, files, pin, true, relation)
+	c, k, err = c.WithPlanKeys(ctx, files, pin, true, relation)
 	if err != nil {
 		return z, nil, "", err
 	}
@@ -314,14 +332,14 @@ func (p *Manager) PreviewDevPrivate(ctx context.Context, q DevPrivatePay, files 
 			return z, err
 		}
 		net := xap.EthereumNetwork{ChainID: big.NewInt(1337), Genesis: q.Genesis}
-		signed, err := host.SignETHBasket(ctx, s.client, net, draft, budget)
+		signed, err := host.SignETHBasket(ctx, c, net, draft, budget)
 		if err != nil {
 			return z, err
 		}
 		if err = m.checkXAPScope(s); err != nil {
 			return z, err
 		}
-		ack, err := s.client.BroadcastETHAccount(ctx, net, signed)
+		ack, err := c.BroadcastETHAccount(ctx, net, signed)
 		return devSubmitted(h.Address, signed.HostTxID(), ack, err)
 	}
 	keep = true

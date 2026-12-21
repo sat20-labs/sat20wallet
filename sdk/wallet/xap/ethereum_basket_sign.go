@@ -333,7 +333,11 @@ func (c *IndexClient) buildETHBasket(ctx context.Context, w *HostWallet, set *tx
 	}
 	fees := s.read
 	fees.Owner, fees.To, fees.FeeFacts = s.owner, hex.EncodeToString(to[:]), true
-	p, err := c.readPlanView(ctx, fees, &s.heads)
+	quoteQuery := fees
+	if c.usingBalance() {
+		quoteQuery.Tickers = []string{"gas"}
+	}
+	p, err := c.readPlanView(ctx, quoteQuery, &s.heads)
 	if err != nil {
 		return nil, err
 	}

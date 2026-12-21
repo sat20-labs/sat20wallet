@@ -74,6 +74,11 @@ func (c *IndexClient) readHostFees(ctx context.Context, q indexapi.FeeRequest) (
 	if e := c.call(ctx, "/v1/xap/host/fees", q, &r); e != nil {
 		return fail(e)
 	}
+	return verifyHostFees(q, r)
+}
+
+func verifyHostFees(q indexapi.FeeRequest, r indexapi.FeeResponse) (indexapi.FeeResponse, error) {
+	fail := func(e error) (indexapi.FeeResponse, error) { return indexapi.FeeResponse{}, e }
 	if e := r.Validate(q); e != nil {
 		return fail(e)
 	}

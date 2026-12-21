@@ -68,7 +68,7 @@ func (c *IndexClient) readPlanView(ctx context.Context, q indexapi.PlanViewReque
 	if err := q.Validate(); err != nil {
 		return p, err
 	}
-	if err := c.call(ctx, indexapi.PlanViewPath, q, &p); err != nil {
+	if err := c.planPage(ctx, q, &p, heads != nil); err != nil {
 		return indexapi.PlanViewPage{}, err
 	}
 	h := p.Heads
@@ -186,6 +186,9 @@ func (c *IndexClient) planRead(ctx context.Context) (indexapi.AccountStatus, ind
 	}
 	if !s.Rules.Enabled[accounteth.Chain] {
 		return s, q, indexapi.ErrInstance
+	}
+	if c.usingBalance() {
+		return s, c.pages.query(), ctx.Err()
 	}
 	pin, err := c.pinBTCPlan(ctx, s)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"math/big"
+	"sync/atomic"
 
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
@@ -21,13 +22,22 @@ import (
 	"github.com/sat20-labs/xaplib/txcore"
 )
 
+type paymentOriginals struct {
+	heads accounteth.Heads
+	rows  map[string]*indexapi.BTCHostRecord
+}
+
 type nativePlanProfile struct {
-	semi  *txscript.PlanM
-	holds *basketLocks
+	catalog   string
+	balances  *atomic.Pointer[paymentPages]
+	pages     *paymentPages
+	originals *paymentOriginals
+	semi      *txscript.PlanM
+	holds     *basketLocks
 }
 
 func newPlanProfile() nativePlanProfile {
-	return nativePlanProfile{holds: &basketLocks{byPoint: make(map[basketKey]*basketHold)}}
+	return nativePlanProfile{balances: new(atomic.Pointer[paymentPages]), holds: &basketLocks{byPoint: make(map[basketKey]*basketHold)}}
 }
 
 // WithNativeM returns a client bound to locally loaded verification keys.

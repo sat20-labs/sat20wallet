@@ -30,6 +30,12 @@ type nativeTSigner interface {
 }
 
 func (c *IndexClient) pinNativeJoint(ctx context.Context, v nativeTView) error {
+	if c.usingBalance() {
+		if c.pages.heads != v.heads {
+			return indexapi.ErrChanged
+		}
+		return c.RefreshPayment(ctx)
+	}
 	_, err := c.readPlanView(ctx, indexapi.PlanViewRequest{HostQuery: v.status.HostQuery, Head: v.status.Head, ReplayEpoch: v.heads.ReplayEpoch, Limit: 1}, &v.heads)
 	return err
 }

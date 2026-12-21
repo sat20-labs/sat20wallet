@@ -156,11 +156,16 @@ func (c *IndexClient) SignBTCAccount(ctx context.Context, w *HostWallet, network
 
 func (c *IndexClient) checkBTCFunding(ctx context.Context, head indexapi.Frontier, batches []indexapi.FeeRequest,
 	points []wire.OutPoint, maturity uint64) error {
-	// readHostFees validates each response against the pinned host and
+	return checkFeeBatches(ctx, head, batches, points, maturity, c.paymentFees)
+}
+
+func checkFeeBatches(ctx context.Context, head indexapi.Frontier, batches []indexapi.FeeRequest, points []wire.OutPoint, maturity uint64,
+	read func(context.Context, indexapi.FeeRequest) (indexapi.FeeResponse, error)) error {
+	// Each reader validates the response against the pinned host and
 	// previous transactions. Keep the original vin order across requests.
 	offset := 0
 	for _, batch := range batches {
-		facts, err := c.readHostFees(ctx, batch)
+		facts, err := read(ctx, batch)
 		if err != nil {
 			return err
 		}

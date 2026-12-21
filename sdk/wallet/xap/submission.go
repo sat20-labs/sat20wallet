@@ -132,6 +132,9 @@ func (c *IndexClient) broadcastBytes(ctx context.Context, q indexapi.HostQuery, 
 	if e := ctx.Err(); e != nil {
 		return indexapi.BroadcastResponse{}, e
 	}
+	if err := c.finishPayment(ctx, q.Chain); err != nil {
+		return indexapi.BroadcastResponse{}, err
+	}
 	unknown := indexapi.BroadcastResponse{HostQuery: q, HostTxID: id, Result: "unknown"}
 	var response indexapi.BroadcastResponse
 	if e := c.call(ctx, "/v1/xap/broadcast", request, &response); e != nil {

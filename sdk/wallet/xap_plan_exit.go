@@ -54,7 +54,7 @@ func (p *Manager) PreviewDevExit(ctx context.Context, q XAPTRequest, files fs.FS
 	if err != nil {
 		return z, nil, err
 	}
-	holdings, s, c, err := p.nativePublicView(ctx, q.Instance, files, proofs)
+	holdings, s, c, err := p.nativePublicView(ctx, q.Instance, files, proofs, false)
 	if err != nil {
 		return z, nil, err
 	}
@@ -129,7 +129,7 @@ func (p *Manager) PreviewDevNative(ctx context.Context, q XAPTRequest, files fs.
 	if q.Source != uint32(sncommon.DevXAPSNChain) || q.Destination != q.Source {
 		return z, nil, indexapi.ErrRequest
 	}
-	h, s, c, err := p.nativePublicView(ctx, q.Instance, files, proofs)
+	h, s, c, err := p.nativePublicView(ctx, q.Instance, files, proofs, !merge)
 	if err != nil {
 		return z, nil, err
 	}
@@ -347,14 +347,18 @@ func (p *Manager) TrackDevNative(ctx context.Context, instance string, chain uin
 }
 
 func devPlanClient(ctx context.Context, s *xapSession, files fs.FS, proofs string) (*xap.IndexClient, error) {
+	return bindDevClient(ctx, s.client, files, proofs)
+}
+
+func bindDevClient(ctx context.Context, base *xap.IndexClient, files fs.FS, proofs string) (*xap.IndexClient, error) {
 	if proofs == "" {
-		return s.client, nil
+		return base, nil
 	}
 	pin, e := indexapi.ParseID(proofs)
 	if e != nil {
 		return nil, e
 	}
-	client, _, e := s.client.WithPlanKeys(ctx, files, pin, false)
+	client, _, e := base.WithPlanKeys(ctx, files, pin, false)
 	return client, e
 }
 
@@ -372,12 +376,19 @@ func (p *Manager) TrackDevETH(ctx context.Context, instance, genesis, id string,
 
 // Transparent receipts and sat change can have a C, M or F parent.
 // Keep its verifiers local to this request and reuse them when signing.
-func (p *Manager) nativePublicView(ctx context.Context, instance string, files fs.FS, proofs string) (XAPTAccount, *xapSession, *xap.IndexClient, error) {
+func (p *Manager) nativePublicView(ctx context.Context, instance string, files fs.FS, proofs string, payment bool) (XAPTAccount, *xapSession, *xap.IndexClient, error) {
 	s, e := p.planSession(instance)
 	if e != nil {
 		return XAPTAccount{}, nil, nil, e
 	}
-	c, e := devPlanClient(ctx, s, files, proofs)
+	base := s.client
+	if payment {
+		base, e = base.ForPayment(ctx)
+		if e != nil {
+			return XAPTAccount{}, nil, nil, e
+		}
+	}
+	c, e := bindDevClient(ctx, base, files, proofs)
 	if e != nil {
 		return XAPTAccount{}, nil, nil, e
 	}
@@ -397,5 +408,5 @@ func (p *Manager) DevPublicHoldings(ctx context.Context, chain uint32, instance 
 	if err != nil {
 		return XAPTAccount{}, err
 	}
-	return p.loadTHoldings(ctx, chain, s, c, true)
+	return p.balanceView(ctx, chain, s, c)
 }

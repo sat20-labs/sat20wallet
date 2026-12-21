@@ -42,6 +42,7 @@ type BTCBasketRecipient struct {
 	Assets    []txcore.TieredPublicAsset
 }
 type BTCBasketRequest struct {
+	payment *btcPayment
 	// Destroy consumes a single M or F basket. The remainder returns
 	// to this wallet in the original tier. No payee is allowed.
 	Destroy []txcore.TieredPublicAsset `json:"-"`
@@ -275,12 +276,28 @@ func (c *IndexClient) basketFunds(ctx context.Context, s btcBasketSession, q BTC
 		if !ok {
 			return ErrBTCAccountPreflight
 		}
-		p, err := c.AccountRead(ctx, indexapi.AccountBalancePath, indexapi.AccountQuery{HostQuery: s.status.HostQuery, Head: s.status.Head, Owner: s.owner, Ticker: ticker, Limit: 2})
-		if err != nil {
-			return err
+		var p indexapi.AccountPage
+		if ticker == "gas" && q.payment != nil {
+			p = *q.payment.gas
+		} else {
+			var err error
+			p, err = c.AccountRead(ctx, indexapi.AccountBalancePath, indexapi.AccountQuery{HostQuery: s.status.HostQuery, Head: s.status.Head, Owner: s.owner, Ticker: ticker, Limit: 2})
+			if err != nil {
+				return err
+			}
 		}
 		if len(p.Balances) != 1 || p.Next != "" || p.Balances[0].DeployID != a.TxID {
 			return ErrBTCAccountPreflight
+		}
+		if ticker == "gas" && q.payment != nil {
+			if err := matchPlanSupply(s.status, ticker, &a, q.payment.supply); err != nil {
+				return err
+			}
+			b := p.Balances[0]
+			totals := q.payment.supply.Bitcoin
+			if b.Spendable.Cmp(totals.Spendable) > 0 || b.Immature.Cmp(totals.Immature) > 0 {
+				return indexapi.ErrChanged
+			}
 		}
 		s.state.Balances[account.Holding{Owner: s.owner, DeployID: a.TxID}] = p.Balances[0].Spendable
 	}
@@ -311,7 +328,13 @@ func (c *IndexClient) buildBTCBasket(ctx context.Context, w *HostWallet, set *tx
 	if burn && (team != nil || q.Mint || len(points) != 1 || len(q.Debit) != 0 || q.DebitC != nil) {
 		return nil, indexapi.ErrRequest
 	}
-	s, err := c.basketSession(ctx, w)
+	var s btcBasketSession
+	var err error
+	if q.payment != nil {
+		s, err = q.payment.session()
+	} else {
+		s, err = c.basketSession(ctx, w)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -371,9 +394,17 @@ func (c *IndexClient) buildBTCBasket(ctx context.Context, w *HostWallet, set *tx
 		if _, ok := spends[id]; ok {
 			return nil, ErrBTCAccountPreflight
 		}
-		coin, err := c.basketCoin(ctx, s.status, id)
-		if err != nil {
-			return nil, err
+		var coin account.BasketCoin
+		if q.payment != nil {
+			coin = q.payment.coins[i]
+			if coin.Previous.ID != id {
+				return nil, indexapi.ErrChanged
+			}
+		} else {
+			coin, err = c.basketCoin(ctx, s.status, id)
+			if err != nil {
+				return nil, err
+			}
 		}
 		session, holder := s, keys
 		if team != nil {
@@ -438,15 +469,20 @@ func (c *IndexClient) buildBTCBasket(ctx context.Context, w *HostWallet, set *tx
 			return nil, err
 		}
 	}
-	if err = c.checkPlainCoins(ctx, s.status, plain); err != nil {
-		return nil, err
-	}
 	batches, err := btcAccountFeeBatches(s.status.HostQuery, BTCAccountRequest{Funding: inputs})
 	if err != nil {
 		return nil, err
 	}
-	if err = c.checkBTCFunding(ctx, s.status.Head, batches, fund.points, uint64(chaincfg.RegressionNetParams.CoinbaseMaturity)); err != nil {
-		return nil, err
+	maturity := uint64(chaincfg.RegressionNetParams.CoinbaseMaturity)
+	if q.payment == nil {
+		if err = c.checkPlainCoins(ctx, s.status, plain); err != nil {
+			return nil, err
+		}
+		if err = c.checkBTCFunding(ctx, s.status.Head, batches, fund.points, maturity); err != nil {
+			return nil, err
+		}
+	} else if !slices.Equal(plain, q.payment.plain) {
+		return nil, indexapi.ErrChanged
 	}
 	if team != nil {
 		q.Outputs, err = team.receipts(s, q, spends)
@@ -696,7 +732,17 @@ func (c *IndexClient) buildBTCBasket(ctx context.Context, w *HostWallet, set *tx
 			return nil, err
 		}
 	}
-	if _, err = c.readPlanView(ctx, s.read, &s.heads); err != nil {
+	if q.payment != nil {
+		// Current host availability and all three heads in one read, as
+		// close as possible to the signature, after the proof was generated.
+		err = checkFeeBatches(ctx, s.status.Head, batches, fund.points, maturity, q.payment.checkFees)
+		if err == nil {
+			err = q.payment.check(q.payment.plain, false)
+		}
+	} else {
+		_, err = c.readPlanView(ctx, s.read, &s.heads)
+	}
+	if err != nil {
 		return nil, err
 	}
 	var final *wire.MsgTx
@@ -715,7 +761,11 @@ func (c *IndexClient) buildBTCBasket(ctx context.Context, w *HostWallet, set *tx
 	if !reflect.DeepEqual(decoded, intent) || decoded.FeePayer != hex.EncodeToString(s.script) {
 		return nil, indexapi.ErrChanged
 	}
-	if _, err = c.readPlanView(ctx, s.read, &s.heads); err != nil {
+	if q.payment != nil {
+		if err = q.payment.finalCheck(ctx); err != nil {
+			return nil, err
+		}
+	} else if _, err = c.readPlanView(ctx, s.read, &s.heads); err != nil {
 		return nil, err
 	}
 	signed, err := packBTCAccount(final, btcAccountDraft{tx: host, fund: fund, fee: q.Budget.FeeSat, change: change}, t.Context, s.status.Genesis)
