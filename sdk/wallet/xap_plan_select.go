@@ -60,6 +60,13 @@ func (p *Manager) selectDevInputs(ctx context.Context, c *xap.IndexClient, k *tx
 	if err != nil {
 		return z, err
 	}
+	return p.selectBasket(ctx, c, k, h, q, item, wallet)
+}
+
+func (p *Manager) selectBasket(ctx context.Context, c *xap.IndexClient, k *txcore.PlanKeys, h XAPTAccount, q DevPrivatePay, item txcore.TieredPublicAsset, wallet xap.BasketWallet) (devFunds, error) {
+	var z devFunds
+	tier, _ := devTier(q.Mode)
+	native := q.Chain == account.PlanNativeChain
 	if wallet.Heads != h.Heads {
 		return z, indexapi.ErrChanged
 	}

@@ -34,6 +34,7 @@ import (
 var webVariant = flag.String("web.variant", "", "go, gc, mcl, g1-check, g1, gpu-check, gpu or pwa")
 var webDir = flag.String("web.dir", "", "temporary build folder")
 var webPin = flag.String("web.pin", "", "catalog digest")
+var webPWA = flag.String("web.pwa", "immediate", "immediate or review")
 
 type webArchive struct {
 	*sn.BlockChain
@@ -133,7 +134,7 @@ func TestWebMF(t *testing.T) {
 	f := r.f
 	cmd := exec.CommandContext(ctx, "node", "../../scripts/wasmprover/run.cjs", *webDir, status.Instance, *webVariant, dir, *webPin)
 	if *webVariant == "pwa" {
-		cmd = exec.CommandContext(ctx, "node", "../../scripts/wasmprover/pwa.mjs", *webDir, status.Instance, status.Rules.ETHGenesis, *webPin)
+		cmd = exec.CommandContext(ctx, "node", "../../scripts/wasmprover/pwa.mjs", *webDir, status.Instance, status.Rules.ETHGenesis, *webPin, *webPWA)
 	}
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()

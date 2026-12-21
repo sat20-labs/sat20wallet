@@ -12,7 +12,7 @@ async function createWallet(browser, coins) {
   const context = await browser.newContext({ locale: 'en-US', serviceWorkers: 'block' })
   const page = await context.newPage()
   page.setDefaultTimeout(45000)
-  const requests = { bytes: [], keys: 0 }
+  const requests = { bytes: [], keys: 0, discardErrors: 0 }
   await context.route('**/*', route => {
     const req = route.request()
     const url = req.url()
@@ -43,6 +43,7 @@ async function createWallet(browser, coins) {
   page.on('pageerror', e => console.error('PWA error', e.name, e.message.slice(0, 80)))
   page.on('console', e => {
     if (e.text().startsWith('XAP WebGPU unavailable')) console.error(e.text())
+    if (e.text() === 'discardDevPayment failed') requests.discardErrors++
   })
   const password = randomBytes(16).toString('hex') + 'Aa1!'
   const home = () => page.getByRole('tab', { name: 'Bitcoin', exact: true }).waitFor()
@@ -98,40 +99,95 @@ async function holdings(page, mode, amount) {
   await view.getByText(String(amount), { exact: true }).waitFor()
 }
 
-async function pay(payer, mode, code, index, priorAlloc) {
+async function fillTransfer(view, code, amount) {
+  await button(view, 'Send').click()
+  await view.locator('textarea').fill(code)
+  await view.locator('input[inputmode=decimal]').fill(amount)
+  await view.locator('input[inputmode=numeric]').fill('2000')
+}
+
+async function awaitPrepared(view) {
+  await view.getByRole('status').waitFor({ state: 'hidden' })
+  await check(view, button(view, 'Confirm send'))
+}
+
+async function pay(payer, mode, code, index, priorAlloc, timing) {
   const { page, requests, memory } = payer
   const view = panel(page)
   const open = performance.now()
   await holdings(page, mode, 100)
   const balanceMs = Math.round(performance.now() - open)
   assert.equal(requests.keys, index)
-  await button(view, 'Send').click()
-  await view.locator('textarea').fill(code)
-  await view.locator('input[inputmode=decimal]').fill('75')
-  await view.locator('input[inputmode=numeric]').fill('2000')
+  if (timing === 'review') {
+    // Cancel a fully prepared transfer with a different amount. Reuse
+    // the same visible balance and verified public key, never the approval.
+    await fillTransfer(view, code, '76')
+    const initial = performance.now()
+    await button(view, 'Review transfer').click()
+    await check(view, view.getByText('76 gas', { exact: true }))
+    await awaitPrepared(view)
+    const firstReadyMs = Math.round(performance.now() - initial)
+    assert.equal(requests.keys, index + 1)
+    await button(view, 'Cancel').click()
+    await button(view, 'Send').waitFor()
+    assert.equal(requests.bytes.length, index)
+    console.error('PWA', mode, 'cancelled before signing', JSON.stringify({ firstReadyMs }))
+  }
+  await fillTransfer(view, code, '75')
+  // Measure in the page, independently of Playwright action and polling time.
+  // Observe the first rendered quote even when the user confirms immediately.
+  await button(view, 'Review transfer').evaluate(button => {
+    performance.clearResourceTimings()
+    const form = button.form
+    const times = window.paymentTimes = {}
+    button.addEventListener('click', () => { times.start = performance.now() }, { capture: true, once: true })
+    const observer = new MutationObserver(() => {
+      const confirm = [...form.querySelectorAll('button')].find(b => b.textContent.trim() === 'Confirm send')
+      if (!confirm || confirm.disabled) return
+      times.quote = performance.now()
+      requestAnimationFrame(() => { times.frame = performance.now() })
+      confirm.addEventListener('click', () => { times.click = performance.now() }, { capture: true, once: true })
+      observer.disconnect()
+    })
+    observer.observe(form, { childList: true, subtree: true, attributes: true, characterData: true })
+  })
   const preview = performance.now()
   await button(view, 'Review transfer').click()
   const confirm = button(view, 'Confirm send')
   await check(view, confirm)
   const previewMs = Math.round(performance.now() - preview)
-  const ready = await page.evaluate(() => performance.getEntriesByName('xap-gpu-ready')
-    .map(r => ({ ...r.detail, totalMs: r.duration })))
-  assert.equal(ready.length, 1, 'expect a single hardware initialization across M and F')
-  assert.equal(requests.keys, index + 1)
-  console.error('PWA', mode, 'review', JSON.stringify({ balanceMs, previewMs, ready, ...await memory() }))
+  const quote = await view.innerText()
+  assert.ok(quote.includes('75 gas') && quote.includes('Asset inputs · 2'))
+  assert.ok(quote.includes('Protocol fee · ' + (mode === 'M' ? 150 : 300) + ' T GAS'))
+  assert.ok(quote.includes('Network fee · 2000 sat'))
+  assert.equal(quote.includes('Additional BTC sent to recipient · 330 sat'), mode === 'M')
+  if (timing === 'review') await awaitPrepared(view)
+  assert.equal(requests.bytes.length, index)
   const start = performance.now()
   await confirm.click()
   const receipt = page.locator('[aria-live="polite"] span').filter({ hasText: /^[a-f0-9]{64}$/ })
   await check(view, receipt)
   const receiptMs = Math.round(performance.now() - start)
+  const totalMs = Math.round(performance.now() - preview)
   const txid = await receipt.textContent()
   assert.equal(requests.bytes.length, index + 1)
-  const stats = await page.evaluate(() => {
+  assert.equal(requests.keys, index + 1)
+  const { stats, ready, timings } = await page.evaluate(() => {
     const [r] = performance.getEntriesByName('xap-gpu-confirm')
     if (window.xapHardware || !r) throw Error('incorrect prover lifecycle')
-    return { ...r.detail, confirmMs: r.duration }
+    const ready = performance.getEntriesByName('xap-gpu-ready').map(g => ({ ...g.detail, totalMs: g.duration }))
+    const { start, quote, frame, click } = window.paymentTimes
+    const reads = performance.getEntriesByType('resource').filter(e =>
+      e.startTime >= start && e.startTime < quote && /^http:\/\/127\.0\.0\.1:(18088|30143)\//.test(e.name))
+    return { stats: { ...r.detail, confirmMs: r.duration }, ready,
+      timings: { localMs: quote - start, frameMs: frame - start, readCount: reads.length,
+        reviewMs: click - quote, afterClickMs: r.startTime - click } }
   })
-  console.error('PWA', mode, 'receipt', JSON.stringify({ ...stats, receiptMs, ...await memory() }))
+  console.error('PWA', mode, 'review', JSON.stringify({ balanceMs, previewMs, ready, ...timings }))
+  console.error('PWA', mode, 'receipt', JSON.stringify({ ...stats, receiptMs, totalMs, ...await memory() }))
+  assert.equal(ready.length, 1, 'expect a single hardware initialization across M and F')
+  assert.equal(timings.readCount, 0, 'preview must not fetch ledger data or parameters')
+  assert.ok(timings.frameMs >= timings.localMs && timings.localMs >= 0 && timings.afterClickMs >= 0)
   assert.equal(stats.errors, 0)
   assert.equal(stats.ntt, index + 1)
   assert.ok(stats.high > 0)
@@ -144,7 +200,8 @@ async function pay(payer, mode, code, index, priorAlloc) {
   return stats.alloc
 }
 
-export async function run(chromium, instance) {
+export async function run(chromium, instance, timing) {
+  assert.ok(['immediate', 'review'].includes(timing))
   const input = createInterface({ input: process.stdin })
   const ctrl = input[Symbol.asyncIterator]()
   const next = async action => {
@@ -155,7 +212,7 @@ export async function run(chromium, instance) {
   let browser
   try {
     browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--disable-background-networking'] })
-    console.error('PWA desktop Chrome', browser.version())
+    console.error('PWA desktop Chrome', browser.version(), timing)
     const coins = {}
     const payer = await createWallet(browser, coins)
     const receiver = await createWallet(browser, {})
@@ -180,7 +237,7 @@ export async function run(chromium, instance) {
     let priorAlloc
     for (const [i, mode] of modes.entries()) {
       const code = await invoice(receiver.page, mode, instance)
-      priorAlloc = await pay(payer, mode, code, i, priorAlloc)
+      priorAlloc = await pay(payer, mode, code, i, priorAlloc, timing)
       await next('settle' + mode)
       await button(payer.page, 'Check receipt').click()
       await payer.page.getByText('Local transfer settled', { exact: true }).waitFor()
@@ -194,6 +251,7 @@ export async function run(chromium, instance) {
     for (const mode of modes) await verify(mode)
     assert.equal(payer.requests.bytes.length, 2)
     assert.equal(receiver.requests.bytes.length, 0)
+    assert.equal(payer.requests.discardErrors + receiver.requests.discardErrors, 0)
     await payer.page.waitForFunction(() => performance.getEntriesByName('xap-gpu-ready').length > 0)
     const ready = await payer.page.evaluate(() =>
       performance.getEntriesByName('xap-gpu-ready').map(r => ({ ...r.detail, totalMs: r.duration })))

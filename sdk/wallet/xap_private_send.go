@@ -140,6 +140,29 @@ func (q DevPrivatePay) basket(ctx context.Context, c *xap.IndexClient, w *xap.Ho
 	return wallet, err
 }
 
+func (q DevPrivatePay) privateItem(holdings []xap.PlanHolding) (txcore.TieredPublicAsset, error) {
+	var item txcore.TieredPublicAsset
+	for _, a := range holdings {
+		if a.Ticker != q.Ticker {
+			continue
+		}
+		if q.Merge {
+			item = txcore.TieredPublicAsset{Ticker: q.Ticker, Precision: a.Precision, Amount: new(big.Int)}
+			break
+		}
+		n, e := parseUnits(q.Amount, int(a.Precision))
+		if e != nil || n.Sign() <= 0 || n.BitLen() > 128 || a.Spendable.Cmp(n) < 0 {
+			return item, indexapi.ErrRequest
+		}
+		item = txcore.TieredPublicAsset{Ticker: q.Ticker, Amount: n, Precision: a.Precision}
+		break
+	}
+	if item.Amount == nil {
+		return item, indexapi.ErrNotReady
+	}
+	return item, nil
+}
+
 // First request identifies the one local bundle. The second repeats the
 // selection against live holdings before loading and verifying that bundle.
 func (p *Manager) PreviewDevPrivate(ctx context.Context, q DevPrivatePay, files fs.FS, pin [32]byte, selected string) (DevPaymentView, *DevApproval, string, error) {
@@ -200,23 +223,9 @@ func (p *Manager) PreviewDevPrivate(ctx context.Context, q DevPrivatePay, files 
 		if err != nil {
 			return z, nil, "", err
 		}
-		for _, a := range holdings {
-			if a.Ticker != q.Ticker {
-				continue
-			}
-			if q.Merge {
-				item = txcore.TieredPublicAsset{Ticker: q.Ticker, Precision: a.Precision, Amount: new(big.Int)}
-				break
-			}
-			n, e := parseUnits(q.Amount, int(a.Precision))
-			if e != nil || n.Sign() <= 0 || n.BitLen() > 128 || a.Spendable.Cmp(n) < 0 {
-				return z, nil, "", indexapi.ErrRequest
-			}
-			item = txcore.TieredPublicAsset{Ticker: q.Ticker, Amount: n, Precision: a.Precision}
-			break
-		}
-		if item.Amount == nil {
-			return z, nil, "", indexapi.ErrNotReady
+		item, err = q.privateItem(holdings)
+		if err != nil {
+			return z, nil, "", err
 		}
 	}
 	funds, err := p.selectDevInputs(ctx, c, k, w, h, q, item)

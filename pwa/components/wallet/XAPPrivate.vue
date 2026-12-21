@@ -37,7 +37,7 @@
             </div>
           </template>
           <template v-else-if="asset">
-            <XAPPrivateSend :chain="chain" :mode="mode" :ticker="asset" :merge="merge"
+            <XAPPrivateSend :chain="chain" :mode="mode" :ticker="asset" :merge="merge" :snapshot="merge ? undefined : result?.snapshot"
               @cancel="asset = ''" @submitted="payment => emit('submitted', payment)" />
           </template>
           <template v-else-if="result?.assets">
@@ -89,6 +89,7 @@ const cross = ref(false)
 let generation = 0
 function clear() {
   asset.value = ''
+  if (result.value?.snapshot) void sdk.discardDevPayment(result.value.snapshot)
   result.value = undefined
   failed.value = false
 }
@@ -112,7 +113,10 @@ async function load(receive: boolean, crossBTC = false) {
   try {
     const name = named.value && !receive ? ticker.value.trim() : ''
     const [error, data] = await sdk.getDevPrivate(props.chain, mode.value, name, receive, crossBTC)
-    if (current !== generation) return
+    if (current !== generation) {
+      if (data?.snapshot) void sdk.discardDevPayment(data.snapshot)
+      return
+    }
     if (error || !data || data.mode !== mode.value || data.chain !== props.chain ||
         (receive ? !data.recipient : !Array.isArray(data.assets))) {
       failed.value = true

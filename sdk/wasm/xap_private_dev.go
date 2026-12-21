@@ -12,7 +12,7 @@ import (
 	"github.com/sat20-labs/xaplib/txcore"
 )
 
-func (q devWalletRequest) privateView(ctx context.Context, m *wallet.Manager, receive bool) (any, error) {
+func (q devWalletRequest) privateView(ctx context.Context, m *wallet.Manager, receive bool, save func(*wallet.DevBTCBalance) (string, error)) (any, error) {
 	pin, err := indexapi.ParseID(q.Proofs)
 	if err != nil {
 		return nil, err
@@ -33,7 +33,7 @@ func (q devWalletRequest) privateView(ctx context.Context, m *wallet.Manager, re
 		out["recipient"] = code
 		return out, nil
 	}
-	totals, err := m.RestoreXAPPrivate(ctx, q.Instance, q.Files, pin, q.Chain, mode, q.Ticker)
+	totals, balance, err := m.ReadDevHoldings(ctx, q.Instance, q.Files, pin, q.Chain, mode, q.Ticker)
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +46,17 @@ func (q devWalletRequest) privateView(ctx context.Context, m *wallet.Manager, re
 		rows = append(rows, a)
 	}
 	out["assets"] = rows
+	if balance != nil {
+		out["snapshot"], err = save(balance)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
+}
+
+func (q devWalletRequest) privateRequest() wallet.DevPrivatePay {
+	return wallet.DevPrivatePay{Merge: q.Merge, Chain: q.Chain, Destination: q.Destination, Target: q.Target, DeployID: q.DeployID, SatFee: q.SatFee, Instance: q.Instance, Genesis: q.Genesis, Mode: q.Mode, Ticker: q.Ticker, To: q.To, Amount: q.Amount}
 }
 
 func (q devWalletRequest) privatePayment(ctx context.Context, m *wallet.Manager, data js.Value) (wallet.DevPaymentView, *wallet.DevApproval, string, error) {
@@ -62,6 +72,5 @@ func (q devWalletRequest) privatePayment(ctx context.Context, m *wallet.Manager,
 			return z, nil, "", err
 		}
 	}
-	r := wallet.DevPrivatePay{Merge: q.Merge, Chain: q.Chain, Destination: q.Destination, Target: q.Target, DeployID: q.DeployID, SatFee: q.SatFee, Instance: q.Instance, Genesis: q.Genesis, Mode: q.Mode, Ticker: q.Ticker, To: q.To, Amount: q.Amount}
-	return m.PreviewDevPrivate(ctx, r, files, pin, q.Relation)
+	return m.PreviewDevPrivate(ctx, q.privateRequest(), files, pin, q.Relation)
 }

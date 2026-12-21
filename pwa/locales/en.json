@@ -20,6 +20,8 @@
     "btcBudget": "Total Bitcoin miner fee (sat)",
     "code": "Receiving code on destination chain",
     "loadingKey": "Loading and verifying proving parameters…",
+    "preparing": "Preparing payment. Review the recipient and fees.",
+    "prepareFailed": "Could not prepare payment. Check available sats and indexer status, then refresh your balances.",
     "uncachedKey": "Parameters verified. Browser storage was unavailable, so the next payment will need another download.",
     "keyFailed": "Could not load verified parameters for this instance. Check the local XAP indexer and wallet version.",
     "working": "Processing. Keep this page open.",

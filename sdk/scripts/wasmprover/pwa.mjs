@@ -5,7 +5,7 @@ import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 
-const [dir, instance, genesis, pin] = process.argv.slice(2)
+const [dir, instance, genesis, pin, timing] = process.argv.slice(2)
 const root = resolve('../../../pwa')
 const build = join(dir, 'pwa')
 const files = join(build, 'public')
@@ -32,7 +32,7 @@ const server = await preview({
   preview: { host: '127.0.0.1', port: 4179, strictPort: true },
 })
 try {
-  await run(require('playwright').chromium, instance)
+  await run(require('playwright').chromium, instance, timing)
 } finally {
   server.httpServer.closeAllConnections()
   await server.close()

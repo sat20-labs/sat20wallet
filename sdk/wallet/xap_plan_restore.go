@@ -19,21 +19,42 @@ import (
 // RestoreXAPPrivate uses the current HD account and the same local Indexer
 // as the T wallet. A concurrent wallet or network change discards the result.
 func (p *Manager) RestoreXAPPrivate(ctx context.Context, instance string, files fs.FS, pin [32]byte, chain uint32, mode txcore.DisclosureTier, ticker string) ([]xap.PlanHolding, error) {
+	rows, _, err := p.ReadDevHoldings(ctx, instance, files, pin, chain, mode, ticker)
+	return rows, err
+}
+
+// DevBTCBalance belongs to one visible asset panel. Keep only the confirmed
+// view and public verifiers, never the host wallet or its signing keys.
+type DevBTCBalance struct {
+	session *xapSession
+	client  *xap.IndexClient
+	keys    *txcore.PlanKeys
+	pin     [32]byte
+	mode    txcore.DisclosureTier
+	address string
+	view    *xap.PlanBalance
+}
+
+func (p *Manager) ReadDevHoldings(ctx context.Context, instance string, files fs.FS, pin [32]byte, chain uint32, mode txcore.DisclosureTier, ticker string) ([]xap.PlanHolding, *DevBTCBalance, error) {
 	s, c, k, host, err := p.privateSession(ctx, instance, files, pin)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	balances, err := c.RecoverPlan(ctx, host, k, chain, mode, ticker)
+	view, err := c.RecoverPlanView(ctx, host, k, chain, mode, ticker)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err = ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err = p.checkXAPScope(s); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return balances, nil
+	var balance *DevBTCBalance
+	if chain == btcDev && (mode == txcore.TierAssetHidden || mode == txcore.TierFullyHidden) && len(view.Totals) > 0 {
+		balance = &DevBTCBalance{session: s, client: c, keys: k, pin: pin, mode: mode, address: host.Address(), view: view}
+	}
+	return view.Totals, balance, nil
 }
 
 func (p *Manager) privateSession(ctx context.Context, instance string, files fs.FS, pin [32]byte) (*xapSession, *xap.IndexClient, *txcore.PlanKeys, *xap.HostWallet, error) {

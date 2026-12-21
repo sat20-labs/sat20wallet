@@ -32,6 +32,22 @@ func (PlanHolding) GoString() string { return "<XAP private holding>" }
 // RecoverPlan reads one chain and one mode. Only external C identifies
 // a public ticker in the request. Never query a locally discovered M/F name.
 func (c *IndexClient) RecoverPlan(ctx context.Context, w *HostWallet, keys *txcore.PlanKeys, chain uint32, mode txcore.DisclosureTier, ticker string) ([]PlanHolding, error) {
+	view, err := c.RecoverPlanView(ctx, w, keys, chain, mode, ticker)
+	if err != nil {
+		return nil, err
+	}
+	return view.Totals, nil
+}
+
+// PlanBalance keeps the outputs behind the displayed totals in wallet memory.
+// The browser gets only formatted balances and an opaque reference.
+type PlanBalance struct {
+	Totals []PlanHolding          `json:"-"`
+	Coins  BasketWallet           `json:"-"`
+	Status indexapi.AccountStatus `json:"-"`
+}
+
+func (c *IndexClient) RecoverPlanView(ctx context.Context, w *HostWallet, keys *txcore.PlanKeys, chain uint32, mode txcore.DisclosureTier, ticker string) (*PlanBalance, error) {
 	if c == nil || w == nil || nilWallet(w.backend) || keys == nil || chain != uint32(envelope.Regtest) && chain != accounteth.Chain && chain != account.PlanNativeChain {
 		return nil, indexapi.ErrRequest
 	}
@@ -43,7 +59,11 @@ func (c *IndexClient) RecoverPlan(ctx context.Context, w *HostWallet, keys *txco
 		if keys.C == nil {
 			return nil, indexapi.ErrUnsupported
 		}
-		return c.recoverPublicName(ctx, w, *keys.C, chain, ticker)
+		rows, err := c.recoverPublicName(ctx, w, *keys.C, chain, ticker)
+		if err != nil {
+			return nil, err
+		}
+		return &PlanBalance{Totals: rows}, nil
 	}
 	if ticker != "" {
 		return nil, indexapi.ErrRequest
@@ -113,7 +133,7 @@ func (c *IndexClient) RecoverPlan(ctx context.Context, w *HostWallet, keys *txco
 		return nil, err
 	}
 	slices.SortFunc(totals, func(a, b PlanHolding) int { return strings.Compare(a.Ticker, b.Ticker) })
-	return totals, nil
+	return &PlanBalance{Totals: totals, Coins: BasketWallet{Heads: wallet.Heads, Outputs: wallet.Outputs}, Status: s}, nil
 }
 
 func (c *IndexClient) recoverPublicName(ctx context.Context, w *HostWallet, v txcore.CVerifier, chain uint32, ticker string) ([]PlanHolding, error) {

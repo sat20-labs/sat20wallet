@@ -45,7 +45,8 @@
       <p v-if="review.payment.recipientSat">{{ t('devWallet.recipientSat') }} · {{ review.payment.recipientSat }} sat</p>
       <p v-if="chain === 514">{{ t('devWallet.cap') }} · {{ review.payment.maxFee }} ETH</p>
     </div>
-    <p v-if="busy" role="status">{{ t(loadingKey ? 'devWallet.loadingKey' : 'devWallet.working') }}</p>
+    <p v-if="staging && !busy" role="status">{{ t('devWallet.preparing') }}</p>
+    <p v-else-if="busy" role="status">{{ t(loadingKey ? 'devWallet.loadingKey' : 'devWallet.working') }}</p>
     <p v-if="uncached && review" role="status" class="text-xs text-muted-foreground">{{ t('devWallet.uncachedKey') }}</p>
     <p v-if="issue" role="alert" class="text-amber-300">{{ issue }}</p>
     <div class="grid grid-cols-2 gap-2">
@@ -57,7 +58,7 @@
 </template>
 
 <script setup lang="ts">
-import { inject, onBeforeUnmount, ref } from 'vue'
+import { inject, nextTick, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -65,7 +66,7 @@ import { loadXapProof } from '@/lib/xapProofs'
 import { withXapGpu, type WarmProofs } from '@/lib/xapGpu'
 import sdk, { type XAPMode, type DevPaymentView } from '@/utils/sat20'
 
-const props = defineProps<{ chain: number; mode: XAPMode | 'T'; ticker: string; deployID?: string; merge?: boolean }>()
+const props = defineProps<{ chain: number; mode: XAPMode | 'T'; ticker: string; deployID?: string; merge?: boolean; snapshot?: string }>()
 const emit = defineEmits<{ cancel: []; submitted: [payment: DevPaymentView] }>()
 const { t } = useI18n()
 const to = ref('')
@@ -83,59 +84,100 @@ const amount = ref('')
 const busy = ref(false)
 const issue = ref('')
 const loadingKey = ref(false)
+const staging = ref(false)
 const uncached = ref(false)
 const lifetime = new AbortController()
 const review = ref<{ id: string; payment: DevPaymentView }>()
 const warm = import.meta.env.MODE === 'regtest' ? inject<WarmProofs | null>('xapWarmProofs', null) : null
 let hardware: Awaited<ReturnType<WarmProofs>> = null
+let preparation: Promise<boolean> | undefined
 let closed = false
 function preview(proof = '', bytes?: Uint8Array) {
   return sdk.previewDevPrivate(props.chain, props.mode, destination.value, target.value, props.deployID ?? '',
-    props.ticker, amount.value.trim(), to.value.trim(), Number(sat.value), !!props.merge, proof, bytes)
+    props.ticker, amount.value.trim(), to.value.trim(), Number(sat.value), !!props.merge, proof, bytes, props.snapshot)
 }
 async function prepare() {
   if (busy.value || review.value) return
   busy.value = true
   issue.value = ''
   uncached.value = false
-  let failure = props.merge ? 'mergeUnavailable' : 'privateInvalid'
+  preparation = undefined
+  hardware = null
+  const failure = props.merge ? 'mergeUnavailable' : 'privateInvalid'
   try {
     const privateMode = props.mode === 'T' ? target.value : props.mode
     const ready = privateMode === 'M' || privateMode === 'F' ? warm?.() : null
     const [err, data] = await preview()
-    if (closed) return
-    if (data?.issue) { issue.value = t('devWallet.' + data.issue); return }
-    if (err || !data?.relation) throw new Error()
-    failure = 'keyFailed'
-    loadingKey.value = true
-    const key = await loadXapProof(data.relation, lifetime.signal)
-    loadingKey.value = false
-    if (closed) return
-    if (!key) { issue.value = t('devWallet.proofTooLarge'); return }
-    uncached.value = !key.cached
-    failure = 'proofFailed'
-    // The SDK repeats selection against current holdings before proving.
-    const [problem, result] = await preview(data.relation, key.bytes)
-    if (result?.id && !closed) hardware = await ready ?? null
     if (closed) {
-      if (result?.id) void sdk.discardDevPayment(result.id)
+      if (data?.id) void sdk.discardDevPayment(data.id)
       return
     }
-    if (result?.issue) { issue.value = t('devWallet.' + result.issue); return }
-    if (problem || !result?.payment || !result.id) throw new Error()
-    review.value = { id: result.id, payment: result.payment }
+    if (data?.issue) { issue.value = t('devWallet.' + data.issue); return }
+    if (err || !data?.relation) throw new Error()
+    if (props.snapshot) {
+      if (!data.id || !data.payment) throw new Error()
+      review.value = { id: data.id, payment: data.payment }
+      staging.value = true
+      preparation = loadPlan(data.relation, ready, data.id)
+    } else {
+      await loadPlan(data.relation, ready)
+    }
   } catch {
     if (!closed) issue.value = t('devWallet.' + failure)
   } finally {
-    loadingKey.value = busy.value = false
+    busy.value = false
+  }
+}
+
+async function loadPlan(relation: string, ready: ReturnType<WarmProofs> | null | undefined, id?: string) {
+  let failure = 'keyFailed'
+  try {
+    // Let Vue display the local quote before starting any network I/O.
+    if (id) await nextTick()
+    if (closed) return false
+    loadingKey.value = true
+    const key = await loadXapProof(relation, lifetime.signal)
+    loadingKey.value = false
+    if (closed) return false
+    if (!key) { failure = 'proofTooLarge'; throw new Error() }
+    uncached.value = !key.cached
+    if (id) {
+      failure = 'prepareFailed'
+      const [problem, receipt] = await sdk.prepareDevPrivate(id, key.bytes)
+      if (problem || receipt?.id !== id) throw new Error()
+      hardware = await ready ?? null
+      return !closed
+    }
+    failure = 'proofFailed'
+    const [problem, result] = await preview(relation, key.bytes)
+    if (result?.id && !closed) hardware = await ready ?? null
+    if (closed) {
+      if (result?.id) void sdk.discardDevPayment(result.id)
+      return false
+    }
+    if (result?.issue) { issue.value = t('devWallet.' + result.issue); return false }
+    if (problem || !result?.payment || !result.id) throw new Error()
+    review.value = { id: result.id, payment: result.payment }
+    return true
+  } catch {
+    if (!closed) {
+      if (id) void sdk.discardDevPayment(id)
+      review.value = undefined
+      issue.value = t('devWallet.' + failure)
+    }
+    return false
+  } finally {
+    loadingKey.value = staging.value = false
   }
 }
 async function confirm() {
   if (busy.value || !review.value || closed) return
   busy.value = true
   const id = review.value.id
-  review.value = undefined
   try {
+    if (preparation && !await preparation) return
+    if (closed || review.value?.id !== id) return
+    review.value = undefined
     const [err, payment] = await withXapGpu(hardware, () => sdk.confirmDevPayment(id))
     if (err || !payment?.txid) { issue.value = t('devWallet.changed'); return }
     emit('submitted', payment)

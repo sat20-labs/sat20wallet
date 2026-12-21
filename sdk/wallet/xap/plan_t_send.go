@@ -255,6 +255,14 @@ func (c *IndexClient) planCoins(ctx context.Context, w *HostWallet, heads accoun
 	return coins, nil
 }
 
+// BTCRecipientSat quotes the same P2TR output used by the funding planner.
+func BTCRecipientSat(recipient bool) int64 {
+	if recipient {
+		return btcAccountDust
+	}
+	return 0
+}
+
 // PlanBTCFees returns only additional plain inputs. The signer already
 // includes each selected physical M outpoint exactly once.
 func (c *IndexClient) PlanBTCFees(ctx context.Context, w *HostWallet, heads accounteth.Heads, plain map[string]int64, fee int64, outputs int, physical ...wire.OutPoint) ([]BitcoinFeeInput, []wire.OutPoint, int64, error) {
@@ -278,10 +286,8 @@ func (c *IndexClient) PlanBTCFees(ctx context.Context, w *HostWallet, heads acco
 	}
 	var picked []BitcoinFeeInput
 	var points []wire.OutPoint
-	var total, recipient int64
-	if outputs > 0 {
-		recipient = btcAccountDust
-	}
+	var total int64
+	recipient := BTCRecipientSat(outputs > 0)
 	due := fee + int64(outputs)*btcAccountDust
 	for _, value := range selected {
 		if value <= 0 || value > btcutil.MaxSatoshi-total {

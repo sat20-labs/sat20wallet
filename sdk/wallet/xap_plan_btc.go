@@ -12,7 +12,9 @@ import (
 	"net"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
+	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accounteth"
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
@@ -293,12 +295,86 @@ func (p *Manager) TrackDevBTC(ctx context.Context, instance, id string, register
 	return out, p.checkXAPScope(s)
 }
 
+// A quote alone cannot sign. Keep its inputs and recipient fixed while the
+// local prover and the host fee inputs are prepared during the review.
+type DevBTCReview func(context.Context, *Manager, fs.FS) (*DevApproval, error)
+
+func (p *Manager) QuoteDevBTC(ctx context.Context, b *DevBTCBalance, q DevPrivatePay) (DevPaymentView, string, DevBTCReview, error) {
+	var z DevPaymentView
+	tier, ok := devTier(q.Mode)
+	if b == nil || !ok || tier != b.mode || q.Chain != btcDev || q.Merge ||
+		!devChain(q.Destination) || q.Target != q.Mode && q.Target != "T" ||
+		q.SatFee <= 0 || q.SatFee > btcutil.MaxSatoshi {
+		return z, "", nil, indexapi.ErrRequest
+	}
+	s, err := p.planSession(q.Instance)
+	if err != nil || s != b.session {
+		return z, "", nil, ErrXAPScopeChanged
+	}
+	st := b.view.Status
+	h := XAPTAccount{Chain: btcDev, Address: b.address, Heads: b.view.Coins.Heads}
+	if !st.Ready || !devPrivateChain(st, btcDev) || !devPrivateChain(st, q.Destination) ||
+		q.Genesis == "" || st.Rules.ETHGenesis != q.Genesis || h.Heads.Genesis != q.Genesis ||
+		q.Destination == account.PlanNativeChain && h.Heads.Native.Height+1 < st.Rules.NativeStart {
+		return z, "", nil, indexapi.ErrInstance
+	}
+	target, err := q.recipient(st.Rules.Bitcoin)
+	if err != nil {
+		return z, "", nil, err
+	}
+	item, err := q.privateItem(b.view.Totals)
+	if err != nil {
+		return z, "", nil, err
+	}
+	funds, err := p.selectBasket(ctx, b.client, b.keys, h, q, item, b.view.Coins)
+	if err != nil {
+		return z, "", nil, err
+	}
+	precision := st.Rules.GasPrecision
+	gas, err := q.paymentFee(h.Heads, precision, funds)
+	if err != nil {
+		return z, "", nil, err
+	}
+	view := funds.preview(h, q, target)
+	view.SatFee, view.RecipientSat = q.SatFee, xap.BTCRecipientSat(q.btcRecipient())
+	view.GasFee, err = xapDecimal(gas.String(), precision)
+	if err != nil {
+		return z, "", nil, err
+	}
+	if err = p.checkXAPScope(s); err != nil {
+		return z, "", nil, err
+	}
+	pin, expires := b.pin, time.Now().Add(2*time.Minute)
+	prepare := func(ctx context.Context, m *Manager, files fs.FS) (*DevApproval, error) {
+		if err := m.checkXAPScope(s); err != nil {
+			return nil, err
+		}
+		c, k, err := s.client.WithPlanKeys(ctx, files, pin, true, funds.relation)
+		if err != nil {
+			return nil, err
+		}
+		actual, a, _, err := m.privateBTC(ctx, s, c, k, q, h, item, funds, target, gas, precision)
+		if err != nil {
+			return nil, err
+		}
+		if actual != view || time.Now().After(expires) {
+			a.DiscardDevPayment()
+			return nil, indexapi.ErrChanged
+		}
+		a.expires = expires
+		return a, nil
+	}
+	return view, funds.relation, prepare, nil
+}
+
+func (q DevPrivatePay) btcRecipient() bool { return !q.cross() && q.Target != "F" }
+
 func (p *Manager) privateBTC(ctx context.Context, s *xapSession, c *xap.IndexClient, k *txcore.PlanKeys, q DevPrivatePay, h XAPTAccount, item txcore.TieredPublicAsset, funds devFunds, target privateTarget, gas *big.Int, precision uint8) (DevPaymentView, *DevApproval, string, error) {
 	var z DevPaymentView
 
 	outputs := 0
 	// The dedicated C signer creates a real BTC recipient output.
-	recipient := !q.cross() && q.Target != "F"
+	recipient := q.btcRecipient()
 	if recipient {
 		outputs++
 	}

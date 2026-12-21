@@ -1,10 +1,12 @@
 #!/bin/bash
-# From the SDK, run bash scripts/wasmprover/check.sh [pwa|gpu [samples]]. Local regtest only.
+# From the SDK, run bash scripts/wasmprover/check.sh [pwa [review]|gpu [samples]]. Local regtest only.
 set -euo pipefail
 mode=${1:-cpu}
 case "$mode" in
     cpu) variants=(go gc mcl) ;;
-    pwa) variants=(pwa) ;;
+    pwa)
+        [[ ${2:-review} == review && $# -le 2 ]] || { echo 'usage: check.sh pwa [review]' >&2; exit 2; }
+        ;;
     g1|gpu)
         samples=${2:-1}
         [[ "$samples" =~ ^[1-9][0-9]*$ ]] || { echo 'expected a positive sample count' >&2; exit 2; }
@@ -46,7 +48,7 @@ pin=$(shasum -a 256 "$tmp/plan/proofs/parameters.json" | cut -d' ' -f1)
 if [[ "$mode" == pwa ]]; then
     cd wallet/xap
     "$tmp/xap.test" -test.run '^TestWebMF$' -test.v -test.timeout=25m \
-        -web.variant=pwa -web.dir="$tmp" -web.pin="$pin"
+        -web.variant=pwa -web.dir="$tmp" -web.pin="$pin" -web.pwa="${2:-immediate}"
     exit
 fi
 ln -s "$sdk/wasm/xap_proof_files.go" "$tmp/xap_proof_files.go"

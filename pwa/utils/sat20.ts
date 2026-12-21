@@ -53,6 +53,7 @@ export type XAPMode = 'C' | 'M' | 'F'
 export interface PrivateView {
   chain: number
   mode: XAPMode
+  snapshot?: string
   assets?: Array<{ ticker: string; spendable: string; immature: string }>
   recipient?: string
 }
@@ -79,12 +80,15 @@ class WalletManager {
     return this._handleRequest(register ? 'registerDevXAPT' : 'trackDevXAPT',
       JSON.stringify({ instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, chain, txid, ...__XAP_DEV_VERIFY__ }))
   }
-  previewDevPrivate(chain: number, mode: XAPMode | 'T', destination: number, target: XAPMode | 'T', deployID: string, ticker: string, amount: string, to: string, satFee: number, merge: boolean, relation = '', data?: Uint8Array):
+  previewDevPrivate(chain: number, mode: XAPMode | 'T', destination: number, target: XAPMode | 'T', deployID: string, ticker: string, amount: string, to: string, satFee: number, merge: boolean, relation = '', data?: Uint8Array, snapshot?: string):
     DevResult<{ issue?: 'mergeNeeded' | 'missingLayout'; relation?: string; id?: string; payment?: DevPaymentView }> {
-    const request = { chain, mode, destination, target, deployID, ticker, amount, to, satFee, merge, relation, instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, ...__XAP_DEV_VERIFY__ }
+    const request = { chain, mode, destination, target, deployID, ticker, amount, to, satFee, merge, relation, instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, ...(snapshot ? { snapshot } : __XAP_DEV_VERIFY__) }
     return this._handleRequest('previewDevPrivate', JSON.stringify(request), ...(data ? [data] : []))
   }
-  discardDevPayment(id: string): DevResult<boolean> {
+  prepareDevPrivate(id: string, data: Uint8Array): DevResult<{ id: string }> {
+    return this._handleRequest('previewDevPrivate', JSON.stringify({ id, ...__XAP_DEV_VERIFY__ }), data)
+  }
+  discardDevPayment(id: string): DevResult<{ id: string }> {
     return this._handleRequest('discardDevPayment', JSON.stringify({ id }))
   }
   getDevPrivate(chain: number, mode: XAPMode, ticker: string, receive = false, crossBTC = false): DevResult<PrivateView> {
