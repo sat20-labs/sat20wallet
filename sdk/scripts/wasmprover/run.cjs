@@ -1,0 +1,254 @@
+const fs = require('node:fs'),
+  path = require('node:path'),
+  http = require('node:http'),
+  assert = require('node:assert/strict'),
+  { once } = require('node:events'),
+  rl = require('node:readline')
+const pwa = path.resolve('../../../pwa')
+const [d, id, variant, dir, pin] = process.argv.slice(2)
+const accelerated = variant === 'mcl'
+const { chromium } = require(pwa + '/node_modules/playwright'),
+  esbuild = require(pwa + '/node_modules/esbuild')
+
+const files = {}
+for (const n of fs.readdirSync(dir))
+  if (n === 'parameters.json' || n.endsWith('.vk'))
+    files[n] = fs.readFileSync(dir + '/' + n).toString('base64')
+const cfg = JSON.parse(fs.readFileSync(dir + '/parameters.json', 'utf8'))
+const ts = esbuild.buildSync({
+  absWorkingDir: pwa,
+  entryPoints: ['lib/xapProofs.ts'],
+  bundle: true,
+  write: false,
+  globalName: 'proofs',
+  format: 'iife',
+  target: 'esnext',
+  define: { 'import.meta.env.MODE': '"regtest"', __XAP_DEV_VERIFY__: JSON.stringify({ proofs: pin, files }) },
+  tsconfig: 'tsconfig.json',
+}).outputFiles[0].text
+// stdout is the pipe to the Go fixture. Only emit aggregate measurements on stderr.
+const site = http.createServer((req, res) => {
+  if (req.url === '/' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    return res.end('<!doctype html><title>Local XAP</title><link rel="icon" href="data:,">')
+  }
+  if (req.url === '/pay.wasm' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/wasm', 'Cache-Control': 'no-store' })
+    return fs
+      .createReadStream(d + '/' + (accelerated ? 'mcl' : 'go') + '.wasm')
+      .on('error', (e) => res.destroy(e))
+      .pipe(res)
+  }
+  res.writeHead(404).end()
+})
+async function main() {
+  let browser
+  const input = rl.createInterface({ input: process.stdin }),
+    ctrl = input[Symbol.asyncIterator]()
+  try {
+    await once(site.listen({ host: '127.0.0.1', port: 4179, exclusive: true }), 'listening')
+    browser = await chromium.launch({
+      channel: 'chrome',
+      headless: true,
+      args: ['--disable-background-networking'],
+    })
+    const ctx = await browser.newContext(),
+      page = await ctx.newPage()
+    const base = 'http://127.0.0.1:18088/v1/xap/'
+    await ctx.route('**/*', (route) => {
+      const url = route.request().url()
+      return url.startsWith(base) || url.startsWith('http://127.0.0.1:4179/')
+        ? route.continue()
+        : route.abort()
+    })
+    let calls = [],
+      broadcasts = 0,
+      workers = 0
+    page.on('worker', () => workers++)
+    page.on('request', (r) => {
+      if (r.url().startsWith(base + 'account/proving-key/')) calls.push(r.url())
+      if (r.url() === base + 'broadcast' && r.method() === 'POST') broadcasts++
+    })
+    page.on('requestfailed', (r) =>
+      console.error('request failed', new URL(r.url()).pathname.slice(0, 42), r.failure().errorText),
+    )
+    page.on('pageerror', (e) => console.error('page error', e.message.slice(0, 200)))
+    await page.goto('http://127.0.0.1:4179/')
+    await page.addScriptTag({
+      path: path.join(
+        require('node:child_process').execFileSync('go', ['env', 'GOROOT'], { encoding: 'utf8' }).trim(),
+        'lib/wasm/wasm_exec.js',
+      ),
+    })
+    await page.addScriptTag({ content: ts })
+    const metrics = await ctx.newCDPSession(page)
+    await metrics.send('Performance.enable', { timeDomain: 'threadTicks' })
+    const cpu = async () =>
+      (await metrics.send('Performance.getMetrics')).metrics.find((m) => m.name === 'ThreadTime').value
+    if (accelerated) {
+      const js = fs.readFileSync(d + '/deps/node_modules/mcl-wasm/browser/mcl.js')
+      assert.equal(
+        require('node:crypto').createHash('sha256').update(js).digest('hex'),
+        '8eb8abab23f3d2b499c0b8c38e51ff463e7b68e0218357a14a5e9727be182d2c',
+      )
+      await page.addScriptTag({ content: js.toString('utf8') })
+      await page.addScriptTag({
+        content: esbuild.buildSync({
+          entryPoints: [d + '/mcl.mjs'],
+          bundle: true,
+          write: false,
+          globalName: 'prover',
+          format: 'iife',
+          target: 'esnext',
+        }).outputFiles[0].text,
+      })
+    }
+    console.error(variant, 'Chrome', browser.version())
+    await page.evaluate(
+      async ({ files, id, variant }) => {
+        globalThis.instanceID = id
+        globalThis.catalog = JSON.stringify(files)
+        globalThis.queue = []
+        globalThis.report = (s) => queue.push(JSON.parse(s))
+        const go = new Go()
+        globalThis.compactHeap = variant !== 'go'
+        let memory
+        if (variant === 'mcl') {
+          globalThis.backend = await prover.createBackend(mcl, () => memory.buffer)
+          go.importObject.localprover = { sum: backend.sum }
+        }
+        const result = await WebAssembly.instantiateStreaming(fetch('/pay.wasm'), go.importObject)
+        memory = result.instance.exports.mem
+        globalThis.linearBytes = () => memory.buffer.byteLength
+        go.exit = (code) => {
+          if (code !== 0) queue.push({ step: 'error', at: 'exit', reason: String(code) })
+        }
+        globalThis.ended = go.run(result.instance)
+      },
+      { files, id, variant },
+    )
+    async function receive(step) {
+      await page.waitForFunction(() => queue.length > 0, null, { timeout: 220000 })
+      const m = await page.evaluate(() => queue.shift())
+      if (m.step === 'error') throw Error(m.at + ' ' + m.reason)
+      assert.equal(m.step, step)
+      return m
+    }
+    const send = async (s) => page.evaluate((s) => advance(s), s)
+    const command = async (want) => {
+      const line = await ctrl.next()
+      assert(!line.done)
+      const m = JSON.parse(line.value)
+      assert.equal(m.Action, want)
+      return m
+    }
+    console.log(JSON.stringify(await receive('fund')))
+    const funded = await command('funded')
+    await page.evaluate((p) => (globalThis.plain = JSON.stringify(p)), funded.Plain)
+    for (const mode of ['M', 'F']) {
+      calls = []
+      let t = performance.now()
+      await send('prepare' + mode)
+      const get = await receive('key')
+      assert.equal(get.mode, mode)
+      const key = cfg.Keys.find((k) => k.Relation === get.name)
+      const dl = await page.evaluate(async (name) => {
+        const now = performance.now(),
+          data = await proofs.loadXapProof(name, new AbortController().signal)
+        if (!data || !data.cached) throw Error('cache failed')
+        globalThis.webKey = data.bytes
+
+        return Math.round(performance.now() - now)
+      }, get.name)
+      assert.deepEqual(calls, [base + 'account/proving-key/' + key.WebKey])
+      await send('load' + mode)
+      const review = await receive('review')
+      const preview = Math.round(performance.now() - t)
+      assert.deepEqual(
+        [review.mode, review.amount, review.change, review.fee],
+        [mode, 75, 25, mode === 'M' ? 150 : 300],
+      )
+      const memLoad = await page.evaluate(() => {
+        globalThis.webKey = undefined
+        return linearBytes() / 1048576
+      })
+      console.error(
+        variant,
+        mode,
+        'selection',
+        get.select,
+        'download',
+        dl,
+        'load',
+        review.load,
+        'preview',
+        preview,
+        'MiB',
+        memLoad,
+      )
+      const startcpu = await cpu()
+      t = performance.now()
+      await send('confirm' + mode)
+      const signed = await receive('signed')
+      assert.equal(signed.mode, mode)
+      const thread = ((await cpu()) - startcpu) * 1000
+      const memory = await page.evaluate(() => ({
+        go: linearBytes(),
+        backend: globalThis.backend?.stats() ?? { bytes: 0, calls: 0 },
+      }))
+      assert.equal(memory.backend.calls, accelerated ? 5 : 0)
+      assert.ok(signed.prove > 0 && signed.solve > 0)
+      console.error(
+        variant,
+        mode,
+        JSON.stringify({
+          ...signed,
+          proofMs: signed.prove + signed.solve,
+          buildCpuMs: thread,
+          goMiB: memory.go / 1048576,
+          extraMiB: memory.backend.bytes / 1048576,
+          totalMiB: (memory.go + memory.backend.bytes) / 1048576,
+          calls: memory.backend.calls,
+        }),
+      )
+      await send('submit' + mode)
+      const result = await receive('sent')
+      assert.equal(result.mode, mode)
+      assert.equal(broadcasts, mode === 'M' ? 1 : 2)
+      assert.equal(workers, 0)
+      console.error(
+        variant,
+        mode,
+        'submit',
+        result.submit,
+        'confirm total',
+        Math.round(performance.now() - t),
+      )
+      console.log(JSON.stringify(result))
+      await command('settle' + mode)
+      await send('settle' + mode)
+      console.log(JSON.stringify(await receive('verified')))
+    }
+    await command('replay')
+    await send('replay')
+    const end = await receive('done')
+    await page.evaluate(async () => {
+      await ended
+      globalThis.backend?.close()
+    })
+    assert.equal(broadcasts, 2)
+    await ctx.close()
+    console.log(JSON.stringify(end))
+  } finally {
+    input.close()
+    if (browser) await browser.close()
+    if (site.listening) {
+      site.closeAllConnections()
+      await new Promise((resolve) => site.close(resolve))
+    }
+  }
+}
+main().catch((e) => {
+  console.error(e.stack.slice(0, 850))
+  process.exitCode = 1
+})
