@@ -11,7 +11,7 @@ import (
 // HandleChannelSafetyStatus is the SDK-owned client watchtower tick. It must
 // work without a PWA/Agent call and without an upper transcend monitor.
 func (p *Manager) HandleChannelSafetyStatus() {
-	if p == nil || p.GetIndexerRPCClient() == nil {
+	if p == nil || p.l1IndexerClient == nil {
 		return
 	}
 
@@ -58,7 +58,7 @@ func (p *Manager) HandleChannelSafetyStatus() {
 	for outpoint := range funding {
 		outpoints = append(outpoints, outpoint)
 	}
-	existing, err := p.GetIndexerRPCClient().GetExistingUtxos(outpoints)
+	existing, err := p.l1IndexerClient.GetExistingUtxos(outpoints)
 	if err != nil {
 		Log.Warnf("channel safety monitor GetExistingUtxos failed. %v", err)
 		return
@@ -67,7 +67,23 @@ func (p *Manager) HandleChannelSafetyStatus() {
 		delete(funding, outpoint)
 	}
 	for outpoint, channel := range funding {
-		if p.shouldDeferMissingChannelFunding(outpoint) {
+		// GetTxOutput waits for the indexer's reorg barrier. Read the
+		// index directly so a wallet-local copy cannot mask a spend.
+		output, err := p.l1IndexerClient.getIndexedTxOutput(outpoint)
+		if err == nil && output != nil && output.OutPointStr == outpoint {
+			continue
+		}
+		// A missing row alone proves neither a spend nor a confirmed
+		// funding transaction. Neither check needs the spender's ID.
+		status, err := p.l1IndexerClient.GetBitcoinUTXOStatus(outpoint)
+		if err != nil {
+			if !isChannelFundingTxNotIndexedYetError(err) {
+				Log.Warnf("channel safety monitor funding status unavailable for %s: %v", outpoint, err)
+			}
+			continue
+		}
+		if status == nil || status.Outpoint != outpoint || status.Error != "" ||
+			!status.Exists || status.Unspent || status.Confirmations <= 0 {
 			continue
 		}
 		if err := p.HandleUnexpectedChannelClose(channel, "", outpoint); err != nil {
@@ -75,22 +91,6 @@ func (p *Manager) HandleChannelSafetyStatus() {
 				channel.ChannelId, outpoint, err)
 		}
 	}
-}
-
-func (p *Manager) shouldDeferMissingChannelFunding(outpoint string) bool {
-	txid, _, ok := strings.Cut(outpoint, ":")
-	if !ok || txid == "" {
-		return false
-	}
-	info, err := p.GetIndexerRPCClient().GetTxInfo(txid)
-	if err == nil {
-		return info != nil && info.Confirmations == 0
-	}
-	if !isChannelFundingTxNotIndexedYetError(err) {
-		return false
-	}
-	rawTx, rawErr := p.GetIndexerRPCClient().GetRawTx(txid)
-	return rawErr == nil && rawTx != ""
 }
 
 func isChannelFundingTxNotIndexedYetError(err error) bool {

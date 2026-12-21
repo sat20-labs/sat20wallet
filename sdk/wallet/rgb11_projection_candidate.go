@@ -1581,7 +1581,27 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 						candidateWitness, candidateOperation = row.WitnessTxID, row.ConsumerOperationID
 					}
 					if candidateWitness == "" {
-						return nil, fmt.Errorf("RGB11 allocation %s has an %w", proof.OutPoint, errRGB11SpenderUnknown)
+						// A pending splice and a settled send each have a specific
+						// witness to prove before we can retire their inputs.
+						if work != nil && containsString(work.spliceInputs, proof.OutPoint) {
+							return nil, fmt.Errorf("RGB11 allocation %s has an %w", proof.OutPoint, errRGB11SpenderUnknown)
+						}
+						for _, transfer := range transfers {
+							if transfer.Direction == "send" && transfer.Status == "settled" &&
+								containsString(transfer.InputOutPoints, proof.OutPoint) {
+								return nil, fmt.Errorf("RGB11 allocation %s has an %w", proof.OutPoint, errRGB11SpenderUnknown)
+							}
+						}
+						// Spent excludes the carrier from selection, even when the
+						// indexer cannot name the spender. It may be a mempool spend.
+						// Keep the proof and pending lock without confirming a spend.
+						state.currentStatus = "spending"
+						if proof.Status == "spending" {
+							// A partial replay can exclude the successor. Its absence
+							// says nothing about the saved producer depth.
+							state.confirmations = proof.Confirmations
+						}
+						return state, nil
 					}
 					if _, verified := verifyRGB11ExpectedSpend(evidence, proof.OutPoint, candidateWitness); !verified {
 						return nil, fmt.Errorf("RGB11 allocation %s has no confirmed raw consumer for its exact Opout", proof.OutPoint)

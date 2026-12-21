@@ -6,6 +6,7 @@ import (
 	"maps"
 	"strings"
 
+	sdkcommon "github.com/sat20-labs/sat20wallet/sdk/common"
 	rgb11wallet "github.com/sat20-labs/sat20wallet/sdk/wallet/rgb11"
 )
 
@@ -13,6 +14,7 @@ import (
 // recovery that must independently authenticate the supplied snapshot.
 type rgb11LocalWork struct {
 	points, objects, transfers, owners map[string]bool
+	spliceInputs                       []string
 }
 
 type rgb11ReplayKey struct{}
@@ -20,21 +22,47 @@ type rgb11SplicePointKey struct{}
 
 // Even a manual refresh can normally finish on the published generation.
 // Expiring invoices and explicit recovery have separate local obligations.
-func (p *rgb11Manager) rgb11RefreshIdle(ctx context.Context) bool {
+func (p *rgb11Manager) rgb11RefreshWork(ctx context.Context) ([]string, bool) {
 	if ctx == nil || ctx.Err() != nil || rgb11FirstAnchorFrom(ctx) != nil || ctx.Value(rgb11ReplayKey{}) != nil ||
 		ctx.Value(rgb11RecoveryAnchorKey{}) != nil || ctx.Value(rgb11SplicePointKey{}) != nil {
-		return false
+		return nil, false
 	}
 	r := p.scopeStates
 	if r == nil {
-		return false
+		return nil, false
 	}
 	scope := p.rgb11ScopeKey()
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	view := r.assetViews[scope]
-	return view != nil && !view.pendingChain && !view.pendingProxy && !view.pendingSend && !view.refreshLocal &&
+	idle := view != nil && !view.pendingChain && !view.pendingProxy && !view.pendingSend && !view.refreshLocal &&
 		len(view.faults) == 0 && len(r.states[scope].ProofFaults) == 0
+	r.mu.RUnlock()
+	points := p.rgb11PendingSpends(view)
+	return points, idle && len(points) == 0
+}
+
+// A peer's mempool spend can disappear without a block. Follow only pending
+// carrier locks in this account, never the full history of spent proofs.
+func (p *rgb11Manager) rgb11PendingSpends(view *l1AssetView) []string {
+	if view == nil || view.index == nil || p.Manager.utxoLockerL1 == nil {
+		return nil
+	}
+	locker := p.Manager.utxoLockerL1
+	locker.mutex.RLock()
+	defer locker.mutex.RUnlock()
+	var points []string
+	for point, lock := range locker.lockmap {
+		if lock.Reason != sdkcommon.UtxoLockRGBPending || lock.ReservationID != "" || locker.confirmedCarrierSpends[point] != 0 {
+			continue
+		}
+		for _, proof := range view.index.Allocations(point) {
+			if proof.Status == "spending" {
+				points = append(points, point)
+				break
+			}
+		}
+	}
+	return points
 }
 
 func newRGB11LocalWork(ctx context.Context) *rgb11LocalWork {

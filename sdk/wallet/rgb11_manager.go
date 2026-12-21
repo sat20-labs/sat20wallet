@@ -1555,6 +1555,9 @@ func (p *indexerBitcoinEvidenceProvider) GetOutspend(outpoint string) (*rgb11wal
 	if err != nil {
 		return nil, err
 	}
+	if txid == "unknown" {
+		return &rgb11wallet.BitcoinOutspend{Spent: true}, nil
+	}
 	return &rgb11wallet.BitcoinOutspend{Spent: txid != "", SpendingTx: txid}, nil
 }
 
@@ -4486,11 +4489,18 @@ func (p *rgb11Manager) refreshRGB11State(ctx context.Context, points ...string) 
 		p.engineStore == nil || p.evidence == nil {
 		return nil, ErrRGB11Inconsistent
 	}
-	if len(points) == 0 && p.rgb11RefreshIdle(ctx) {
+	pending, idle := p.rgb11RefreshWork(ctx)
+	if len(points) == 0 && idle {
 		return &RGB11RefreshResult{}, nil
 	}
+	return p.runRGB11Refresh(ctx, pending, points)
+}
+
+func (p *rgb11Manager) runRGB11Refresh(ctx context.Context, pending, spliceInputs []string) (result *RGB11RefreshResult, err error) {
 	Log.Debugf("RGB snapshot operation: manager=%d source=refresh phase=begin", p.accountManagementOwner().debugID)
-	opResult, err := p.runRGB11Candidate(ctx, rgb11CandidateOp{kind: rgb11RefreshCandidate, points: points})
+	opResult, err := p.runRGB11Candidate(ctx, rgb11CandidateOp{
+		kind: rgb11RefreshCandidate, points: append(pending, spliceInputs...), spliceInputs: spliceInputs,
+	})
 	if err != nil {
 		var advance *rgb11TxAdvance
 		if errors.As(err, &advance) || errors.Is(err, errRGB11StaleLocal) || errors.Is(err, context.Canceled) ||

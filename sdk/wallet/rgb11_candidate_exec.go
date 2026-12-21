@@ -54,6 +54,7 @@ var errRGB11TipAdvanced = errors.New("Bitcoin chain advanced during RGB11 refres
 type rgb11CandidateOp struct {
 	kind            rgb11CandidateKind
 	points          []string
+	spliceInputs    []string
 	requestID       string
 	raw             []byte
 	expectedTxID    string
@@ -130,6 +131,7 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 		if op.kind == rgb11RefreshCandidate {
 			selection = newRGB11LocalWork(ctx)
 			if selection != nil {
+				selection.spliceInputs = op.spliceInputs
 				for _, point := range op.points {
 					selection.points[point] = true
 				}

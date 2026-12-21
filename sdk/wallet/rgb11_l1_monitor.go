@@ -1420,7 +1420,14 @@ func (p *rgb11Manager) resolveForkConflicts(ctx context.Context, event *RGB11L1R
 				return nil, errL1BranchRecoveryInProgress
 			}
 			if status != nil {
-				if !spend.Spent || spend.SpendingTx != id {
+				if !spend.Spent {
+					return nil, errL1BranchRecoveryInProgress
+				}
+				if spend.SpendingTx == "" || spend.SpendingTx == "unknown" {
+					if _, ok := verifyRGB11ExpectedSpend(facts, point, id); !ok {
+						return nil, errL1BranchRecoveryInProgress
+					}
+				} else if spend.SpendingTx != id {
 					return nil, errL1BranchRecoveryInProgress
 				}
 			} else if spend.Spent {
@@ -1972,18 +1979,24 @@ func (p *rgb11Manager) refreshRGB11OnHealthyTip(ctx context.Context) error {
 	if err := p.checkRGB11Account(rgb11ManagedOperationReconcile); err != nil {
 		return err
 	}
-	pending, err := p.hasPendingRGB11ChainReconciliation()
+	manager, err := p.fixedRGB11NetworkScope()
 	if err != nil {
 		return err
 	}
-	if pending {
+	view, err := manager.localL1AssetView()
+	if err != nil {
+		return err
+	}
+	pending := manager.rgb11PendingSpends(view)
+	if view.pendingChain || len(pending) != 0 {
 		if ctx == nil {
 			ctx = context.Background()
 		}
 		// The builder uses only already saved transfer/consignment data in
 		// this mode. In particular, don't expire unrelated unused requests.
 		ctx = context.WithValue(ctx, rgb11ChainObservationKey{}, true)
-		_, err := p.RefreshRGB11State(ctx)
+		_, err := manager.runRGB11Refresh(ctx, pending, nil)
+		manager.publishRGB11ConsistencyStatus()
 		if err != nil {
 			var advance *rgb11TxAdvance
 			if errors.As(err, &advance) {

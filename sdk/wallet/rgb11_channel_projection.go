@@ -187,10 +187,7 @@ func (p *rgb11Manager) tryImportRGB11PoolTransfer(ctx context.Context, source *R
 			return nil, fmt.Errorf("RGB11 settlement outspend unavailable: %w", errRGB11ProjectionEvidence(err))
 		}
 		if spend.Spent {
-			if !rgb11KnownObservedChannelSpend(evidence, allocation.OutPoint, spend.SpendingTx) {
-				return nil, fmt.Errorf("RGB11 settlement has no exact observed spender")
-			}
-			continue
+			return nil, fmt.Errorf("RGB11 pool source is already spent")
 		}
 		if spend.SpendingTx != "" {
 			return nil, fmt.Errorf("contradictory RGB11 settlement outspend")
