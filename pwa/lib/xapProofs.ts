@@ -24,7 +24,7 @@ export async function loadXapProof(relation: string, signal: AbortSignal) {
   const cached = await proofCache.get(hash).catch(() => undefined)
   if (cached instanceof Blob && cached.size === size) {
     const data = await cached.arrayBuffer()
-    if (await sha256Hex(data) === hash) return { bytes: new Uint8Array(data), cached: true }
+    if (await sha256Hex(data) === hash) return { bytes: new Uint8Array(data), saved: Promise.resolve(true) }
   }
 
   const response = await fetch(endpoint + hash, {
@@ -53,6 +53,8 @@ export async function loadXapProof(relation: string, signal: AbortSignal) {
   if (offset !== size || await sha256Hex(bytes.buffer) !== hash) {
     throw new Error('Invalid XAP proving key')
   }
-  const saved = await proofCache.put(hash, new Blob([bytes])).then(() => true, () => false)
-  return { bytes, cached: saved }
+  // The Blob owns its copy. Let IndexedDB write it while WASM authenticates
+  // and prepares its own copy. The caller still reports any storage failure.
+  const saved = proofCache.put(hash, new Blob([bytes])).then(() => true, () => false)
+  return { bytes, saved }
 }

@@ -239,7 +239,7 @@ async function main() {
       const dl = await page.evaluate(async (name) => {
         const now = performance.now(),
           data = await proofs.loadXapProof(name, new AbortController().signal)
-        if (!data || !data.cached) throw Error('cache failed')
+        if (!data || !(await data.saved)) throw Error('cache failed')
         globalThis.webKey = data.bytes
 
         return Math.round(performance.now() - now)

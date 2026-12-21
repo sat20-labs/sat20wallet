@@ -15,6 +15,20 @@ import (
 // The catalog digest must come from local configuration, never the endpoint.
 // Use verifier-only files for recovery and the prover bundles for signing.
 func (c *IndexClient) WithPlanKeys(ctx context.Context, dir fs.FS, pin [32]byte, prove bool, relations ...string) (*IndexClient, *txcore.PlanKeys, error) {
+	return c.bindPlan(ctx, pin, func() (*txcore.PlanKeys, error) {
+		return txcore.LoadPlanKeys(dir, pin, prove, relations...)
+	})
+}
+
+// WithWebPlan reuses public material only. Repeat the live instance, catalog
+// and rule checks for every payment, including a change of amount.
+func (c *IndexClient) WithWebPlan(ctx context.Context, pin [32]byte, relation string) (*IndexClient, *txcore.PlanKeys, error) {
+	return c.bindPlan(ctx, pin, func() (*txcore.PlanKeys, error) {
+		return txcore.ReuseWebPlan(pin, relation)
+	})
+}
+
+func (c *IndexClient) bindPlan(ctx context.Context, pin [32]byte, load func() (*txcore.PlanKeys, error)) (*IndexClient, *txcore.PlanKeys, error) {
 	s, err := c.AccountStatus(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -29,7 +43,7 @@ func (c *IndexClient) WithPlanKeys(ctx context.Context, dir fs.FS, pin [32]byte,
 	if progress.HostQuery != s.HostQuery || progress.Proofs != indexapi.Hex(pin) {
 		return nil, nil, indexapi.ErrInstance
 	}
-	keys, err := txcore.LoadPlanKeys(dir, pin, prove, relations...)
+	keys, err := load()
 	if err != nil {
 		return nil, nil, err
 	}

@@ -81,11 +81,12 @@ class WalletManager {
       JSON.stringify({ instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, chain, txid, ...__XAP_DEV_VERIFY__ }))
   }
   previewDevPrivate(chain: number, mode: XAPMode | 'T', destination: number, target: XAPMode | 'T', deployID: string, ticker: string, amount: string, to: string, satFee: number, merge: boolean, relation = '', data?: Uint8Array, snapshot?: string):
-    DevResult<{ issue?: 'mergeNeeded' | 'missingLayout'; relation?: string; id?: string; payment?: DevPaymentView }> {
+    DevResult<{ issue?: 'mergeNeeded' | 'missingLayout'; relation?: string; reuse?: boolean; id?: string; payment?: DevPaymentView }> {
     const request = { chain, mode, destination, target, deployID, ticker, amount, to, satFee, merge, relation, instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, ...(snapshot ? { snapshot } : __XAP_DEV_VERIFY__) }
     return this._handleRequest('previewDevPrivate', JSON.stringify(request), ...(data ? [data] : []))
   }
-  prepareDevPrivate(id: string, data: Uint8Array): DevResult<{ id: string }> {
+  prepareDevPrivate(id: string, data?: Uint8Array): DevResult<{ id: string }> {
+    if (!data) return this._handleRequest('previewDevPrivate', JSON.stringify({ id }))
     return this._handleRequest('previewDevPrivate', JSON.stringify({ id, ...__XAP_DEV_VERIFY__ }), data)
   }
   discardDevPayment(id: string): DevResult<{ id: string }> {

@@ -111,6 +111,19 @@ async function awaitPrepared(view) {
   await check(view, button(view, 'Confirm send'))
 }
 
+async function preparation(page, reuse) {
+  const stats = await page.evaluate(() => {
+    const [event] = performance.getEntriesByName('xap-prepare')
+    if (!event) throw Error('missing payment preparation')
+    performance.clearMeasures('xap-prepare')
+    return { ...event.detail, prepareMs: event.duration }
+  })
+  assert.equal(stats.reuse, reuse, 'reuse only the matching in-memory relation')
+  assert.equal(stats.bytes === 0, reuse, 'a repeat quote must not copy the proving file again')
+  assert.ok(stats.sdkMs > 0 && stats.prepareMs >= stats.sdkMs)
+  return stats
+}
+
 async function pay(payer, mode, code, index, priorAlloc, timing) {
   const { page, requests, memory } = payer
   const view = panel(page)
@@ -127,11 +140,12 @@ async function pay(payer, mode, code, index, priorAlloc, timing) {
     await check(view, view.getByText('76 gas', { exact: true }))
     await awaitPrepared(view)
     const firstReadyMs = Math.round(performance.now() - initial)
+    const cold = await preparation(page, false)
     assert.equal(requests.keys, index + 1)
     await button(view, 'Cancel').click()
     await button(view, 'Send').waitFor()
     assert.equal(requests.bytes.length, index)
-    console.error('PWA', mode, 'cancelled before signing', JSON.stringify({ firstReadyMs }))
+    console.error('PWA', mode, 'cancelled before signing', JSON.stringify({ firstReadyMs, ...cold }))
   }
   await fillTransfer(view, code, '75')
   // Measure in the page, independently of Playwright action and polling time.
@@ -183,7 +197,8 @@ async function pay(payer, mode, code, index, priorAlloc, timing) {
       timings: { localMs: quote - start, frameMs: frame - start, readCount: reads.length,
         reviewMs: click - quote, afterClickMs: r.startTime - click } }
   })
-  console.error('PWA', mode, 'review', JSON.stringify({ balanceMs, previewMs, ready, ...timings }))
+  const prep = await preparation(page, timing === 'review')
+  console.error('PWA', mode, 'review', JSON.stringify({ balanceMs, previewMs, ready, ...prep, ...timings }))
   console.error('PWA', mode, 'receipt', JSON.stringify({ ...stats, receiptMs, totalMs, ...await memory() }))
   assert.equal(ready.length, 1, 'expect a single hardware initialization across M and F')
   assert.equal(timings.readCount, 0, 'preview must not fetch ledger data or parameters')

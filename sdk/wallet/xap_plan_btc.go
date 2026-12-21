@@ -297,9 +297,12 @@ func (p *Manager) TrackDevBTC(ctx context.Context, instance, id string, register
 
 // A quote alone cannot sign. Keep its inputs and recipient fixed while the
 // local prover and the host fee inputs are prepared during the review.
-type DevBTCReview func(context.Context, *Manager, fs.FS) (*DevApproval, error)
+type DevBTCReview struct {
+	Reuse   bool
+	Prepare func(context.Context, *Manager, fs.FS) (*DevApproval, error)
+}
 
-func (p *Manager) QuoteDevBTC(ctx context.Context, b *DevBTCBalance, q DevPrivatePay) (DevPaymentView, string, DevBTCReview, error) {
+func (p *Manager) QuoteDevBTC(ctx context.Context, b *DevBTCBalance, q DevPrivatePay) (DevPaymentView, string, *DevBTCReview, error) {
 	var z DevPaymentView
 	tier, ok := devTier(q.Mode)
 	if b == nil || !ok || tier != b.mode || q.Chain != btcDev || q.Merge ||
@@ -345,11 +348,22 @@ func (p *Manager) QuoteDevBTC(ctx context.Context, b *DevBTCBalance, q DevPrivat
 		return z, "", nil, err
 	}
 	pin, expires := b.pin, time.Now().Add(2*time.Minute)
+	reuse := txcore.WebPlanReady(pin, funds.relation)
 	prepare := func(ctx context.Context, m *Manager, files fs.FS) (*DevApproval, error) {
 		if err := m.checkXAPScope(s); err != nil {
 			return nil, err
 		}
-		c, k, err := s.client.WithPlanKeys(ctx, files, pin, true, funds.relation)
+		if reuse != (files == nil) {
+			return nil, indexapi.ErrRequest
+		}
+		var c *xap.IndexClient
+		var k *txcore.PlanKeys
+		var err error
+		if reuse {
+			c, k, err = s.client.WithWebPlan(ctx, pin, funds.relation)
+		} else {
+			c, k, err = s.client.WithPlanKeys(ctx, files, pin, true, funds.relation)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -364,7 +378,7 @@ func (p *Manager) QuoteDevBTC(ctx context.Context, b *DevBTCBalance, q DevPrivat
 		a.expires = expires
 		return a, nil
 	}
-	return view, funds.relation, prepare, nil
+	return view, funds.relation, &DevBTCReview{Reuse: reuse, Prepare: prepare}, nil
 }
 
 func (q DevPrivatePay) btcRecipient() bool { return !q.cross() && q.Target != "F" }

@@ -118,7 +118,7 @@ async function prepare() {
       if (!data.id || !data.payment) throw new Error()
       review.value = { id: data.id, payment: data.payment }
       staging.value = true
-      preparation = loadPlan(data.relation, ready, data.id)
+      preparation = loadPlan(data.relation, ready, data.id, data.reuse)
     } else {
       await loadPlan(data.relation, ready)
     }
@@ -129,25 +129,37 @@ async function prepare() {
   }
 }
 
-async function loadPlan(relation: string, ready: ReturnType<WarmProofs> | null | undefined, id?: string) {
+async function loadPlan(relation: string, ready: ReturnType<WarmProofs> | null | undefined, id?: string, reuse = false) {
   let failure = 'keyFailed'
   try {
     // Let Vue display the local quote before starting any network I/O.
     if (id) await nextTick()
     if (closed) return false
-    loadingKey.value = true
-    const key = await loadXapProof(relation, lifetime.signal)
+    const start = performance.now()
+    loadingKey.value = !reuse
+    const key = reuse ? undefined : await loadXapProof(relation, lifetime.signal)
     loadingKey.value = false
     if (closed) return false
-    if (!key) { failure = 'proofTooLarge'; throw new Error() }
-    uncached.value = !key.cached
+    if (key === null) { failure = 'proofTooLarge'; throw new Error() }
     if (id) {
       failure = 'prepareFailed'
-      const [problem, receipt] = await sdk.prepareDevPrivate(id, key.bytes)
+      const loaded = performance.now()
+      const [problem, receipt] = await sdk.prepareDevPrivate(id, key?.bytes)
       if (problem || receipt?.id !== id) throw new Error()
+      const prepared = performance.now()
+      if (key) uncached.value = !await key.saved
       hardware = await ready ?? null
+      if (!closed && import.meta.env.MODE === 'regtest') {
+        performance.clearMeasures('xap-prepare')
+        performance.measure('xap-prepare', { start, detail: {
+          reuse, bytes: key?.bytes.byteLength ?? 0, loadMs: loaded - start, sdkMs: prepared - loaded,
+        } })
+      }
       return !closed
     }
+    if (!key) throw new Error()
+    uncached.value = !await key.saved
+    if (closed) return false
     failure = 'proofFailed'
     const [problem, result] = await preview(relation, key.bytes)
     if (result?.id && !closed) hardware = await ready ?? null

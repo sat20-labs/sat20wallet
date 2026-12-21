@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io/fs"
 	"sync"
 	"syscall/js"
 	"time"
@@ -51,7 +52,7 @@ func devToken() (string, error) {
 func registerXAPDev(obj js.Value) {
 	var mu sync.Mutex
 	var pending *wallet.DevApproval
-	var prepare wallet.DevBTCReview
+	var prepare *wallet.DevBTCReview
 	var balance *wallet.DevBTCBalance
 	var snapshot string
 	var owner weak.Pointer[wallet.Manager]
@@ -110,7 +111,7 @@ func registerXAPDev(obj js.Value) {
 					var v wallet.DevPaymentView
 					var a *wallet.DevApproval
 					var err error
-					var plan wallet.DevBTCReview
+					var plan *wallet.DevBTCReview
 					var relation string
 					if method == "previewDevPrivate" {
 						if q.ID != "" {
@@ -124,11 +125,18 @@ func registerXAPDev(obj js.Value) {
 							bind := prepare
 							prepare = nil
 							mu.Unlock()
-							files, err := q.Files.withProof(data)
-							if err != nil {
-								return nil, err
+							var files fs.FS
+							if bind.Reuse {
+								if !data.IsUndefined() || q.Files != nil || q.Proofs != "" {
+									return nil, errors.New("unexpected proof data")
+								}
+							} else {
+								files, err = q.Files.withProof(data)
+								if err != nil {
+									return nil, err
+								}
 							}
-							approval, err := bind(ctx, m, files)
+							approval, err := bind.Prepare(ctx, m, files)
 							if err != nil {
 								return nil, err
 							}
@@ -207,7 +215,7 @@ func registerXAPDev(obj js.Value) {
 						})
 					}
 					if plan != nil {
-						return map[string]any{"id": id, "payment": v, "relation": relation}, nil
+						return map[string]any{"id": id, "payment": v, "relation": relation, "reuse": plan.Reuse}, nil
 					}
 					return map[string]any{"id": id, "payment": v}, nil
 				case "confirmDevPayment", "discardDevPayment":
