@@ -3,43 +3,14 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"io/fs"
-	"strings"
 	"syscall/js"
-	"time"
 
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/txcore"
 )
-
-// Read-only regtest verifiers plus the selected public proving key.
-type verifierFiles map[string][]byte
-type verifierFile struct {
-	*bytes.Reader
-	name string
-}
-
-func (f *verifierFile) Close() error               { return nil }
-func (f *verifierFile) Stat() (fs.FileInfo, error) { return f, nil }
-func (f *verifierFile) Name() string               { return f.name }
-func (f *verifierFile) Mode() fs.FileMode          { return 0444 }
-func (f *verifierFile) ModTime() time.Time         { return time.Time{} }
-func (f *verifierFile) IsDir() bool                { return false }
-func (f *verifierFile) Sys() any                   { return nil }
-func (m verifierFiles) Open(name string) (fs.File, error) {
-	if !fs.ValidPath(name) || name != txcore.PlanCatalogName && !strings.HasSuffix(name, ".vk") && !strings.HasSuffix(name, ".webpk") {
-		return nil, fs.ErrInvalid
-	}
-	data, ok := m[name]
-	if !ok {
-		return nil, fs.ErrNotExist
-	}
-	return &verifierFile{bytes.NewReader(data), name}, nil
-}
 
 func (q devWalletRequest) privateView(ctx context.Context, m *wallet.Manager, receive bool) (any, error) {
 	pin, err := indexapi.ParseID(q.Proofs)
@@ -84,20 +55,13 @@ func (q devWalletRequest) privatePayment(ctx context.Context, m *wallet.Manager,
 	if err != nil || q.Files == nil {
 		return z, nil, "", indexapi.ErrRequest
 	}
+	var files fs.FS = q.Files
 	if q.Relation != "" {
-		if data.Type() != js.TypeObject || !data.InstanceOf(js.Global().Get("Uint8Array")) {
-			return z, nil, "", indexapi.ErrRequest
+		files, err = q.Files.withProof(data)
+		if err != nil {
+			return z, nil, "", err
 		}
-		size := data.Length()
-		if size < 1 || size > 64<<20 {
-			return z, nil, "", indexapi.ErrTooLarge
-		}
-		b := make([]byte, size)
-		if js.CopyBytesToGo(b, data) != size {
-			return z, nil, "", indexapi.ErrRequest
-		}
-		q.Files[indexapi.Hex(sha256.Sum256(b))+".webpk"] = b
 	}
 	r := wallet.DevPrivatePay{Merge: q.Merge, Chain: q.Chain, Destination: q.Destination, Target: q.Target, DeployID: q.DeployID, SatFee: q.SatFee, Instance: q.Instance, Genesis: q.Genesis, Mode: q.Mode, Ticker: q.Ticker, To: q.To, Amount: q.Amount}
-	return m.PreviewDevPrivate(ctx, r, q.Files, pin, q.Relation)
+	return m.PreviewDevPrivate(ctx, r, files, pin, q.Relation)
 }
