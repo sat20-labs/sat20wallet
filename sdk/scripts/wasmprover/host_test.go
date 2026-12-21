@@ -31,7 +31,7 @@ import (
 	"github.com/sat20-labs/xaplib/txcore"
 )
 
-var webVariant = flag.String("web.variant", "", "go, gc or mcl")
+var webVariant = flag.String("web.variant", "", "go, gc, mcl, g1-check, g1, gpu-check or gpu")
 var webDir = flag.String("web.dir", "", "temporary build folder")
 var webPin = flag.String("web.pin", "", "catalog digest")
 
@@ -106,7 +106,7 @@ type webReply struct {
 }
 
 func TestWebMF(t *testing.T) {
-	if *webDir == "" || !slices.Contains([]string{"go", "gc", "mcl"}, *webVariant) {
+	if *webDir == "" || !slices.Contains([]string{"go", "gc", "mcl", "g1-check", "g1", "gpu-check", "gpu"}, *webVariant) {
 		t.Fatal("run via scripts/wasmprover/check.sh")
 	}
 	dir := *webDir + "/plan/proofs"

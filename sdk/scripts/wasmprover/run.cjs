@@ -6,7 +6,11 @@ const fs = require('node:fs'),
   rl = require('node:readline')
 const pwa = path.resolve('../../../pwa')
 const [d, id, variant, dir, pin] = process.argv.slice(2)
-const accelerated = variant === 'mcl'
+const gpu = /^(gpu|g1)(-check)?$/.test(variant)
+const useG2 = variant.startsWith('gpu')
+const compare = variant.endsWith('-check')
+const useMCL = variant === 'mcl' || (gpu && (compare || !useG2))
+const wasm = gpu ? 'gpu' : useMCL ? 'mcl' : 'go'
 const { chromium } = require(pwa + '/node_modules/playwright'),
   esbuild = require(pwa + '/node_modules/esbuild')
 
@@ -35,7 +39,7 @@ const site = http.createServer((req, res) => {
   if (req.url === '/pay.wasm' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/wasm', 'Cache-Control': 'no-store' })
     return fs
-      .createReadStream(d + '/' + (accelerated ? 'mcl' : 'go') + '.wasm')
+      .createReadStream(d + '/' + wasm + '.wasm')
       .on('error', (e) => res.destroy(e))
       .pipe(res)
   }
@@ -81,11 +85,23 @@ async function main() {
       ),
     })
     await page.addScriptTag({ content: ts })
+    if (gpu) {
+      const { code, shaders } = await require(d + '/bundle.cjs')(esbuild, d)
+      await page.addScriptTag({ content: code })
+      const init = await page.evaluate(
+        async ({ shaders, useG2, compare }) => {
+          globalThis.xapHardware = await gpuPart.prepare(shaders, useG2, compare)
+          return xapHardware.info
+        },
+        { shaders, useG2, compare },
+      )
+      console.error(variant, 'WebGPU', init.vendor, init.architecture, 'initMs', init.initMs)
+    }
     const metrics = await ctx.newCDPSession(page)
     await metrics.send('Performance.enable', { timeDomain: 'threadTicks' })
     const cpu = async () =>
       (await metrics.send('Performance.getMetrics')).metrics.find((m) => m.name === 'ThreadTime').value
-    if (accelerated) {
+    if (useMCL) {
       const js = fs.readFileSync(d + '/deps/node_modules/mcl-wasm/browser/mcl.js')
       assert.equal(
         require('node:crypto').createHash('sha256').update(js).digest('hex'),
@@ -105,7 +121,7 @@ async function main() {
     }
     console.error(variant, 'Chrome', browser.version())
     await page.evaluate(
-      async ({ files, id, variant }) => {
+      async ({ files, id, variant, gpu, useMCL }) => {
         globalThis.instanceID = id
         globalThis.catalog = JSON.stringify(files)
         globalThis.queue = []
@@ -113,9 +129,27 @@ async function main() {
         const go = new Go()
         globalThis.compactHeap = variant !== 'go'
         let memory
-        if (variant === 'mcl') {
+        globalThis.mclTimes = []
+        if (useMCL) {
           globalThis.backend = await prover.createBackend(mcl, () => memory.buffer)
-          go.importObject.localprover = { sum: backend.sum }
+          go.importObject.localprover = {
+            sum: gpu
+              ? (g, ...args) => {
+                  const t = performance.now()
+                  try {
+                    return backend.sum(g, ...args)
+                  } finally {
+                    mclTimes.push({ g, n: args[2], ms: Math.round(performance.now() - t) })
+                  }
+                }
+              : backend.sum,
+          }
+        } else if (gpu) {
+          go.importObject.localprover = {
+            sum() {
+              throw Error('unexpected CPU MSM')
+            },
+          }
         }
         const result = await WebAssembly.instantiateStreaming(fetch('/pay.wasm'), go.importObject)
         memory = result.instance.exports.mem
@@ -125,7 +159,7 @@ async function main() {
         }
         globalThis.ended = go.run(result.instance)
       },
-      { files, id, variant },
+      { files, id, variant, gpu, useMCL },
     )
     async function receive(step) {
       await page.waitForFunction(() => queue.length > 0, null, { timeout: 220000 })
@@ -196,7 +230,25 @@ async function main() {
         go: linearBytes(),
         backend: globalThis.backend?.stats() ?? { bytes: 0, calls: 0 },
       }))
-      assert.equal(memory.backend.calls, accelerated ? 5 : 0)
+      assert.equal(memory.backend.calls, useMCL ? (gpu && !compare ? 1 : 5) : 0)
+      if (gpu) {
+        const info = await page.evaluate(() => {
+          const info = xapHardware.info
+          return {
+            ...info,
+            msm: info.msm.splice(0),
+            matches: info.matches.splice(0),
+            cpu: mclTimes.splice(0),
+          }
+        })
+        const expected = useG2 ? [1, 1, 1, 1, 2] : [1, 1, 1, 1]
+        assert.deepEqual(info.msm.map((m) => m.g).sort(), expected)
+        assert.deepEqual(info.matches.sort(), compare ? expected : [])
+        assert.equal(info.ntt, mode === 'M' ? 1 : 2)
+        assert.equal(info.errors, 0)
+        assert.ok(info.submits > 0)
+        console.error(variant, mode, 'WebGPU', JSON.stringify(info))
+      }
       assert.ok(signed.prove > 0 && signed.solve > 0)
       console.error(
         variant,
@@ -234,6 +286,7 @@ async function main() {
     const end = await receive('done')
     await page.evaluate(async () => {
       await ended
+      globalThis.xapHardware?.close()
       globalThis.backend?.close()
     })
     assert.equal(broadcasts, 2)

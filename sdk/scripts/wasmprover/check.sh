@@ -1,6 +1,12 @@
 #!/bin/bash
 # From the SDK, run bash scripts/wasmprover/check.sh. Local regtest only.
 set -euo pipefail
+mode=${1:-cpu}
+case "$mode" in
+    cpu) variants=(go gc mcl) ;;
+    g1|gpu) variants=("$mode-check" "$mode") ;;
+    *) echo 'usage: check.sh [cpu|g1|gpu]' >&2; exit 2 ;;
+esac
 cd "$(dirname "$0")/../.."
 sdk=$(pwd -P)
 bench="$sdk/scripts/wasmprover"
@@ -35,7 +41,6 @@ ln -s "$sdk/wasm/xap_proof_files.go" "$tmp/xap_proof_files.go"
 ln -s "$bench/browser.go" "$tmp/browser.go"
 ln -s "$prover/mcl.mjs" "$tmp/mcl.mjs"
 go run -mod=readonly scripts/xap-wasm-pgo.go > "$tmp/xap.pgo"
-node "$prover/overlay.mjs" "$tmp"
 build_browser() {
     local version=$1
     shift
@@ -43,13 +48,29 @@ build_browser() {
         -tags="pwa_wallet,$tags" -ldflags="-s -w -X github.com/sat20-labs/xaplib/txcore.webCatalog=$pin" \
         "$@" -o "$tmp/$version.wasm" "$tmp/browser.go" "$tmp/xap_proof_files.go"
 }
-build_browser go
-build_browser mcl -overlay="$tmp/prover.json"
+if [[ "$mode" == cpu ]]; then
+    node "$prover/overlay.mjs" "$tmp"
+    build_browser go
+    build_browser mcl -overlay="$tmp/prover.json"
+else
+    # Fetch the pinned browser sources outside the wallet module.
+    (cd "$tmp" && go mod download -json github.com/consensys/gnark@v0.16.5 > webgpu.json)
+    node - "$tmp" <<'JS'
+const fs=require('node:fs'), d=process.argv[2]
+const {Dir, Sum}=JSON.parse(fs.readFileSync(d+'/webgpu.json','utf8'))
+if(Sum!=='h1:5usqHH6/rjb9nYvm5/97ht2F2cpC0kZXJBn7VtanyGo=') throw Error('wrong gnark WebGPU sources')
+fs.symlinkSync(Dir+'/backend/accelerated/webgpu', d+'/webgpu')
+JS
+    ln -s "$prover/gpu.mjs" "$tmp/gpu.mjs"
+    ln -s "$prover/bundle.cjs" "$tmp/bundle.cjs"
+    node "$prover/overlay.mjs" "$tmp" webgpu
+    build_browser gpu -modfile="$tmp/browser.mod" -overlay="$tmp/prover.json"
+fi
 # Use only the pinned browser build. run.cjs validates its digest before loading.
 npm install --prefix "$tmp/deps" --cache "$tmp/npm-cache" --ignore-scripts --no-fund --no-audit mcl-wasm@2.7.0
-shasum -a 256 "$tmp/go.wasm" "$tmp/mcl.wasm"
+shasum -a 256 "$tmp"/*.wasm
 cd wallet/xap
-for variant in go gc mcl; do
+for variant in "${variants[@]}"; do
     "$tmp/xap.test" -test.run '^TestWebMF$' -test.v -test.timeout=25m \
         -web.variant="$variant" -web.dir="$tmp" -web.pin="$pin"
 done
