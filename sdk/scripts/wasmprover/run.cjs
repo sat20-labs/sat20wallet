@@ -87,16 +87,43 @@ async function main() {
     await page.addScriptTag({ content: ts })
     if (gpu) {
       const { code, shaders } = await require(d + '/bundle.cjs')(esbuild, d)
+      const { assetPage } = await import(pwa + '/scripts/diagnostic/xap-assets.mjs')
+      await page.addScriptTag({ content: await assetPage(pin) })
       await page.addScriptTag({ content: code })
-      const init = await page.evaluate(
-        async ({ shaders, useG2, compare }) => {
-          globalThis.xapHardware = await gpuPart.prepare(shaders, useG2, compare)
-          return xapHardware.info
+      await page.evaluate(
+        ({ shaders, useG2, compare }) => {
+          let pending
+          globalThis.readHoldings = (chain, mode, ticker, receive, cross) =>
+            new Promise((resolve) => {
+              if (chain !== 2 || !['M', 'F'].includes(mode) || ticker || receive || cross || pending)
+                throw Error('unexpected balance request')
+              pending = { mode, resolve }
+              advance('assets' + mode)
+            })
+          globalThis.showHoldings = (mode, raw, ms) => {
+            if (pending?.mode !== mode) throw Error('unexpected balance result')
+            globalThis.balanceMs = ms
+            pending.resolve([undefined, { chain: 2, mode, assets: [JSON.parse(raw)] }])
+            pending = undefined
+          }
+          globalThis.starts = 0
+          globalThis.unmountAssets = assetPage.mount(() => {
+            globalThis.openedAt = performance.now()
+            if (globalThis.gpuReady) return
+            starts++
+            // Observe rejection immediately. A failed warmup leaves the
+            // balance readable but must stop the payment before signing.
+            globalThis.gpuReady = gpuPart.prepare(shaders, useG2, compare).then(
+              (hw) => {
+                globalThis.xapHardware = hw
+                return hw.info
+              },
+              (err) => ({ failed: String(err).slice(0, 180) }),
+            )
+          })
         },
         { shaders, useG2, compare },
       )
-      console.error(variant, 'WebGPU', init.vendor, init.architecture, 'initMs', init.initMs)
-      console.error(variant, 'parallel pipeline ms', JSON.stringify(init.pipelines))
     }
     const metrics = await ctx.newCDPSession(page)
     await metrics.send('Performance.enable', { timeDomain: 'threadTicks' })
@@ -180,9 +207,31 @@ async function main() {
     console.log(JSON.stringify(await receive('fund')))
     const funded = await command('funded')
     await page.evaluate((p) => (globalThis.plain = JSON.stringify(p)), funded.Plain)
-    for (const mode of ['M', 'F']) {
+    const button = (name) => page.getByRole('button', { name, exact: true })
+    if (gpu) {
+      await button('C').click()
+      assert.equal(await page.evaluate(() => starts), 0)
+    }
+    async function openAssets(mode) {
+      const count = calls.length
+      await button(mode).click()
+      await button('Recover balances').click()
+      await button('Send').waitFor()
+      assert.equal(await page.getByText('gas', { exact: true }).count(), 1)
+      assert.equal(await page.getByText(/^100(\.0+)?$/).count(), 1)
+      const balance = await page.evaluate(() => ({
+        queryMs: balanceMs,
+        visibleMs: Math.round(performance.now() - openedAt),
+      }))
+      await button('Send').click()
+      await button('Review transfer').waitFor()
+      const lead = await page.evaluate(() => Math.round(performance.now() - openedAt))
+      assert.equal(await page.evaluate(() => starts), 1)
+      assert.equal(calls.length, count)
+      console.error(variant, mode, 'assets', JSON.stringify({ ...balance, lead }))
+    }
+    async function previewPayment(mode, start) {
       calls = []
-      let t = performance.now()
       await send('prepare' + mode)
       const get = await receive('key')
       assert.equal(get.mode, mode)
@@ -198,7 +247,6 @@ async function main() {
       assert.deepEqual(calls, [base + 'account/proving-key/' + key.WebKey])
       await send('load' + mode)
       const review = await receive('review')
-      const preview = Math.round(performance.now() - t)
       assert.deepEqual(
         [review.mode, review.amount, review.change, review.fee],
         [mode, 75, 25, mode === 'M' ? 150 : 300],
@@ -207,6 +255,7 @@ async function main() {
         globalThis.webKey = undefined
         return linearBytes() / 1048576
       })
+      const preview = Math.round(performance.now() - start)
       console.error(
         variant,
         mode,
@@ -221,8 +270,22 @@ async function main() {
         'MiB',
         memLoad,
       )
+      return preview
+    }
+    for (const mode of ['M', 'F']) {
+      if (gpu) await openAssets(mode)
+      const start = performance.now()
+      const preview = await previewPayment(mode, start)
+      if (gpu) {
+        const init = await page.evaluate(() => gpuReady)
+        if (!init || init.failed) throw Error(init?.failed || 'missing hardware prover')
+        const ready = Math.round(performance.now() - start)
+        console.error(variant, 'WebGPU', init.vendor, init.architecture, 'initMs', init.initMs)
+        console.error(variant, 'parallel pipeline ms', JSON.stringify(init.pipelines))
+        console.error(variant, mode, 'readyMs', ready, 'afterPreviewMs', ready - preview)
+      }
       const startcpu = await cpu()
-      t = performance.now()
+      const t = performance.now()
       await send('confirm' + mode)
       const signed = await receive('signed')
       assert.equal(signed.mode, mode)
@@ -281,12 +344,14 @@ async function main() {
       await command('settle' + mode)
       await send('settle' + mode)
       console.log(JSON.stringify(await receive('verified')))
+      if (gpu) await button('Hide').click()
     }
     await command('replay')
     await send('replay')
     const end = await receive('done')
     await page.evaluate(async () => {
       await ended
+      globalThis.unmountAssets?.()
       globalThis.xapHardware?.close()
       globalThis.backend?.close()
     })

@@ -145,6 +145,22 @@ func main() {
 		return x
 	}
 	for _, mode := range []string{"M", "F"} {
+		if env.Get("showHoldings").Type() == js.TypeFunction {
+			step("assets" + mode)
+			tier := txcore.TierAssetHidden
+			if mode == "F" {
+				tier = txcore.TierFullyHidden
+			}
+			start := time.Now()
+			items, err := base.RecoverPlan(ctx, payer, k, btc.Chain, tier, "")
+			check(err)
+			need(len(items) == 1 && items[0].Ticker == "gas" && items[0].Spendable.Cmp(big.NewInt(10000)) == 0)
+			row, err := wallet.DevHolding(items[0])
+			check(err)
+			raw, err := json.Marshal(row)
+			check(err)
+			env.Call("showHoldings", mode, string(raw), ms(start))
+		}
 		step("prepare" + mode)
 		var plain map[string]int64
 		check(json.Unmarshal([]byte(env.Get("plain").String()), &plain))

@@ -61,7 +61,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, onBeforeUnmount, onMounted, onDeactivated } from 'vue'
+import { computed, inject, ref, onBeforeUnmount, onMounted, onDeactivated } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -75,6 +75,9 @@ const asset = ref('')
 const merge = ref(false)
 const { t } = useI18n()
 const configured = !!__XAP_DEV_VERIFY__.proofs
+// Only the isolated browser build supplies a hardware prover. Balance
+// recovery never waits for it and never requests a proving key.
+const warmProofs = import.meta.env.MODE === 'regtest' ? inject<(() => void) | null>('xapWarmProofs', null) : null
 const modes: XAPMode[] = ['C', 'M', 'F']
 const mode = ref<XAPMode>('C')
 const named = computed(() => mode.value === 'C' && props.chain !== 258)
@@ -100,6 +103,7 @@ function select(key: XAPMode) {
   hide()
   mode.value = key
   open.value = true
+  if (key === 'M' || key === 'F') warmProofs?.()
 }
 async function load(receive: boolean, crossBTC = false) {
   if (busy.value || !open.value) return
