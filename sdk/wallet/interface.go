@@ -877,7 +877,8 @@ func (p *Manager) unlockWallet(password string) (int64, error) {
 	// The encrypted catalog is already authenticated. Rebuild all local
 	// carrier markers before installing an identity that can sign L1 inputs.
 	accounts := rgb11AccountsForWallets(p.walletInfoMap, preparedWallets)
-	if err := p.restoreLocalRGB11CarrierLocks(accounts); err != nil {
+	repair, revision, err := p.restoreRGB11Locks(accounts, rgb11StorageScope(selectedWalletID, selectedAccount))
+	if err != nil {
 		return -1, fmt.Errorf("restore local RGB carrier locks: %w", err)
 	}
 	p.armRGB11ColdStartup(accounts)
@@ -898,7 +899,7 @@ func (p *Manager) unlockWallet(password string) (int64, error) {
 	p.bumpAccountGenerationLocked()
 	if err := p.rgbManager.selectRGB11Scope(); err == nil && p.utxoLockerL1 != nil {
 		p.rgbManager.consistencyStatus = "ok"
-		if view, err := p.rgbManager.localL1AssetView(); err != nil || len(view.faults) != 0 {
+		if view, err := p.rgbManager.startupAssetView(repair, revision); err != nil || len(view.faults) != 0 {
 			p.rgbManager.consistencyStatus = "broken"
 		}
 	}

@@ -246,6 +246,8 @@ func (p *rgb11Manager) applyRGB11Recovery(current, snapshot *RGB11WalletSnapshot
 	ctx := context.WithValue(context.Background(), rgb11RecoveryEpochKey{}, epoch)
 	if len(settlement) == 1 && settlement[0] != nil {
 		ctx = context.WithValue(ctx, rgb11AccountSettlementKey{}, settlement[0])
+	} else {
+		ctx = context.WithValue(ctx, rgb11BatchRecheckKey{}, !rgb11SnapshotHasState(current))
 	}
 	resolved, err := p.resolveRGB11Recovery(ctx, merged, expandedReceipts, faults, nil)
 	if err != nil {

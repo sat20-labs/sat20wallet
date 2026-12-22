@@ -377,26 +377,42 @@ func (p *Manager) applyRGB11BlockCarriers(ctx context.Context, points map[string
 
 // Repair the locally managed carriers before publishing wallet readiness.
 func (p *Manager) restoreLocalRGB11CarrierLocks(accounts []localRGB11Account) error {
+	_, _, err := p.restoreRGB11Locks(accounts, "")
+	return err
+}
+
+// Only the selected account needs its view rebuilt after arming cold checks.
+func (p *Manager) restoreRGB11Locks(accounts []localRGB11Account, selected string) (*rgb11StartupRepair, uint64, error) {
 	if p.utxoLockerL1 == nil {
-		return nil // local-only diagnostic authentication
+		return nil, 0, nil // local-only diagnostic authentication
 	}
+	var current *rgb11StartupRepair
+	var revision uint64
 	for _, account := range accounts {
 		scoped, err := p.newScopedRGB11Manager(account)
 		if err != nil {
-			return err
+			return nil, 0, err
 		}
-		if err := scoped.reconcileRGB11Reservations(); err != nil {
-			return err
-		}
-		view, err := scoped.localL1AssetView()
+		r, key := scoped.scopeStates, scoped.rgb11ScopeKey()
+		r.mu.RLock()
+		before := r.revisions[key]
+		r.mu.RUnlock()
+		repair, err := scoped.reconcileRGB11StartupReserves()
 		if err != nil {
-			return err
+			return nil, 0, err
+		}
+		view, err := scoped.startupAssetView(repair, before)
+		if err != nil {
+			return nil, 0, err
 		}
 		if err := p.utxoLockerL1.restoreRGB11CarrierMarkers(view); err != nil {
-			return err
+			return nil, 0, err
+		}
+		if key == selected {
+			current, revision = repair, before
 		}
 	}
-	return nil
+	return current, revision, nil
 }
 
 // New RGB signatures and retransmission must not cross a known fork until

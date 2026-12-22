@@ -87,8 +87,12 @@ func (p *rgb11Manager) ProjectionCommitted(key string) {
 }
 
 func (p *rgb11Manager) localL1AssetView() (*l1AssetView, error) {
+	return p.startupAssetView(nil, 0)
+}
+
+func (p *rgb11Manager) startupAssetView(repair *rgb11StartupRepair, revision uint64) (*l1AssetView, error) {
 	for {
-		view, err := p.loadL1AssetViewOnce(nil)
+		view, err := p.readAssetView(nil, repair, revision)
 		if view != nil || err != nil {
 			return view, err
 		}
@@ -110,6 +114,10 @@ type committedProjection struct {
 // cold reader may retry, but readers and the publisher install one shared
 // pointer per generation, inside the same singleflight.
 func (p *rgb11Manager) loadL1AssetViewOnce(committed *committedProjection) (*l1AssetView, error) {
+	return p.readAssetView(committed, nil, 0)
+}
+
+func (p *rgb11Manager) readAssetView(committed *committedProjection, repair *rgb11StartupRepair, revision uint64) (*l1AssetView, error) {
 	r, key := p.scopeStates, p.rgb11ScopeKey()
 	if r == nil || key == "" {
 		return nil, ErrRGB11WalletLocked
@@ -127,6 +135,12 @@ func (p *rgb11Manager) loadL1AssetViewOnce(committed *committedProjection) (*l1A
 		r.mu.RLock()
 		current, cached := r.assetGenerations[key] == generation, r.assetViews[key]
 		d, needLedger := r.patches[key], r.ledgers[key] == nil
+		// Cold protection changes availability but leaves the records intact.
+		// A patch or quarantine still needs the original, unfiltered rows.
+		if repair != nil && (d != nil || r.revisions[key] != revision || len(r.states[key].ProofFaults) != 0 ||
+			len(repair.view.Frozen) != 0 || len(repair.view.Faults) != 0) {
+			repair = nil
+		}
 		r.mu.RUnlock()
 		if !current || cached != nil {
 			return nil, nil
@@ -138,6 +152,8 @@ func (p *rgb11Manager) loadL1AssetViewOnce(committed *committedProjection) (*l1A
 			if err != nil {
 				return nil, err
 			}
+		} else if repair != nil {
+			records = repair.view.Records
 		} else if committed != nil && committed.records != nil {
 			records = committed.records
 		} else {
@@ -147,7 +163,7 @@ func (p *rgb11Manager) loadL1AssetViewOnce(committed *committedProjection) (*l1A
 				return nil, err
 			}
 		}
-		built, faults, err := p.buildL1AssetView(records)
+		built, faults, err := p.buildL1AssetView(records, repair)
 		var ledger *rgbLedger
 		if err == nil && needLedger {
 			ledger, err = newRGBLedger(records)
@@ -189,11 +205,14 @@ func (p *rgb11Manager) loadL1AssetViewOnce(committed *committedProjection) (*l1A
 	return nil, err
 }
 
-func (p *rgb11Manager) buildL1AssetView(records []rgb11wallet.SnapshotRecord) (*l1AssetView, []rgb11wallet.ProofFault, error) {
+func (p *rgb11Manager) buildL1AssetView(records []rgb11wallet.SnapshotRecord, repair *rgb11StartupRepair) (*l1AssetView, []rgb11wallet.ProofFault, error) {
 	// Capture one local projection snapshot. A malformed proof must not
 	// truncate the read or make an unrelated carrier unusable. Reuse the
 	// same key/output-bound quarantine as local RGB selection and recovery.
 	scopeState := p.rgb11ScopeState()
+	if repair != nil {
+		return p.indexAssetView(records, repair.view, scopeState, repair.transfers)
+	}
 	local, err := rgb11wallet.SplitLocalProjection(records, scopeState.ProofFaults...)
 	if err != nil {
 		return nil, nil, err
@@ -205,6 +224,17 @@ func (p *rgb11Manager) buildL1AssetView(records []rgb11wallet.SnapshotRecord) (*
 // calculate its lock plan. Reuse it for the corresponding asset view.
 func (p *rgb11Manager) indexLocalView(records []rgb11wallet.SnapshotRecord, local *rgb11wallet.LocalProjection,
 	scopeState rgb11ScopeBackupState) (*l1AssetView, []rgb11wallet.ProofFault, error) {
+	// Reservation protection must also include transfers touching a
+	// quarantined carrier until their local state can be recovered.
+	transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(records)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p.indexAssetView(records, local, scopeState, transfers)
+}
+
+func (p *rgb11Manager) indexAssetView(records []rgb11wallet.SnapshotRecord, local *rgb11wallet.LocalProjection,
+	scopeState rgb11ScopeBackupState, transfers []*rgb11wallet.TransferState) (*l1AssetView, []rgb11wallet.ProofFault, error) {
 	view := &l1AssetView{
 		faults: make(map[string]error), splice: make(map[string]bool), points: make(map[string]struct{}),
 		carriers: make(map[string]l1AssetCarrier),
@@ -218,12 +248,6 @@ func (p *rgb11Manager) indexLocalView(records []rgb11wallet.SnapshotRecord, loca
 			binding := local.DamagedCarriers[point]
 			view.carriers[point] = l1AssetCarrier{script: binding.ActualPkScript, value: lock.Value, binding: binding}
 		}
-	}
-	// Reservation protection must also include transfers touching a
-	// quarantined carrier until their local state can be recovered.
-	transfers, err := rgb11wallet.TransfersFromProjectionSnapshot(records)
-	if err != nil {
-		return nil, nil, err
 	}
 	for point := range local.Points {
 		view.points[point] = struct{}{}

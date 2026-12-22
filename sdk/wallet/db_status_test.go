@@ -521,6 +521,14 @@ func TestBootstrapStatusTipsUsesChainSpecificWindows(t *testing.T) {
 	manager.status.CurrentChain = "testnet"
 	manager.statusBootstrapGeneration = 1
 
+	client := &statusTipClient{syncHeight: 300}
+	manager.bootstrapStatusTip(1, "testnet", true, client)
+	if client.syncCalls != 1 || client.blockHashCalls != 1 || len(manager.status.BlockHashMapL1) != 1 || manager.status.BlockHashMapL1[300] != "hash" {
+		t.Errorf("client bootstrap: sync=%d hashes=%d", client.syncCalls, client.blockHashCalls)
+	}
+
+	manager.cfg = &common.Config{Mode: SERVER_NODE}
+	manager.status = newDefaultStatus()
 	l1 := &statusTipClient{syncHeight: 300}
 	manager.bootstrapStatusTip(1, "testnet", true, l1)
 	if l1.syncCalls != 1 || l1.blockHashCalls != 144 {

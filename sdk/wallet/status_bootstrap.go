@@ -54,7 +54,17 @@ func (p *Manager) bootstrapStatusTip(generation uint64, targetChain string, l1 b
 	if height < 0 {
 		return
 	}
-	hashes := loadBlockHashWindow(height, initialStatusBlockHashWindow(targetChain, l1), client)
+	var hashes map[int]string
+	if l1 && !p.IsServerMode() {
+		// Clients track carrier reorgs separately. Only anchor the indexed tip.
+		hash, err := client.GetBlockHash(height)
+		if err != nil || hash == "" {
+			return
+		}
+		hashes = map[int]string{height: hash}
+	} else {
+		hashes = loadBlockHashWindow(height, initialStatusBlockHashWindow(targetChain, l1), client)
+	}
 
 	// Reuse the catalog publication gate only for the local status update.
 	// Indexer requests above must remain outside Manager.mutex.

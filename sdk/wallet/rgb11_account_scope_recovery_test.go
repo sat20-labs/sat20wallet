@@ -58,18 +58,8 @@ func activateRGB11AccountScopeRecovery(t *testing.T, manager *Manager, mnemonic 
 	return pkg, auth, secret
 }
 
-func TestRGB11BlobRecoveryBothPaths(t *testing.T) {
-	previousChain := _chain
-	_chain = "testnet"
-	t.Cleanup(func() { _chain = previousChain })
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-
-	const password = "recovery-test-password"
-	const subaccount = uint32(1)
-	remote := newRGB11MemoryDKVSHTTP()
-	chain := newCoreE2EChain()
-	source := newRGB11AccountScopeRecoveryManager(t, remote, chain)
+func setupRGBImportBackup(t *testing.T, ctx context.Context, source *Manager, password string) (int64, *AccountView, string, RecoveryFactors) {
+	t.Helper()
 	root, err := source.ImportWallet(coreE2ESenderMnemonic, password)
 	require.NoError(t, err)
 	require.NoError(t, source.InitializeAccountManagement(password))
@@ -100,12 +90,28 @@ func TestRGB11BlobRecoveryBothPaths(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, active.Active)
 	require.NoError(t, source.SyncAccountManagementState(ctx))
+	return root, active, recoveryFile, factors
+}
+
+func TestRGB11BlobRecoveryBothPaths(t *testing.T) {
+	previousChain := _chain
+	_chain = "testnet"
+	t.Cleanup(func() { _chain = previousChain })
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	const password = "recovery-test-password"
+	const subaccount = uint32(1)
+	remote := newRGB11MemoryDKVSHTTP()
+	chain := newCoreE2EChain()
+	source := newRGB11AccountScopeRecoveryManager(t, remote, chain)
+	root, active, recoveryFile, factors := setupRGBImportBackup(t, ctx, source, password)
 
 	require.NoError(t, source.EnsureAccount(root, subaccount, "RGB11 recovery", ""))
 	require.NoError(t, source.SwitchAccount(subaccount))
 	chain.fund(t, source.GetWallet().GetAddress(), 6)
 	issued, err := source.IssueRGB11Asset(ctx, RGB11IssueRequest{
-		Schema: "NIA", Ticker: "HMAC", Name: "Shared recovery blob fixture", Amounts: []uint64{100},
+		Schema: "NIA", Ticker: "HMAC", Name: "Shared recovery blob fixture", Amounts: []uint64{10, 20, 30, 40},
 	})
 	require.NoError(t, err)
 	installRGB11PublicContractFixture(t, source, remote, issued.ContractID)
@@ -139,8 +145,12 @@ func TestRGB11BlobRecoveryBothPaths(t *testing.T) {
 	require.Equal(t, subaccount, material.AccountIndex)
 	proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(material.ProjectionRecords)
 	require.NoError(t, err)
-	require.Len(t, proofs, 1)
-	require.Equal(t, issued.AssetName, proofs[0].AssetName)
+	require.Len(t, proofs, 4)
+	for _, proof := range proofs {
+		require.Equal(t, issued.AssetName, proof.AssetName)
+		// Restore derives live status from the six-confirmation funding outputs.
+		proof.Status, proof.Confirmations = "settled", 6
+	}
 	source.Close()
 	require.NoError(t, source.db.Close())
 	source.db = nil
@@ -153,9 +163,19 @@ func TestRGB11BlobRecoveryBothPaths(t *testing.T) {
 			require.NoError(t, err)
 			require.Nil(t, cached)
 			if path == "root-mnemonic" {
+				tip, err := chain.GetTip()
+				require.NoError(t, err)
+				rpc := &coreE2EL1Indexer{chain: chain}
+				source := &rgbPendingRPC{
+					spliceFallbackRPC: &spliceFallbackRPC{IndexerRPCClient: rpc, e: &rgb11ArchivedSpliceFixtureEvidence{coreE2EChain: chain},
+						tip: &bitcoinMonitorTip{point: RGB11L1ChainPoint{Height: tip.Height, Hash: tip.BlockHash}}},
+					cold: &coreColdL1Indexer{coreE2EL1Indexer: rpc},
+				}
+				target.rgbManager.evidence = newIndexerBitcoinEvidenceProvider(source)
 				restored, err := target.RecoverAccountManagementFromRootMnemonic(ctx, coreE2ESenderMnemonic, password)
 				require.NoError(t, err)
 				require.Len(t, restored, 1)
+				require.EqualValues(t, 1, source.cold.batches.Load())
 			} else {
 				loaded, err := target.LoadRecovery(ctx, recoveryFile, false)
 				require.NoError(t, err)
@@ -185,9 +205,7 @@ func TestRGB11BlobRecoveryBothPaths(t *testing.T) {
 			require.EqualValues(t, 100, balance.Value.Uint64())
 			restoredProofs, err := target.rgbManager.projectionStore.ListProofs()
 			require.NoError(t, err)
-			require.Len(t, restoredProofs, 1)
-			require.Equal(t, proofs[0].OutPoint, restoredProofs[0].OutPoint)
-			require.Equal(t, proofs[0].AssetName, restoredProofs[0].AssetName)
+			require.ElementsMatch(t, proofs, restoredProofs)
 		})
 	}
 }

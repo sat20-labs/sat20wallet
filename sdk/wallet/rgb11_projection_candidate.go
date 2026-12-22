@@ -308,11 +308,76 @@ func (e *rgb11CandidateEvidence) spliceTxAbsent(txid string) bool {
 	return true
 }
 
-// Fetch a fresh set for the commit barrier. Never reuse the monitor's
-// selection evidence or combine it with a different indexer's response.
-func (e *rgb11CandidateEvidence) monitorRecheck(ctx context.Context) (rgb11wallet.BitcoinEvidenceProvider, error) {
+// Presence enables the fresh commit recheck. Only an empty local scope
+// also needs the initial batch of historical evidence.
+type rgb11BatchRecheckKey struct{}
+
+// The validated snapshot has one output record per carrier, including spent
+// history. Seed only positive observations. Missing rows and unavailable
+// witnesses retain the resolver's per-proof handling of pending operations.
+func (e *rgb11CandidateEvidence) loadRecoveryEvidence(records []rgb11wallet.SnapshotRecord) error {
 	source, ok := e.BitcoinEvidenceProvider.(*indexerBitcoinEvidenceProvider)
-	if !ok || ctx.Value(rgb11MonitorRefreshKey{}) == nil || e.spliceIn != nil || len(e.spliceAbsent) != 0 {
+	if !ok {
+		return nil
+	}
+	batch, ok := source.client.(stpRGBCombinedBatchRPC)
+	if !ok {
+		return nil
+	}
+	var ids, points []string
+	for _, record := range records {
+		if point, ok := strings.CutPrefix(record.Key, "output-"); ok {
+			id, _, _ := strings.Cut(point, ":")
+			ids = append(ids, id)
+			points = append(points, point)
+		}
+	}
+	var rows stpRGBBatchRows
+	if err := rows.fillCombined(batch, ids, points); err != nil {
+		if errors.Is(err, errRGB11BulkUnsupported) {
+			return nil
+		}
+		return err
+	}
+	for id, row := range rows.statuses {
+		if !row.Exists || row.Error != "" {
+			continue
+		}
+		status, err := decodeRGB11TxStatus(id, row)
+		if err != nil {
+			return err
+		}
+		raw, err := decodeSTPRGBBatchRaw(id, rows.raw[id])
+		if err != nil {
+			return err
+		}
+		e.statuses[id], e.rawTxs[id] = status, raw.raw
+	}
+	for point, row := range rows.outspends {
+		spend, err := decodeSTPRGBBatchOutspend(point, row)
+		if err != nil {
+			return err
+		}
+		if spend.err != nil {
+			continue
+		}
+		e.outspends[point] = spend.value
+		if !spend.value.Spent {
+			utxo, err := decodeRGB11BatchUTXO(point, rows.utxos[point])
+			if err != nil {
+				return err
+			}
+			e.utxos[point] = utxo.value
+		}
+	}
+	return nil
+}
+
+// Fetch fresh evidence from the same pinned indexer before commit.
+func (e *rgb11CandidateEvidence) batchRecheck(ctx context.Context) (rgb11wallet.BitcoinEvidenceProvider, error) {
+	source, ok := e.BitcoinEvidenceProvider.(*indexerBitcoinEvidenceProvider)
+	if !ok || e.spliceIn != nil || len(e.spliceAbsent) != 0 ||
+		(ctx.Value(rgb11MonitorRefreshKey{}) == nil && ctx.Value(rgb11BatchRecheckKey{}) == nil) {
 		return e.BitcoinEvidenceProvider, nil
 	}
 	batch, ok := source.bitcoinBatchRPC()
@@ -359,7 +424,7 @@ func (e *rgb11CandidateEvidence) verifyStable(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	check, err := e.monitorRecheck(ctx)
+	check, err := e.batchRecheck(ctx)
 	if errors.Is(err, errRGB11BulkUnsupported) {
 		check = e.BitcoinEvidenceProvider
 	} else if err != nil {
@@ -1071,6 +1136,12 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 	if err := checkRGB11RecoveryAnchor(ctx, evidence.BitcoinEvidenceProvider, expectedTip); err != nil {
 		return nil, err
 	}
+	firstImport, _ := ctx.Value(rgb11BatchRecheckKey{}).(bool)
+	if firstImport {
+		if err := evidence.loadRecoveryEvidence(projectionRecords); err != nil {
+			return nil, err
+		}
+	}
 
 	// Derive confirmed conflicts for both local refresh and cold imports.
 	// The same tracker covers every actual Bitcoin input, including fee inputs.
@@ -1530,12 +1601,12 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 			return fmt.Errorf("prepared RGB11 parent consumer has no matching raw witness")
 		}
 		for hash := range spenderHashes {
-			if _, historyErr := validateHistoricalConsignment(hash); historyErr != nil {
+			history, historyErr := validateHistoricalConsignment(hash)
+			if historyErr != nil {
 				return fmt.Errorf("validate prepared RGB11 parent consumer history: %w", historyErr)
 			}
-			container, decodeErr := coreconsignment.Decode(objects[hash])
-			if decodeErr != nil || container == nil || row.ContractID != container.ContractID {
-				return fmt.Errorf("prepared RGB11 parent consumer contract mismatch: %w", errRGB11ProjectionEvidence(decodeErr))
+			if history.MaterialReceipt == nil || row.ContractID != history.MaterialReceipt.ContractID {
+				return fmt.Errorf("prepared RGB11 parent consumer contract mismatch: %w", ErrRGB11Inconsistent)
 			}
 		}
 		return nil
@@ -1752,15 +1823,14 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 					return state, nil
 				}
 				for hash := range hashes {
-					if _, err := validateHistoricalConsignment(hash); err != nil {
+					history, err := validateHistoricalConsignment(hash)
+					if err != nil {
 						return nil, fmt.Errorf("validate RGB11 allocation consumer %s: %w", hash,
 							err)
 					}
-					container, decodeErr := coreconsignment.Decode(objects[hash])
-					if decodeErr != nil || container == nil ||
-						stored.ContractID != container.ContractID {
+					if history.MaterialReceipt == nil || stored.ContractID != history.MaterialReceipt.ContractID {
 						return nil, fmt.Errorf("RGB11 allocation consumer %s contract mismatch: %w", hash,
-							errRGB11ProjectionEvidence(decodeErr))
+							ErrRGB11Inconsistent)
 					}
 				}
 				state.currentStatus = "spending"
@@ -2137,12 +2207,16 @@ func (p *rgb11Manager) resolveRGB11Recovery(ctx context.Context, snapshot *RGB11
 	if err != nil {
 		return nil, err
 	}
+	namingEvidence := p.evidence
+	if firstImport {
+		namingEvidence = evidence
+	}
 	for index, info := range tickerInfos {
 		var ext rgb11wallet.TickerExt
 		if err := json.Unmarshal(info.Content, &ext); err != nil {
 			return nil, err
 		}
-		info, err = p.withRGB11NamingOriginFromRaw(info, objects[ext.ContractHash])
+		info, err = p.withRGB11NamingOriginWithEvidence(info, objects[ext.ContractHash], namingEvidence)
 		if err != nil {
 			return nil, err
 		}

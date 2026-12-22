@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/indexer/common"
@@ -23,6 +25,7 @@ import (
 type rgbE2EIndexDB struct {
 	common.KVDB
 	scans atomic.Int64
+	full  atomic.Int64
 }
 
 func (d *rgbE2EIndexDB) NewAtomicWriteBatch() common.WriteBatch {
@@ -30,6 +33,9 @@ func (d *rgbE2EIndexDB) NewAtomicWriteBatch() common.WriteBatch {
 }
 func (d *rgbE2EIndexDB) BatchRead(prefix []byte, reverse bool, visit func([]byte, []byte) error) error {
 	key := string(prefix)
+	if strings.HasPrefix(key, "rgb11-wallet-") && strings.HasSuffix(key, "-rgb11v2-") {
+		d.full.Add(1)
+	}
 	if strings.HasPrefix(key, "rgb11-") || key == GetDBKeyPrefix()+DB_KEY_RESV+RESV_TYPE_RGB11+"-" {
 		d.scans.Add(1)
 	}
@@ -427,4 +433,93 @@ func TestRGB11SharedRejectList(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, prepared.State.InputOutPoints, clean)
 	require.NotContains(t, prepared.State.InputOutPoints, shared)
+}
+
+func TestRGBColdUnlockHistory(t *testing.T) {
+	old := _chain
+	_chain = "testnet"
+	t.Cleanup(func() { _chain = old })
+	for _, history := range []int{0, 4} {
+		t.Run(strconv.Itoa(history), func(t *testing.T) {
+			chain := newCoreE2EChain()
+			remote := newRGB11MemoryDKVSHTTP()
+			client := newRGB11MessageNodeClient(remote)
+			dir := t.TempDir()
+			cfg := coreE2EConfig{Core: AccountIndexerLocation{Scheme: "http", Host: "dkvs.test", Proxy: "testnet"}}
+			open := func() (*Manager, *rgbE2EIndexDB, func()) {
+				db := &rgbE2EIndexDB{KVDB: indexerdb.NewKVDB(dir)}
+				m := coreNewE2EManagerWithDB(t, cfg, chain, db, "", remote)
+				m.SetServerNode(NewNode(client, "message.test", SERVER_NODE, client.CoreNodePubKey(), client.CoreNodePubKey()))
+				useRGB11TestCoreAuthority(t, m)
+				closeWallet := sync.OnceFunc(func() {
+					m.Close()
+					require.NoError(t, db.Close())
+				})
+				t.Cleanup(closeWallet)
+				return m, db, closeWallet
+			}
+			sender, _, closeSender := open()
+			_, _, secret := activateRGB11AccountScopeRecovery(t, sender, coreE2ESenderMnemonic)
+			defer zeroBytes(secret)
+			chain.fund(t, sender.wallet.GetAddress(), 8)
+			issued, err := sender.IssueRGB11Asset(t.Context(), RGB11IssueRequest{
+				Schema: "NIA", Ticker: "COLD", Name: "Cold unlock", Amounts: []uint64{100 + uint64(history)},
+			})
+			require.NoError(t, err)
+			installRGB11PublicContractFixture(t, sender, remote, issued.ContractID)
+			point := issued.OutPoints[0]
+			if history != 0 {
+				receiver := newRGB11ActivatedFlowAccount(t, coreE2EReceiverMnemonic, remote, client, chain, &coreE2EL1Indexer{chain: chain})
+				receiver.rgbManager.scopeStates.stopReconciliations()
+				for i := 0; i < history; i++ {
+					send := prepareChainSend(t, sender, receiver, issued.ContractID, "1")
+					id, err := sender.BroadcastRGB11OutOfBand([]string{send.State.TransferID})
+					require.NoError(t, err)
+					chain.confirm(id)
+					pending, err := sender.rgbManager.projectionStore.LoadPendingTransfer(send.State.TransferID)
+					require.NoError(t, err)
+					applyObservedRGB11HistoryBlock(t, sender, pending, int64(i+1))
+					_, err = sender.RefreshRGB11State(t.Context())
+					require.NoError(t, err)
+					point = rgb11PendingChangeOutpoints(pending)[0]
+				}
+			}
+			require.Equal(t, history, chain.broadcastCount())
+			require.NoError(t, sender.SyncAccountManagementState(t.Context()))
+			closeSender()
+			for range 3 {
+				cold, db, closeCold := open()
+				reads := &reviewRGB11EvidenceReads{BitcoinEvidenceProvider: chain}
+				cold.rgbManager.evidence = reads
+				db.full.Store(0)
+				start := time.Now()
+				_, err := cold.UnlockWallet("password")
+				elapsed := time.Since(start)
+				require.NoError(t, err)
+				scans := db.full.Load()
+				queries := reads.utxos + reads.outspends + reads.statuses + reads.raw + reads.tips
+				points, err := cold.rgbManager.rgb11CarrierPoints(cold.utxoLockerL1.GetLockedUtxoList())
+				require.NoError(t, err)
+				require.Equal(t, []string{point}, points)
+				require.True(t, cold.IsLocked("", point))
+				endpoint := &coreColdL1Indexer{coreE2EL1Indexer: &coreE2EL1Indexer{chain: chain}}
+				scoped, err := cold.newScopedRGB11Manager(cold.rgbManager.scopeAccount())
+				require.NoError(t, err)
+				scoped.evidence = newIndexerBitcoinEvidenceProvider(endpoint)
+				observed, err := scoped.observeRGB11Carriers(points)
+				require.NoError(t, err)
+				require.NotNil(t, observed[point])
+				t.Logf("history=%d current=%d unlock=%v scans=%d queries=%d batches=%d", history, len(points), elapsed, scans, queries, endpoint.batches.Load())
+				require.Zero(t, queries)
+				require.EqualValues(t, 1, endpoint.batches.Load())
+				if scans != 1 {
+					t.Errorf("full projection scans=%d, want 1", scans)
+				}
+				amount, err := cold.GetRGB11AssetBalance(&issued.AssetName)
+				require.NoError(t, err)
+				require.EqualValues(t, 100, amount.Value.Uint64())
+				closeCold()
+			}
+		})
+	}
 }
