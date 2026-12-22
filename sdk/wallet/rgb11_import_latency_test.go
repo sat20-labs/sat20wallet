@@ -177,6 +177,92 @@ func (h *rgbImportHTTP) report(t *testing.T, dkvs *rgbImportDKVS, start, validat
 	return calls
 }
 
+func TestRGBImportedSpentMonitor(t *testing.T) {
+	old := _chain
+	_chain = "testnet"
+	t.Cleanup(func() { _chain = old })
+	ctx := t.Context()
+	chain := newCoreE2EChain()
+	rpc := &coreE2EL1Indexer{chain: chain}
+	sender := newRGB11FlowManager(t, NewInternalWalletWithMnemonic(coreE2ESenderMnemonic, "", GetChainParam()), rpc, chain, 951)
+	receiver := newRGB11FlowManager(t, NewInternalWalletWithMnemonic(coreE2EReceiverMnemonic, "", GetChainParam()), rpc, chain, 952)
+	sender.rgbManager.scopeStates.stopReconciliations()
+	receiver.rgbManager.scopeStates.stopReconciliations()
+	chain.fund(t, sender.wallet.GetAddress(), 8)
+	issued, err := sender.IssueRGB11Asset(ctx, RGB11IssueRequest{
+		Schema: "NIA", Ticker: "HIST", Name: "Import history", Amounts: []uint64{100, 100, 100},
+	})
+	require.NoError(t, err)
+	// The backup predates a signed payment. Bitcoin reports both inputs
+	// spent but no longer names their consumer after confirmation.
+	backup := exportRGB11RecoveryForTest(t, sender)
+	send := prepareChainSend(t, sender, receiver, issued.ContractID, "200")
+	id, err := sender.BroadcastRGB11OutOfBand([]string{send.State.TransferID})
+	require.NoError(t, err)
+	chain.confirm(id)
+	probe := &rgbImportHTTP{index: &coreColdL1Indexer{coreE2EL1Indexer: rpc}, delay: 10 * time.Millisecond,
+		build: map[string]int{}, check: map[string]int{}, rawIDs: map[string]bool{}}
+	client := NewIndexerClient("http", "btc.test", "testnet", probe)
+	peer := newRGB11FlowManager(t, sender.wallet.Clone(), rpc, newIndexerBitcoinEvidenceProvider(client), 953)
+	m := peer.rgbManager
+	m.scopeStates.stopReconciliations()
+	require.NoError(t, importRGB11ProjectionSnapshot(t, peer, backup))
+	tip, err := peer.readBitcoinMonitorTip()
+	require.NoError(t, err)
+	tip.source = client
+	tick := func() error { return m.handleL1MonitorTick(ctx, tip.point, tip.hashAt, nil, tip) }
+	previous, err := rpc.GetBlockHash(99)
+	require.NoError(t, err)
+	require.NoError(t, m.saveRGB11L1MonitorCheckpoint(&rgb11L1MonitorCheckpoint{
+		Version: rgb11L1MonitorCheckpointVersion, Tip: RGB11L1ChainPoint{Height: 99, Hash: previous},
+	}))
+	require.NoError(t, tick())
+	require.Positive(t, probe.check["rawtx/batch"], "a new block must recheck the unknown spends")
+	view, err := m.localL1AssetView()
+	require.NoError(t, err)
+	points := m.rgb11PendingSpends(view)
+	require.Len(t, points, 2)
+	assertRGB11PublicScopeBalance(t, peer, issued.AssetName, 100)
+	revision := m.scopeStates.revisions[m.rgb11ScopeKey()]
+	clear(probe.check)
+	before := len(probe.tips)
+	start := time.Now()
+	for range 3 {
+		require.NoError(t, tick())
+	}
+	t.Logf("3 unchanged ticks: elapsed=%v tips=%d requests=%v", time.Since(start), len(probe.tips)-before, probe.check)
+	require.Equal(t, map[string]int{"outspends/batch": 3}, probe.check)
+	require.Len(t, probe.tips, before)
+	require.Equal(t, revision, m.scopeStates.revisions[m.rgb11ScopeKey()])
+	assertRGB11PublicScopeBalance(t, peer, issued.AssetName, 100)
+
+	// Newly visible spender IDs must trigger validation. A temporary
+	// evidence failure cannot release the inputs; eviction must recover.
+	status := chain.status[id]
+	status.InMempool, status.Confirmed, status.Confirmations = true, false, 0
+	chain.status[id] = status
+	chain.tipError = fmt.Errorf("test tip unavailable")
+	require.ErrorContains(t, tick(), chain.tipError.Error())
+	chain.tipError = nil
+	for _, point := range points {
+		require.True(t, peer.GetUtxoLocker().IsLocked(point))
+	}
+	assertRGB11PublicScopeBalance(t, peer, issued.AssetName, 100)
+	chain.confirm(id)
+	require.NoError(t, tick())
+	require.Equal(t, "idle", m.rgb11ScopeState().ReconciliationState)
+	assertRGB11PublicScopeBalance(t, peer, issued.AssetName, 100)
+	delete(chain.status, id)
+	for point, spender := range chain.spent {
+		if spender == id {
+			delete(chain.spent, point)
+		}
+	}
+	require.NoError(t, tick())
+	assertRGB11PublicScopeBalance(t, peer, issued.AssetName, 300)
+	require.Equal(t, 1, chain.broadcastCount())
+}
+
 // Keep the restored amount fixed at 100 while changing history and carrier count.
 // Funding, transfers, publication and all balance checks are outside the import timer.
 func TestRGBMnemonicImportHistory(t *testing.T) {

@@ -437,10 +437,6 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, current RGB11L1C
 	if !client {
 		return p.refreshRGB11OnHealthyTip(ctx)
 	}
-	healthy := ctx
-	if ctx != nil && len(accepted) == 1 && accepted[0] != nil && accepted[0].point == current {
-		healthy = context.WithValue(ctx, rgb11MonitorRefreshKey{}, true)
-	}
 	if state.coldStartup == rgb11ColdAwaitAccount {
 		// Keep the same former Await scope/checkpoint protected until either
 		// account import or its exact existing cold check has finished.
@@ -467,6 +463,10 @@ func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, current RGB11L1C
 		}
 	}
 	previous, err := p.loadRGB11L1MonitorCheckpoint()
+	healthy := ctx
+	if ctx != nil && len(accepted) == 1 && accepted[0] != nil && accepted[0].point == current {
+		healthy = context.WithValue(ctx, rgb11MonitorRefreshKey{}, err == nil && previous.Tip == current)
+	}
 	if err != nil {
 		state := p.rgb11ScopeState()
 		if errors.Is(err, indexer.ErrKeyNotFound) && state.coldStartup == rgb11ColdObservePending &&
@@ -1907,7 +1907,8 @@ func (p *rgb11Manager) refreshRGB11OnHealthyTip(ctx context.Context) error {
 			ctx = context.Background()
 		}
 		if state.firstAnchor == nil && (state.ReconciliationState == "idle" || state.ReconciliationState == "syncing") {
-			if hits, ok := manager.rgb11MonitorHits(view, pending); ok {
+			sameTip, _ := ctx.Value(rgb11MonitorRefreshKey{}).(bool)
+			if hits, ok := manager.rgb11MonitorHits(view, pending, sameTip); ok {
 				if len(hits.txs)+len(hits.points) == 0 {
 					if state.ReconciliationState == "syncing" {
 						p.setRGB11ReconciliationState("idle")

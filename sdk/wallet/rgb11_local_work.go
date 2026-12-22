@@ -22,7 +22,7 @@ type rgb11SplicePointKey struct{}
 
 // Ordinary tip observations only need the witnesses and seals in flight.
 // A hit selects work; it never authorizes a balance or releases an input.
-func (p *rgb11Manager) rgb11MonitorHits(view *l1AssetView, pending []string) (rgbSelection, bool) {
+func (p *rgb11Manager) rgb11MonitorHits(view *l1AssetView, pending []string, sameTip bool) (rgbSelection, bool) {
 	source, ok := p.evidence.(*indexerBitcoinEvidenceProvider)
 	if !ok || len(view.faults) != 0 {
 		return rgbSelection{}, false
@@ -56,8 +56,8 @@ func (p *rgb11Manager) rgb11MonitorHits(view *l1AssetView, pending []string) (rg
 			spends[e.outputs[0]] = ""
 		}
 	}
-	// An outspend without a txid is ambiguous. Only a previously observed
-	// settled consumer can leave that historical protection unchanged.
+	// At the same tip a still-spent seal without a spender ID stays protected.
+	// A new block must recheck it unless its settled consumer is already known.
 	var hits rgbSelection
 	points := slices.Collect(maps.Keys(spends))
 	for _, point := range pending {
@@ -72,7 +72,7 @@ func (p *rgb11Manager) rgb11MonitorHits(view *l1AssetView, pending []string) (rg
 				break
 			}
 		}
-		if !known {
+		if !sameTip && !known {
 			hits.points = append(hits.points, point)
 			continue
 		}
