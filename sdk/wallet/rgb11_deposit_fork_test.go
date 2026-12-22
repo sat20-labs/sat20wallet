@@ -227,7 +227,7 @@ func testPendingDeposits(t *testing.T, scenario string) {
 }
 
 func TestRGB11DepositFork(t *testing.T) {
-	for _, scenario := range []string{"client-deposit-live", "client-deposit-restart"} {
+	for _, scenario := range []string{"client-deposit-live", "client-deposit-restart", "client-deposit-change", "client-deposit-change-restart"} {
 		t.Run(scenario, func(t *testing.T) { testRGB11SpliceHoldRepair(t, scenario) })
 	}
 }
@@ -235,20 +235,45 @@ func TestRGB11DepositFork(t *testing.T) {
 // Leave the actual contract deposit in the mempool with a projected change
 // output. The independently signed splice-out arrives in the same wallet.
 func pendingForkDeposit(t *testing.T, mgr *Manager, rpc *coreE2EL1Indexer, evidence *rgb11ArchivedSpliceFixtureEvidence,
-	history []l1CarrierPoint, dest string) *RGB11ContractDeposit {
+	history []l1CarrierPoint, dest string, fromChange bool) (*RGB11ContractDeposit, []l1CarrierPoint) {
 	t.Helper()
 	previous := indexer.CHAIN
 	indexer.CHAIN = "testnet"
 	t.Cleanup(func() { indexer.CHAIN = previous })
 	ctx := context.Background()
-	issued, err := mgr.IssueRGB11Asset(ctx, RGB11IssueRequest{Schema: "NIA", Ticker: "SEND", Name: "Deposit fork", Amounts: []uint64{1000}})
+	amount := uint64(1000)
+	if fromChange {
+		amount += 500
+	}
+	issued, err := mgr.IssueRGB11Asset(ctx, RGB11IssueRequest{Schema: "NIA", Ticker: "SEND", Name: "Deposit fork", Amounts: []uint64{amount}})
 	require.NoError(t, err)
 	installRGB11PublicContractFixture(t, mgr, mgr.http.(*rgb11MemoryDKVSHTTP), issued.ContractID)
 	mgr.l2IndexerClient = &IndexerRPCClientMgr{active: rpc}
 	node := setupDepositBridge(t, mgr, seedRGB11Name(t, mgr, issued.AssetName, "SEND"))
+	m := mgr.rgbManager
+	source := issued.OutPoints[0]
+	if fromChange {
+		// The first deposit stays settled below the fork. Its change funds the second.
+		id, err := mgr.DepositWithContract(dest, issued.AssetName.String(), "500", 2)
+		require.NoError(t, err)
+		first, err := m.projectionStore.LoadPendingTransfer(node.deposit.TransferID)
+		require.NoError(t, err)
+		tx, err := decodeRGB11BroadcastTx(first.SignedTx)
+		require.NoError(t, err)
+		block, _ := spliceWitnessBlock(t, evidence.tip, tx, 26)
+		evidence.confirmAt(id, block)
+		history = append(history, block)
+		_, err = mgr.RefreshRGB11State(ctx)
+		require.NoError(t, err)
+		first, err = m.projectionStore.LoadPendingTransfer(first.State.TransferID)
+		require.NoError(t, err)
+		require.Equal(t, "settled", first.State.Status)
+		changes := rgb11PendingChangeOutpoints(first)
+		require.Len(t, changes, 1)
+		source = changes[0]
+	}
 	txid, err := mgr.DepositWithContract(dest, issued.AssetName.String(), "500", 2)
 	require.NoError(t, err)
-	m := mgr.rgbManager
 	_, err = mgr.RefreshRGB11State(ctx)
 	require.NoError(t, err)
 	pending, err := m.projectionStore.LoadPendingTransfer(node.deposit.TransferID)
@@ -256,7 +281,8 @@ func pendingForkDeposit(t *testing.T, mgr *Manager, rpc *coreE2EL1Indexer, evide
 	require.Equal(t, txid, pending.State.WitnessTxID)
 	require.Equal(t, "pending", pending.State.Status)
 	require.Equal(t, "accepted-out-of-band", pending.State.AckStatus)
-	input, err := m.projectionStore.LoadProof(issued.OutPoints[0], issued.AssetName)
+	require.Contains(t, pending.State.InputOutPoints, source)
+	input, err := m.projectionStore.LoadProof(source, issued.AssetName)
 	require.NoError(t, err)
 	require.Equal(t, "spending", input.Status)
 	old := l1CarrierFixturePoint(evidence.tip.Height+1, "pre-fork deposit tip")
@@ -264,7 +290,7 @@ func pendingForkDeposit(t *testing.T, mgr *Manager, rpc *coreE2EL1Indexer, evide
 	checkpoint, err := buildRGB11L1MonitorCheckpoint(tip.point, tip.hashAt)
 	require.NoError(t, err)
 	require.NoError(t, m.saveRGB11L1MonitorCheckpoint(checkpoint))
-	return &node.deposit
+	return &node.deposit, history
 }
 
 func checkDepositFork(t *testing.T, mgr *Manager, rpc *spliceFallbackRPC, splice *rgb11SpliceRecipient,
@@ -337,6 +363,9 @@ func checkDepositFork(t *testing.T, mgr *Manager, rpc *spliceFallbackRPC, splice
 	changes := rgb11PendingChangeOutpoints(settled)
 	require.Len(t, changes, 1)
 	locks := mgr.utxoLockerL1.GetLockedUtxoList()
+	for _, point := range pending.State.InputOutPoints {
+		require.NotContains(t, locks, point, "settled deposit input must not be relocked")
+	}
 	for _, outpoint := range []string{splice.Point, changes[0]} {
 		utxo, err := rpc.e.GetUTXO(outpoint)
 		require.NoError(t, err)

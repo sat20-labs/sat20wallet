@@ -712,6 +712,10 @@ func rgbLocksFromViews(current, candidate *RGB11WalletSnapshot, reasons map[stri
 				}
 			}
 			for outpoint := range group.changeOutpoints {
+				// A later send already owns this change as an input.
+				if successor := inputOwners[outpoint]; successor != "" && successor != reservationID {
+					continue
+				}
 				if plan.Reasons[outpoint] == "" {
 					plan.Reasons[outpoint] = sdkcommon.UtxoLockRGB
 				}

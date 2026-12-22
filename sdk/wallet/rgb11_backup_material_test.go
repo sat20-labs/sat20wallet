@@ -889,12 +889,13 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	if _, err := record.validate(signed); err != nil {
 		t.Fatalf("authentic STP package cannot establish exact B scope: %v", err)
 	}
-	parent := evidence.tip
 	var deposit *RGB11ContractDeposit
 	if depositFork {
 		record.Scope = receiver.localAccountScopeForWallet(receiver.wallet)
-		deposit = pendingForkDeposit(t, receiver, rpc, evidence, fundingHistory, wallet.GetAddress())
+		deposit, fundingHistory = pendingForkDeposit(t, receiver, rpc, evidence, fundingHistory, wallet.GetAddress(),
+			strings.HasPrefix(scenario, "client-deposit-change"))
 	}
+	parent := evidence.tip
 	previousMode := receiver.cfg.Mode
 	defer func() { receiver.cfg.Mode = previousMode }()
 	var monitor *l1CarrierMonitor
@@ -991,7 +992,7 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 		receiver.l1IndexerClient = clients
 		receiver.rgbManager.evidence = newIndexerBitcoinEvidenceProvider(wireRPC)
 		if depositFork {
-			checkDepositFork(t, receiver, wireRPC, record, deposit, scenario == "client-deposit-restart")
+			checkDepositFork(t, receiver, wireRPC, record, deposit, strings.HasSuffix(scenario, "-restart"))
 			return
 		}
 		before := chain.broadcastCount()
