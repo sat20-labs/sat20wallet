@@ -17,6 +17,15 @@ import (
 
 type fullSendEvidence struct{ *rgbHistForkEvidence }
 
+// The production indexer reports consumption without naming the spender.
+func (e fullSendEvidence) GetOutspend(point string) (*rgb11wallet.BitcoinOutspend, error) {
+	spend, err := e.rgbHistForkEvidence.GetOutspend(point)
+	if err != nil || spend == nil {
+		return nil, err
+	}
+	return &rgb11wallet.BitcoinOutspend{Spent: spend.Spent}, nil
+}
+
 func (e fullSendEvidence) spliceTxAbsent(id string) (bool, error) {
 	s, err := e.GetTxStatus(id)
 	return s != nil && !s.Confirmed && !s.InMempool, err
@@ -138,9 +147,12 @@ func TestRGB11FullSendRefresh(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "pending", stored.State.Status)
 		require.Equal(t, pending.ReservationID, stored.ReservationID)
-		lock := sender.utxoLockerL1.GetLockedUtxoList()[source]
-		require.NotNil(t, lock)
-		require.Equal(t, pending.ReservationID, lock.ReservationID)
+		require.Equal(t, pending.SignedTx, stored.SignedTx)
+		locks := sender.utxoLockerL1.GetLockedUtxoList()
+		for _, point := range pending.State.InputOutPoints {
+			require.NotNil(t, locks[point], point)
+			require.Equal(t, pending.ReservationID, locks[point].ReservationID)
+		}
 		require.Zero(t, sender.utxoLockerL1.confirmedCarrierSpends[source])
 	}
 
@@ -150,8 +162,13 @@ func TestRGB11FullSendRefresh(t *testing.T) {
 		chain.hashes[h] = l1CarrierFixturePoint(int64(h), "pending").Hash
 	}
 	evidence.setStatus(txid, rgb11wallet.BitcoinTxStatus{TxID: txid, InMempool: true})
-	require.NoError(t, sender.handleRGB11L1MonitorTick(ctx))
+	db := &rgb11ForkSpliceScanDB{KVDB: sender.db}
+	sender.db = db
+	err = sender.handleRGB11L1MonitorTick(ctx)
+	sender.db = db.KVDB
+	require.NoError(t, err)
 	checkPending()
+	require.Zero(t, db.scans, "ordinary sends must not depend on channel reservations")
 	chain.height = 12
 	chain.hashes[11] = l1CarrierFixturePoint(11, "remined").Hash
 	chain.hashes[12] = l1CarrierFixturePoint(12, "tip").Hash

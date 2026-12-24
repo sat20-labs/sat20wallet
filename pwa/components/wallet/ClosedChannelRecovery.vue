@@ -39,7 +39,10 @@
           <p>{{ $t('walletComponents.newFundingWarning') }}</p>
           <p>{{ $t('walletComponents.duplicateFundingWarning') }}</p>
         </div>
-        <p v-if="optionsReview && !optionsReview.options.canWithdraw">{{ $t('walletComponents.withdrawalUnavailable', { reason: optionsReview.options.withdrawReason }) }}</p>
+        <template v-if="optionsReview && !optionsReview.options.canWithdraw">
+          <p v-if="optionsReview.options.withdrawPending && !optionsReview.options.withdrawReason">{{ $t('walletComponents.states_pending_chain') }}</p>
+          <p v-else>{{ $t('walletComponents.withdrawalUnavailable', { reason: optionsReview.options.withdrawReason }) }}</p>
+        </template>
         <div class="flex flex-wrap gap-2">
           <template v-if="!publicChannel">
             <Button v-if="optionsReview?.options.canReopenExisting" :disabled="acting || !!status" @click="confirmReopen"

@@ -376,6 +376,9 @@ func (p *Manager) retryClosedChannelWithdrawal(id int64, w common.Wallet) error 
 		expected, err = p.prepareClosedWithdrawalCandidate(resv.Channel, canonical, &stored, true)
 	} else {
 		expected, err = p.prepareClosedWithdrawal(resv.Channel, canonical, &stored)
+		if err == errCloseSettlementPending {
+			return nil
+		}
 	}
 	if err != nil {
 		return err

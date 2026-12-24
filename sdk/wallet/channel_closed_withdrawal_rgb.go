@@ -141,6 +141,32 @@ func (p *Manager) prepareRGBClosedWithdrawal(channel *Channel, parent *wire.MsgT
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	childID := recovery.CommitTx.TxID()
+	confirmedChild := ""
+	if pending {
+		status, err := chains.bitcoin.GetTxStatus(childID)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if !validRGB11ObservedTxStatus(status, childID) {
+			return nil, nil, 0, fmt.Errorf("RGB withdrawal child status is unavailable")
+		}
+		if status.InMempool || status.Confirmed {
+			observed, err := chains.bitcoinTx(childID, status.Confirmed)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			if !equalSTPBitcoinTx(observed, recovery.CommitTx) {
+				return nil, nil, 0, fmt.Errorf("RGB withdrawal child differs from its durable signed bytes")
+			}
+			// The exact child already occupies the inputs. Only confirmation
+			// can advance settlement, so do not repeat the unspent preflight.
+			if status.InMempool {
+				return nil, nil, 0, errCloseSettlementPending
+			}
+			confirmedChild = childID
+		}
+	}
 	actual, err := chains.bitcoinTx(parent.TxID(), true)
 	if err != nil || !equalSTPBitcoinTx(actual, parent) {
 		return nil, nil, 0, fmt.Errorf("RGB withdrawal canonical server main changed: %w", err)
@@ -229,18 +255,6 @@ func (p *Manager) prepareRGBClosedWithdrawal(channel *Channel, parent *wire.MsgT
 			return nil, nil, 0, fmt.Errorf("RGB withdrawal does not pay the current client wallet")
 		}
 	}
-	childID := recovery.CommitTx.TxID()
-	confirmedChild := ""
-	if pending && p.GetIndexerRPCClient().IsTxConfirmed(childID) {
-		observed, err := chains.bitcoinTx(childID, true)
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		if !equalSTPBitcoinTx(observed, recovery.CommitTx) {
-			return nil, nil, 0, fmt.Errorf("RGB withdrawal confirmed child differs from its durable signed bytes")
-		}
-		confirmedChild = childID
-	}
 	selected := 0
 	for _, assignment := range pkg.Steps[len(pkg.Steps)-1].Assignments {
 		source, err := rgb11wallet.ChannelFundingFromStep(pkg.Steps[len(pkg.Steps)-1], assignment.OutputIndex, assignment.Amount)
@@ -285,7 +299,7 @@ func (p *Manager) prepareRGBClosedWithdrawal(channel *Channel, parent *wire.MsgT
 		if err != nil || spent == nil {
 			return nil, nil, 0, fmt.Errorf("RGB withdrawal current spend evidence is unavailable: %w", err)
 		}
-		if !spent.Spent && (spent.SpendingTx != "" || confirmedChild != "") {
+		if !spent.Spent && confirmedChild != "" {
 			return nil, nil, 0, fmt.Errorf("RGB withdrawal has contradictory current spend evidence")
 		}
 		indexed, indexErr := p.l1IndexerClient.getIndexedTxOutput(point)
@@ -293,14 +307,8 @@ func (p *Manager) prepareRGBClosedWithdrawal(channel *Channel, parent *wire.MsgT
 			return nil, nil, 0, fmt.Errorf("RGB withdrawal input contains an indexed co-asset")
 		}
 		if spent.Spent {
-			if spent.SpendingTx != childID && (spent.SpendingTx != "" || confirmedChild == "") {
-				return nil, nil, 0, fmt.Errorf("RGB withdrawal parent was spent by another transaction")
-			}
-			// The authoritative input list comes from exact canonical bytes,
-			// not optional/indexer-specific Vin metadata on an outspend row.
-			observed, err := chains.bitcoinTx(childID, false)
-			if err != nil || !equalSTPBitcoinTx(observed, recovery.CommitTx) {
-				return nil, nil, 0, fmt.Errorf("RGB withdrawal observed child differs from its durable signed bytes: %w", err)
+			if confirmedChild == "" {
+				return nil, nil, 0, fmt.Errorf("RGB withdrawal input is spent without a verified child")
 			}
 			continue
 		}

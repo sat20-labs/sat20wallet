@@ -98,7 +98,11 @@ type rgb11Manager struct {
 
 func newRGB11Manager(owner *Manager, database indexer.KVDB, locker *UtxoLocker,
 	evidence rgb11wallet.BitcoinEvidenceProvider) (*rgb11Manager, error) {
-	return openRGB11Scope(owner, database, locker, evidence, newRGB11ScopeStateRegistry(), nil)
+	registry := newRGB11ScopeStateRegistry()
+	if owner != nil {
+		owner.bindAssetIndex(registry)
+	}
+	return openRGB11Scope(owner, database, locker, evidence, registry, nil)
 }
 
 func (p *Manager) newScopedRGB11Manager(account localRGB11Account) (*rgb11Manager, error) {
@@ -1554,22 +1558,19 @@ func (p *indexerBitcoinEvidenceProvider) GetOutspend(outpoint string) (*rgb11wal
 		if err != nil {
 			return nil, err
 		}
-		if item == nil {
-			return nil, fmt.Errorf("Bitcoin outpoint %s has no response", outpoint)
+		if item == nil || item.Outpoint != outpoint || item.Error != "" {
+			return nil, fmt.Errorf("Bitcoin outpoint %s has no valid response", outpoint)
 		}
 		if !item.Exists {
 			return nil, fmt.Errorf("%w: %s", errBTCOutpointAbsent, outpoint)
 		}
-		return &rgb11wallet.BitcoinOutspend{Spent: item.Spent, SpendingTx: item.SpendingTx}, nil
+		return &rgb11wallet.BitcoinOutspend{Spent: item.Spent}, nil
 	}
-	txid, err := p.client.GetUtxoSpentTx(outpoint)
+	spent, err := p.client.IsUtxoSpent(outpoint)
 	if err != nil {
 		return nil, err
 	}
-	if txid == "unknown" {
-		return &rgb11wallet.BitcoinOutspend{Spent: true}, nil
-	}
-	return &rgb11wallet.BitcoinOutspend{Spent: txid != "", SpendingTx: txid}, nil
+	return &rgb11wallet.BitcoinOutspend{Spent: spent}, nil
 }
 
 func (p *indexerBitcoinEvidenceProvider) GetTip() (*rgb11wallet.BitcoinTip, error) {
@@ -4504,13 +4505,13 @@ func (p *rgb11Manager) refreshRGB11State(ctx context.Context, points ...string) 
 	if len(points) == 0 && idle {
 		return &RGB11RefreshResult{}, nil
 	}
-	return p.runRGB11Refresh(ctx, pending, points)
+	return p.runRGB11Refresh(ctx, append(pending, points...))
 }
 
-func (p *rgb11Manager) runRGB11Refresh(ctx context.Context, pending, spliceInputs []string) (result *RGB11RefreshResult, err error) {
+func (p *rgb11Manager) runRGB11Refresh(ctx context.Context, points []string) (result *RGB11RefreshResult, err error) {
 	Log.Debugf("RGB snapshot operation: manager=%d source=refresh phase=begin", p.accountManagementOwner().debugID)
 	opResult, err := p.runRGB11Candidate(ctx, rgb11CandidateOp{
-		kind: rgb11RefreshCandidate, points: append(pending, spliceInputs...), spliceInputs: spliceInputs,
+		kind: rgb11RefreshCandidate, points: points,
 	})
 	if err != nil {
 		var advance *rgb11TxAdvance

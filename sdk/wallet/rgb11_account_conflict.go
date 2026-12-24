@@ -59,8 +59,8 @@ func rgb11SettlementUncertainty(ctx context.Context, settlement *rgb11AccountSet
 // This hook is for conflicting versions of one RGB backup scope, not a
 // generic merger. The existing account importer performs the actual
 // proof/chain revalidation and its atomic reservation update.
-func (p *rgb11AccountManagedDataProvider) mergeConfirmedWitness(catalog AccountManagedDataCatalog, scope string,
-	localRaw, remoteRaw []byte) ([]byte, *rgb11AccountSettlement, error) {
+func (p *rgb11AccountManagedDataProvider) mergeRGB11Recovery(catalog AccountManagedDataCatalog, scope string,
+	baseRaw, localRaw, remoteRaw []byte) ([]byte, *rgb11AccountSettlement, error) {
 	local, localErr := rgb11wallet.DecodeRecoveryPackage(localRaw)
 	remote, remoteErr := rgb11wallet.DecodeRecoveryPackage(remoteRaw)
 	if localErr != nil || remoteErr != nil {
@@ -68,6 +68,15 @@ func (p *rgb11AccountManagedDataProvider) mergeConfirmedWitness(catalog AccountM
 	}
 	useRemote, pending, identical := rgb11wallet.SelectIdenticalWitnessRecovery(local, remote)
 	if !identical {
+		if base, err := rgb11wallet.DecodeRecoveryPackage(baseRaw); err == nil {
+			if merged := rgb11wallet.MergeDirectRecovery(base, local, remote); merged != nil {
+				if merged == remote {
+					return bytes.Clone(remoteRaw), nil, nil
+				}
+				raw, err := rgb11wallet.EncodeRecoveryPackage(merged)
+				return raw, nil, err
+			}
+		}
 		return nil, nil, describeRGB11BackupConflict(local, remote)
 	}
 	accounts, err := p.accountsByScope()

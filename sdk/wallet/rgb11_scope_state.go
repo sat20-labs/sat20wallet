@@ -43,33 +43,23 @@ type rgb11ScopeReconciliation struct {
 }
 
 type rgb11ScopeStateRegistry struct {
-	mu                    sync.RWMutex
-	sendFlights           singleflight.Group
-	assetViewFlights      singleflight.Group
-	ledgers               map[string]*rgbLedger
-	revisions             map[string]uint64
-	patches               map[string]*rgbViewPatch
-	assetViews            map[string]*l1AssetView
-	byPoint, byScript     assetOwners
-	assetGenerations      map[string]uint64
-	assetPublisher        *Manager
-	assetPublishPending   map[string]struct{}
-	assetPublishRunning   bool
-	stpObservedTip        rgbSTPIndexTip
-	stpReconciledTip      rgbSTPIndexTip
-	stpIndexPending       rgbSTPIndexTip
-	stpIndexRunning       bool
-	stpWake               chan<- struct{}
-	stpIndexRoots         map[string]*rgbSTPIndexRoot
-	stpChannels, stpDirty map[string]*Channel
-	stpFunding            assetOwners
-	stpProjectionEpoch    uint64
-	poolSources           rgbPoolSources
-	// The reservation directory follows the manager maps under Manager.mutex.
-	closeWork               map[int64]*ClosingReservation
-	spliceWork              map[int64]*SplicingReservation
-	forceSettleReady        map[[32]byte]rgbForceCloseReady
-	spliceSettleReady       map[[32]byte]rgbSpliceReadyAt
+	mu                      sync.RWMutex
+	sendFlights             singleflight.Group
+	assetViewFlights        singleflight.Group
+	ledgers                 map[string]*rgbLedger
+	revisions               map[string]uint64
+	patches                 map[string]*rgbViewPatch
+	assetViews              map[string]*l1AssetView
+	byPoint, byScript       assetOwners
+	assetGenerations        map[string]uint64
+	assetPublisher          *Manager
+	assetPublishPending     map[string]struct{}
+	assetPublishRunning     bool
+	projectionEpoch         uint64
+	evidence                rgbAssetEvidence
+	onPoint                 func(string)
+	onReady                 func()
+	onView                  func(string, *l1AssetView)
 	states                  map[string]rgb11ScopeBackupState
 	reconciliations         map[string]*rgb11ScopeReconciliation
 	retryDelay              time.Duration
@@ -82,9 +72,6 @@ type rgb11ScopeStateRegistry struct {
 
 func newRGB11ScopeStateRegistry() *rgb11ScopeStateRegistry {
 	return &rgb11ScopeStateRegistry{
-		closeWork: make(map[int64]*ClosingReservation), spliceWork: make(map[int64]*SplicingReservation),
-		stpIndexRoots: make(map[string]*rgbSTPIndexRoot), stpFunding: make(assetOwners),
-		stpChannels: make(map[string]*Channel), stpDirty: make(map[string]*Channel),
 		ledgers: make(map[string]*rgbLedger), revisions: make(map[string]uint64), patches: make(map[string]*rgbViewPatch),
 		assetViews: make(map[string]*l1AssetView), byPoint: make(assetOwners), byScript: make(assetOwners),
 		assetGenerations: make(map[string]uint64),
@@ -206,13 +193,13 @@ func (r *rgb11ScopeStateRegistry) invalidateColdViewLocked(key string) {
 	r.queueAssetPublishLocked(key)
 	// A cold check can finish after channel installation and advance the
 	// projection epoch while the first local index is being prepared.
-	if state := r.states[key]; state.coldStartup == 0 && state.ColdCarrierCheck == "" {
-		r.wakeSTPIndexLocked()
+	if state := r.states[key]; state.coldStartup == 0 && state.ColdCarrierCheck == "" && !r.stopping && r.onReady != nil {
+		r.onReady()
 	}
 }
 
 func (r *rgb11ScopeStateRegistry) retireAssetViewLocked(key string) uint64 {
-	r.stpProjectionEpoch++
+	r.projectionEpoch++
 	if d := r.patches[key]; d != nil {
 		r.linkView(key, d.base, false)
 		delete(r.patches, key)

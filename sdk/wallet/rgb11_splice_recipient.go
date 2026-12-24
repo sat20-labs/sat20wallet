@@ -903,7 +903,7 @@ func (p *rgb11Manager) matchArchivedSpliceWitness(proof *rgb11wallet.AllocationP
 // A displaced archived receipt retains verified ownership even if the
 // indexer can no longer read its producer. A receipt is not evidence that
 // the outpoint currently exists, is unspent, or belongs to the new branch.
-func (p *rgb11Manager) hasDisplacedSplice(proof *rgb11wallet.AllocationProof) (displaced, reappeared bool, err error) {
+func (owner *Manager) displacedRGB(p *rgb11Manager, proof *rgb11wallet.AllocationProof) (displaced, reappeared bool, err error) {
 	key := rgb11SpliceRecipientCompleteKey(proof.OutPoint)
 	raw, err := p.Manager.db.Read(key)
 	if errors.Is(err, indexer.ErrKeyNotFound) {
@@ -932,7 +932,6 @@ func (p *rgb11Manager) hasDisplacedSplice(proof *rgb11wallet.AllocationProof) (d
 		// failure, even when its old block is outside the retained window.
 		return true, false, nil
 	}
-	owner := p.accountManagementOwner()
 	owner.l1CarrierFrontierMu.Lock()
 	defer owner.l1CarrierFrontierMu.Unlock()
 	if !owner.IsServerMode() {
@@ -1167,7 +1166,7 @@ func (p *rgb11Manager) publishObservedSpliceReceipt(ctx context.Context, before 
 		snapshot: &candidate, recoveryEpoch: badge.epoch, spendObservation: badge.observation,
 		localObservation: true, checkEvidence: ctx.Err, lockReasons: reasons,
 		preserveFaults: true, faults: local.Faults,
-		spliceReanchors: map[string]rgbSpliceReanchor{proof.OutPoint: {
+		receiptUpdates: rgbReceiptUpdates{proof.OutPoint: {
 			archive: archive, mined: *badge.requireMined, witness: badge.minedWitness, core: badge,
 		}},
 	}

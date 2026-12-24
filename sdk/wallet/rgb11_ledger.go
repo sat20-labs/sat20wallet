@@ -1,7 +1,6 @@
 package wallet
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -18,7 +17,7 @@ import (
 type rgbLedger struct {
 	rows                                      map[string]rgbEdge
 	byPoint, byTx, byRequest, byHash          assetOwners
-	byMessage, byOwner, byWithdrawal          assetOwners
+	byMessage, byOwner, byExternalKey         assetOwners
 	outbound                                  map[string]bool
 	active, uncertain, proxy, sends, invoices map[string]bool
 	blocks                                    map[int64]rgbBlock
@@ -26,7 +25,7 @@ type rgbLedger struct {
 	unplaced                                  map[string]bool
 	spentBy                                   map[string]string
 	spending                                  map[string]string // scoped proof key -> retired carrier
-	privateSplices                            map[string]string // committed private splice input -> exact consumer
+	signedSpends                              map[string]string // committed signed input -> exact consumer
 }
 type rgbBlock struct {
 	hash         string
@@ -35,15 +34,15 @@ type rgbBlock struct {
 type rgbEdge struct {
 	inputs, outputs, hashes                        []string
 	tx, request, script, message, direction, owner string
-	withdrawal                                     string
+	externalKey                                    string
 	min, depth                                     int64
 	status                                         string
 }
 
-func newRGBLedger(records []rgb11wallet.SnapshotRecord) (*rgbLedger, error) {
+func newRGBLedger(records []rgb11wallet.SnapshotRecord, adapter rgbAssetEvidence) (*rgbLedger, error) {
 	l := &rgbLedger{
 		rows: make(map[string]rgbEdge), outbound: make(map[string]bool),
-		byOwner: make(assetOwners), byMessage: make(assetOwners), byWithdrawal: make(assetOwners),
+		byOwner: make(assetOwners), byMessage: make(assetOwners), byExternalKey: make(assetOwners),
 		byPoint: make(assetOwners), byTx: make(assetOwners), byHash: make(assetOwners), byRequest: make(assetOwners),
 		active: make(map[string]bool), uncertain: make(map[string]bool), proxy: make(map[string]bool),
 		sends: make(map[string]bool), invoices: make(map[string]bool),
@@ -52,7 +51,7 @@ func newRGBLedger(records []rgb11wallet.SnapshotRecord) (*rgbLedger, error) {
 	}
 	points := make(map[string]bool)
 	for _, row := range records {
-		if err := l.replace(row.Key, row.Value, points); err != nil {
+		if err := l.replace(row.Key, row.Value, points, adapter); err != nil {
 			return nil, err
 		}
 	}
@@ -70,8 +69,8 @@ func (l *rgbLedger) link(key string, e rgbEdge, add bool, points map[string]bool
 	if e.owner != "" {
 		l.byOwner.set(e.owner, key, add)
 	}
-	if e.withdrawal != "" {
-		l.byWithdrawal.set(e.withdrawal, key, add)
+	if e.externalKey != "" {
+		l.byExternalKey.set(e.externalKey, key, add)
 	}
 	if e.message != "" {
 		l.byMessage.set(e.message, key, add)
@@ -94,7 +93,7 @@ func (l *rgbLedger) link(key string, e rgbEdge, add bool, points map[string]bool
 	}
 }
 
-func (l *rgbLedger) replace(key string, value []byte, points map[string]bool) error {
+func (l *rgbLedger) replace(key string, value []byte, points map[string]bool, adapter rgbAssetEvidence) error {
 	if old, ok := l.rows[key]; ok {
 		l.link(key, old, false, points)
 		delete(l.rows, key)
@@ -149,10 +148,8 @@ func (l *rgbLedger) replace(key string, value []byte, points map[string]bool) er
 			j := journals[0]
 			s = &j.State
 			e.owner = j.ReservationID
-			if j.ChannelSend != nil && s.Direction == "send" {
-				// Only paired contract requests carry a withdrawal identity.
-				// Resume rechecks the durable pending record before proceeding.
-				e.withdrawal, _ = rgb11WithdrawalRequestIdentity(j.ChannelSend.MoreData)
+			if adapter != nil {
+				e.externalKey = adapter.transferKey(j)
 			}
 			e.hashes = []string{j.RecipientObjectHash, j.LocalObjectHash}
 			for _, c := range j.PreservedChanges {
@@ -258,7 +255,7 @@ type rgbSelection struct {
 	points, txs, requests, transfers, hashes, keys []string
 	refresh                                        bool
 	fork                                           *RGB11L1ReorgEvent
-	clientForkSplices                              *rgb11ForkSplices
+	bindings                                       *rgbWitnessSet
 }
 
 func (s *rgbSelection) addState(t *rgb11wallet.TransferState) {
@@ -429,7 +426,7 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 		if _, err := rgb11wallet.SplitLocalProjection(rows); err != nil {
 			return nil, err
 		}
-		l, err = newRGBLedger(rows)
+		l, err = newRGBLedger(rows, r.evidence)
 		if err != nil {
 			return nil, err
 		}
@@ -444,7 +441,7 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 		r.mu.Unlock()
 	}
 	r.mu.RLock()
-	clientFork := s.clientForkSplices != nil && s.fork != nil
+	clientFork := s.bindings != nil && s.fork != nil
 	if clientFork {
 		l = r.ledgers[scope]
 		if l == nil || r.revisions[scope] != rev {
@@ -458,16 +455,16 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 	if clientFork {
 		// The exact committed private spend is known even if its independent
 		// reservation record can no longer be read. Keep that work explicit.
-		for point, tx := range l.privateSplices {
+		for point, tx := range l.signedSpends {
 			if l.spentBy[point] != tx || l.locations[tx] <= s.fork.verifiedHeight() {
 				continue
 			}
 			for key := range l.byPoint[point] {
 				if l.spending[key] == point {
-					if s.clientForkSplices.committed == nil {
-						s.clientForkSplices.committed = make(map[string]string)
+					if s.bindings.committed == nil {
+						s.bindings.committed = make(map[string]string)
 					}
-					s.clientForkSplices.committed[point] = tx
+					s.bindings.committed[point] = tx
 					s.points = append(s.points, point)
 					break
 				}
@@ -479,22 +476,13 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 	}
 	keys, requests := l.selectRows(s, false)
 	generation := r.assetGenerations[scope]
-	hasOutput := false
-	if clientFork {
-		for key := range keys {
-			if _, exists := l.rows[key]; exists && strings.HasPrefix(key, "output-") {
-				hasOutput = true
-				break
-			}
-		}
-	}
 	r.mu.RUnlock()
 	if clientFork {
 		retired, err := p.rgb11ForkRetiredProofs(l, keys, s.fork.verifiedHeight())
 		if err != nil {
 			return nil, err
 		}
-		if hasOutput || len(retired) != 0 || len(s.clientForkSplices.committed) != 0 {
+		if r.evidence != nil && (len(retired) != 0 || len(s.bindings.committed) != 0) {
 			// Locate signed witnesses for the eventual window, not just its
 			// original keys. This RAM-only superset does not read or edit any
 			// extra projection record. Only proved points enter the window.
@@ -502,22 +490,21 @@ func (p *rgb11Manager) readRGBWindow(id string, s rgbSelection) (*RGB11WalletSna
 			lookup := keys
 			if len(retired) != 0 {
 				potential := s
-				potential.points = append(slices.Clone(s.points), slices.Collect(maps.Keys(rgb11RetiredSplicePoints(retired)))...)
+				potential.points = append(slices.Clone(s.points), slices.Collect(maps.Keys(rgbRetiredPoints(retired)))...)
 				lookup, _ = l.selectRows(potential, false)
 			}
-			txids := make(map[string]bool)
+			selected := make(map[string]bool)
 			for key := range lookup {
-				if id := l.rows[key].tx; id != "" {
-					txids[id] = true
+				if point, ok := strings.CutPrefix(key, "output-"); ok {
+					selected[point] = keys[key]
 				}
 			}
 			r.mu.RUnlock()
 			// The existing signed-reservation scan stays off the read gate.
 			// Pin the same scoped generation before reading any new points.
-			account := p.scopeAccount()
 			release()
 			release = nil
-			points, err := p.loadRGB11ForkSplices(account, keys, lookup, txids, retired, s.clientForkSplices)
+			points, err := r.evidence.bindRGBSpends(p, selected, retired, s.bindings)
 			if err != nil {
 				return nil, err
 			}
@@ -649,8 +636,8 @@ func (p *rgb11Manager) rgbIndexedTransfers(kind, id string) ([]*rgb11wallet.Tran
 		maps.Copy(keys, l.proxy)
 	case "outbound":
 		maps.Copy(keys, l.outbound)
-	case "withdrawal":
-		add(l.byWithdrawal[id])
+	case "externalKey":
+		add(l.byExternalKey[id])
 	case "message":
 		add(l.byMessage[id])
 	case "point":
@@ -685,35 +672,6 @@ type rgbSpendBlockKey struct{}
 type rgbSpendBlock struct {
 	block     l1CarrierPoint
 	consumers map[string]string
-}
-
-type rgb11PrivateSpliceSpendKey struct{}
-
-// Reuse the normal scoped fork index after the exact original wallet splice
-// and its carrier marker actually committed. This callback does no I/O.
-func (p *rgb11Manager) committedRGB11PrivateSplice(ctx context.Context, local *rgb11ResolvedRecoveryProjection,
-	plan *rgb11LockPlan) *rgbSpendBlock {
-	splice, _ := ctx.Value(rgb11PrivateSpliceSpendKey{}).(*rgb11SpliceInEvidence)
-	if splice == nil || len(local.clientSpends) == 0 || len(plan.ConfirmedMarkers) == 0 {
-		return nil
-	}
-	locker := p.Manager.utxoLockerL1
-	locker.mutex.RLock()
-	defer locker.mutex.RUnlock()
-	var spend *rgbSpendBlock
-	for point := range splice.sources {
-		at := local.clientSpends[point]
-		if !at.valid() || plan.ConfirmedMarkers[point] != at.Height || locker.confirmedCarrierSpends[point] != at.Height {
-			continue
-		}
-		if spend == nil {
-			spend = &rgbSpendBlock{block: at, consumers: make(map[string]string)}
-		}
-		if spend.block == at {
-			spend.consumers[point] = splice.txid
-		}
-	}
-	return spend
 }
 
 // These are lookup hints only. A block proves the exact Bitcoin spend. It
@@ -765,13 +723,13 @@ func (l *rgbLedger) recordBlock(stage *rgb11SnapshotReservations) {
 		}
 		if tx != "" {
 			l.spentBy[point] = tx
-			if stage.privateSplice {
-				if l.privateSplices == nil {
-					l.privateSplices = make(map[string]string)
+			if stage.signedSpend {
+				if l.signedSpends == nil {
+					l.signedSpends = make(map[string]string)
 				}
-				l.privateSplices[point] = tx
-			} else if l.privateSplices[point] != tx {
-				delete(l.privateSplices, point)
+				l.signedSpends[point] = tx
+			} else if l.signedSpends[point] != tx {
+				delete(l.signedSpends, point)
 			}
 			groups[tx] = append(groups[tx], point)
 		}
@@ -812,4 +770,26 @@ func (l *rgbLedger) selectFork(s *rgbSelection) {
 			}
 		}
 	}
+}
+
+type rgbSignedInput struct {
+	asset   indexer.AssetName
+	receipt string
+	txid    string
+}
+
+type rgbWitnessSet struct {
+	before    *rgb11L1MonitorCheckpoint
+	committed map[string]string // already authenticated in the warm commit callback
+	inputs    map[string][]rgbSignedInput
+	witnesses map[string][]byte
+}
+
+func rgbRetiredPoints(retired map[string]int64) map[string]bool {
+	points := make(map[string]bool, len(retired))
+	for key := range retired {
+		point, _, _ := strings.Cut(strings.TrimPrefix(key, "proof-"), "-")
+		points[point] = true
+	}
+	return points
 }

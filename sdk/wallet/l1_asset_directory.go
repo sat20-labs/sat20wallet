@@ -28,7 +28,9 @@ func (r *rgb11ScopeStateRegistry) linkView(key string, view *l1AssetView, add bo
 	}
 	for point := range view.points {
 		r.byPoint.set(point, key, add)
-		r.touchFunding(point)
+		if r.onPoint != nil {
+			r.onPoint(point)
+		}
 	}
 	view.index.Scripts(func(script string) { r.byScript.set(script, key, add) })
 }

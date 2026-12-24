@@ -64,7 +64,6 @@ type posPWAL1Transaction struct {
 
 type posPWAL1Spend struct {
 	txid string
-	vin  uint32
 }
 
 type posPWAL1Snapshot struct {
@@ -444,9 +443,9 @@ func (f *posPWAL1Indexer) submit(raws []string, commit bool) ([]*indexerwire.TxT
 		if commit {
 			f.assets = assets
 		}
-		for i, in := range tx.TxIn {
+		for _, in := range tx.TxIn {
 			point := in.PreviousOutPoint.String()
-			spent[point] = posPWAL1Spend{txid: id, vin: uint32(i)}
+			spent[point] = posPWAL1Spend{txid: id}
 			if commit {
 				f.spent[point] = spent[point]
 			}
@@ -1141,23 +1140,15 @@ func (f *posPWAL1Indexer) bitcoinEvidenceLocked(w http.ResponseWriter, r *http.R
 			data = append(data, item)
 		}
 		posPWAL1JSON(w, indexerwire.BitcoinRawTxResp{BaseResp: ok, Data: data})
-	case "/v3/bitcoin/outspends/batch", "/v3/bitcoin/utxos/status":
+	case "/v3/bitcoin/utxos/status":
 		var req indexerwire.BitcoinOutpointsReq
 		if err := posPWAL1Decode(r, &req); err != nil {
 			posPWAL1Error(w, err)
 			return
 		}
-		outspends := make([]*indexerwire.BitcoinOutspend, 0, len(req.Outpoints))
 		utxos := make([]*indexerwire.BitcoinUTXOStatus, 0, len(req.Outpoints))
 		for _, point := range req.Outpoints {
 			output, spend := f.outputs[point], f.spent[point]
-			outspend := &indexerwire.BitcoinOutspend{Outpoint: point, Exists: output != nil, Spent: spend.txid != ""}
-			// Only the mempool has a spender lookup; confirmed history remains
-			// in the internal ledger without leaking txid/vin through this API.
-			if tx := f.transactions[spend.txid]; tx != nil && tx.height < 0 {
-				outspend.SpendingTx, outspend.Vin = spend.txid, spend.vin
-			}
-			outspends = append(outspends, outspend)
 			item := &indexerwire.BitcoinUTXOStatus{Outpoint: point, Exists: output != nil, Unspent: output != nil && spend.txid == ""}
 			if output != nil {
 				item.Value, item.PkScript = output.Value(), hex.EncodeToString(output.OutValue.PkScript)
@@ -1169,11 +1160,7 @@ func (f *posPWAL1Indexer) bitcoinEvidenceLocked(w http.ResponseWriter, r *http.R
 			}
 			utxos = append(utxos, item)
 		}
-		if path == "/v3/bitcoin/outspends/batch" {
-			posPWAL1JSON(w, indexerwire.BitcoinOutspendsResp{BaseResp: ok, Data: outspends})
-		} else {
-			posPWAL1JSON(w, indexerwire.BitcoinUTXOStatusResp{BaseResp: ok, Data: utxos})
-		}
+		posPWAL1JSON(w, indexerwire.BitcoinUTXOStatusResp{BaseResp: ok, Data: utxos})
 	case "/v3/bitcoin/utxos/by-scripts":
 		var req indexerwire.BitcoinScriptsReq
 		if err := posPWAL1Decode(r, &req); err != nil {
@@ -1262,17 +1249,20 @@ func TestPOSPWAL1IndexerPreservesRealSignedTransactionAndAssetFlow(t *testing.T)
 	get("/btc/block/blockhash/1", &gap)
 	require.NotZero(t, gap.Code)
 
-	var outspends indexerwire.BitcoinOutspendsResp
-	post("/v3/bitcoin/outspends/batch", indexerwire.BitcoinOutpointsReq{Outpoints: []string{point}}, &outspends)
-	require.Zero(t, outspends.Code)
-	require.Len(t, outspends.Data, 1)
-	require.True(t, outspends.Data[0].Exists)
-	require.False(t, outspends.Data[0].Spent)
-	require.Empty(t, outspends.Data[0].SpendingTx)
-	spender, err := f.assets.GetUtxoSpentTx(point)
+	checkUnspent := func(want bool) {
+		t.Helper()
+		var status indexerwire.BitcoinUTXOStatusResp
+		post("/v3/bitcoin/utxos/status", indexerwire.BitcoinOutpointsReq{Outpoints: []string{point}}, &status)
+		require.Zero(t, status.Code)
+		require.Len(t, status.Data, 1)
+		require.True(t, status.Data[0].Exists)
+		require.Equal(t, want, status.Data[0].Unspent)
+	}
+	checkUnspent(true)
+	spent, err := f.assets.IsUtxoSpent(point)
 	require.NoError(t, err)
-	require.Empty(t, spender)
-	_, err = f.assets.GetUtxoSpentTx(tx.TxID() + ":0")
+	require.False(t, spent)
+	_, err = f.assets.IsUtxoSpent(tx.TxID() + ":0")
 	require.ErrorContains(t, err, "does not exist", "the signed transaction has not been broadcast yet")
 
 	// A rejected signature must not consume funding or manufacture a balance.
@@ -1301,14 +1291,10 @@ func TestPOSPWAL1IndexerPreservesRealSignedTransactionAndAssetFlow(t *testing.T)
 	require.True(t, exists)
 	require.Equal(t, encode(tx), encode(stored))
 
-	post("/v3/bitcoin/outspends/batch", indexerwire.BitcoinOutpointsReq{Outpoints: []string{point}}, &outspends)
-	require.Zero(t, outspends.Code)
-	require.Len(t, outspends.Data, 1)
-	require.True(t, outspends.Data[0].Exists && outspends.Data[0].Spent)
-	require.Equal(t, tx.TxID(), outspends.Data[0].SpendingTx, "mempool spender must remain available")
-	spender, err = f.assets.GetUtxoSpentTx(point)
+	checkUnspent(false)
+	spent, err = f.assets.IsUtxoSpent(point)
 	require.NoError(t, err)
-	require.Equal(t, tx.TxID(), spender)
+	require.True(t, spent)
 
 	var batch indexerwire.TxOutputListRespV3
 	post("/v3/utxos/info", indexerwire.UtxosReq{Utxos: []string{point, tx.TxID() + ":0"}}, &batch)
@@ -1334,24 +1320,12 @@ func TestPOSPWAL1IndexerPreservesRealSignedTransactionAndAssetFlow(t *testing.T)
 	get("/btc/block/bestblockhash", &previous)
 	require.Zero(t, previous.Code)
 	require.Equal(t, []string{tx.TxID()}, f.ConfirmPending())
-	outspends = indexerwire.BitcoinOutspendsResp{}
-	post("/v3/bitcoin/outspends/batch", indexerwire.BitcoinOutpointsReq{Outpoints: []string{point}}, &outspends)
-	require.Zero(t, outspends.Code)
-	require.Len(t, outspends.Data, 1)
-	require.True(t, outspends.Data[0].Exists && outspends.Data[0].Spent)
-	require.Empty(t, outspends.Data[0].SpendingTx, "confirmed spender identity must not leak through the indexer")
-	require.Zero(t, outspends.Data[0].Vin)
-	spender, err = f.assets.GetUtxoSpentTx(point)
+	checkUnspent(false)
+	spent, err = f.assets.IsUtxoSpent(point)
 	require.NoError(t, err)
-	require.Equal(t, "unknown", spender, "confirmed spend must not become unspent")
+	require.True(t, spent, "confirmed spend must not become unspent")
 	require.Equal(t, tx.TxID(), f.spent[point].txid, "internal Bitcoin spent ledger must survive confirmation")
 	require.Equal(t, tx.TxID(), f.assets.Network.UtxoUsed[point], "internal asset spent ledger must survive confirmation")
-	var spentStatus indexerwire.BitcoinUTXOStatusResp
-	post("/v3/bitcoin/utxos/status", indexerwire.BitcoinOutpointsReq{Outpoints: []string{point}}, &spentStatus)
-	require.Zero(t, spentStatus.Code)
-	require.Len(t, spentStatus.Data, 1)
-	require.True(t, spentStatus.Data[0].Exists)
-	require.False(t, spentStatus.Data[0].Unspent)
 	first, exists = f.Output(tx.TxID() + ":0")
 	require.True(t, exists)
 	require.NotEqual(t, uint64(indexercommon.INVALID_ID), first.UtxoId)

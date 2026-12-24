@@ -54,7 +54,6 @@ var errRGB11TipAdvanced = errors.New("Bitcoin chain advanced during RGB11 refres
 type rgb11CandidateOp struct {
 	kind            rgb11CandidateKind
 	points          []string
-	spliceInputs    []string
 	requestID       string
 	raw             []byte
 	expectedTxID    string
@@ -109,6 +108,7 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 		}
 		var current *RGB11WalletSnapshot
 		fork, _ := ctx.Value(rgb11ReplayKey{}).(*RGB11L1ReorgEvent)
+		branch, _ := ctx.Value(rgb11ForkCommitKey{}).(*rgb11ForkCommit)
 		if firstAnchor != nil || fork == nil && (ctx.Value(rgb11ReplayKey{}) != nil || ctx.Value(rgb11RecoveryAnchorKey{}) != nil) {
 			current, err = p.readRGB11Local(walletID)
 		} else {
@@ -119,6 +119,11 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 			if point, ok := ctx.Value(rgb11SplicePointKey{}).(string); ok {
 				seed.points = []string{point}
 				seed.refresh = false
+			}
+			if branch != nil {
+				branch.bindings = rgbWitnessSet{before: branch.before}
+				branch.spends = make(map[string]*rgb11wallet.BitcoinTxStatus)
+				seed.bindings = &branch.bindings
 			}
 			seed.addRaw(op.raw)
 			current, err = p.readRGBWindow(walletID, seed)
@@ -134,15 +139,18 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 		if op.kind == rgb11RefreshCandidate {
 			selection = newRGB11LocalWork(ctx)
 			if selection != nil {
-				selection.spliceInputs = op.spliceInputs
 				for _, point := range op.points {
 					selection.points[point] = true
 				}
 			}
 		}
-		if op.kind == rgb11RefreshCandidate && (ctx.Value(rgb11RecoveryAnchorKey{}) != nil || firstAnchor != nil || monitor && attempt > 0) {
+		if op.kind == rgb11RefreshCandidate && (ctx.Value(rgb11RecoveryAnchorKey{}) != nil || branch != nil || firstAnchor != nil || monitor && attempt > 0) {
 			// A retry starts a new window and must never reuse stale facts.
 			facts := newRGB11CandidateEvidence(p.evidence)
+			if branch != nil {
+				facts.pairedTx = true
+				facts.observedTip = &rgb11wallet.BitcoinTip{Height: branch.after.Tip.Height, BlockHash: branch.after.Tip.Hash}
+			}
 			if advance != nil {
 				status := advance.status
 				facts.statuses[status.TxID] = &status
@@ -205,7 +213,7 @@ func (p *rgb11Manager) runRGB11Candidate(ctx context.Context,
 			// Only an identical refresh candidate can reuse this attempt's
 			// resolution. Publication still rechecks chain evidence and the
 			// local baseline before atomically committing the fresh lock plan.
-			if selection.idle() {
+			if selection.idle() && branch == nil {
 				result.resolved = current
 				return result, nil
 			}

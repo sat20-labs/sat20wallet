@@ -752,7 +752,7 @@ func (p *rgb11Manager) rgb11ReceiveReservationUsed(requestID string) (bool, erro
 type rgb11SnapshotReservations struct {
 	projection            *committedProjection
 	spent                 *rgbSpendBlock
-	privateSplice         bool
+	signedSpend           bool
 	observedTx            map[string]*rgb11wallet.BitcoinTxStatus
 	spendPoints           map[string]int64
 	localMutation         bool
@@ -1319,7 +1319,7 @@ func (p *rgb11Manager) importRGB11ReservationSnapshotWithMutation(ctx context.Co
 			}
 			if committed && stage.spent == nil && local != nil && lockPlan != nil && p.Manager.utxoLockerL1 != nil {
 				stage.spent = p.committedRGB11PrivateSplice(ctx, local, lockPlan)
-				stage.privateSplice = stage.spent != nil
+				stage.signedSpend = stage.spent != nil
 			}
 			if releaseFirstCatalog != nil {
 				releaseFirstCatalog()

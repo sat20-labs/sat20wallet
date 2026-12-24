@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"bytes"
+	"context"
 
 	"crypto/sha256"
 	"errors"
@@ -830,4 +831,67 @@ func (p *rgb11Manager) signRGB11OrdinaryBatch(batch []*rgb11wallet.PendingTransf
 		item.SignedTx = append([]byte(nil), raw.Bytes()...)
 	}
 	return p.projectionStore.CompareAndSavePendingTransferStates(baseline, batch)
+}
+
+// Ordinary sends have one RGB commitment followed only by payment and
+// change outputs. A delivery acknowledgement by itself is not an authority
+// for an extra commitment or a channel-controlled input.
+func ordinaryRGBReplay(row *rgb11wallet.PendingTransfer, tx *wire.MsgTx) bool {
+	s := &row.State
+	if row.ChannelSend != nil || !rgb11ChainPendingSend(s) || s.Status == rgb11StatusBroadcastAttempted ||
+		len(s.BatchTransferIDs) == 0 || s.BatchTransferIDs[0] != s.TransferID ||
+		len(tx.TxOut) < 2 || !txscript.IsNullData(tx.TxOut[0].PkScript) {
+		return false
+	}
+	for _, out := range tx.TxOut[1:] {
+		if out.Value <= 0 || txscript.IsUnspendable(out.PkScript) {
+			return false
+		}
+	}
+	return rgbDeliveryReady(row) || !s.AddressMode && s.TransportMode == "out-of-band" &&
+		s.AckStatus == "accepted-out-of-band" && s.BatchSize == 1 && len(s.BatchTransferIDs) == 1
+}
+
+// At most one attempt per accepted tip. No signing, coin selection or
+// replacement. Always re-read the durable intent under the existing pin.
+func (owner *Manager) resumeRGBSends(ctx context.Context, p *rgb11Manager) {
+	source, ok := p.evidence.(*indexerBitcoinEvidenceProvider)
+	if !ok || owner.IsServerMode() || p.checkRGB11OperationAccess(rgb11ManagedOperationContinue) != nil {
+		return
+	}
+	states, err := p.rgbIndexedTransfers("active", "")
+	if err != nil {
+		return
+	}
+	for _, s := range states {
+		if !rgb11ChainPendingSend(s) || s.Status == rgb11StatusBroadcastAttempted ||
+			len(s.BatchTransferIDs) == 0 || s.BatchTransferIDs[0] != s.TransferID {
+			continue
+		}
+		row, err := p.projectionStore.ReadPendingTransferRecord(s.TransferID)
+		if err != nil || row.ChannelSend != nil || row.State.WitnessTxID != s.WitnessTxID {
+			continue
+		}
+		if absent, err := source.spliceTxAbsent(s.WitnessTxID); err != nil || !absent {
+			continue
+		}
+		if ctx.Err() != nil || p.checkRGB11OperationAccess(rgb11ManagedOperationContinue) != nil {
+			continue
+		}
+		tx, err := decodeRGB11BroadcastTx(row.SignedTx)
+		if err != nil || !tx.HasWitness() || tx.TxID() != s.WitnessTxID || !ordinaryRGBReplay(row, tx) {
+			continue
+		}
+		release, err := p.pinRGB11Replay(row, tx)
+		if err != nil {
+			continue
+		}
+		id, err := source.Broadcast(row.SignedTx)
+		release()
+		if err != nil {
+			Log.Warnf("RGB original send replay failed: %v", err)
+		} else if id != row.State.WitnessTxID {
+			Log.Warnf("RGB original send replay returned an unexpected txid")
+		}
+	}
 }

@@ -93,7 +93,7 @@ func newConflictCore(t *testing.T) *conflictCoins {
 	dir := t.TempDir()
 	args := []string{"-regtest", "-datadir=" + dir, fmt.Sprintf("-rpcport=%d", port)}
 	core := exec.Command("bitcoind", append(args, "-server=1", "-listen=0", "-connect=0", "-dnsseed=0",
-		"-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1", "-txindex=1", "-txospenderindex=1", "-fallbackfee=0.0002")...)
+		"-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1", "-txindex=1", "-fallbackfee=0.0002", "-unsafesqlitesync=1")...)
 	require.NoError(t, core.Start())
 	t.Cleanup(func() {
 		_ = core.Process.Signal(os.Interrupt)
@@ -282,6 +282,13 @@ func newRGB11ChainConflict(t *testing.T, restore bool) *rgb11ChainConflict {
 	status, err := evidence.GetTxStatus(txid)
 	require.NoError(t, err)
 	require.True(t, status.InMempool)
+	if !restore {
+		// Exercise a send whose change was already observed in the mempool.
+		_, err = sender.RefreshRGB11State(t.Context())
+		require.NoError(t, err)
+		f.pending = f.journal(t)
+		require.Equal(t, "pending", f.pending.State.Status)
+	}
 	f.before = f.snapshot(t)
 
 	tip := func() RGB11L1ChainPoint {
@@ -300,15 +307,31 @@ func newRGB11ChainConflict(t *testing.T, restore bool) *rgb11ChainConflict {
 	for point := range f.originals {
 		spend, err := evidence.GetOutspend(point)
 		require.NoError(t, err)
-		require.True(t, spend.Spent && spend.SpendingTx == f.rival.TxID())
+		require.True(t, spend.Spent)
+		require.Empty(t, spend.SpendingTx)
+		mined, ok := verifyRGB11ExpectedSpend(evidence, point, f.rival.TxID())
+		require.True(t, ok)
+		require.Equal(t, old, mined.BlockHash)
 	}
 	result, err := sender.RefreshRGB11State(t.Context())
-	require.ErrorIs(t, err, ErrRGB11Inconsistent)
+	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Equal(t, 1, result.Conflicted)
+	require.Zero(t, result.Conflicted)
+	require.Equal(t, 1, result.Unresolved)
 	state := f.journal(t).State
-	require.Equal(t, "conflicted", state.Status)
-	require.Equal(t, "invalidated", state.AckStatus)
+	require.Equal(t, f.pending.State.Status, state.Status)
+	require.Equal(t, f.pending.State.AckStatus, state.AckStatus)
+	f.assertProtected(t)
+	f.assertImmutable(t)
+	amount, err := sender.GetRGB11AssetBalance(&f.asset)
+	require.NoError(t, err)
+	require.Zero(t, amount.Sign())
+	m := sender.rgbManager
+	require.NoError(t, m.saveRGB11L1MonitorCheckpoint(checkpoint))
+	m.scopeStates.resumeReconciliations()
+	t.Cleanup(m.scopeStates.stopReconciliations)
+	require.NoError(t, sender.observeRGBScope(t.Context(), m, &bitcoinMonitorTip{point: tip(), hashAt: evidence.blockHashAt}, nil))
+	f.assertProtected(t)
 	t.Logf("confirmed rival=%s height=%d hash=%s", f.rival.TxID(), checkpoint.Tip.Height, old)
 
 	f.reorg = func() (*RGB11RefreshResult, error) {
@@ -321,6 +344,15 @@ func newRGB11ChainConflict(t *testing.T, restore bool) *rgb11ChainConflict {
 			var buf bytes.Buffer
 			require.NoError(t, other.Serialize(&buf))
 			next, witness, depth = other.TxID(), buf.Bytes(), 2
+		} else {
+			// The rival is now only in the mempool. An empty replacement
+			// block must not stall the client or release the original inputs.
+			rpc.call("generateblock", rpc.miner, "[]")
+			rpc.call("getmempoolentry", f.rival.TxID())
+			require.NoError(t, sender.observeRGBScope(t.Context(), m, &bitcoinMonitorTip{point: tip(), hashAt: evidence.blockHashAt}, nil))
+			require.NoError(t, m.requireRGB11CurrentL1Branch())
+			f.assertProtected(t)
+			require.Equal(t, f.pending.State.AckStatus, f.journal(t).State.AckStatus)
 		}
 		replacement := rpc.mine(hex.EncodeToString(witness))
 		rpc.call("generatetoaddress", fmt.Sprint(depth-1), rpc.miner)
@@ -345,6 +377,29 @@ func newRGB11ChainConflict(t *testing.T, restore bool) *rgb11ChainConflict {
 		require.Equal(t, ancestor.Hash, hash)
 		event.CommonAncestor = &ancestor
 		t.Logf("reorg ancestor=%s replacement=%s confirmations=%d", ancestor.Hash, replacement, depth)
+		if restore {
+			// A foreground observation can restore the inputs first. It must
+			// never broadcast, or consume the wallet's opportunity to retry.
+			_, err = sender.RefreshRGB11State(t.Context())
+			require.NoError(t, err)
+			absent, err := evidence.spliceTxAbsent(txid)
+			require.NoError(t, err)
+			require.True(t, absent)
+			f.assertProtected(t)
+			require.NoError(t, sender.observeRGBScope(t.Context(), m, &bitcoinMonitorTip{point: tip(), hashAt: evidence.blockHashAt}, nil))
+			saved, err := m.loadRGB11L1MonitorCheckpoint()
+			require.NoError(t, err)
+			require.Equal(t, tip(), saved.Tip)
+			require.NoError(t, m.requireRGB11CurrentL1Branch())
+			status, err := evidence.GetTxStatus(txid)
+			require.NoError(t, err)
+			require.True(t, status.InMempool, "restored inputs should allow replay of the original send")
+			raw, err := evidence.GetRawTx(txid)
+			require.NoError(t, err)
+			require.Equal(t, f.pending.SignedTx, raw)
+			require.NoError(t, sender.observeRGBScope(t.Context(), m, &bitcoinMonitorTip{point: tip(), hashAt: evidence.blockHashAt}, nil))
+			return nil, nil
+		}
 		// This controlled client has no background checkpoint monitor.
 		// Return the first managed refresh result for the detected fork.
 		replay := context.WithValue(t.Context(), rgb11ReplayKey{}, event)

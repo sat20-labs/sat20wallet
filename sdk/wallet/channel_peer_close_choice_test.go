@@ -13,10 +13,10 @@ import (
 // not ARC/RGB consensus. The real channel fakechain case remains unchanged.
 type peerChoiceRPC struct {
 	*recoveryRPC
-	spent map[string]string
+	spent map[string]bool
 }
 
-func (r *peerChoiceRPC) GetUtxoSpentTx(point string) (string, error) { return r.spent[point], nil }
+func (r *peerChoiceRPC) IsUtxoSpent(point string) (bool, error) { return r.spent[point], nil }
 
 type peerChoiceFixture struct {
 	manager *Manager
@@ -94,7 +94,7 @@ func newPeerChoiceFixture(t *testing.T) *peerChoiceFixture {
 	if err := manager.SaveChannelToDB(channel); err != nil {
 		t.Fatal(err)
 	}
-	rpc := &peerChoiceRPC{recoveryRPC: &recoveryRPC{raw: map[string]string{}, confirmed: map[string]bool{}, height: 200}, spent: map[string]string{}}
+	rpc := &peerChoiceRPC{recoveryRPC: &recoveryRPC{raw: map[string]string{}, confirmed: map[string]bool{}, height: 200}, spent: map[string]bool{}}
 	rpc.raw[parent.TxID()], err = EncodeMsgTx(parent)
 	if err != nil {
 		t.Fatal(err)
@@ -192,11 +192,12 @@ func TestPeerClosePendingRecovery(t *testing.T) {
 			if outcome == "visible" {
 				f.rpc.raw[f.other.CommitTx.TxID()], _ = EncodeMsgTx(f.other.CommitTx)
 			}
-			if outcome == "conflict" {
-				f.rpc.spent[f.other.CommitTx.TxIn[0].PreviousOutPoint.String()] = strings.Repeat("a", 64)
+			if outcome != "unknown" {
+				f.rpc.spent[f.other.CommitTx.TxIn[0].PreviousOutPoint.String()] = true
 			}
 			handled, err := f.manager.RetryForceClose(resv)
-			if !handled || err == nil || outcome == "conflict" && !strings.Contains(err.Error(), "conflicts") {
+			if !handled || err == nil || outcome == "conflict" && !strings.Contains(err.Error(), "spent") ||
+				outcome == "visible" && !strings.Contains(err.Error(), "awaiting confirmation") {
 				t.Fatalf("old outcome did not remain an explained pending/conflict: handled=%v err=%v", handled, err)
 			}
 			after, _ := f.manager.db.Read(key)

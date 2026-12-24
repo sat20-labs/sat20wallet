@@ -150,12 +150,12 @@ func (p *Manager) saveRuntimeChannel(c *Channel, rgbOwned bool, views ...stpAsse
 		// Enabling the L2 change saves the channel again after the BTC
 		// exit. The archive binds the generation, both branches and their
 		// recovery proofs. Never clear a pending invalidation here.
-		root, owner := r.stpIndexRoots[c.ChannelId], c.rgbOwnerRef.Load()
+		root, owner := p.stpAssets.stpIndexRoots[c.ChannelId], c.rgbOwnerRef.Load()
 		unchanged := root != nil && owner != nil && root.exitProof == owner.proof &&
 			root.commitHeight == owner.height && root.scope == owner.scope && root.inventory == owner.digests[0] &&
-			root.tip.epoch == p.l1CarrierReorgEpoch.Load() && root.tip.projection == r.stpProjectionEpoch
-		if r.stpChannels[c.ChannelId] == c && !unchanged {
-			r.stpDirty[c.ChannelId] = c
+			root.tip.epoch == p.l1CarrierReorgEpoch.Load() && root.tip.projection == r.projectionEpoch
+		if p.stpAssets.stpChannels[c.ChannelId] == c && !unchanged {
+			p.stpAssets.stpDirty[c.ChannelId] = c
 		}
 		r.mu.Unlock()
 	}

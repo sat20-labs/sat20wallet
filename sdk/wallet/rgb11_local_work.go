@@ -14,7 +14,6 @@ import (
 // recovery that must independently authenticate the supplied snapshot.
 type rgb11LocalWork struct {
 	points, objects, transfers, owners map[string]bool
-	spliceInputs                       []string
 }
 
 type rgb11ReplayKey struct{}
@@ -39,24 +38,38 @@ func (p *rgb11Manager) rgb11MonitorHits(view *l1AssetView, pending []string, sam
 		return rgbSelection{}, false
 	}
 	txs := make(map[string]bool)
-	spends := make(map[string]string)
+	spends := make(map[string]bool)
 	for key := range l.active {
 		e := l.rows[key]
 		if e.tx == "" || e.direction != "" && e.status != "pending" || e.depth != 0 {
 			r.mu.RUnlock()
 			return rgbSelection{}, false // first observation or a depth transition
 		}
-		txs[e.tx] = true
+		if _, seen := txs[e.tx]; !seen {
+			txs[e.tx] = true
+		}
 		if e.direction == "send" {
-			for _, point := range e.inputs {
-				spends[point] = e.tx
+			// A returning witness may spend the very same inputs as the
+			// displaced transaction. The input bitmap alone will not change.
+			for row := range l.byTx[e.tx] {
+				if l.rows[row].status == "orphaned" {
+					txs[e.tx] = false
+					break
+				}
 			}
-		} else if e.direction == "" && spends[e.outputs[0]] == "" {
+			for _, point := range e.inputs {
+				// A pending send may have disappeared. If its carrier was
+				// restored, seeing it spent again must wake the resolver.
+				spends[point] = !slices.ContainsFunc(view.index.Allocations(point), func(proof *rgb11wallet.AllocationProof) bool {
+					return proof.Status != "spending"
+				})
+			}
+		} else if e.direction == "" && !spends[e.outputs[0]] {
 			// Each active proof has exactly one seal. A pending child may already spend it.
-			spends[e.outputs[0]] = ""
+			spends[e.outputs[0]] = false
 		}
 	}
-	// At the same tip a still-spent seal without a spender ID stays protected.
+	// At the same tip a still-spent seal stays protected.
 	// A new block must recheck it unless its settled consumer is already known.
 	var hits rgbSelection
 	points := slices.Collect(maps.Keys(spends))
@@ -76,6 +89,7 @@ func (p *rgb11Manager) rgb11MonitorHits(view *l1AssetView, pending []string, sam
 			hits.points = append(hits.points, point)
 			continue
 		}
+		spends[point] = true
 		points = append(points, point)
 	}
 	r.mu.RUnlock()
@@ -84,22 +98,19 @@ func (p *rgb11Manager) rgb11MonitorHits(view *l1AssetView, pending []string, sam
 	if err != nil {
 		return rgbSelection{}, false
 	}
-	out, err := batch.GetBitcoinOutspends(points)
+	out, err := batch.GetBitcoinUTXOStatuses(points)
 	if err != nil {
 		return rgbSelection{}, false
 	}
 	for _, id := range ids {
 		row := status[id]
-		if row == nil || row.TxID != id || row.Error != "" || !row.Exists || !row.InMempool || row.Confirmed || row.Confirmations != 0 {
+		if !txs[id] || row == nil || row.TxID != id || row.Error != "" || !row.Exists || !row.InMempool || row.Confirmed || row.Confirmations != 0 {
 			hits.txs = append(hits.txs, id)
 		}
 	}
 	for _, point := range points {
 		row := out[point]
-		tx, tracked := spends[point]
-		if row == nil || row.Outpoint != point || !row.Exists || row.Error != "" ||
-			tracked && (row.Spent != (tx != "") || row.SpendingTx != tx) ||
-			!tracked && (!row.Spent || row.SpendingTx != "") {
+		if row == nil || row.Outpoint != point || !row.Exists || row.Error != "" || row.Unspent == spends[point] {
 			hits.points = append(hits.points, point)
 		}
 	}
@@ -152,7 +163,7 @@ func (p *rgb11Manager) rgb11PendingSpends(view *l1AssetView) []string {
 }
 
 func newRGB11LocalWork(ctx context.Context) *rgb11LocalWork {
-	if ctx.Value(rgb11ReplayKey{}) != nil || ctx.Value(rgb11RecoveryAnchorKey{}) != nil {
+	if ctx.Value(rgb11ReplayKey{}) != nil && ctx.Value(rgb11ForkCommitKey{}) == nil || ctx.Value(rgb11RecoveryAnchorKey{}) != nil {
 		return nil
 	}
 	w := &rgb11LocalWork{
@@ -161,6 +172,13 @@ func newRGB11LocalWork(ctx context.Context) *rgb11LocalWork {
 	}
 	if point, ok := ctx.Value(rgb11SplicePointKey{}).(string); ok && point != "" {
 		w.points[point] = true
+	}
+	// A mempool observation may already have marked these proofs spending.
+	// Include the verified inputs even when confirmation changes no proof bytes.
+	if facts := rgb11TrackedCandidateFacts(ctx); facts != nil && facts.spliceIn != nil {
+		for point := range facts.spliceIn.sources {
+			w.points[point] = true
+		}
 	}
 	return w
 }
@@ -275,10 +293,20 @@ func (w *rgb11LocalWork) include(ctx context.Context, view *rgb11wallet.LocalPro
 		}
 	}
 	for _, state := range states {
-		selected := w.transfers[state.TransferID] || refresh && (rgb11ChainPending(state) ||
-			!observing && rgb11TransferKeepsInputsLocked(state))
-		if !selected {
+		if !w.transfers[state.TransferID] && !(refresh && (rgb11ChainPending(state) ||
+			!observing && rgb11TransferKeepsInputsLocked(state))) {
 			continue
+		}
+		if observing && state.Status == rgb11StatusBroadcastAttempted {
+			i := slices.IndexFunc(pendings, func(row *rgb11wallet.PendingTransfer) bool {
+				return row.State.TransferID == state.TransferID
+			})
+			if i < 0 || checkRGB11PendingTxInputs(pendings[i], true) != nil {
+				return ErrRGB11Inconsistent
+			}
+			if !rgb11PendingHasWitness(pendings[i]) {
+				continue
+			}
 		}
 		w.transfers[state.TransferID] = true
 		if state.WitnessTxID != "" {
@@ -348,4 +376,80 @@ func (w *rgb11LocalWork) limitLocks(plan *rgb11LockPlan) {
 		return !w.owners[target.ReservationID] && !w.points[point]
 	})
 	maps.DeleteFunc(plan.ReplacedOwners, func(owner string, _ struct{}) bool { return !w.owners[owner] })
+}
+
+// Select only chain obligations. Detached records are history. A durable
+// consumption with no known transaction can be kept only while the seal is
+// still spent. Its producer cannot identify the spender.
+func (p *rgb11Manager) selectRGBBranch(ctx context.Context, snapshot *RGB11WalletSnapshot, view *rgb11wallet.LocalProjection, w *rgb11LocalWork, b *rgb11ForkCommit) error {
+	states, err := rgb11wallet.TransfersFromProjectionSnapshot(view.Records)
+	if err != nil {
+		return err
+	}
+	history := p.rgb11HistoryOnlyReceives(snapshot, view)
+	for _, state := range states {
+		if (state.Status == "settled" || state.Status == "conflicted") && !history[state.TransferID] {
+			w.transfers[state.TransferID] = true
+		}
+	}
+	active := rgb11ReservedInputOutpoints(states)
+	for _, state := range states {
+		if state.Direction == "send" && state.Status == "settled" {
+			for _, point := range state.InputOutPoints {
+				active[point] = true
+			}
+		}
+	}
+	retired := p.retiredRGB11ProjectionPoints(view, active)
+	// A live seal or a local send needs no external spending witness.
+	// Reuse this attempt's outspend observations in proof resolution.
+	if adapter := p.scopeStates.evidence; adapter != nil && b.bindings.inputs == nil {
+		unknown := make(map[string]bool)
+		facts := p.rgb11CandidateFactSource(ctx)
+		for point := range view.Outputs {
+			if active[point] {
+				continue
+			}
+			spend, err := facts.GetOutspend(point)
+			if err != nil {
+				if bitcoinOutputIsAbsent(err) {
+					continue // proof resolution handles an absent producer
+				}
+				return err
+			}
+			if spend != nil && spend.Spent {
+				unknown[point] = true
+			}
+		}
+		if len(unknown) != 0 {
+			if _, err := adapter.bindRGBSpends(p, unknown, nil, &b.bindings); err != nil {
+				return err
+			}
+		}
+	}
+	if len(view.Faults) > 0 {
+		locker := p.Manager.utxoLockerL1
+		locker.mutex.RLock()
+		for _, fault := range view.Faults {
+			if locker.confirmedCarrierSpends[fault.OutPoint] > 0 {
+				retired[fault.OutPoint] = true
+			}
+		}
+		locker.mutex.RUnlock()
+	}
+	for _, proof := range view.Proofs {
+		if !retired[proof.OutPoint] || active[proof.OutPoint] || len(b.bindings.inputs[proof.OutPoint]) > 0 {
+			w.points[proof.OutPoint] = true
+		}
+	}
+	for point := range retired {
+		if w.points[point] && !view.Points[point] {
+			continue
+		}
+		spent, err := p.rgb11CandidateFactSource(ctx).GetOutspend(point)
+		if err != nil || spent == nil || !spent.Spent {
+			return errL1BranchRecoveryInProgress
+		}
+	}
+	return nil
 }

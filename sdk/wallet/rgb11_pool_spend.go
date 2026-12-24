@@ -125,14 +125,14 @@ func (p *rgb11Manager) poolInputRefs(channel string, proof *RGB11SigningProof, t
 	return refs, nil
 }
 
-type rgbPoolSpend struct {
+type rgbSignedHistory struct {
 	txid             string
 	bitcoin, history []byte
 }
 
 // Rehydrate only this owner's selected input. Never enumerate the archive or
 // treat a signed transaction as chain evidence or a sender-side transfer.
-func (p *rgb11Manager) rgbPoolSpend(channel, contract string, proof *rgb11wallet.AllocationProof) (*rgbPoolSpend, error) {
+func (p *rgb11Manager) rgbPoolSpend(channel, contract string, proof *rgb11wallet.AllocationProof) (*rgbSignedHistory, error) {
 	point := proof.OutPoint
 	db := p.accountManagementOwner().GetDB()
 	ref, err := db.Read(rgbPoolSpendKey(p.rgb11ScopeKey(), channel, point))
@@ -172,7 +172,7 @@ func (p *rgb11Manager) rgbPoolSpend(channel, contract string, proof *rgb11wallet
 			if err != nil {
 				return nil, err
 			}
-			return &rgbPoolSpend{txid: txid, bitcoin: pair.Bitcoin, history: history}, nil
+			return &rgbSignedHistory{txid: txid, bitcoin: pair.Bitcoin, history: history}, nil
 		}
 	}
 	return nil, ErrRGB11Inconsistent

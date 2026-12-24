@@ -114,8 +114,8 @@ func (p *Manager) publishRGBCommit(resv *RevocationInfo) {
 	r := p.rgbManager.scopeStates
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	current := r.stpIndexRoots[c.ChannelId]
-	if r.stpChannels[c.ChannelId] != c || current == nil || current.scope != base.scope || current.inventory != base.inventory ||
+	current := p.stpAssets.stpIndexRoots[c.ChannelId]
+	if p.stpAssets.stpChannels[c.ChannelId] != c || current == nil || current.scope != base.scope || current.inventory != base.inventory ||
 		current.tip.epoch != base.tip.epoch || current.tip.epoch != p.l1CarrierReorgEpoch.Load() ||
 		current.tip.projection != base.tip.projection || r.stopping {
 		return
@@ -148,7 +148,7 @@ func (p *Manager) publishRGBCommit(resv *RevocationInfo) {
 			next.exitProof = ref.proof
 		}
 	}
-	r.putSTPRoot(c.ChannelId, &next)
+	p.stpAssets.putSTPRoot(c.ChannelId, &next)
 }
 
 // localCommitOutputs is called with the channel read lock already held.

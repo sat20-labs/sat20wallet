@@ -194,11 +194,11 @@ func (e regtestRGBEvidence) GetTxStatus(txid string) (*rgb11.BitcoinTxStatus, er
 }
 
 func (e regtestRGBEvidence) GetOutspend(point string) (*rgb11.BitcoinOutspend, error) {
-	result, err := e.GetBitcoinOutspend(point)
+	spent, err := e.IsUtxoSpent(point)
 	if err != nil {
 		return nil, err
 	}
-	return &rgb11.BitcoinOutspend{Spent: result.Spent, SpendingTx: result.SpendingTx}, nil
+	return &rgb11.BitcoinOutspend{Spent: spent}, nil
 }
 
 func (e regtestRGBEvidence) GetTip() (*rgb11.BitcoinTip, error) {

@@ -36,7 +36,6 @@ type rgb11BitcoinBatchRPC interface {
 	GetBitcoinUTXOStatuses([]string) (map[string]*indexerwire.BitcoinUTXOStatus, error)
 	GetBitcoinTxStatuses([]string) (map[string]*indexerwire.BitcoinTxStatus, error)
 	GetBitcoinRawTxs([]string) (map[string]*indexerwire.BitcoinRawTx, error)
-	GetBitcoinOutspends([]string) (map[string]*indexerwire.BitcoinOutspend, error)
 }
 
 func (p *indexerBitcoinEvidenceProvider) bitcoinBatchRPC() (rgb11BitcoinBatchRPC, bool) {
@@ -130,15 +129,6 @@ func (p *IndexerClient) GetBitcoinRawTxs(ids []string) (map[string]*indexerwire.
 		})
 }
 
-func (p *IndexerClient) GetBitcoinOutspends(points []string) (map[string]*indexerwire.BitcoinOutspend, error) {
-	return readRGB11Batch(points, func(item *indexerwire.BitcoinOutspend) string { return item.Outpoint },
-		func(chunk []string) ([]*indexerwire.BitcoinOutspend, error) {
-			var result indexerwire.BitcoinOutspendsResp
-			err := p.postBitcoinEvidence("/v3/bitcoin/outspends/batch", &indexerwire.BitcoinOutpointsReq{Outpoints: chunk}, &result)
-			return result.Data, err
-		})
-}
-
 func (p *IndexerClient) GetBitcoinTxEvidence(ids []string) (map[string]*indexerwire.BitcoinTxEvidence, error) {
 	return readRGB11Batch(ids, func(item *indexerwire.BitcoinTxEvidence) string { return item.TxID },
 		func(chunk []string) ([]*indexerwire.BitcoinTxEvidence, error) {
@@ -170,15 +160,6 @@ func (p *indexerBitcoinEvidenceProvider) readRGB11TxPair(id string) (*rgb11walle
 		BlockHeight: row.BlockHeight, BlockHash: row.BlockHash, Confirmations: row.Confirmations}, raw
 }
 
-func (p *IndexerClient) GetBitcoinOutpointEvidence(points []string) (map[string]*indexerwire.BitcoinOutpointEvidence, error) {
-	return readRGB11Batch(points, func(item *indexerwire.BitcoinOutpointEvidence) string { return item.Outpoint },
-		func(chunk []string) ([]*indexerwire.BitcoinOutpointEvidence, error) {
-			var result indexerwire.BitcoinOutpointEvidenceResp
-			err := p.postBitcoinEvidence("/v3/bitcoin/outpoints/evidence/batch", &indexerwire.BitcoinOutpointsReq{Outpoints: chunk}, &result)
-			return result.Data, err
-		})
-}
-
 func decodeRGB11BatchUTXO(point string, status *indexerwire.BitcoinUTXOStatus) (stpRGBUTXOFact, error) {
 	if status == nil || status.Outpoint != point {
 		return stpRGBUTXOFact{}, fmt.Errorf("invalid Bitcoin UTXO evidence key %q", point)
@@ -208,7 +189,7 @@ func (p *indexerBitcoinEvidenceProvider) GetUTXOs(points []string) (map[string]*
 	return p.getUTXOsCtx(nil, points)
 }
 
-func (p *indexerBitcoinEvidenceProvider) getUTXOsCtx(ctx context.Context, points []string) (map[string]*rgb11wallet.BitcoinUTXO, error) {
+func (p *indexerBitcoinEvidenceProvider) utxoRows(ctx context.Context, points []string) (map[string]*indexerwire.BitcoinUTXOStatus, error) {
 	client, ok := p.bitcoinBatchRPC()
 	if !ok {
 		return nil, errRGB11BulkUnsupported
@@ -241,6 +222,11 @@ func (p *indexerBitcoinEvidenceProvider) getUTXOsCtx(ctx context.Context, points
 			}
 		}
 	}
+	return items, err
+}
+
+func (p *indexerBitcoinEvidenceProvider) getUTXOsCtx(ctx context.Context, points []string) (map[string]*rgb11wallet.BitcoinUTXO, error) {
+	items, err := p.utxoRows(ctx, points)
 	if err != nil {
 		return nil, err
 	}

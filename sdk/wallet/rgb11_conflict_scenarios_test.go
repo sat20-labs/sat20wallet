@@ -94,7 +94,7 @@ func TestRGB11ConflictCandidateOriginalWitnessReturns(t *testing.T) {
 	if _, err := f.reorg(); err != nil {
 		t.Fatalf("original witness after rival reorg: %v", err)
 	}
-	if p := f.journal(t); p.State.Status != "settled" || p.State.AckStatus != "invalidated" {
+	if p := f.journal(t); p.State.Status != "settled" || p.State.AckStatus != f.pending.State.AckStatus {
 		t.Fatal("original witness not rederived or ACK fabricated")
 	}
 	if f.sender.GetRGB11ConsistencyStatus() != "ok" {

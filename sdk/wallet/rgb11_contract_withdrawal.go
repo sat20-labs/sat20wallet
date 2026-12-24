@@ -97,7 +97,7 @@ func (p *Manager) resumeRGB11ContractWithdrawal(ctx context.Context, more []byte
 	if err != nil {
 		return "", 0, false, err
 	}
-	states, err := rgb.rgbIndexedTransfers("withdrawal", wanted)
+	states, err := rgb.rgbIndexedTransfers("externalKey", wanted)
 	if err != nil {
 		return "", 0, false, err
 	}

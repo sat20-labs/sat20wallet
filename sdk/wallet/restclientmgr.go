@@ -636,12 +636,12 @@ func (p *IndexerRPCClientMgr) AllowDeployTick(assetName *swire.AssetName) error 
 	}
 	return err
 }
-func (p *IndexerRPCClientMgr) GetUtxoSpentTx(utxo string) (string, error) {
-	result, err := p.getActiveIndexer().GetUtxoSpentTx(utxo)
+func (p *IndexerRPCClientMgr) IsUtxoSpent(utxo string) (bool, error) {
+	result, err := p.getActiveIndexer().IsUtxoSpent(utxo)
 	if shouldSwitchIndexer(err) {
 		indexer := p.selector()
 		if indexer != nil {
-			result, err = indexer.GetUtxoSpentTx(utxo)
+			result, err = indexer.IsUtxoSpent(utxo)
 		}
 	}
 	return result, err

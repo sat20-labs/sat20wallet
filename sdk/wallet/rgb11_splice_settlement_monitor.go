@@ -207,8 +207,8 @@ func (p *Manager) spliceSettlementReady(ref [32]byte) bool {
 	r := p.rgbManager.scopeStates
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	at, ok := r.spliceSettleReady[ref]
-	if !ok || r.stopping || at.Epoch != p.l1CarrierReorgEpoch.Load() || at.Point != r.stpObservedTip.point {
+	at, ok := p.stpAssets.spliceSettleReady[ref]
+	if !ok || r.stopping || at.Epoch != p.l1CarrierReorgEpoch.Load() || at.Point != p.stpAssets.stpObservedTip.point {
 		return false
 	}
 	revision, err := p.spliceScopeRevision(at.Scope)
@@ -305,7 +305,7 @@ func (p *Manager) processRGBSplices(ctx context.Context, tip *bitcoinMonitorTip)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.stopping && p.l1CarrierReorgEpoch.Load() == epoch {
-		r.spliceSettleReady = fresh
+		p.stpAssets.spliceSettleReady = fresh
 	}
 }
 

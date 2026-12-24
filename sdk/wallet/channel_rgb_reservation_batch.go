@@ -102,17 +102,16 @@ func querySTPRGBEvidenceBatch(f *stpRGBReservationEvidence, materials []stpRGBMa
 }
 
 type stpRGBBatchRows struct {
-	raw       map[string]*indexerwire.BitcoinRawTx
-	statuses  map[string]*indexerwire.BitcoinTxStatus
-	outspends map[string]*indexerwire.BitcoinOutspend
-	utxos     map[string]*indexerwire.BitcoinUTXOStatus
+	raw      map[string]*indexerwire.BitcoinRawTx
+	statuses map[string]*indexerwire.BitcoinTxStatus
+	utxos    map[string]*indexerwire.BitcoinUTXOStatus
 }
 
 // The combined endpoints are optional. Older indexers and embedded clients
 // retain the separate lanes, but malformed combined evidence is never retried.
 type stpRGBCombinedBatchRPC interface {
 	GetBitcoinTxEvidence([]string) (map[string]*indexerwire.BitcoinTxEvidence, error)
-	GetBitcoinOutpointEvidence([]string) (map[string]*indexerwire.BitcoinOutpointEvidence, error)
+	GetBitcoinUTXOStatuses([]string) (map[string]*indexerwire.BitcoinUTXOStatus, error)
 }
 
 func (r *stpRGBBatchRows) fillCombined(batch stpRGBCombinedBatchRPC, ids, points []string) error {
@@ -142,41 +141,11 @@ func (r *stpRGBBatchRows) fillCombined(batch stpRGBCombinedBatchRPC, ids, points
 	}
 	if len(points) > 0 {
 		runSTPRGBBatchLane(&waves, func() {
-			var items map[string]*indexerwire.BitcoinOutpointEvidence
-			items, pointErr = batch.GetBitcoinOutpointEvidence(points)
-			if pointErr != nil {
-				return
-			}
-			r.utxos = make(map[string]*indexerwire.BitcoinUTXOStatus, len(items))
-			r.outspends = make(map[string]*indexerwire.BitcoinOutspend, len(items))
-			for point, item := range items {
-				if item == nil {
-					pointErr = fmt.Errorf("missing combined Bitcoin outpoint row for %s", point)
-					return
-				}
-				outspend := &indexerwire.BitcoinOutspend{
-					Outpoint: item.Outpoint, Exists: item.Exists, Spent: item.Exists && !item.Unspent,
-					SpendingTx: item.SpendingTx, Error: item.Error,
-				}
-				if !outspend.Spent && (item.SpendingTx != "" || item.SpendError != "") ||
-					item.SpendingTx != "" && (item.Error != "" || item.SpendError != "") {
-					pointErr = fmt.Errorf("contradictory combined Bitcoin outpoint evidence for %s", point)
-					return
-				}
-				if outspend.Error == "" {
-					outspend.Error = item.SpendError
-				}
-				r.utxos[point], r.outspends[point] = &item.BitcoinUTXOStatus, outspend
-			}
+			r.utxos, pointErr = batch.GetBitcoinUTXOStatuses(points)
 		})
 	}
 	waves.Wait()
-	err := stpRGBBatchErrors(txErr, pointErr)
-	if errors.Is(err, errRGB11BulkUnsupported) &&
-		(len(ids) > 0 && txErr == nil || len(points) > 0 && pointErr == nil) {
-		return fmt.Errorf("indexer only supports one combined Bitcoin evidence route")
-	}
-	return err
+	return stpRGBBatchErrors(txErr, pointErr)
 }
 
 func runSTPRGBBatchLane(waves *sync.WaitGroup, read func()) {
@@ -204,24 +173,22 @@ func stpRGBBatchErrors(errs ...error) error {
 func readSTPRGBEvidenceBatch(batch rgb11BitcoinBatchRPC, points, ids []string) (stpRGBBatchRows, error) {
 	var rows stpRGBBatchRows
 	if combined, ok := batch.(stpRGBCombinedBatchRPC); ok {
-		if err := rows.fillCombined(combined, ids, points); !errors.Is(err, errRGB11BulkUnsupported) {
+		if err := rows.fillCombined(combined, ids, points); !errors.Is(err, errRGB11BulkUnsupported) || rows.utxos == nil && len(points) != 0 {
 			return rows, err
 		}
-		// Fetch both sets again through the old API; do not mix generations.
-		rows = stpRGBBatchRows{}
+		// Only the combined transaction request was unsupported.
 	}
-	var rawErr, statusErr, outspendErr, utxoErr error
+	var rawErr, statusErr, utxoErr error
 	var waves sync.WaitGroup
 	if len(ids) != 0 {
 		runSTPRGBBatchLane(&waves, func() { rows.raw, rawErr = batch.GetBitcoinRawTxs(ids) })
 		runSTPRGBBatchLane(&waves, func() { rows.statuses, statusErr = batch.GetBitcoinTxStatuses(ids) })
 	}
-	if len(points) != 0 {
-		runSTPRGBBatchLane(&waves, func() { rows.outspends, outspendErr = batch.GetBitcoinOutspends(points) })
+	if len(points) != 0 && rows.utxos == nil {
 		runSTPRGBBatchLane(&waves, func() { rows.utxos, utxoErr = batch.GetBitcoinUTXOStatuses(points) })
 	}
 	waves.Wait()
-	return rows, stpRGBBatchErrors(rawErr, statusErr, outspendErr, utxoErr)
+	return rows, stpRGBBatchErrors(rawErr, statusErr, utxoErr)
 }
 
 func fillSTPRGBEvidenceBatch(f *stpRGBReservationEvidence, batch rgb11BitcoinBatchRPC,
@@ -231,7 +198,7 @@ func fillSTPRGBEvidenceBatch(f *stpRGBReservationEvidence, batch rgb11BitcoinBat
 		return err
 	}
 	if len(rows.raw) != len(ids) || len(rows.statuses) != len(ids) ||
-		len(rows.outspends) != len(points) || len(rows.utxos) != len(points) {
+		len(rows.utxos) != len(points) {
 		return fmt.Errorf("%w: incomplete Bitcoin batch", errSTPRGBEvidenceMissing)
 	}
 	rawFacts := make(map[string]stpRGBRawFact, len(ids))
@@ -253,19 +220,13 @@ func fillSTPRGBEvidenceBatch(f *stpRGBReservationEvidence, batch rgb11BitcoinBat
 		rawFacts[id], statusFacts[id] = raw, status
 	}
 	for _, point := range points {
-		outspend, err := decodeSTPRGBBatchOutspend(point, rows.outspends[point])
+		outspend, err := decodeSTPRGBBatchOutspend(point, rows.utxos[point])
 		if err != nil {
 			return err
 		}
 		utxo, err := decodeRGB11BatchUTXO(point, rows.utxos[point])
 		if err != nil {
 			return err
-		}
-		// Separate RPC lanes can observe a spend in between reads. Never
-		// present contradictory positive facts as one usable reservation.
-		if outspend.err == nil && outspend.value != nil && utxo.err == nil &&
-			outspend.value.Spent == (utxo.value != nil) {
-			return fmt.Errorf("%w: contradictory Bitcoin observation for %s", errSTPRGBEvidenceMissing, point)
 		}
 		outspendFacts[point], utxoFacts[point] = outspend, utxo
 	}
@@ -332,22 +293,20 @@ func decodeSTPRGBBatchStatus(id string, item *indexerwire.BitcoinTxStatus) (stpR
 	}}, nil
 }
 
-func decodeSTPRGBBatchOutspend(point string, item *indexerwire.BitcoinOutspend) (stpRGBOutspendFact, error) {
+func decodeSTPRGBBatchOutspend(point string, item *indexerwire.BitcoinUTXOStatus) (stpRGBOutspendFact, error) {
 	if item == nil || item.Outpoint != point {
 		return stpRGBOutspendFact{}, fmt.Errorf("invalid Bitcoin outspend key %q", point)
 	}
 	if item.Error != "" {
 		return stpRGBOutspendFact{err: errors.New(item.Error)}, nil
 	}
-	if item.Spent && !item.Exists || item.SpendingTx != "" && (!item.Spent || !validSTPRGBBatchHash(item.SpendingTx)) {
+	if item.Unspent && !item.Exists {
 		return stpRGBOutspendFact{}, fmt.Errorf("invalid Bitcoin outspend evidence for %s", point)
 	}
 	if !item.Exists {
 		return stpRGBOutspendFact{err: fmt.Errorf("Bitcoin outpoint %s does not exist", point)}, nil
 	}
-	return stpRGBOutspendFact{value: &rgb11wallet.BitcoinOutspend{
-		Spent: item.Spent, SpendingTx: item.SpendingTx, Vin: item.Vin,
-	}}, nil
+	return stpRGBOutspendFact{value: &rgb11wallet.BitcoinOutspend{Spent: !item.Unspent}}, nil
 }
 
 func validSTPRGBBatchHash(id string) bool {

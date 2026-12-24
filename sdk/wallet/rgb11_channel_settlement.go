@@ -112,8 +112,7 @@ func (p *Manager) clientRGB11SpliceIn(own *SplicingReservation) bool {
 // an in-flight splice even though it has no ordinary RGB send journal.
 // These inputs select work only. The resolver still needs independent
 // Bitcoin evidence and the exact RGB consumer before retiring a proof.
-func (p *rgb11Manager) rgbSpliceInputs() ([]string, error) {
-	owner := p.accountManagementOwner()
+func (owner *Manager) rgbSpliceInputs(p *rgb11Manager) ([]string, error) {
 	if owner.IsServerMode() {
 		return nil, nil
 	}
@@ -155,7 +154,7 @@ func (p *rgb11Manager) rgbSpliceInputs() ([]string, error) {
 			add(data.SplicingTx)
 		}
 	}
-	parents, err := p.rgbPreparedParents(scope)
+	parents, err := owner.rgbPreparedParents(p, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -178,8 +177,7 @@ func (p *rgb11Manager) rgbSpliceInputs() ([]string, error) {
 // After a lost peer response the durable recovery candidate may be
 // the only remaining reference to the parent's inputs. Resolve the
 // channel of the captured account even if the user has since switched.
-func (p *rgb11Manager) rgbPreparedParents(scope string) ([]*wire.MsgTx, error) {
-	owner := p.accountManagementOwner()
+func (owner *Manager) rgbPreparedParents(p *rgb11Manager, scope string) ([]*wire.MsgTx, error) {
 	owner.mutex.RLock()
 	if len(owner.channelMap) == 0 || owner.serverNode == nil || owner.serverNode.Pubkey == nil {
 		owner.mutex.RUnlock()

@@ -141,14 +141,12 @@ func (p *Manager) importAccountValueResult(entry account.ManagedEntry, catalog A
 	if live == nil {
 		live = value
 	}
-	exactSettlement := len(settlement) == 1 && settlement[0] != nil
+	// Apply RGB conflict decisions and destructive catalog changes atomically
+	// before recording the baseline. A generic Restoring row could otherwise
+	// resume the candidate without the original conflict checks.
+	applyFirst := destructiveCatalog || entry.Provider == rgb11AccountManagedProviderID && len(settlement) != 0
 	priorGeneration := live.Generation
-	if exactSettlement || destructiveCatalog {
-		// Do not put the chosen bytes in a generic Restoring row before
-		// the exact chain check. A restart must not resume the candidate
-		// through ordinary recovery without the scoped witness constraint.
-		// Destructive catalog updates likewise use their atomic wallet batch
-		// first; an isolated deletion must not create a global Restoring row.
+	if applyFirst {
 		next := *live
 		live = &next
 	}
@@ -167,7 +165,7 @@ func (p *Manager) importAccountValueResult(entry account.ManagedEntry, catalog A
 	} else {
 		live.Baseline = nil
 	}
-	if !exactSettlement && !destructiveCatalog {
+	if !applyFirst {
 		err = p.writeAccountLocal(nil, live)
 	}
 	p.mutex.Unlock()
@@ -184,7 +182,7 @@ func (p *Manager) importAccountValueResult(entry account.ManagedEntry, catalog A
 	if err != nil {
 		return false, err
 	}
-	if exactSettlement || destructiveCatalog {
+	if applyFirst {
 		// The selected business rows already committed under its atomic local
 		// CAS. Only now record the selected account generation.
 		if current != nil && current.Generation != priorGeneration {
@@ -482,12 +480,13 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 			relay = &(*results)[start]
 		}
 	}
-	if !fresh && remote != nil && !remoteMatchesBase {
+	var settlement *rgb11AccountSettlement
+	merge := !fresh && remote != nil && !remoteMatchesBase
+	if merge {
 		if !manualReview && len(newWallets) == 0 && bytes.Equal(localPayload, basePayload) {
 			return importRemote(value)
 		}
 		var merged []byte
-		var settlement *rgb11AccountSettlement
 		if entry.Provider == "wallets" {
 			merged, err = mergeAccountWalletPayload(basePayload, localPayload, remotePayload, newWallets)
 		} else if rgb, ok := p.accountProvider(entry.Provider).(*rgb11AccountManagedDataProvider); ok {
@@ -495,7 +494,7 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 			if catalogErr != nil {
 				return catalogErr
 			}
-			merged, settlement, err = rgb.mergeConfirmedWitness(selected, entry.Scope, localPayload, remotePayload)
+			merged, settlement, err = rgb.mergeRGB11Recovery(selected, entry.Scope, basePayload, localPayload, remotePayload)
 		} else if merger, ok := p.accountProvider(entry.Provider).(AccountDataMerger); ok {
 			selected, catalogErr := accountScopeCatalog(catalog, entry.Scope)
 			if catalogErr != nil {
@@ -523,26 +522,23 @@ func (p *Manager) syncAccountModuleOnce(store *dkvsStore, snapshot *accountManag
 		}
 		defer zeroBytes(merged)
 		if entry.Provider == rgb11AccountManagedProviderID && bytes.Equal(merged, remotePayload) {
-			// The RGB merger verified the exact already-confirmed remote
-			// witness. Import that existing generation; do not re-seal or
-			// publish a paid CAS for unchanged business data.
+			// An equivalent Direct receipt or a verified settlement can
+			// use the existing remote generation without another paid CAS.
 			return importRemote(value, settlement)
-		}
-		encoded, err := sealAccountPayload(snapshot.secret, value.AccountID, snapshot.network, entry, merged)
-		if err != nil {
-			return p.accountModuleFailure(entry, err, remote)
-		}
-		if entry.Provider == "wallets" {
-			return p.syncAccountImport(store, snapshot, entry, catalog, value, remote, encoded, merged, true)
-		}
-		if err := p.importAccountValue(entry, catalog, value, remote, encoded, merged, true, settlement); err != nil {
-			return p.accountModuleFailure(entry, err, remote, settlement)
 		}
 		localPayload = merged
 	}
 	encoded, err := sealAccountPayload(snapshot.secret, value.AccountID, snapshot.network, entry, localPayload)
 	if err != nil {
 		return p.accountModuleFailure(entry, err, remote)
+	}
+	if merge {
+		if entry.Provider == "wallets" {
+			return p.syncAccountImport(store, snapshot, entry, catalog, value, remote, encoded, localPayload, true)
+		}
+		if err := p.importAccountValue(entry, catalog, value, remote, encoded, localPayload, true, settlement); err != nil {
+			return p.accountModuleFailure(entry, err, remote, settlement)
+		}
 	}
 	// Public RGB identities keep their existing independent registration flow.
 	// This network work is outside provider Export and all local business locks.

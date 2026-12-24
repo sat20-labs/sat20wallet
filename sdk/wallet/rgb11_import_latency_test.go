@@ -112,22 +112,10 @@ func (h *rgbImportHTTP) SendPostRequest(u *URL, body []byte) ([]byte, error) {
 				return nil, err
 			}
 			row = &indexerwire.BitcoinTxEvidence{BitcoinTxStatus: *status, RawTx: raw.RawTx}
-		case "outpoints/evidence/batch":
-			utxo, err := h.index.GetBitcoinUTXOStatus(key)
-			if err != nil {
-				return nil, err
-			}
-			spend, err := h.index.GetBitcoinOutspend(key)
-			if err != nil {
-				return nil, err
-			}
-			row = &indexerwire.BitcoinOutpointEvidence{BitcoinUTXOStatus: *utxo, SpendingTx: spend.SpendingTx}
 		case "tx/status/batch":
 			row, err = h.index.GetBitcoinTxStatus(key)
 		case "rawtx/batch":
 			row, err = h.index.GetBitcoinRawTx(key)
-		case "outspends/batch":
-			row, err = h.index.GetBitcoinOutspend(key)
 		case "utxos/status":
 			row, err = h.index.GetBitcoinUTXOStatus(key)
 		default:
@@ -163,8 +151,8 @@ func (h *rgbImportHTTP) report(t *testing.T, dkvs *rgbImportDKVS, start, validat
 		require.Positive(t, registry)
 		t.Logf("rawtx unique=%d repeated=%d", len(h.rawIDs), h.rawRepeats)
 		require.Zero(t, h.rawRepeats)
-		require.Equal(t, map[string]int{"tx/evidence/batch": 1, "outpoints/evidence/batch": 1}, h.build)
-		require.Equal(t, map[string]int{"tx/status/batch": 1, "outspends/batch": 1, "utxos/status": 1}, h.check)
+		require.Equal(t, map[string]int{"tx/evidence/batch": 1, "utxos/status": 1}, h.build)
+		require.Equal(t, map[string]int{"tx/status/batch": 1, "utxos/status": 1}, h.check)
 		require.Len(t, h.tips, 3)
 	}
 	if !synced.IsZero() && !registered.IsZero() && len(h.tips) > 0 {
@@ -231,16 +219,19 @@ func TestRGBImportedSpentMonitor(t *testing.T) {
 		require.NoError(t, tick())
 	}
 	t.Logf("3 unchanged ticks: elapsed=%v tips=%d requests=%v", time.Since(start), len(probe.tips)-before, probe.check)
-	require.Equal(t, map[string]int{"outspends/batch": 3}, probe.check)
+	require.Equal(t, map[string]int{"utxos/status": 3}, probe.check)
 	require.Len(t, probe.tips, before)
 	require.Equal(t, revision, m.scopeStates.revisions[m.rgb11ScopeKey()])
 	assertRGB11PublicScopeBalance(t, peer, issued.AssetName, 100)
 
-	// Newly visible spender IDs must trigger validation. A temporary
-	// evidence failure cannot release the inputs; eviction must recover.
+	// Moving to the mempool does not change the spent flag. The monitor
+	// must still notice eviction and keep protection across a failed recheck.
 	status := chain.status[id]
 	status.InMempool, status.Confirmed, status.Confirmations = true, false, 0
 	chain.status[id] = status
+	require.NoError(t, tick())
+	require.Equal(t, revision, m.scopeStates.revisions[m.rgb11ScopeKey()])
+	delete(chain.spent, points[0])
 	chain.tipError = fmt.Errorf("test tip unavailable")
 	require.ErrorContains(t, tick(), chain.tipError.Error())
 	chain.tipError = nil
@@ -248,6 +239,7 @@ func TestRGBImportedSpentMonitor(t *testing.T) {
 		require.True(t, peer.GetUtxoLocker().IsLocked(point))
 	}
 	assertRGB11PublicScopeBalance(t, peer, issued.AssetName, 100)
+	chain.spent[points[0]] = id
 	chain.confirm(id)
 	require.NoError(t, tick())
 	require.Equal(t, "idle", m.rgb11ScopeState().ReconciliationState)

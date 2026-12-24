@@ -979,6 +979,9 @@ func (p *rgb11Manager) buildRGB11RefreshCandidate(ctx context.Context,
 		if err := validateRGB11PendingTransaction(pending); err != nil {
 			return nil, nil, err
 		}
+		if state.Status == rgb11StatusBroadcastAttempted && !rgb11PendingHasWitness(pending) {
+			continue
+		}
 		status, statusErr := p.rgb11CandidateFactSource(ctx).GetTxStatus(state.WitnessTxID)
 		visible := statusErr == nil && status != nil && status.TxID == state.WitnessTxID &&
 			(status.InMempool || status.Confirmed)

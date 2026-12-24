@@ -29,6 +29,24 @@ type rgbMissingTxRPC struct {
 	*rgbPendingRPC
 	missingError string
 	batchError   string
+	replays      [][]byte
+	atAbsence    int32
+	replayReads  int32
+}
+
+func (r *rgbMissingTxRPC) spliceTxAbsent(id string) (bool, error) {
+	row, err := r.GetBitcoinTxStatus(id)
+	if err != nil {
+		return false, err
+	}
+	r.atAbsence = r.cold.batches.Load()
+	return decodeSpliceTxAbsence(id, &spliceTxStatusRow{BitcoinTxStatus: *row, Present: &row.Exists})
+}
+
+func (r *rgbMissingTxRPC) BroadcastBitcoinTx(raw []byte) (string, error) {
+	r.replayReads += r.cold.batches.Load() - r.atAbsence
+	r.replays = append(r.replays, bytes.Clone(raw))
+	return "", context.DeadlineExceeded
 }
 
 func (r *rgbMissingTxRPC) GetBitcoinTxStatuses(ids []string) (map[string]*indexerwire.BitcoinTxStatus, error) {
@@ -54,6 +72,11 @@ func (r *rgbMissingTxRPC) GetBitcoinUTXOStatus(point string) (*indexerwire.Bitco
 }
 
 func TestRGB11MonitorMissingSendDoesNotBlockSettlement(t *testing.T) {
+	t.Run("unspent", func(t *testing.T) { testMissingRGBSend(t, false) })
+	t.Run("spent", func(t *testing.T) { testMissingRGBSend(t, true) })
+}
+
+func testMissingRGBSend(t *testing.T, spent bool) {
 	old := _chain
 	_chain = "testnet"
 	t.Cleanup(func() { _chain = old })
@@ -117,19 +140,22 @@ func TestRGB11MonitorMissingSendDoesNotBlockSettlement(t *testing.T) {
 	}, missingError: "-5: No such mempool or blockchain transaction. Use gettransaction for wallet transactions."}
 	m.evidence = newIndexerBitcoinEvidenceProvider(source)
 	tip.source = source
-	tick := func() error { return m.handleL1MonitorTick(ctx, tip.point, tip.hashAt, nil, tip) }
-	// Evict the first witness and mine the other. Only the Bitcoin fixture changes.
+	tick := func() error { return sender.observeRGBScope(ctx, m, tip, nil) }
+	// The transaction can disappear before the indexer reports its inputs free.
 	raw := chain.raw[first.TxID]
 	delete(chain.raw, first.TxID)
 	chain.status[first.TxID] = rgb11wallet.BitcoinTxStatus{TxID: first.TxID}
-	for _, point := range first.State.InputOutPoints {
-		delete(chain.spent, point)
+	if !spent {
+		for _, point := range first.State.InputOutPoints {
+			delete(chain.spent, point)
+		}
 	}
 	e.confirmAt(second.TxID, l1CarrierPoint(tip.point))
 	// A backend failure during batch revalidation must abort publication.
 	const loading = "-28: Loading block index"
 	source.batchError = loading
 	require.ErrorContains(t, tick(), loading)
+	require.Empty(t, source.replays)
 	check(first, "pending")
 	check(second, "pending")
 	source.batchError = ""
@@ -144,6 +170,9 @@ func TestRGB11MonitorMissingSendDoesNotBlockSettlement(t *testing.T) {
 		require.NoError(t, tick())
 		require.Equal(t, revision, m.scopeStates.revisions[key], "repeated absence must not invalidate the snapshot")
 	}
+	require.Len(t, source.replays, 1, "one attempt despite a lost reply")
+	require.Equal(t, raw, source.replays[0])
+	require.Zero(t, source.replayReads, "replay must not fetch the inputs again")
 
 	source.missingError = loading
 	_, err = m.evidence.GetTxStatus(first.TxID)
@@ -154,11 +183,16 @@ func TestRGB11MonitorMissingSendDoesNotBlockSettlement(t *testing.T) {
 	for _, point := range first.State.InputOutPoints {
 		chain.spent[point] = first.TxID
 	}
+	chain.status[first.TxID] = rgb11wallet.BitcoinTxStatus{TxID: first.TxID, InMempool: true}
+	require.NoError(t, tick())
+	check(first, "pending")
+	require.Equal(t, "ok", sender.GetRGB11ConsistencyStatus())
 	e.confirmAt(first.TxID, l1CarrierPoint(tip.point))
 	require.NoError(t, tick())
 	check(first, "settled")
 	require.Greater(t, m.scopeStates.revisions[key], revision)
 	require.Equal(t, 2, chain.broadcastCount())
+	require.Len(t, source.replays, 1)
 }
 
 func TestRGB11BlockMatchesPendingWitness(t *testing.T) {
@@ -1098,6 +1132,37 @@ func testRGB11RefreshHistoricalErrors(t *testing.T, manager *Manager, evidence r
 			backgroundManager.evidence != evidence || manager.l1IndexerClient.getActiveIndexer() != fault || fault.broadcasts != 2 {
 			t.Fatal("background retry replaced the runtime or Bitcoin source, or broadcast a transaction")
 		}
+
+		// A cold account alignment can complete while the replacement tip
+		// is waiting for a witness. Neither settled spend changed blocks.
+		coreReplayManagedOutbox(t, manager)
+		fault.call("invalidateblock", replacement)
+		next := fault.emptyTip(fault.call("getnewaddress"), parent)
+		require.NotEqual(t, replacement, next)
+		fault.missingPair = liveID
+		require.ErrorIs(t, manager.handleRGB11L1MonitorTick(t.Context()), errL1BranchRecoveryInProgress)
+		require.True(t, registry.resumeReconciliations())
+		defer registry.stopReconciliations()
+		registry.startColdStartup(backgroundManager.rgb11ScopeKey())
+		require.NoError(t, manager.SyncAccountManagementState(t.Context()))
+		registry.reconciliationWG.Wait()
+		require.NotNil(t, backgroundManager.rgb11ScopeState().coldAligned)
+		require.NoError(t, manager.handleRGB11L1MonitorTick(t.Context()))
+		registry.reconciliationWG.Wait()
+		saved, err := backgroundManager.loadRGB11L1MonitorCheckpoint()
+		require.NoError(t, err)
+		require.Equal(t, next, saved.Tip.Hash)
+		require.NoError(t, backgroundManager.requireRGB11CurrentL1Branch())
+		require.Nil(t, backgroundManager.rgb11ScopeState().coldAligned)
+		// This fixture has no background view publisher. The next normal
+		// tick publishes the cold check's result from local records.
+		require.NoError(t, manager.handleRGB11L1MonitorTick(t.Context()))
+		after, err := manager.utxoLockerL1.loadCarrierSpendHistory()
+		require.NoError(t, err)
+		require.Equal(t, spends, after)
+		rgb11HistAssertData(t, backgroundManager, before, balance, &imported.AssetName)
+		rgb11HistAssertAmounts(t, backgroundManager, imported.AssetName, live, historical, 20000, 0)
+		require.Equal(t, 2, fault.broadcasts)
 	})
 }
 

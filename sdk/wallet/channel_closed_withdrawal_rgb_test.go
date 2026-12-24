@@ -1,6 +1,9 @@
 package wallet
 
 import (
+	"bytes"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/wire"
@@ -22,6 +25,12 @@ func rgbClosedWithdrawalBoundaryFixture(t *testing.T) (*Channel, *wire.MsgTx) {
 	point := wire.OutPoint{Hash: parent.TxHash(), Index: 0}
 	child.AddTxIn(wire.NewTxIn(&point, nil, nil))
 	child.AddTxOut(wire.NewTxOut(1, []byte{0x51}))
+	setRGBWithdrawalProofs(t, channel, parent, child)
+	return channel, parent
+}
+
+func setRGBWithdrawalProofs(t *testing.T, channel *Channel, parent, child *wire.MsgTx) {
+	t.Helper()
 	ctx := rgb11wallet.ChannelContext{ChannelID: channel.ChannelId, Operation: string(STPOpCommit),
 		Branch: "server", Height: uint64(channel.CommitHeight), Entropy: channel.AssetEntropy, BitcoinNetwork: GetChainParam().Name}
 	pkg := &rgb11wallet.ChannelPackage{Version: 1, Funding: []rgb11wallet.ChannelFunding{{Amount: *indexer.NewDecimalWithScale(1, 0)}}, Steps: []rgb11wallet.ChannelStep{{Context: ctx}}}
@@ -46,7 +55,52 @@ func rgbClosedWithdrawalBoundaryFixture(t *testing.T) (*Channel, *wire.MsgTx) {
 	channel.RemoteCommitment.AuxiliaryRecovery = make(map[string]*CommitmentTx)
 	channel.RemoteCommitment.AuxiliaryRecovery["rgb11"] = &CommitmentTx{CommitTx: child,
 		AssetProofs: map[string][]byte{rgb11wallet.Protocol: childProof}}
-	return channel, parent
+}
+
+func TestRGBClosedWithdrawalPendingChild(t *testing.T) {
+	manager, channel, _, client := closedWithdrawalBoundsFixture(t, false)
+	parent := channel.RemoteCommitment.CommitTx
+	child := channel.RemoteCommitment.Others[0].CommitTx
+	client.unconfirmed[child.TxID()] = true
+	channel.AssetEntropy = [32]byte{1}
+	setRGBWithdrawalProofs(t, channel, parent, child)
+	var raw bytes.Buffer
+	coreRequire(t, "encode signed child", child.Serialize(&raw))
+	evidence := &rgb11FlowEvidence{rawTx: map[string][]byte{child.TxID(): raw.Bytes()}}
+	var err error
+	manager.rgbManager, err = newRGB11Manager(manager, manager.db, manager.utxoLockerL1, evidence)
+	coreRequire(t, "install mempool evidence", err)
+	defer manager.rgbManager.scopeStates.stopReconciliations()
+
+	// Start at the durable broadcast boundary with the signed two-party child.
+	stored, err := manager.db.Read([]byte(GetChannelKey(channel.ChannelId)))
+	coreRequire(t, "load parent", err)
+	resv := &ClosingReservation{Channel: channel, ClosingDataInDB: ClosingDataInDB{
+		ReservationBase: NewReservationBase(manager.GenerateNewResvId(), false, ResvStatus(CS_CLOSE_FORCELY_SWEEP_BROADCASTED), manager.wallet),
+		ChannelId:       channel.ChannelId, Withdrawal: true, CloseTx: parent, PreTxs: []*wire.MsgTx{parent, child},
+		AssetProofs: channel.RemoteCommitment.AuxiliaryRecovery["rgb11"].AssetProofs,
+	}}
+	coreRequire(t, "publish pending withdrawal", manager.applyClosedWithdrawal(resv, stored, false))
+	preview, err := manager.PreviewClosedChannelRecovery(channel.ChannelId)
+	coreRequire(t, "preview pending withdrawal", err)
+	var options closedChannelRecoveryOptions
+	coreRequire(t, "decode preview", json.Unmarshal([]byte(preview), &options))
+	if !options.WithdrawPending || options.WithdrawReason != "" || options.CanWithdraw || options.WithdrawComplete {
+		t.Fatalf("expected only a pending withdrawal: %+v", options)
+	}
+	_, err = manager.WithdrawClosedChannel(channel.ChannelId)
+	coreRequire(t, "retry pending withdrawal", err)
+	if client.broadcasts != 0 || len(manager.GetClosingReservations()) != 1 {
+		t.Fatal("the original child must remain pending without another broadcast")
+	}
+	other := child.Copy()
+	other.TxIn[0].Witness = wire.TxWitness{{1}}
+	raw.Reset()
+	coreRequire(t, "encode different witness", other.Serialize(&raw))
+	evidence.rawTx[child.TxID()] = raw.Bytes()
+	if _, err := manager.WithdrawClosedChannel(channel.ChannelId); err == nil || !strings.Contains(err.Error(), "differs from its durable signed bytes") {
+		t.Fatalf("a different witness must be rejected: %v", err)
+	}
 }
 
 func TestRGBClosedWithdrawalStructuralFixtureIsReadOnly(t *testing.T) {

@@ -58,27 +58,6 @@ func (h *rgbSpliceBatchTestHTTP) fixtureResponse(path string, body []byte) ([]by
 			combined.Data = append(combined.Data, &indexerwire.BitcoinTxEvidence{BitcoinTxStatus: *status, RawTx: raw.Data[i].RawTx})
 		}
 		return json.Marshal(&combined)
-	case strings.HasSuffix(path, "/outpoints/evidence/batch"):
-		if h.scenario == "older indexer" {
-			return nil, &HTTPResponseError{StatusCode: http.StatusNotFound}
-		}
-		var utxos indexerwire.BitcoinUTXOStatusResp
-		var spends indexerwire.BitcoinOutspendsResp
-		if err := h.decodeFixture("/utxos/status", body, &utxos); err != nil {
-			return nil, err
-		}
-		if err := h.decodeFixture("/outspends/batch", body, &spends); err != nil {
-			return nil, err
-		}
-		var combined indexerwire.BitcoinOutpointEvidenceResp
-		for i, utxo := range utxos.Data {
-			item := &indexerwire.BitcoinOutpointEvidence{BitcoinUTXOStatus: *utxo, SpendingTx: spends.Data[i].SpendingTx}
-			if h.scenario == "contradictory spend" && item.Unspent {
-				item.SpendingTx = strings.Repeat("1", 64)
-			}
-			combined.Data = append(combined.Data, item)
-		}
-		return json.Marshal(&combined)
 	case strings.HasSuffix(path, "/utxos/status"):
 		var result indexerwire.BitcoinUTXOStatusResp
 		for _, point := range keys.Points {
@@ -86,6 +65,11 @@ func (h *rgbSpliceBatchTestHTTP) fixtureResponse(path string, body []byte) ([]by
 			if known := h.observed.utxos[point].value; known != nil {
 				item.Exists, item.Unspent, item.Value = true, true, known.Value
 				item.PkScript, item.Confirmations = hex.EncodeToString(known.PkScript), known.Confirmations
+				if h.scenario == "contradictory spend" {
+					item.Exists = false // unspent without an existing output
+				}
+			} else if spent := h.observed.outspends[point].value; spent != nil && spent.Spent {
+				item.Exists = true
 			} else {
 				item.Error = "fixture output unavailable"
 			}
@@ -93,21 +77,6 @@ func (h *rgbSpliceBatchTestHTTP) fixtureResponse(path string, body []byte) ([]by
 		}
 		if h.scenario == "wrong key" && len(result.Data) != 0 {
 			result.Data[0].Outpoint = fmt.Sprintf("%064d:0", 99)
-		}
-		return json.Marshal(&result)
-	case strings.HasSuffix(path, "/outspends/batch"):
-		var result indexerwire.BitcoinOutspendsResp
-		for _, point := range keys.Points {
-			item := &indexerwire.BitcoinOutspend{Outpoint: point}
-			if known := h.observed.outspends[point].value; known != nil {
-				item.Exists, item.Spent, item.SpendingTx = true, known.Spent, known.SpendingTx
-				if h.scenario == "contradictory spend" {
-					item.Spent = true
-				}
-			} else {
-				item.Error = "fixture outspend unavailable"
-			}
-			result.Data = append(result.Data, item)
 		}
 		return json.Marshal(&result)
 	case strings.HasSuffix(path, "/rawtx/batch"):
@@ -209,7 +178,7 @@ func TestSTPRGBBatchPlannerDoesNotSupplyPreparedProof(t *testing.T) {
 			}
 			want := 2
 			if scenario == "older indexer" {
-				want = 6 // two explicit 404s, then the four legacy routes
+				want = 4 // one UTXO batch and three transaction routes including the 404
 			}
 			if len(transport.calls) != want {
 				t.Fatalf("transport calls = %v, want %d", transport.calls, want)
@@ -342,7 +311,7 @@ func TestSTPNewRGBFundingUsesBatches(t *testing.T) {
 		t.Fatalf("new RGB funding proof requested scalar evidence: %v", transport.calls)
 	}
 	for route, count := range transport.calls {
-		if !strings.HasSuffix(route, "/batch") || count != 1 {
+		if !strings.HasSuffix(route, "/batch") && !strings.HasSuffix(route, "/utxos/status") || count != 1 {
 			t.Fatalf("new RGB funding proof repeated query %s (%d)", route, count)
 		}
 	}

@@ -192,9 +192,9 @@ func (p *Manager) readRGBPoolList(wallet common.Wallet, channel string, asset in
 	r := p.rgbManager.scopeStates
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	s := &r.poolSources
+	s := &p.stpAssets.poolSources
 	if p.accountGeneration != account.generation || !r.poolReady(owner.scope) || s.paused ||
-		r.stpReconciledTip.epoch != p.l1CarrierReorgEpoch.Load() {
+		p.stpAssets.stpReconciledTip.epoch != p.l1CarrierReorgEpoch.Load() {
 		return rgbPoolList{}, errL1ViewUnpublished
 	}
 	query := rgbPoolQuery{channel, asset}
@@ -218,13 +218,13 @@ func (p *Manager) hasRGBPoolWork() bool {
 	r := p.rgbManager.scopeStates
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.poolSources.groups) != 0
+	return len(p.stpAssets.poolSources.groups) != 0
 }
 
 func (p *Manager) pauseRGBPoolQuotes() {
 	r := p.rgbManager.scopeStates
 	r.mu.Lock()
-	r.poolSources.paused = true
+	p.stpAssets.poolSources.paused = true
 	r.mu.Unlock()
 }
 
@@ -235,7 +235,7 @@ func (p *Manager) poolReceiptBranch(channel string) uint64 {
 	r := p.rgbManager.scopeStates
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.poolSources.branches[channel]
+	return p.stpAssets.poolSources.branches[channel]
 }
 
 func (p *Manager) invalidatePoolReceipts(channel string, asset *indexer.AssetName) {
@@ -245,7 +245,7 @@ func (p *Manager) invalidatePoolReceipts(channel string, asset *indexer.AssetNam
 	r := p.rgbManager.scopeStates
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := &r.poolSources
+	s := &p.stpAssets.poolSources
 	if s.branches == nil {
 		s.branches = make(map[string]uint64)
 	}
@@ -266,7 +266,7 @@ func (p *Manager) invalidatePoolPoint(point string) {
 	r := p.rgbManager.scopeStates
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := &r.poolSources
+	s := &p.stpAssets.poolSources
 	for _, entries := range s.scopes {
 		if e := entries[point]; e != nil && !e.blocked {
 			prior := s.pending[e]
@@ -307,7 +307,7 @@ func (p *Manager) publishPoolAdmission(wallet common.Wallet, source *RGB11Channe
 	r := p.rgbManager.scopeStates
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := &r.poolSources
+	s := &p.stpAssets.poolSources
 	e := s.scopes[owner.scope][point]
 	if !r.poolReady(owner.scope) || e == nil || e.owner != owner || e.query.channel != source.ChannelID || !e.matches(source.Output) ||
 		epoch != p.l1CarrierReorgEpoch.Load() || s.branches[source.ChannelID] != branch ||
@@ -356,7 +356,7 @@ func (p *Manager) checkRGBPoolPoint(ctx context.Context, job *rgbPoolCheck) (boo
 				return false, false, err
 			}
 			ctx = context.WithValue(ctx, rgb11ChainObservationKey{}, true)
-			_, err = manager.runRGB11Refresh(ctx, []string{point}, nil)
+			_, err = manager.runRGB11Refresh(ctx, []string{point})
 			return false, false, err
 		}
 		if !errors.Is(err, indexer.ErrKeyNotFound) {
@@ -400,12 +400,12 @@ func (p *Manager) publishRGBPoolSources(ctx context.Context, observed *bitcoinMo
 	}
 	r := p.rgbManager.scopeStates
 	r.mu.Lock()
-	s := &r.poolSources
-	tip := r.stpReconciledTip
+	s := &p.stpAssets.poolSources
+	tip := p.stpAssets.stpReconciledTip
 	frontier := p.l1CarrierPublicationGeneration.Load()
 	current := func() bool {
-		return !r.stopping && r.stpReconciledTip == tip && r.stpObservedTip == tip && tip.point == observed.point &&
-			r.stpProjectionEpoch == tip.projection && p.l1CarrierReorgEpoch.Load() == tip.epoch &&
+		return !r.stopping && p.stpAssets.stpReconciledTip == tip && p.stpAssets.stpObservedTip == tip && tip.point == observed.point &&
+			r.projectionEpoch == tip.projection && p.l1CarrierReorgEpoch.Load() == tip.epoch &&
 			frontier == p.l1CarrierPublicationGeneration.Load()
 	}
 	if !current() {

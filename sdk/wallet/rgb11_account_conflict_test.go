@@ -125,7 +125,7 @@ func TestRGB11AccountConflictSameConfirmedWitness(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider := &rgb11AccountManagedDataProvider{owner: owner}
-	if result, exact, err := provider.mergeConfirmedWitness(catalog, scope, left, right); result != nil || exact != nil ||
+	if result, exact, err := provider.mergeRGB11Recovery(catalog, scope, nil, left, right); result != nil || exact != nil ||
 		!errors.Is(err, ErrRGB11ConflictNeedsReview) {
 		t.Fatalf("a client must preserve a backup conflict without linked chain proof: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestRGB11AccountConflictSameConfirmedWitness(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, direction := range [][2][]byte{{left, right}, {right, left}} {
-		result, exact, err := provider.mergeConfirmedWitness(catalog, scope, direction[0], direction[1])
+		result, exact, err := provider.mergeRGB11Recovery(catalog, scope, nil, direction[0], direction[1])
 		if err != nil || exact == nil || !bytes.Equal(result, right) {
 			t.Fatalf("identical confirmed witness was not selected consistently: %v", err)
 		}
@@ -152,7 +152,7 @@ func TestRGB11AccountConflictSameConfirmedWitness(t *testing.T) {
 	chain.mu.Lock()
 	chain.rawTx[settled.State.WitnessTxID] = bytes.Clone(raw)
 	chain.mu.Unlock()
-	result, _, err := provider.mergeConfirmedWitness(catalog, scope, left, right)
+	result, _, err := provider.mergeRGB11Recovery(catalog, scope, nil, left, right)
 	if result != nil || !errors.Is(err, dkvsindexer.ErrWriteConflict) || !errors.Is(err, ErrRGB11ConflictNeedsReview) {
 		t.Fatalf("same txid with different raw witness must require review: %v", err)
 	}
@@ -495,7 +495,7 @@ func TestRGB11AccountSyncConfirmedWitnessRetiresCarrierAtTrustedFrontier(t *test
 
 	apply := func() (bool, error) {
 		chain.targetReads = 0
-		selected, token, err := provider.mergeConfirmedWitness(catalog, scope, local[0].Payload, settledRaw)
+		selected, token, err := provider.mergeRGB11Recovery(catalog, scope, nil, local[0].Payload, settledRaw)
 		if err != nil {
 			return false, err
 		}

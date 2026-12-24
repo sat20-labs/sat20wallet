@@ -145,9 +145,9 @@ func (p *Manager) sendAccountValue(store *dkvsStore, value *accountLocalKV,
 			if value.Provider == "wallets" && value.Scope == AccountManagedDataGlobalScope && !value.Deleted {
 				return nil, errWalletBaselineChanged
 			}
-			// Two devices can discover the same new RGB scope before either
-			// publishes it. Re-read and compare their verified module payloads.
-			if value.Provider == rgb11AccountManagedProviderID && !value.Deleted && value.Baseline == nil && actual != nil {
+			// A peer can receive Direct mail while this device is publishing.
+			// Re-read the verified backup through the same bounded rebase.
+			if value.Provider == rgb11AccountManagedProviderID && !value.Deleted && actual != nil && !dkvsindexer.IsTombstone(actual.Flags) {
 				return nil, errWalletBaselineChanged
 			}
 			return nil, dkvsindexer.ErrWriteConflict

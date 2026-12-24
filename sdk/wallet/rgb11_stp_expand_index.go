@@ -104,7 +104,7 @@ func (p *Manager) publishRGBExpand(resv *SplicingReservation) bool {
 	}
 	r := p.rgbManager.scopeStates
 	r.mu.RLock()
-	base, tip := r.stpIndexRoots[c.ChannelId], r.stpReconciledTip
+	base, tip := p.stpAssets.stpIndexRoots[c.ChannelId], p.stpAssets.stpReconciledTip
 	r.mu.RUnlock()
 	if base == nil || scope != base.scope || !sameRGBPaySources(base.sources, inventory.Sources) ||
 		base.tip.epoch != tip.epoch || tip.point.Hash == "" {
@@ -138,11 +138,11 @@ func (p *Manager) publishRGBExpand(resv *SplicingReservation) bool {
 	next.lastPackage = inventory.LastPackage
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.stopping || r.stpChannels[c.ChannelId] != c || r.stpIndexRoots[c.ChannelId] != base || r.stpReconciledTip != tip ||
-		tip.epoch != p.l1CarrierReorgEpoch.Load() || tip.projection != r.stpProjectionEpoch {
+	if r.stopping || p.stpAssets.stpChannels[c.ChannelId] != c || p.stpAssets.stpIndexRoots[c.ChannelId] != base || p.stpAssets.stpReconciledTip != tip ||
+		tip.epoch != p.l1CarrierReorgEpoch.Load() || tip.projection != r.projectionEpoch {
 		return false
 	}
-	r.putSTPRoot(c.ChannelId, &next)
+	p.stpAssets.putSTPRoot(c.ChannelId, &next)
 	return true
 }
 

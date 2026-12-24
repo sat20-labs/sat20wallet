@@ -719,6 +719,10 @@ func TestClientSpliceInForkParent(t *testing.T) {
 	testRGB11SpliceHoldRepair(t, "client-splice-in-parent")
 }
 
+func TestImportedSpliceHistoryFork(t *testing.T) {
+	testRGB11SpliceHoldRepair(t, "client-imported-history")
+}
+
 const coreSpliceFixtureWindow = 12 // production mainnet Core history
 
 func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
@@ -825,7 +829,7 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 	var parentInput string
 	if scenario == "client-splice-in-parent" {
 		parentInput = input.OutPointStr
-		sender, input = spliceParentChange(t, sender, rpc, evidence, input, issued.AssetName, receiveScript)
+		sender, input = spliceParentChange(t, sender, rpc, evidence, input, issued.AssetName, receiveScript, 20)
 		fundingHistory = append(fundingHistory, evidence.tip)
 	}
 	exit := wire.NewMsgTx(wire.TxVersion)
@@ -890,6 +894,24 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 		t.Fatalf("authentic STP package cannot establish exact B scope: %v", err)
 	}
 	var deposit *RGB11ContractDeposit
+	var oldInputs []string
+	if scenario == "client-imported-history" {
+		// Two private splice-ins spend successive change. The restored
+		// account has their proofs, but neither local reservation nor spend height.
+		sibling, err = receiver.IssueRGB11Asset(ctx, RGB11IssueRequest{
+			Schema: "NIA", Ticker: "HIST", Name: "Earlier splice-ins", Amounts: []uint64{40},
+		})
+		coreRequire(t, "issue historical carrier", err)
+		last, err := rpc.GetTxOutput(sibling.OutPoints[0])
+		coreRequire(t, "load historical carrier", err)
+		_, script, err := GetP2WSHscript(recipient.GetPaymentPubKey().SerializeCompressed(), wallet.GetPaymentPubKey().SerializeCompressed())
+		coreRequire(t, "prepare channel address", err)
+		for _, amount := range []int64{20, 10} {
+			oldInputs = append(oldInputs, last.OutPointStr)
+			receiver, last = spliceParentChange(t, receiver, rpc, evidence, last, sibling.AssetName, script, amount)
+			fundingHistory = append(fundingHistory, evidence.tip)
+		}
+	}
 	if depositFork {
 		record.Scope = receiver.localAccountScopeForWallet(receiver.wallet)
 		deposit, fundingHistory = pendingForkDeposit(t, receiver, rpc, evidence, fundingHistory, wallet.GetAddress(),
@@ -991,6 +1013,38 @@ func testRGB11SpliceHoldRepair(t *testing.T, scenario string) {
 		clients.Set(wireRPC)
 		receiver.l1IndexerClient = clients
 		receiver.rgbManager.evidence = newIndexerBitcoinEvidenceProvider(wireRPC)
+		if len(oldInputs) != 0 {
+			m := receiver.rgbManager
+			m.scopeStates.resumeReconciliations()
+			defer m.scopeStates.stopReconciliations()
+			before := chain.broadcastCount()
+			old, _ := l1CarrierFixtureBlock(t, parent, &wire.OutPoint{Index: 721}, 71)
+			coreRequire(t, "store previous tip", m.saveRGB11L1MonitorCheckpoint(&rgb11L1MonitorCheckpoint{
+				Version: rgb11L1MonitorCheckpointVersion, Tip: RGB11L1ChainPoint(old),
+			}))
+			receiver.monitorL1LocalState(ctx, nil)
+			receiver.monitorL1LocalState(ctx, nil)
+			checkpoint, err := m.loadRGB11L1MonitorCheckpoint()
+			if err != nil || checkpoint.Tip != pendingTip.point || m.requireRGB11CurrentL1Branch() != nil ||
+				receiver.stpAssets.stpReconciledTip.point != pendingTip.point {
+				t.Fatalf("spent history blocked RGB and STP after fork: checkpoint=%+v state=%s err=%v", checkpoint, m.rgb11ScopeState().ReconciliationState, err)
+			}
+			for _, input := range oldInputs {
+				proof, err := m.projectionStore.LoadProof(input, sibling.AssetName)
+				if err != nil || proof == nil || proof.Status != "spending" || receiver.utxoLockerL1.confirmedCarrierSpends[input] != 0 {
+					t.Fatalf("restored a spent input or inferred its confirmation: %s %v", input, err)
+				}
+			}
+			saved, err := receiver.db.Read(rgb11SpliceRecipientCompleteKey(point))
+			coreRequire(t, "complete pending splice-out", err)
+			done, err := readRGB11SpliceCompletion(saved)
+			if err != nil || done.Mined != accepted || !bytes.Equal(done.Witness, witness) || chain.broadcastCount() != before {
+				t.Fatalf("splice receipt was not independently settled: %v", err)
+			}
+			assertRGB11PublicScopeBalance(t, receiver, sibling.AssetName, 10)
+			assertRGB11PublicScopeBalance(t, receiver, issued.AssetName, 40)
+			return
+		}
 		if depositFork {
 			checkDepositFork(t, receiver, wireRPC, record, deposit, strings.HasSuffix(scenario, "-restart"))
 			return
@@ -2144,7 +2198,7 @@ func checkColdSpliceEnd(t *testing.T, receiver *Manager, record *rgb11SpliceReci
 // Settle a real splice with wallet change. Restore just the RGB projection on
 // another device, without the first device's local Locker heights or STP rows.
 func spliceParentChange(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer, evidence *rgb11ArchivedSpliceFixtureEvidence,
-	input *TxOutput, asset indexer.AssetName, channelScript []byte) (*Manager, *TxOutput) {
+	input *TxOutput, asset indexer.AssetName, channelScript []byte, units int64) (*Manager, *TxOutput) {
 	t.Helper()
 	ctx := context.Background()
 	local, err := sender.rgbManager.projectionStore.LoadOutput(input.OutPointStr)
@@ -2157,7 +2211,7 @@ func spliceParentChange(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer, ev
 	coreRequire(t, "reserve first splice commitment", err)
 	tx.AddTxOut(wire.NewTxOut(330, channelScript))
 	tx.AddTxOut(wire.NewTxOut(input.Value()-1330, input.OutValue.PkScript))
-	half := *indexer.NewDefaultDecimal(20)
+	half := *indexer.NewDefaultDecimal(units)
 	step, err := rgb11wallet.BuildChannelStep(ctx, []rgb11wallet.ChannelFunding{source}, tx, 0,
 		[]rgb11wallet.ChannelAssignment{{OutputIndex: 1, Amount: half}, {OutputIndex: 2, Amount: half}},
 		rgb11wallet.ChannelContext{ChannelID: "test-private-splice", Operation: string(STPOpSpliceIn),
@@ -2230,11 +2284,7 @@ func testClientSpliceInFork(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer
 	if _, err := evidence.Broadcast(witness.Bytes()); err != nil {
 		t.Fatal(err)
 	}
-	mined, blockRaw := spliceWitnessBlock(t, evidence.tip, signed, 61)
-	evidence.confirmAt(signed.TxID(), mined)
-	history = append(slices.Clone(history), mined)
-	endpoint := &spliceFallbackRPC{IndexerRPCClient: rpc, e: evidence, hashReads: make(map[int]int),
-		tip: l1CarrierFixtureTip(mined, history, map[string]string{mined.Hash: blockRaw})}
+	endpoint := &spliceFallbackRPC{IndexerRPCClient: rpc, e: evidence, hashReads: make(map[int]int)}
 	clients := NewIndexerRPCClientMgr()
 	clients.Set(endpoint)
 	sender.l1IndexerClient = clients
@@ -2251,6 +2301,21 @@ func testClientSpliceInFork(t *testing.T, sender *Manager, rpc *coreE2EL1Indexer
 		if err := sender.SaveWalletReservation(resv); err != nil {
 			t.Fatal(err)
 		}
+		sender.indexAssetReservation(resv.Id, resv)
+		endpoint.tip = l1CarrierFixtureTip(evidence.tip, history, nil)
+		if _, err := sender.RefreshRGB11State(ctx); err != nil {
+			t.Fatalf("refresh while signed splice is still in mempool: %v", err)
+		}
+		proof, err := sender.rgbManager.projectionStore.LoadProof(funding.OutPoint, funding.AssetName)
+		if err != nil || proof.Status != "spending" || !sender.utxoLockerL1.IsLocked(funding.OutPoint) {
+			t.Fatalf("unconfirmed splice input must stay protected: %+v, %v", proof, err)
+		}
+	}
+	mined, blockRaw := spliceWitnessBlock(t, evidence.tip, signed, 61)
+	evidence.confirmAt(signed.TxID(), mined)
+	history = append(slices.Clone(history), mined)
+	endpoint.tip = l1CarrierFixtureTip(mined, history, map[string]string{mined.Hash: blockRaw})
+	if scenario == "client-splice-in-window" {
 		// The same normal RGB settlement adapter commits before the outer
 		// channel status advances. Use that ordinary ordering, not a status edit.
 		if err := sender.importSTPSettlement(signed, resv.AssetProofs, resv); err != nil ||
@@ -2338,6 +2403,10 @@ type rgb11ForkSpliceScanDB struct {
 	scans int
 }
 
+func (d *rgb11ForkSpliceScanDB) NewAtomicWriteBatch() indexer.WriteBatch {
+	return d.KVDB.(indexer.AtomicWriteBatchDB).NewAtomicWriteBatch()
+}
+
 func (d *rgb11ForkSpliceScanDB) BatchRead(prefix []byte, reverse bool, visit func([]byte, []byte) error) error {
 	if string(prefix) == GetDBKeyPrefix()+DB_KEY_RESV+RESV_TYPE_SPLICING+"-" {
 		d.scans++
@@ -2362,19 +2431,19 @@ func testCommittedSpliceInForkWindow(t *testing.T, sender *Manager, endpoint *sp
 	beforeReads, beforeWitnesses := endpoint.read, endpoint.witnesses
 	wantID := resv.SplicingTx.TxID()
 	read := func(runtime *rgb11Manager, walletID string, event *RGB11L1ReorgEvent,
-		checkpoint *rgb11L1MonitorCheckpoint, scans int) (rgb11ForkSplices, *RGB11WalletSnapshot) {
+		checkpoint *rgb11L1MonitorCheckpoint, scans int) (rgbWitnessSet, *RGB11WalletSnapshot) {
 		t.Helper()
 		db := &rgb11ForkSpliceScanDB{KVDB: runtime.Manager.db}
 		runtime.Manager.db = db
 		defer func() { runtime.Manager.db = db.KVDB }()
-		splices := rgb11ForkSplices{before: checkpoint}
-		window, err := runtime.readRGBWindow(walletID, rgbSelection{fork: event, refresh: true, clientForkSplices: &splices})
+		splices := rgbWitnessSet{before: checkpoint}
+		window, err := runtime.readRGBWindow(walletID, rgbSelection{fork: event, refresh: true, bindings: &splices})
 		if err != nil || db.scans != scans {
 			t.Fatalf("read scoped fork window: splice scans=%d want=%d err=%v", db.scans, scans, err)
 		}
 		return splices, window
 	}
-	check := func(splices rgb11ForkSplices, window *RGB11WalletSnapshot) {
+	check := func(splices rgbWitnessSet, window *RGB11WalletSnapshot) {
 		t.Helper()
 		inputs := splices.inputs[funding.OutPoint]
 		proofs, err := rgb11wallet.ProofsFromProjectionSnapshot(window.ProjectionRecords)

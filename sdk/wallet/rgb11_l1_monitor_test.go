@@ -31,6 +31,12 @@ type rgb11L1MonitorIndexer struct {
 	onHash       func(int)
 }
 
+func (p *rgb11Manager) handleL1MonitorTick(ctx context.Context, point RGB11L1ChainPoint,
+	hashAt func(int64) (string, error), fork *RGB11L1ReorgEvent, tip ...*bitcoinMonitorTip) error {
+	_, err := p.applyL1MonitorTick(ctx, point, hashAt, fork, tip...)
+	return err
+}
+
 func (p *rgb11L1MonitorIndexer) GetSyncHeight() int {
 	return p.height
 }

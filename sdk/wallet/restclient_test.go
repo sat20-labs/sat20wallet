@@ -2473,24 +2473,15 @@ func (p *TestIndexerClient) AllowDeployTick(assetName *swire.AssetName) error {
 	return nil
 }
 
-func (p *TestIndexerClient) GetUtxoSpentTx(utxo string) (string, error) {
+func (p *TestIndexerClient) IsUtxoSpent(utxo string) (bool, error) {
 	p.network.mutex.RLock()
 	defer p.network.mutex.RUnlock()
 	if p.network.name == "bitcoin" {
 		if _, exists := p.network.utxoIndex[utxo]; !exists {
-			return "", fmt.Errorf("Bitcoin outpoint %s does not exist", utxo)
+			return false, fmt.Errorf("Bitcoin outpoint %s does not exist", utxo)
 		}
 	}
-	txId := p.network.utxoUsed[utxo]
-	if txId != "" {
-		if p.network.name == "bitcoin" {
-			if height, err := p.getTxHeight(txId); err != nil || height >= 0 {
-				return "unknown", nil
-			}
-		}
-		return txId, nil
-	}
-	return "", nil
+	return p.network.utxoUsed[utxo] != "", nil
 }
 
 func (p *TestIndexerClient) GetServiceIncoming(addr string) (int, int64, error) {

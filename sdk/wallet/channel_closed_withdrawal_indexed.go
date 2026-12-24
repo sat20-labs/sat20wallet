@@ -348,7 +348,6 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 	}
 	allConfirmed := true
 	observed := make(map[string]bool)
-	confirmed := make(map[string]bool)
 	for _, tx := range txs[1:] {
 		height := int(chains.tip.Height) + 1
 		if !first {
@@ -362,7 +361,6 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 					return nil, fmt.Errorf("indexed recovery child differs from its authorized signed bytes: %v", err)
 				}
 				observed[tx.TxID()] = true
-				confirmed[tx.TxID()] = status.Confirmed
 			}
 			if status.Confirmed {
 				if status.BlockHeight <= 0 || status.BlockHeight > math.MaxInt32 {
@@ -415,6 +413,11 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 	if complete && !allConfirmed {
 		return nil, fmt.Errorf("indexed recovery is not completely confirmed")
 	}
+	// Only wait when every signed child is visible. A partial package
+	// must still reach the close monitor to broadcast the remaining children.
+	if !allConfirmed && len(observed) == len(txs)-1 {
+		return nil, errCloseSettlementPending
+	}
 	for point, output := range available {
 		pointID, _ := wire.NewOutPointFromString(point)
 		if pointID.Hash == parent.TxHash() {
@@ -466,10 +469,8 @@ func (p *Manager) prepareIndexedClosedWithdrawal(channel *Channel, parent *wire.
 			if err != nil || spent == nil || !spent.Spent && spent.SpendingTx != "" {
 				return nil, fmt.Errorf("indexed withdrawal consumer evidence is unavailable or contradictory: %v", err)
 			}
-			// Core may omit the spender after confirmation. The signed package
-			// binds this input to the exact child checked against the active chain.
-			matched := spent.SpendingTx == consumer || spent.SpendingTx == "" && confirmed[consumer]
-			if spent.Spent && (!matched || !observed[consumer]) || !spent.Spent && observed[consumer] {
+			// The exact signed child binds this input even before confirmation.
+			if spent.Spent != observed[consumer] {
 				return nil, fmt.Errorf("indexed withdrawal has no exact observed authorized consumer")
 			}
 		}

@@ -157,6 +157,7 @@ type Manager struct {
 	utxoLockerL1 *UtxoLocker
 	utxoLockerL2 *UtxoLocker
 	rgbManager   *rgb11Manager
+	stpAssets    stpAssetState
 	watchTower   *WatchTower
 	dkvsInitMu   sync.Mutex
 	dkvs         *dkvsManager

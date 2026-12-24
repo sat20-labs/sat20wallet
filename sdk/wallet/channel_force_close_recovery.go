@@ -508,26 +508,25 @@ func (p *Manager) retryPeerObservationLocked(resv *ClosingReservation) error {
 	for _, tx := range confirmed {
 		if !p.GetIndexerRPCClient().IsTxConfirmed(tx.TxID()) {
 			if legacyWithdrawal {
-				// A different spender is a conflict, not permission to rebuild or
-				// publish the old recovery again. An unavailable query stays pending.
-				for _, input := range tx.TxIn {
-					if input == nil {
-						return fmt.Errorf("previous peer client recovery has a nil input")
-					}
-					spender, lookupErr := p.GetIndexerRPCClient().GetUtxoSpentTx(input.PreviousOutPoint.String())
-					if lookupErr != nil {
-						return fmt.Errorf("previous peer client recovery outcome is unresolved: %w", lookupErr)
-					}
-					if spender != "" && spender != tx.TxID() {
-						return fmt.Errorf("previous peer client recovery conflicts with spender %s", spender)
-					}
-				}
 				if raw, lookupErr := p.GetIndexerRPCClient().GetRawTx(tx.TxID()); lookupErr == nil {
 					canonical, decodeErr := DecodeMsgTx(raw)
 					if decodeErr != nil || !equalSTPBitcoinChain([]*wire.MsgTx{canonical}, []*wire.MsgTx{tx}) {
 						return fmt.Errorf("previous peer client recovery canonical witness changed")
 					}
 					return fmt.Errorf("previous peer client recovery is visible but awaiting confirmation and receipt validation")
+				}
+				// A spent input alone cannot identify a competing transaction.
+				for _, input := range tx.TxIn {
+					if input == nil {
+						return fmt.Errorf("previous peer client recovery has a nil input")
+					}
+					spent, lookupErr := p.GetIndexerRPCClient().IsUtxoSpent(input.PreviousOutPoint.String())
+					if lookupErr != nil {
+						return fmt.Errorf("previous peer client recovery outcome is unresolved: %w", lookupErr)
+					}
+					if spent {
+						return fmt.Errorf("previous peer client recovery input spent, awaiting original transaction")
+					}
 				}
 			}
 			return fmt.Errorf("peer channel observation dependency is unresolved; original package retained")

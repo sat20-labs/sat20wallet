@@ -320,17 +320,20 @@ func TestRGB11ConflictCandidateRecoveryAndReorg(t *testing.T) {
 	assertRGBColdEmpty(t, cold)
 	cold.rgbManager.scopeStates.stopReconciliations()
 	if err = cold.rgbManager.importSelectedRGB11AccountRecoverySnapshot(snap); err != nil {
-		t.Fatalf("safe quarantine import must succeed: %v", err)
+		t.Fatalf("import with an absent send must succeed: %v", err)
 	}
 	proof, err := cold.rgbManager.projectionStore.LoadProof(f.carrier, f.asset)
-	if err != nil || proof.Status != "inconsistent" || cold.GetRGB11ConsistencyStatus() != "broken" {
-		t.Fatal("cold import did not rederive quarantine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proof.Status != "spending" || cold.GetRGB11ConsistencyStatus() == "broken" {
+		t.Fatalf("cold import of a pending spend: proof=%s consistency=%s", proof.Status, cold.GetRGB11ConsistencyStatus())
 	}
 	_, err = f.reorg()
 	if err != nil {
 		t.Fatalf("positive reorg recovery: %v", err)
 	}
-	if p := f.journal(t); p.State.Status != "pending" || p.State.AckStatus != "invalidated" {
+	if p := f.journal(t); p.State.Status != "pending" || p.State.AckStatus != f.pending.State.AckStatus {
 		t.Fatal("journal not reevaluated or ACK fabricated")
 	}
 	f.assertProtected(t)

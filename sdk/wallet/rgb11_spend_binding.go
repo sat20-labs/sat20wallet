@@ -351,12 +351,7 @@ func (p *rgb11Manager) reserveRGB11SpendInputs(packet *psbt.Packet, owner string
 }
 
 func (p *rgb11Manager) withBoundRGB11Spend(pending *rgb11wallet.PendingTransfer, sign func() error) error {
-	return p.withRGB11SpendInputGate(pending, sign != nil, nil, func(_ []rgb11BoundSpendInput) error {
-		if sign != nil {
-			return sign()
-		}
-		return nil
-	})
+	return p.withRGB11SpendInputGate(pending, sign != nil, nil, sign)
 }
 
 func rgb11PendingSpendBindings(pending *rgb11wallet.PendingTransfer) (*wire.MsgTx, []rgb11BoundSpendInput, error) {
@@ -386,7 +381,7 @@ func rgb11PendingSpendBindings(pending *rgb11wallet.PendingTransfer) (*wire.MsgT
 // The callback performs either purely local signing or in-memory publication
 // of a permit. Do not hold either lock across an irreversible backend request.
 func (p *rgb11Manager) withRGB11SpendInputGate(pending *rgb11wallet.PendingTransfer,
-	durable bool, direct *rgb11DirectDispatch, accept func([]rgb11BoundSpendInput) error) error {
+	durable bool, direct *rgb11DirectDispatch, accept func() error) error {
 	if pending == nil || pending.ReservationID == "" || p.Manager.utxoLockerL1 == nil || p.projectionStore == nil {
 		return ErrRGB11AssetPreservation
 	}
@@ -409,6 +404,19 @@ func (p *rgb11Manager) withRGB11SpendInputGate(pending *rgb11wallet.PendingTrans
 			}
 		}
 	}
+	return p.withRGB11InputLocks(func() error {
+		if err := p.checkRGB11SpendInputsLocked(bindings, pending.ReservationID, true); err != nil {
+			return err
+		}
+		if accept != nil {
+			return accept()
+		}
+		return nil
+	})
+}
+
+// Caller holds the reservation read gate. Release all locks before broadcasting.
+func (p *rgb11Manager) withRGB11InputLocks(check func() error) error {
 	locker := p.Manager.utxoLockerL1
 	locker.mutex.Lock()
 	defer locker.mutex.Unlock()
@@ -421,10 +429,7 @@ func (p *rgb11Manager) withRGB11SpendInputGate(pending *rgb11wallet.PendingTrans
 	if err := p.requireRGB11CurrentL1Branch(); err != nil {
 		return err
 	}
-	if err := p.checkRGB11SpendInputsLocked(bindings, pending.ReservationID, true); err != nil {
-		return err
-	}
-	return accept(bindings)
+	return check()
 }
 
 // Pin the exact checked inputs until this invocation of the backend finishes.
@@ -439,31 +444,69 @@ func (p *rgb11Manager) pinDurableRGB11Spend(pending *rgb11wallet.PendingTransfer
 }
 
 func (p *rgb11Manager) pinRGB11Spend(pending *rgb11wallet.PendingTransfer, durable bool, direct *rgb11DirectDispatch) (func(), error) {
+	var release func()
+	err := p.withRGB11SpendInputGate(pending, durable, direct, func() error {
+		var err error
+		release, err = p.Manager.utxoLockerL1.pinRGB11PointsLocked(pending)
+		return err
+	})
+	return release, err
+}
+
+// The signed transaction is fixed. Only the original order and its local
+// protections matter for replay. Bitcoin decides whether the inputs can spend.
+func (p *rgb11Manager) pinRGB11Replay(row *rgb11wallet.PendingTransfer, tx *wire.MsgTx) (func(), error) {
 	locker := p.Manager.utxoLockerL1
-	var pinned []rgb11BoundSpendInput
-	err := p.withRGB11SpendInputGate(pending, durable, direct, func(bindings []rgb11BoundSpendInput) error {
-		for _, input := range bindings {
-			if locker.rgbSpendPins[input.point] != "" {
-				return rgb11SpendInFlight(input.point)
+	if locker == nil || row.ReservationID == "" || len(tx.TxIn) != len(row.State.InputOutPoints) {
+		return nil, ErrRGB11AssetPreservation
+	}
+	unlock := p.beginRGB11ReservationRead()
+	defer unlock()
+	if err := p.checkRGB11DurableDispatch(row); err != nil {
+		return nil, err
+	}
+	if err := p.checkRGB11WitnessQuarantine(tx, true); err != nil {
+		return nil, err
+	}
+	var release func()
+	err := p.withRGB11InputLocks(func() error {
+		conflicts := p.rgb11ScopeState().ReservationConflicts
+		for i, point := range row.State.InputOutPoints {
+			lock := locker.lockmap[point]
+			if tx.TxIn[i].PreviousOutPoint.String() != point || lock == nil ||
+				lock.ReservationID != row.ReservationID || lock.Reason != sdkcommon.UtxoLockRGBPending ||
+				lock.Owner != nil || lock.ManualWalletID != 0 {
+				return ErrUtxoReservationOwner
+			}
+			if conflicts[point] || locker.protectedInputActive(point) || len(lock.RGB11AddedAssignments) != 0 {
+				return ErrRGB11AssetPreservation
 			}
 		}
-		if locker.rgbSpendPins == nil {
-			locker.rgbSpendPins = make(map[string]string, len(bindings))
-		}
-		for _, input := range bindings {
-			locker.rgbSpendPins[input.point] = pending.ReservationID
-		}
-		pinned = bindings
-		return nil
+		var err error
+		release, err = locker.pinRGB11PointsLocked(row)
+		return err
 	})
-	if err != nil || (direct != nil && direct.complete) {
-		return nil, err
+	return release, err
+}
+
+func (locker *UtxoLocker) pinRGB11PointsLocked(pending *rgb11wallet.PendingTransfer) (func(), error) {
+	points := pending.State.InputOutPoints
+	for _, point := range points {
+		if locker.rgbSpendPins[point] != "" {
+			return nil, rgb11SpendInFlight(point)
+		}
+	}
+	if locker.rgbSpendPins == nil {
+		locker.rgbSpendPins = make(map[string]string, len(points))
+	}
+	for _, point := range points {
+		locker.rgbSpendPins[point] = pending.ReservationID
 	}
 	return sync.OnceFunc(func() {
 		locker.mutex.Lock()
 		defer locker.mutex.Unlock()
-		for _, input := range pinned {
-			delete(locker.rgbSpendPins, input.point)
+		for _, point := range points {
+			delete(locker.rgbSpendPins, point)
 		}
 	}), nil
 }

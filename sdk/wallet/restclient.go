@@ -95,7 +95,7 @@ type IndexerRPCClient interface {
 	BroadCastTxs_SatsNet(tx []*swire.MsgTx) error
 	GetTickInfo(assetName *swire.AssetName) *indexer.TickerInfo
 	AllowDeployTick(assetName *swire.AssetName) error
-	GetUtxoSpentTx(utxo string) (string, error) // TODO L1索引器需要支持这个api
+	IsUtxoSpent(utxo string) (bool, error)
 	GetServiceIncoming(addr string) (int, int64, error)
 
 	// for dkvs
@@ -1396,41 +1396,15 @@ func (p *IndexerClient) AllowDeployTick(assetName *swire.AssetName) error {
 	return nil
 }
 
-func (p *IndexerClient) GetUtxoSpentTx(utxo string) (string, error) {
-	req := indexerwire.BitcoinOutpointsReq{Outpoints: []string{utxo}}
-	buff, err := json.Marshal(&req)
+func (p *IndexerClient) IsUtxoSpent(utxo string) (bool, error) {
+	status, err := p.GetBitcoinUTXOStatus(utxo)
 	if err != nil {
-		return "", err
+		return false, err
 	}
-	url := p.GetUrl("/v3/bitcoin/outspends/batch")
-	rsp, err := p.Http.SendPostRequest(url, buff)
-	if err != nil {
-		return "", err
+	if !status.Exists {
+		return false, fmt.Errorf("%w: %s", errBTCOutpointAbsent, utxo)
 	}
-	var result indexerwire.BitcoinOutspendsResp
-	if err := json.Unmarshal(rsp, &result); err != nil {
-		return "", err
-	}
-	if result.Code != 0 {
-		return "", fmt.Errorf("%s", result.Msg)
-	}
-	if len(result.Data) != 1 || result.Data[0].Outpoint != utxo {
-		return "", fmt.Errorf("invalid outspend response for %s", utxo)
-	}
-	item := result.Data[0]
-	if item.Error != "" {
-		return "", fmt.Errorf("%s", item.Error)
-	}
-	if !item.Exists {
-		return "", fmt.Errorf("Bitcoin outpoint %s does not exist", utxo)
-	}
-	if !item.Spent {
-		return "", nil
-	}
-	if item.SpendingTx == "" {
-		return "unknown", nil
-	}
-	return item.SpendingTx, nil
+	return !status.Unspent, nil
 }
 
 func (p *IndexerClient) GetBitcoinUTXOStatus(outpoint string) (*indexerwire.BitcoinUTXOStatus, error) {
@@ -1439,7 +1413,7 @@ func (p *IndexerClient) GetBitcoinUTXOStatus(outpoint string) (*indexerwire.Bitc
 	if err := p.postBitcoinEvidence("/v3/bitcoin/utxos/status", &req, &result); err != nil {
 		return nil, err
 	}
-	if len(result.Data) != 1 || result.Data[0].Outpoint != outpoint {
+	if len(result.Data) != 1 || result.Data[0] == nil || result.Data[0].Outpoint != outpoint || result.Data[0].Unspent && !result.Data[0].Exists {
 		return nil, fmt.Errorf("invalid Bitcoin UTXO status response for %s", outpoint)
 	}
 	if result.Data[0].Error != "" {
@@ -1478,18 +1452,11 @@ func (p *IndexerClient) GetBitcoinTxStatus(txid string) (*indexerwire.BitcoinTxS
 }
 
 func (p *IndexerClient) GetBitcoinOutspend(outpoint string) (*indexerwire.BitcoinOutspend, error) {
-	req := indexerwire.BitcoinOutpointsReq{Outpoints: []string{outpoint}}
-	var result indexerwire.BitcoinOutspendsResp
-	if err := p.postBitcoinEvidence("/v3/bitcoin/outspends/batch", &req, &result); err != nil {
+	row, err := p.GetBitcoinUTXOStatus(outpoint)
+	if err != nil {
 		return nil, err
 	}
-	if len(result.Data) != 1 || result.Data[0].Outpoint != outpoint {
-		return nil, fmt.Errorf("invalid Bitcoin outspend response for %s", outpoint)
-	}
-	if result.Data[0].Error != "" {
-		return nil, fmt.Errorf("%s", result.Data[0].Error)
-	}
-	return result.Data[0], nil
+	return &indexerwire.BitcoinOutspend{Outpoint: outpoint, Exists: row.Exists, Spent: row.Exists && !row.Unspent}, nil
 }
 
 func (p *IndexerClient) GetBitcoinTip() (*indexerwire.BitcoinTip, error) {
@@ -1555,10 +1522,6 @@ func (p *IndexerClient) postBitcoinEvidenceCtx(ctx context.Context, path string,
 		if value.Code != 0 {
 			return fmt.Errorf("%s", value.Msg)
 		}
-	case *indexerwire.BitcoinOutpointEvidenceResp:
-		if value.Code != 0 {
-			return fmt.Errorf("%s", value.Msg)
-		}
 	case *indexerwire.BitcoinUTXOStatusResp:
 		if value.Code != 0 {
 			return fmt.Errorf("%s", value.Msg)
@@ -1572,10 +1535,6 @@ func (p *IndexerClient) postBitcoinEvidenceCtx(ctx context.Context, path string,
 			return fmt.Errorf("%s", value.Msg)
 		}
 	case *spliceTxStatusResp:
-		if value.Code != 0 {
-			return fmt.Errorf("%s", value.Msg)
-		}
-	case *indexerwire.BitcoinOutspendsResp:
 		if value.Code != 0 {
 			return fmt.Errorf("%s", value.Msg)
 		}

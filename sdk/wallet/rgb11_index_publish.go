@@ -15,6 +15,15 @@ type rgbViewPatch struct {
 	points, scripts, keys map[string]bool
 }
 
+// Called with the publication lock held. Consumers see the same view
+// for a complete rebuild and for a patch of a few carriers.
+func (r *rgb11ScopeStateRegistry) publishAssetView(scope string, view *l1AssetView) {
+	r.assetViews[scope] = view
+	if r.onView != nil {
+		r.onView(scope, view)
+	}
+}
+
 func (r *rgb11ScopeStateRegistry) pendingRGBPatch(scope string) *rgbViewPatch {
 	d := &rgbViewPatch{base: r.assetViews[scope], points: make(map[string]bool), scripts: make(map[string]bool), keys: make(map[string]bool)}
 	if old := r.patches[scope]; old != nil {
@@ -35,9 +44,11 @@ func (r *rgb11ScopeStateRegistry) pendingRGBPatch(scope string) *rgbViewPatch {
 }
 
 func (r *rgb11ScopeStateRegistry) queueRGBPatch(scope string, d *rgbViewPatch) {
-	r.stpProjectionEpoch++
+	r.projectionEpoch++
 	for point := range d.points {
-		r.touchFunding(point)
+		if r.onPoint != nil {
+			r.onPoint(point)
+		}
 	}
 	r.assetGenerations[scope]++
 	r.patches[scope] = d
@@ -137,7 +148,7 @@ func (p *rgb11Manager) publishRGBRows(scope string, rows map[string][]byte, stag
 			if strings.HasPrefix(key, "receive-key-") {
 				d.keys[key] = true
 			}
-			if err := l.replace(key, raw, d.points); err != nil {
+			if err := l.replace(key, raw, d.points, r.evidence); err != nil {
 				delete(r.ledgers, scope)
 				l = nil
 				break
@@ -171,8 +182,7 @@ func (p *rgb11Manager) publishRGBRows(scope string, rows map[string][]byte, stag
 		r.queueRGBPatch(scope, d)
 		if install {
 			r.installRGBPatch(scope, d, next)
-			r.poolSources.link(scope, next.pool)
-			r.assetViews[scope] = next
+			r.publishAssetView(scope, next)
 		}
 	} else {
 		r.retireAssetViewLocked(scope)

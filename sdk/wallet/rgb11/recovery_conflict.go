@@ -2,7 +2,11 @@ package rgb11wallet
 
 import (
 	"bytes"
+	"maps"
 	"strings"
+
+	"github.com/sat20-labs/rgb11/invoicing"
+	corewallet "github.com/sat20-labs/rgb11/wallet"
 )
 
 // SelectIdenticalWitnessRecovery accepts just one kind of concurrent change:
@@ -113,4 +117,230 @@ func sameReconciledStatus(left, right TransferState) bool {
 func recoveryPendingForCompare(pending PendingTransfer) PendingTransfer {
 	pending.State.Status = "settled"
 	return recoveryPendingMaterial(pending)
+}
+
+// Direct creates a synthetic witness request on each device. Only its random
+// ID and local clock can differ. Keep the complete published request, never
+// transplant a seal or a user-created invoice between devices.
+func directRequest(state *TransferState, records map[string]SnapshotRecord) *corewallet.ReceiveRequest {
+	if state.Direction != "receive" || !state.AddressMode || !state.SyntheticInvoiceRemoved ||
+		state.TransportMode != "address-dkvs" || state.Invoice != "" || len(state.OutputOutPoints) != 1 ||
+		(state.Status != "settled" && state.Status != "pending" && state.Status != "awaiting_broadcast") {
+		return nil
+	}
+	req, err := corewallet.DecodeReceiveRequest(records["wallet/receive/"+state.ReceiveRequestID].Value)
+	if err != nil || req.Mode != corewallet.ReceiveWitness || req.RequestID != state.ReceiveRequestID ||
+		req.RecipientID != state.ReceiverAccountID || req.TransferID != state.TransferID ||
+		req.ObjectHash != state.ConsignmentHash || req.WitnessTxID != "" && req.WitnessTxID != state.WitnessTxID {
+		return nil
+	}
+	return req
+}
+
+// Align comparison maps only. Keep the remote request, transfer and any
+// pre-broadcast reference together, after matching all nonlocal fields.
+func alignDirectRequests(local, remote, left, right map[string]SnapshotRecord) {
+	for key, row := range local {
+		other, exists := remote[key]
+		if !exists || !strings.HasPrefix(key, "transfer-") || bytes.Equal(row.Value, other.Value) {
+			continue
+		}
+		var a, b TransferState
+		if decode(row.Value, &a) != nil || decode(other.Value, &b) != nil || a.ReceiveRequestID == b.ReceiveRequestID {
+			continue
+		}
+		l, r := directRequest(&a, left), directRequest(&b, right)
+		if l == nil || r == nil {
+			continue
+		}
+		a.ReceiveRequestID, a.Expiry, a.RelayExpiry = b.ReceiveRequestID, b.Expiry, b.RelayExpiry
+		raw, err := encode(&a)
+		if err != nil || !bytes.Equal(raw, other.Value) {
+			continue
+		}
+		invoice, err := invoicing.Parse(l.Invoice)
+		if err != nil || invoice.Expiry == nil || *invoice.Expiry != l.Expiry {
+			continue
+		}
+		invoice.Expiry = &r.Expiry
+		old := l.RequestID
+		l.RequestID, l.CreatedAt, l.Expiry, l.Invoice = r.RequestID, r.CreatedAt, r.Expiry, invoice.String()
+		requestKey := "wallet/receive/" + r.RequestID
+		raw, err = corewallet.EncodeReceiveRequest(l)
+		if _, exists := left[requestKey]; exists || err != nil || !bytes.Equal(raw, right[requestKey].Value) {
+			continue
+		}
+		if b.Status == "awaiting_broadcast" {
+			marker := "prepared-receive-" + b.TransferID
+			if string(local[marker].Value) != old || string(remote[marker].Value) != r.RequestID {
+				continue
+			}
+			local[marker] = remote[marker]
+		}
+		local[key] = other
+		delete(left, "wallet/receive/"+old)
+		left[requestKey] = right[requestKey]
+	}
+}
+
+// Only additions may be merged. Never infer a deletion or resolve a
+// competing update by choosing whichever copy happened to arrive last.
+func recoveryAdditions(base, side []SnapshotRecord) map[string]SnapshotRecord {
+	added := mapSnapshotRecords(side)
+	for _, row := range base {
+		if other, ok := added[row.Key]; !ok || !bytes.Equal(row.Value, other.Value) {
+			return nil
+		}
+		delete(added, row.Key)
+	}
+	return added
+}
+
+// MergeDirectRecovery admits additive, independent receipts alongside at
+// most one device's sends. All three packages have already passed decoding.
+// A missing or modified baseline record stays on the strict conflict path.
+func MergeDirectRecovery(base, local, remote *RecoveryPackage) *RecoveryPackage {
+	if base == nil || local == nil || remote == nil || local.WalletID != base.WalletID || remote.WalletID != base.WalletID ||
+		local.AccountIndex != base.AccountIndex || remote.AccountIndex != base.AccountIndex {
+		return nil
+	}
+	ours := recoveryAdditions(base.ProjectionRecords, local.ProjectionRecords)
+	theirs := recoveryAdditions(base.ProjectionRecords, remote.ProjectionRecords)
+	left := recoveryAdditions(base.EngineRecords, local.EngineRecords)
+	right := recoveryAdditions(base.EngineRecords, remote.EngineRecords)
+	if ours == nil || theirs == nil || left == nil || right == nil {
+		return nil
+	}
+	// The same Direct receipt can include a contract new to both devices.
+	// If every byte agrees after request alignment, use the published package.
+	alignDirectRequests(ours, theirs, left, right)
+	equal := func(a, b SnapshotRecord) bool { return bytes.Equal(a.Value, b.Value) }
+	if maps.EqualFunc(ours, theirs, equal) && maps.EqualFunc(left, right, equal) {
+		return remote
+	}
+
+	outputs, inputs := make(map[string]bool), make(map[string]bool)
+	var sending *RecoveryPackage
+	for _, side := range []*RecoveryPackage{local, remote} {
+		projection, engine := theirs, right
+		if side == local {
+			projection, engine = ours, left
+		}
+		engine = maps.Clone(engine)
+		proofs := make(map[string]bool)
+		for key, row := range projection {
+			switch {
+			case strings.HasPrefix(key, "transfer-"):
+				var state TransferState
+				if decode(row.Value, &state) != nil || key != "transfer-"+state.TransferID || directRequest(&state, engine) == nil {
+					return nil
+				}
+				point := state.OutputOutPoints[0]
+				if state.Status == "awaiting_broadcast" {
+					if string(projection["prepared-receive-"+state.TransferID].Value) != state.ReceiveRequestID {
+						return nil
+					}
+				} else {
+					var proof AllocationProof
+					if decode(projection["proof-"+point+"-"+state.Asset.Name.String()].Value, &proof) != nil ||
+						proof.ConsignmentHash != state.ConsignmentHash || proof.WitnessTxID != state.WitnessTxID {
+						return nil
+					}
+					proofs[state.ConsignmentHash] = true
+				}
+				delete(engine, "wallet/receive/"+state.ReceiveRequestID)
+				outputs[point] = true
+			case strings.HasPrefix(key, "pending-"):
+				var send PendingTransfer
+				if sending != nil && sending != side || decode(row.Value, &send) != nil ||
+					key != "pending-"+send.State.TransferID || send.State.Direction != "send" || send.ChannelSend != nil ||
+					(send.State.Status != "pending" && send.State.Status != "broadcast" && send.State.Status != "settled") ||
+					len(send.SignedPSBT) == 0 {
+					return nil
+				}
+				tx, ok := recoveryWitnessTx(send.SignedTx, send.State.WitnessTxID)
+				if !ok {
+					return nil
+				}
+				sending = side
+				for _, input := range tx.TxIn {
+					inputs[input.PreviousOutPoint.String()] = true
+				}
+				for _, change := range send.LocalChanges() {
+					proofs[change.ObjectHash] = true
+				}
+			case strings.HasPrefix(key, "prepared-receive-"):
+				var state TransferState
+				if decode(projection["transfer-"+strings.TrimPrefix(key, "prepared-receive-")].Value, &state) != nil ||
+					state.Status != "awaiting_broadcast" || state.ReceiveRequestID != string(row.Value) {
+					return nil
+				}
+			case strings.HasPrefix(key, "object-"), strings.HasPrefix(key, "validation-"),
+				strings.HasPrefix(key, "output-"), strings.HasPrefix(key, "proof-"):
+			default:
+				return nil
+			}
+		}
+		if len(engine) != 0 {
+			return nil
+		}
+		for key, row := range projection {
+			if strings.HasPrefix(key, "proof-") {
+				var proof AllocationProof
+				if decode(row.Value, &proof) != nil || !proofs[proof.ConsignmentHash] {
+					return nil
+				}
+			}
+		}
+	}
+	if len(outputs) == 0 {
+		return nil
+	}
+	for point := range outputs {
+		if inputs[point] {
+			return nil
+		}
+	}
+
+	for key, row := range left {
+		if other, exists := right[key]; exists && !bytes.Equal(row.Value, other.Value) {
+			return nil
+		}
+		right[key] = row
+	}
+	// A self-send can reveal both change and payment to the sender, but
+	// only the payment to the recipient. Select an existing superset only.
+	expanded := false
+	for key, row := range ours {
+		if other, exists := theirs[key]; exists && !bytes.Equal(row.Value, other.Value) {
+			if !strings.HasPrefix(key, "validation-") {
+				return nil
+			}
+			expanded = true
+			if compatibleSelectedRecoveryRecord(row, other) == nil {
+				continue
+			}
+			if compatibleSelectedRecoveryRecord(other, row) != nil {
+				return nil
+			}
+		}
+		theirs[key] = row
+	}
+	for _, row := range base.EngineRecords {
+		right[row.Key] = row
+	}
+	for _, row := range base.ProjectionRecords {
+		theirs[row.Key] = row
+	}
+	merged := *remote
+	merged.EngineRecords, merged.ProjectionRecords = snapshotRecordValues(right), snapshotRecordValues(theirs)
+	if expanded {
+		// Bind each proof to the selected receipt before import revalidates it.
+		var err error
+		merged.ProjectionRecords, err = canonicalizeRecoveryProjectionRecords(merged.ProjectionRecords)
+		if err != nil {
+			return nil
+		}
+	}
+	return &merged
 }

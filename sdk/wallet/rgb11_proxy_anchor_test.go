@@ -69,20 +69,6 @@ func (e *proxyAnchorFixtureHTTP) SendPostRequest(url *URL, raw []byte) ([]byte, 
 			response.Data = append(response.Data, row)
 		}
 		return json.Marshal(response)
-	case "/v3/bitcoin/outspends/batch":
-		var req indexerwire.BitcoinOutpointsReq
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return nil, err
-		}
-		var response indexerwire.BitcoinOutspendsResp
-		for _, point := range req.Outpoints {
-			row, err := l1.GetBitcoinOutspend(point)
-			if err != nil {
-				return nil, err
-			}
-			response.Data = append(response.Data, row)
-		}
-		return json.Marshal(response)
 	default:
 		return e.rgb11VisibilityFixtureHTTP.SendPostRequest(url, raw)
 	}

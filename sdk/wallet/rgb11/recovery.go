@@ -676,6 +676,7 @@ func MergeSelectedRecoverySnapshot(current, selected *RGB11WalletSnapshot) (*RGB
 	selectedProjection := recoverySnapshotIndex(selectedSnapshot.ProjectionRecords)
 	currentEngine := mapSnapshotRecords(currentSnapshot.EngineRecords)
 	selectedEngine := mapSnapshotRecords(selectedSnapshot.EngineRecords)
+	alignDirectRequests(currentProjection, selectedProjection, currentEngine, selectedEngine)
 
 	for key, record := range currentProjection {
 		incoming, exists := selectedProjection[key]

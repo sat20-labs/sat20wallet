@@ -44,3 +44,39 @@ func verifyRGB11ObservedSpend(evidence rgb11wallet.BitcoinEvidenceProvider,
 	copyStatus := *status
 	return &copyStatus, true
 }
+
+// Only an exact signed consumer or a verified immediate parent may move
+// an existing spend marker. An opaque "spent" result cannot do so.
+func (s *rgbWitnessSet) consumer(e *rgb11CandidateEvidence, proof *rgb11wallet.AllocationProof) (*rgb11wallet.BitcoinTxStatus, error) {
+	var found *rgb11wallet.BitcoinTxStatus
+	inputs := s.inputs[proof.OutPoint]
+	for _, input := range inputs {
+		if input.asset != proof.AssetName || input.receipt != proof.ValidationHash {
+			continue
+		}
+		status, ok := verifyRGB11ExpectedSpend(e, proof.OutPoint, input.txid)
+		if !ok || !bytes.Equal(s.witnesses[input.txid], e.rawTxs[input.txid]) {
+			continue
+		}
+		if found != nil && found.TxID != status.TxID {
+			return nil, errL1BranchRecoveryInProgress
+		}
+		found = status
+	}
+	if len(inputs) != 0 && found == nil {
+		return nil, errL1BranchRecoveryInProgress
+	}
+	if found == nil && proof.Status == "spending" {
+		for point, parents := range s.inputs {
+			for _, parent := range parents {
+				if parent.asset != proof.AssetName || len(s.witnesses[parent.txid]) == 0 {
+					continue
+				}
+				if status, ok := verifyRGB11ExpectedSpend(e, proof.OutPoint, allocationOutpointTxID(point)); ok {
+					return status, nil
+				}
+			}
+		}
+	}
+	return found, nil
+}

@@ -57,8 +57,8 @@ func (p *Manager) forceCloseReady(ref [32]byte) (rgbForceCloseReady, bool) {
 	r := p.rgbManager.scopeStates
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	at, ok := r.forceSettleReady[ref]
-	if !ok || r.stopping || at.Epoch != p.l1CarrierReorgEpoch.Load() || at.Point != r.stpObservedTip.point {
+	at, ok := p.stpAssets.forceSettleReady[ref]
+	if !ok || r.stopping || at.Epoch != p.l1CarrierReorgEpoch.Load() || at.Point != p.stpAssets.stpObservedTip.point {
 		return rgbForceCloseReady{}, false
 	}
 	revision, err := p.spliceScopeRevision(at.Scope)
@@ -146,7 +146,7 @@ func (p *Manager) processRGBForceCloses(ctx context.Context, tip *bitcoinMonitor
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.stopping && p.l1CarrierReorgEpoch.Load() == epoch {
-		r.forceSettleReady = fresh
+		p.stpAssets.forceSettleReady = fresh
 	}
 }
 

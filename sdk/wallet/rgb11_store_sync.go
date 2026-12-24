@@ -350,7 +350,37 @@ func (p *rgb11Manager) publishRGB11CandidateSnapshot(ctx context.Context,
 	lockPlan.ConfirmedMarkers = maps.Clone(resolved.confirmedSpends)
 	lockPlan.LocalObservation = resolved.localObservation
 	if fork, ok := ctx.Value(rgb11ForkCommitKey{}).(*rgb11ForkCommit); ok {
-		resolved.forkCommit = fork
+		if err := fork.bindLocks(current, resolved, &lockPlan); err != nil {
+			return nil, err
+		}
+		// Revalidating a consumer at its recorded height is not a new spend.
+		if len(fork.spends) != 0 {
+			locker := p.Manager.utxoLockerL1
+			locker.mutex.RLock()
+			maps.DeleteFunc(fork.spends, func(point string, status *rgb11wallet.BitcoinTxStatus) bool {
+				return locker.confirmedCarrierSpends[point] == status.BlockHeight
+			})
+			locker.mutex.RUnlock()
+		}
+		if fork.cold != nil {
+			// A cold handoff can only acknowledge an effect-free observation.
+			if rgb11SnapshotChanged(current, resolved.snapshot) || len(fork.spends) != 0 || len(resolved.faults) != 0 {
+				return nil, errL1BranchRecoveryInProgress
+			}
+			if err := resolved.checkEvidence(); err != nil {
+				return nil, err
+			}
+			if err := p.saveRGB11ColdFork(ctx, fork.cold, *fork.frontier, current, fork.before, fork.after); err != nil {
+				return nil, err
+			}
+			p.accountManagementOwner().startReadyRGB11ColdCheck()
+			return current, nil
+		}
+		if !resolved.pinSpliceBranch {
+			resolved.forkCommit = fork
+		} else if len(fork.spends) != 0 {
+			return nil, errL1BranchRecoveryInProgress
+		}
 	}
 	lockPlan.forkCommit = resolved.forkCommit
 	ctx, err = p.pinRGB11RecoverySpends(ctx, current, resolved, &lockPlan, nil)
@@ -378,6 +408,9 @@ func (p *rgb11Manager) publishRGB11CandidateSnapshot(ctx context.Context,
 	if err := p.importRGB11ReservationSnapshotWithMutation(withRGB11PublicationFrontier(ctx, resolved.publication), resolved.snapshot,
 		resolved.tickerInfos, resolved.lockReasons, &lockPlan, resolved.checkEvidence, current, !resolved.localObservation, resolved, nil); err != nil {
 		return nil, fmt.Errorf("publish RGB11 candidate projection: %w", err)
+	}
+	if resolved.pinSpliceBranch && ctx.Value(rgb11ForkCommitKey{}) != nil {
+		return nil, errL1BranchRecoveryInProgress
 	}
 	inconsistent, err := rgb11SnapshotInconsistentOutpoints(resolved.snapshot)
 	if err != nil {
@@ -538,6 +571,11 @@ func (p *rgb11Manager) resolveRGB11Local(ctx context.Context, full *RGB11WalletS
 		work := *full
 		work.ProjectionRecords = view.Records
 		if selection != nil {
+			if b, _ := ctx.Value(rgb11ForkCommitKey{}).(*rgb11ForkCommit); b != nil && refresh {
+				if err := p.selectRGBBranch(ctx, full, view, selection, b); err != nil {
+					return nil, err
+				}
+			}
 			if rgb11FirstAnchorFrom(ctx) != nil {
 				// The first branch checkpoint must bind all current holdings.
 				// Historical spent outputs are not cold-start candidates.
@@ -555,7 +593,8 @@ func (p *rgb11Manager) resolveRGB11Local(ctx context.Context, full *RGB11WalletS
 		resolved, err := p.resolveRGB11Recovery(ctx, &work, nil, nil, selection)
 		if err != nil {
 			var fault *rgb11CarrierFault
-			if !errors.As(err, &fault) || view.Points[fault.fault.OutPoint] || ctx.Err() != nil {
+			if !errors.As(err, &fault) || view.Points[fault.fault.OutPoint] || ctx.Err() != nil ||
+				ctx.Value(rgb11ForkCommitKey{}) != nil && !errors.Is(fault.fault.Cause, rgb11wallet.ErrInvalidProof) {
 				return nil, err
 			}
 			// Each pass removes at least one actual owned carrier; a duplicate
@@ -614,6 +653,55 @@ func (r *rgb11ResolvedRecoveryProjection) checkLocalViews(before *RGB11WalletSna
 	}
 	if !rgb11wallet.SameFrozen(r.beforeView, r.afterView) {
 		return rgb11wallet.ErrInvalidProof
+	}
+	return nil
+}
+
+// Bind reversals to the preimage and retirements to the validated candidate.
+// Fee, carrier and change ownership are still checked by the Locker under CAS.
+func (b *rgb11ForkCommit) bindLocks(current *RGB11WalletSnapshot, next *rgb11ResolvedRecoveryProjection, plan *rgb11LockPlan) error {
+	old, err := rgb11wallet.PendingTransfersFromProjectionSnapshot(current.ProjectionRecords)
+	if err != nil {
+		return err
+	}
+	b.replayInputs = make(map[string]string)
+	b.sendOwners = make(map[string]string)
+	b.sendChanges = make(map[string]string)
+	for _, row := range old {
+		state := &row.State
+		if state.Direction != "send" {
+			continue
+		}
+		if state.Status == "settled" {
+			for _, point := range state.InputOutPoints {
+				b.replayInputs[point] = state.WitnessTxID
+			}
+		}
+		status := next.observedTx[state.WitnessTxID]
+		if status == nil || !status.Confirmed || status.Confirmations < max(1, int64(state.MinConfirmations)) {
+			continue
+		}
+		if err := b.checkBlock(status); err != nil {
+			return err
+		}
+		_, replaced := plan.ReplacedOwners[row.ReservationID]
+		for _, point := range state.InputOutPoints {
+			at := next.clientSpends[point]
+			if !at.valid() || at.Height != status.BlockHeight {
+				continue
+			}
+			if next.confirmedSpends[point] == at.Height {
+				b.spends[point] = status
+			}
+			// The owner covers all Bitcoin inputs, including plain fee
+			// inputs. Only RGB carriers have confirmed spend markers.
+			if replaced && state.Status != "settled" {
+				b.sendOwners[point] = row.ReservationID
+			}
+		}
+		for _, point := range rgb11PendingChangeOutpoints(row) {
+			b.sendChanges[point] = row.ReservationID
+		}
 	}
 	return nil
 }

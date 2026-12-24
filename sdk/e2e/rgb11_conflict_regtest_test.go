@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -17,7 +19,7 @@ import (
 )
 
 // Only the running wallet monitor observes the two branches. The sender
-// broadcasts once, and the private miner chooses which signed spend to mine.
+// submits once. The monitor may replay only that same signed transaction.
 func TestRGB11ConflictRegtest(t *testing.T) {
 	t.Run("original_confirmed", func(t *testing.T) { checkConflictFork(t, false) })
 	t.Run("inputs_restored", func(t *testing.T) { checkConflictFork(t, true) })
@@ -26,7 +28,7 @@ func TestRGB11ConflictRegtest(t *testing.T) {
 func checkConflictFork(t *testing.T, restore bool) {
 	t.Helper()
 	configureLuckyPOSV2(t)
-	f := newLuckyMgrFixture(t, "-txospenderindex=1")
+	f := newLuckyMgrFixture(t, "-unsafesqlitesync=1")
 	a := conflictWallet(t, f, "ordinary-1")
 	b := conflictWallet(t, f, "ordinary-2")
 	index, ok := a.GetIndexerRPCClient().(*wallet.IndexerRPCClientMgr)
@@ -150,10 +152,9 @@ func checkConflictFork(t *testing.T, restore bool) {
 		require.NoError(t, err)
 		require.True(t, indexed.TxID == tx.TxID() && indexed.RawTx == confirmed.Hex)
 		for _, in := range tx.TxIn {
-			spend, err := index.GetBitcoinOutspend(in.PreviousOutPoint.String())
+			spent, err := index.IsUtxoSpent(in.PreviousOutPoint.String())
 			require.NoError(t, err)
-			require.True(t, spend.Spent)
-			require.Equal(t, tx.TxID(), spend.SpendingTx)
+			require.True(t, spent)
 		}
 		t.Logf("phase=confirmed height=%d block=%s txid=%s wtxid=%s", common+1, block, tx.TxID(), tx.WitnessHash())
 	}
@@ -163,7 +164,7 @@ func checkConflictFork(t *testing.T, restore bool) {
 			row, err := store.ReadPendingTransferRecord(id)
 			if assert.NoError(c, err) {
 				assert.Equal(c, phase, row.State.Status)
-				assert.Equal(c, "invalidated", row.State.AckStatus)
+				assert.Equal(c, original.State.AckStatus, row.State.AckStatus)
 			}
 		}, rpcReadyTimeout, 200*time.Millisecond, "running monitor must update the original journal")
 		row := proxyColdPending(t, a, id)
@@ -172,10 +173,10 @@ func checkConflictFork(t *testing.T, restore bool) {
 			bytes.Equal(row.SignedPSBT, original.SignedPSBT) && bytes.Equal(row.RecipientConsignment, original.RecipientConsignment))
 		t.Logf("phase=journal status=%s ack=%s original_reservation=true", row.State.Status, row.State.AckStatus)
 	}
+	checkJournal("pending")
 	old := mine(rival)
 	checkBranch(rival, old)
-	checkJournal("conflicted")
-	// Exercise both the shortest rollback and the last supported ancestor.
+	// Exercise a single-block rollback and a six-block rollback.
 	depth, tip := 1, old
 	if restore {
 		depth = 6
@@ -183,14 +184,21 @@ func checkConflictFork(t *testing.T, restore bool) {
 	}
 	oldHeight := common + int64(depth)
 	previous, _ := proxyForkAwaitAnchor(t, a, oldHeight, tip)
-	require.Contains(t, previous.Blocks, wallet.RGB11L1ChainPoint{Height: common, Hash: ancestor})
-	require.Contains(t, previous.Blocks, wallet.RGB11L1ChainPoint{Height: common + 1, Hash: old})
+	checkJournal("pending")
+	// The client saves only the tip. checkBranch verifies the ancestor
+	// and its child against both Core and the indexer on each branch.
+	require.Equal(t, wallet.RGB11L1ChainPoint{Height: oldHeight, Hash: tip}, previous.Tip)
 	t.Logf("phase=old-checkpoint height=%d block=%s depth=%d", oldHeight, tip, depth)
 	proof, err := store.LoadProof(carrier, asset.AssetName)
 	require.NoError(t, err)
-	require.Equal(t, "inconsistent", proof.Status)
+	require.Equal(t, "spending", proof.Status)
+	require.Len(t, original.ChangeSeals, 1)
+	changePoint := txid + ":" + strconv.Itoa(int(original.ChangeSeals[0].Vout))
+	change, err := store.LoadProof(changePoint, asset.AssetName)
+	require.NoError(t, err)
+	require.Equal(t, "orphaned", change.Status)
 	require.Zero(t, rgb11RegtestBalance(t, a, asset.AssetName))
-	require.Equal(t, before, proxyForkLocks(t, a, address, original), "quarantine must preserve every original lease")
+	require.Equal(t, before, proxyForkLocks(t, a, address, original), "pending spend must preserve every original lease")
 
 	// Disconnect only the verified suffix of this private Regtest.
 	var hash string
@@ -207,24 +215,31 @@ func checkConflictFork(t *testing.T, restore bool) {
 	}
 	replacement := mine(next)
 	require.NotEqual(t, old, replacement)
-	head := mineOrdinaryBitcoinBlocks(t, f, depth)[depth-1]
+	// Keep a replay in the mempool even if the monitor catches up while mining.
+	var head string
+	for range depth {
+		var block struct{ Hash string }
+		require.NoError(t, f.core.call("generateblock", []any{miner, []string{}}, &block))
+		head = block.Hash
+	}
 	checkBranch(next, replacement)
 	if restore {
 		var pool []string
 		require.NoError(t, f.core.call("getrawmempool", nil, &pool))
-		require.NotContains(t, pool, txid)
 		require.NotContains(t, pool, rival.TxID())
 		for _, in := range signed.TxIn {
 			op := in.PreviousOutPoint
-			var coin struct{ Confirmations int }
-			require.NoError(t, f.core.call("gettxout", []any{op.Hash.String(), op.Index, true}, &coin))
+			var coin struct {
+				Confirmations int
+				Value         float64
+				ScriptPubKey  struct{ Hex string }
+			}
+			require.NoError(t, f.core.call("gettxout", []any{op.Hash.String(), op.Index, false}, &coin))
 			require.Positive(t, coin.Confirmations)
-			utxo, err := index.GetBitcoinUTXOStatus(op.String())
-			require.NoError(t, err)
-			require.True(t, utxo.Exists && utxo.Unspent && utxo.Confirmations > 0 &&
-				utxo.PkScript == hex.EncodeToString(script) && utxo.Value == prev.FetchPrevOutput(op).Value)
+			require.Equal(t, hex.EncodeToString(script), coin.ScriptPubKey.Hex)
+			require.Equal(t, prev.FetchPrevOutput(op).Value, int64(math.Round(coin.Value*1e8)))
 		}
-		t.Log("phase=inputs-restored confirmed_unspent=2 original_and_rival_absent=true")
+		t.Log("phase=inputs-restored confirmed_unspent=2")
 	}
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -250,7 +265,7 @@ func checkConflictFork(t *testing.T, restore bool) {
 	row, err := store.ReadPendingTransferRecord(id)
 	require.NoError(t, err)
 	require.Equal(t, want, row.State.Status)
-	require.Equal(t, "invalidated", row.State.AckStatus)
+	require.Equal(t, original.State.AckStatus, row.State.AckStatus)
 	require.Equal(t, txid, row.State.WitnessTxID)
 	require.NoError(t, f.core.call("getbestblockhash", nil, &hash))
 	require.Equal(t, head, hash)
@@ -259,13 +274,26 @@ func checkConflictFork(t *testing.T, restore bool) {
 	var current proxyForkAnchor
 	require.NoError(t, json.Unmarshal(meta, &current))
 	require.Equal(t, anchor.Tip, current.Tip)
-	require.Contains(t, anchor.Blocks, wallet.RGB11L1ChainPoint{Height: common + 1, Hash: replacement})
+	require.NoError(t, f.core.call("getblockhash", []any{previous.Tip.Height}, &hash))
+	require.NotEqual(t, previous.Tip.Hash, hash)
 	t.Logf("phase=new-checkpoint height=%d block=%s", oldHeight+1, head)
 	require.Equal(t, "ok", a.GetRGB11ConsistencyStatus())
 	if restore {
 		require.Equal(t, before, proxyForkLocks(t, a, address, original), "recover the original input and change reservations")
-		return
+		require.Eventually(t, func() bool {
+			return f.core.call("getmempoolentry", []any{txid}, nil) == nil
+		}, rpcReadyTimeout, 200*time.Millisecond)
+		replayed, err := index.GetBitcoinRawTx(txid)
+		require.NoError(t, err)
+		require.Equal(t, hex.EncodeToString(original.SignedTx), replayed.RawTx)
+		block := mineOrdinaryBitcoinBlocks(t, f, 1)[0]
+		proxyForkAwaitAnchor(t, a, oldHeight+2, block)
+		checkJournal("settled")
 	}
+	change, err = store.LoadProof(changePoint, asset.AssetName)
+	require.NoError(t, err)
+	require.Equal(t, "settled", change.Status)
+	require.Positive(t, change.Confirmations)
 	require.Equal(t, rgb11RegtestNIAAmount-1, rgb11RegtestBalance(t, a, asset.AssetName))
 	locks, err := a.GetLockedUtxoList(address)
 	require.NoError(t, err)

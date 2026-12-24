@@ -250,11 +250,11 @@ func (p *Manager) actionMonitorThread(ctx context.Context, stop <-chan struct{},
 		if !p.IsServerMode() && p.rgbManager != nil && p.rgbManager.scopeStates != nil {
 			r := p.rgbManager.scopeStates
 			r.mu.Lock()
-			r.stpWake = wake
+			p.stpAssets.stpWake = wake
 			r.mu.Unlock()
 			defer func() {
 				r.mu.Lock()
-				r.stpWake = nil
+				p.stpAssets.stpWake = nil
 				r.mu.Unlock()
 			}()
 		}

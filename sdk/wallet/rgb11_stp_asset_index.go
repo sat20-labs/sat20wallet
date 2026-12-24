@@ -17,6 +17,39 @@ import (
 	"github.com/sat20-labs/satoshinet/anchortx/nativeproof"
 )
 
+// Owned by the wallet. Index updates share the asset publication lock so
+// readers cannot observe a changed funding output with its old channel root.
+type stpAssetState struct {
+	stpObservedTip        rgbSTPIndexTip
+	stpReconciledTip      rgbSTPIndexTip
+	stpIndexPending       rgbSTPIndexTip
+	stpIndexRunning       bool
+	stpWake               chan<- struct{}
+	stpIndexRoots         map[string]*rgbSTPIndexRoot
+	stpChannels, stpDirty map[string]*Channel
+	stpFunding            assetOwners
+	poolSources           rgbPoolSources
+	// The reservation directory follows the manager maps under Manager.mutex.
+	closeWork         map[int64]*ClosingReservation
+	spliceWork        map[int64]*SplicingReservation
+	forceSettleReady  map[[32]byte]rgbForceCloseReady
+	spliceSettleReady map[[32]byte]rgbSpliceReadyAt
+}
+
+func (p *Manager) bindAssetIndex(r *rgb11ScopeStateRegistry) {
+	if p.stpAssets.stpChannels == nil {
+		p.stpAssets = stpAssetState{
+			closeWork: make(map[int64]*ClosingReservation), spliceWork: make(map[int64]*SplicingReservation),
+			stpIndexRoots: make(map[string]*rgbSTPIndexRoot), stpFunding: make(assetOwners),
+			stpChannels: make(map[string]*Channel), stpDirty: make(map[string]*Channel),
+		}
+	}
+	r.evidence = p
+	r.onPoint = p.stpAssets.touchFunding
+	r.onReady = p.stpAssets.wakeSTPIndexLocked
+	r.onView = func(scope string, v *l1AssetView) { p.stpAssets.poolSources.link(scope, v.pool) }
+}
+
 type rgbSTPIndexTip struct {
 	point      RGB11L1ChainPoint
 	epoch      uint64
@@ -88,7 +121,7 @@ func (p *Manager) observeRGBSTPTip(tip *bitcoinMonitorTip) {
 	}
 	r := p.rgbManager.scopeStates
 	r.mu.Lock()
-	r.stpObservedTip = rgbSTPIndexTip{tip.point, p.l1CarrierReorgEpoch.Load(), r.stpProjectionEpoch}
+	p.stpAssets.stpObservedTip = rgbSTPIndexTip{tip.point, p.l1CarrierReorgEpoch.Load(), r.projectionEpoch}
 	r.mu.Unlock()
 }
 
@@ -100,37 +133,37 @@ func (p *Manager) offerRGBSTPIndex(tip *bitcoinMonitorTip) {
 	}
 	r := p.rgbManager.scopeStates
 	r.mu.Lock()
-	point := rgbSTPIndexTip{tip.point, p.l1CarrierReorgEpoch.Load(), r.stpProjectionEpoch}
+	point := rgbSTPIndexTip{tip.point, p.l1CarrierReorgEpoch.Load(), r.projectionEpoch}
 	defer r.mu.Unlock()
 	if r.stopping {
 		return
 	}
-	r.stpObservedTip = point
-	if r.stpReconciledTip.epoch != point.epoch {
+	p.stpAssets.stpObservedTip = point
+	if p.stpAssets.stpReconciledTip.epoch != point.epoch {
 		// A change of branch invalidates branch-bound evidence. Only
 		// registered RGB channels can have such a publication.
-		maps.Copy(r.stpDirty, r.stpChannels)
+		maps.Copy(p.stpAssets.stpDirty, p.stpAssets.stpChannels)
 	}
-	r.stpReconciledTip = point
-	if len(r.stpDirty) == 0 {
+	p.stpAssets.stpReconciledTip = point
+	if len(p.stpAssets.stpDirty) == 0 {
 		return
 	}
-	r.stpIndexPending = point
-	if r.stpIndexRunning {
+	p.stpAssets.stpIndexPending = point
+	if p.stpAssets.stpIndexRunning {
 		return
 	}
 	stop, ok := p.beginAccountBackgroundTask()
 	if !ok {
 		return
 	}
-	r.stpIndexRunning = true
+	p.stpAssets.stpIndexRunning = true
 	go p.publishRGBSTPIndex(r, stop)
 }
 
 // Signal only the running wallet monitor. Its initial wake covers channels
 // installed before Start. A pending wake already covers all dirty channels.
-func (r *rgb11ScopeStateRegistry) wakeSTPIndexLocked() {
-	if r.stopping || len(r.stpChannels) == 0 {
+func (r *stpAssetState) wakeSTPIndexLocked() {
+	if len(r.stpChannels) == 0 {
 		return
 	}
 	select {
@@ -150,21 +183,21 @@ func (p *Manager) trackChannelAssets(c *Channel, live bool) {
 	active := live && hasSTPRGBPayMaterial(c)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !active || r.stpChannels[id] != c {
-		r.putSTPRoot(id, nil)
-		delete(r.stpChannels, id)
+	if !active || p.stpAssets.stpChannels[id] != c {
+		p.stpAssets.putSTPRoot(id, nil)
+		delete(p.stpAssets.stpChannels, id)
 	}
 	if active {
-		r.stpChannels[id], r.stpDirty[id] = c, c
-		if c.Status == CS_READY && r.stpIndexRoots[id] == nil {
-			r.wakeSTPIndexLocked()
+		p.stpAssets.stpChannels[id], p.stpAssets.stpDirty[id] = c, c
+		if !r.stopping && c.Status == CS_READY && p.stpAssets.stpIndexRoots[id] == nil {
+			p.stpAssets.wakeSTPIndexLocked()
 		}
 	}
 }
 
 // Invalidate a publication when one of its funding outputs gains or
 // loses a local allocation. Other channels keep their authenticated facts.
-func (r *rgb11ScopeStateRegistry) touchFunding(point string) {
+func (r *stpAssetState) touchFunding(point string) {
 	for id := range r.stpFunding[point] {
 		r.putSTPRoot(id, nil)
 		r.stpDirty[id] = r.stpChannels[id]
@@ -172,7 +205,7 @@ func (r *rgb11ScopeStateRegistry) touchFunding(point string) {
 }
 
 // Registry lock held. Roots are immutable once visible to a reader.
-func (r *rgb11ScopeStateRegistry) putSTPRoot(id string, root *rgbSTPIndexRoot) {
+func (r *stpAssetState) putSTPRoot(id string, root *rgbSTPIndexRoot) {
 	if old := r.stpIndexRoots[id]; old != nil {
 		for _, src := range old.sources {
 			r.stpFunding.set(src.OutPoint, id, false)
@@ -195,33 +228,33 @@ func (p *Manager) hasRGBSTPIndexWork() bool {
 	r := p.rgbManager.scopeStates
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.stpChannels) != 0
+	return len(p.stpAssets.stpChannels) != 0
 }
 
 func (p *Manager) publishRGBSTPIndex(r *rgb11ScopeStateRegistry, stop <-chan struct{}) {
 	defer p.finishAccountBackgroundTask()
 	for {
 		r.mu.Lock()
-		tip := r.stpIndexPending
+		tip := p.stpAssets.stpIndexPending
 		if tip.point.Hash == "" || r.stopping {
-			r.stpIndexRunning = false
+			p.stpAssets.stpIndexRunning = false
 			r.mu.Unlock()
 			return
 		}
-		r.stpIndexPending = rgbSTPIndexTip{}
-		jobs := maps.Clone(r.stpDirty)
+		p.stpAssets.stpIndexPending = rgbSTPIndexTip{}
+		jobs := maps.Clone(p.stpAssets.stpDirty)
 		r.mu.Unlock()
 		for id, c := range jobs {
 			select {
 			case <-stop:
 				r.mu.Lock()
-				r.stpIndexRunning = false
+				p.stpAssets.stpIndexRunning = false
 				r.mu.Unlock()
 				return
 			default:
 			}
 			r.mu.RLock()
-			prior, pending := r.stpIndexRoots[id], r.stpDirty[id]
+			prior, pending := p.stpAssets.stpIndexRoots[id], p.stpAssets.stpDirty[id]
 			r.mu.RUnlock()
 			if pending != c {
 				continue
@@ -243,10 +276,10 @@ func (p *Manager) publishRGBSTPIndex(r *rgb11ScopeStateRegistry, stop <-chan str
 			if c.Status == CS_READY && now == root.scope && c.CommitHeight == root.commitHeight &&
 				rgbLiveInventoryDigest(c) == root.inventory {
 				r.mu.Lock()
-				if !r.stopping && r.stpDirty[id] == c && r.stpIndexRoots[id] == prior &&
-					r.stpObservedTip == tip && r.stpReconciledTip == tip &&
-					r.stpProjectionEpoch == tip.projection && p.l1CarrierReorgEpoch.Load() == tip.epoch {
-					r.putSTPRoot(id, root)
+				if !r.stopping && p.stpAssets.stpDirty[id] == c && p.stpAssets.stpIndexRoots[id] == prior &&
+					p.stpAssets.stpObservedTip == tip && p.stpAssets.stpReconciledTip == tip &&
+					r.projectionEpoch == tip.projection && p.l1CarrierReorgEpoch.Load() == tip.epoch {
+					p.stpAssets.putSTPRoot(id, root)
 				}
 				r.mu.Unlock()
 			}
@@ -393,19 +426,19 @@ func (p *Manager) readSTPRGBRoot(c *Channel, scope [32]byte) *rgbSTPIndexRoot {
 	r := p.rgbManager.scopeStates
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	root := r.stpIndexRoots[c.ChannelId]
-	if r.stopping || root == nil || root.scope != scope || root.commitHeight != c.CommitHeight || r.stpObservedTip != r.stpReconciledTip ||
-		root.tip.epoch != p.l1CarrierReorgEpoch.Load() || root.tip.epoch != r.stpReconciledTip.epoch ||
-		r.stpReconciledTip.projection != r.stpProjectionEpoch {
+	root := p.stpAssets.stpIndexRoots[c.ChannelId]
+	if r.stopping || root == nil || root.scope != scope || root.commitHeight != c.CommitHeight || p.stpAssets.stpObservedTip != p.stpAssets.stpReconciledTip ||
+		root.tip.epoch != p.l1CarrierReorgEpoch.Load() || root.tip.epoch != p.stpAssets.stpReconciledTip.epoch ||
+		p.stpAssets.stpReconciledTip.projection != r.projectionEpoch {
 		return nil
 	}
 	// Same-branch growth changes only the reported tip. A funding edit
 	// would already have removed this exact root under the same lock.
-	if root.tip.point == r.stpReconciledTip.point {
+	if root.tip.point == p.stpAssets.stpReconciledTip.point {
 		return root
 	}
 	current := *root
-	current.tip.point = r.stpReconciledTip.point
+	current.tip.point = p.stpAssets.stpReconciledTip.point
 	return &current
 }
 
@@ -469,25 +502,24 @@ func (p *Manager) indexAssetReservation(id int64, value Reservation) {
 	if p.rgbManager == nil || p.rgbManager.scopeStates == nil {
 		return
 	}
-	r := p.rgbManager.scopeStates
-	delete(r.closeWork, id)
-	delete(r.spliceWork, id)
+	delete(p.stpAssets.closeWork, id)
+	delete(p.stpAssets.spliceWork, id)
 	switch v := value.(type) {
 	case *ClosingReservation:
 		if hasCloseProof(&v.ClosingDataInDB) || v.Channel != nil && len(v.Channel.ClosingAssetProofs[rgb11wallet.Protocol]) != 0 {
-			r.closeWork[id] = v
+			p.stpAssets.closeWork[id] = v
 		}
 	case *SplicingReservation:
 		if v.SettlementRef != ([32]byte{}) || v.AssetName != nil && v.AssetName.Protocol == rgb11wallet.Protocol {
-			r.spliceWork[id] = v
+			p.stpAssets.spliceWork[id] = v
 		}
 	}
 }
 
 func (p *Manager) resetAssetReservations() {
 	if p.rgbManager != nil && p.rgbManager.scopeStates != nil {
-		clear(p.rgbManager.scopeStates.closeWork)
-		clear(p.rgbManager.scopeStates.spliceWork)
+		clear(p.stpAssets.closeWork)
+		clear(p.stpAssets.spliceWork)
 	}
 }
 
@@ -497,7 +529,7 @@ func (p *Manager) assetCloseWork() map[int64]*ClosingReservation {
 	}
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
-	return maps.Clone(p.rgbManager.scopeStates.closeWork)
+	return maps.Clone(p.stpAssets.closeWork)
 }
 
 func (p *Manager) assetSpliceWork() map[int64]*SplicingReservation {
@@ -506,5 +538,5 @@ func (p *Manager) assetSpliceWork() map[int64]*SplicingReservation {
 	}
 	p.mutex.RLock()
 	defer p.mutex.RUnlock()
-	return maps.Clone(p.rgbManager.scopeStates.spliceWork)
+	return maps.Clone(p.stpAssets.spliceWork)
 }

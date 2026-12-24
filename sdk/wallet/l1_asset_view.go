@@ -166,7 +166,7 @@ func (p *rgb11Manager) readAssetView(committed *committedProjection, repair *rgb
 		built, faults, err := p.buildL1AssetView(records, repair)
 		var ledger *rgbLedger
 		if err == nil && needLedger {
-			ledger, err = newRGBLedger(records)
+			ledger, err = newRGBLedger(records, r.evidence)
 		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -190,8 +190,7 @@ func (p *rgb11Manager) readAssetView(committed *committedProjection, repair *rgb
 		} else {
 			r.linkView(key, built, true)
 		}
-		r.poolSources.link(key, built.pool)
-		r.assetViews[key] = built
+		r.publishAssetView(key, built)
 		return nil, nil
 	})
 	r.mu.RLock()

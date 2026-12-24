@@ -16,7 +16,7 @@ type rgbPendingRPC struct {
 	timeout bool
 }
 
-func (r *rgbPendingRPC) GetBitcoinUTXOStatuses(points []string) (map[string]*indexerwire.BitcoinUTXOStatus, error) {
+func (r *rgbPendingRPC) bitcoinUTXOStatusesCtx(_ context.Context, points []string) (map[string]*indexerwire.BitcoinUTXOStatus, error) {
 	rows, err := r.cold.GetBitcoinUTXOStatuses(points)
 	if r.timeout && r.cold.batches.Load() == 1 {
 		return nil, context.DeadlineExceeded
@@ -41,11 +41,13 @@ func (r *rgbPendingRPC) GetBitcoinRawTxs([]string) (map[string]*indexerwire.Bitc
 	return nil, errRGB11BulkUnsupported
 }
 
-func (r *rgbPendingRPC) GetBitcoinOutspends(points []string) (map[string]*indexerwire.BitcoinOutspend, error) {
+// The monitor now uses the same status route as cold startup. Keep the
+// timeout injection on the cancellable cold read and count these ticks separately.
+func (r *rgbPendingRPC) GetBitcoinUTXOStatuses(points []string) (map[string]*indexerwire.BitcoinUTXOStatus, error) {
 	r.read++
-	rows := make(map[string]*indexerwire.BitcoinOutspend)
+	rows := make(map[string]*indexerwire.BitcoinUTXOStatus)
 	for _, point := range points {
-		row, err := r.cold.GetBitcoinOutspend(point)
+		row, err := r.cold.GetBitcoinUTXOStatus(point)
 		if err != nil {
 			return nil, err
 		}
@@ -200,6 +202,9 @@ func testPendingDeposits(t *testing.T, scenario string) {
 	require.NoError(t, err)
 	require.Equal(t, id, pending.State.WitnessTxID)
 	require.Equal(t, "pending", pending.State.Status)
+	signed, err := decodeRGB11BroadcastTx(pending.SignedTx)
+	require.NoError(t, err)
+	require.False(t, ordinaryRGBReplay(pending, signed), "a signed deposit cannot be resumed as an ordinary invoice send")
 	if two {
 		chain.probePoint = second + ":0"
 	}

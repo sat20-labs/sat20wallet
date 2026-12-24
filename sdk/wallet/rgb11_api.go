@@ -476,7 +476,7 @@ func (p *Manager) RefreshRGB11State(ctx context.Context) (*RGB11RefreshResult, e
 	p.retryRGB11ColdCheck()
 	return runRGB11ManagedOperation(p, ctx, rgb11ManagedOperationRefresh,
 		func(manager *rgb11Manager) (*RGB11RefreshResult, error) {
-			points, err := manager.rgbSpliceInputs()
+			points, err := p.rgbSpliceInputs(manager)
 			if err != nil {
 				return nil, err
 			}

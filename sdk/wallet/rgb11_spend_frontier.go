@@ -17,7 +17,7 @@ func (p *rgb11Manager) pinRGB11RecoverySpends(ctx context.Context, current *RGB1
 	if ctx != nil {
 		recipient, _ = ctx.Value(rgb11SpliceRecipientFrontierKey{}).(*rgb11RecoveryFrontier)
 	}
-	if len(resolved.spendBlocks) == 0 && len(resolved.spliceReanchors) == 0 && !resolved.pinSpliceBranch && settlement == nil && recipient == nil {
+	if len(resolved.spendBlocks) == 0 && len(resolved.receiptUpdates) == 0 && !resolved.pinSpliceBranch && settlement == nil && recipient == nil {
 		return ctx, nil
 	}
 	if p.Manager.utxoLockerL1 == nil {
@@ -25,7 +25,7 @@ func (p *rgb11Manager) pinRGB11RecoverySpends(ctx context.Context, current *RGB1
 	}
 	owner := p.accountManagementOwner()
 	guard := &rgb11RecoveryFrontier{epoch: resolved.recoveryEpoch, settlement: settlement,
-		observation: resolved.spendObservation, spends: resolved.spendBlocks, spliceReanchors: resolved.spliceReanchors}
+		observation: resolved.spendObservation, spends: resolved.spendBlocks, spliceReanchors: resolved.receiptUpdates}
 	if recipient != nil {
 		guard.epoch, guard.requireExactTip, guard.requireMined = recipient.epoch, true, recipient.requireMined
 		guard.minedRecipientPoint, guard.minedWitness = recipient.minedRecipientPoint, recipient.minedWitness
@@ -64,7 +64,7 @@ func (p *rgb11Manager) pinRGB11RecoverySpends(ctx context.Context, current *RGB1
 	for outpoint, block := range resolved.spendBlocks {
 		_, known := l1RecoveryPointInWindow(window, block.Height)
 		known = known || resolved.clientSpends[outpoint] == block && block.valid()
-		if existing[outpoint] != 0 {
+		if existing[outpoint] != 0 && (resolved.forkCommit == nil || resolved.forkCommit.spends[outpoint] == nil) {
 			// Existing history is not replaced by a redundant observation;
 			// only an accepted rewind can remove it.
 			delete(plan.ConfirmedMarkers, outpoint)

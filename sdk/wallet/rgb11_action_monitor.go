@@ -1,6 +1,9 @@
 package wallet
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 func (p *Manager) runRGB11LocalActionWake(localCtx context.Context, spliceEndLoaded bool) bool {
 	// Core's block consumer lives in Transcend. The SDK
@@ -182,7 +185,12 @@ func (p *Manager) monitorL1LocalState(ctx context.Context, consumer *l1CarrierMo
 			if ctx.Err() == nil {
 				Log.Warningf("RGB11 L1 monitor tick failed: %v", err)
 			}
-			return
+			// A Core rewind must not be acknowledged until its effects
+			// commit. An unrelated wallet observation cannot stop normal
+			// STP work with independent, current funding evidence.
+			if fork != nil || tip == nil {
+				return
+			}
 		}
 	}
 	if fork != nil && ctx.Err() == nil {
@@ -212,4 +220,30 @@ func (p *Manager) monitorL1LocalState(ctx context.Context, consumer *l1CarrierMo
 			p.publishRGBPoolSources(ctx, tip)
 		}
 	}
+}
+
+// This is a wallet execution boundary. Reading, importing and reconciling
+// allocations alone never confer permission to submit a transaction.
+func (p *Manager) observeRGBScope(ctx context.Context, scope *rgb11Manager, tip *bitcoinMonitorTip, forced *RGB11L1ReorgEvent) error {
+	var resume bool
+	if forced == nil && !p.IsServerMode() && scope.rgb11ScopeState().coldStartup == 0 {
+		view, err := scope.localL1AssetView()
+		resume = err == nil && view != nil && view.pendingChain
+	}
+	advanced, err := scope.applyL1MonitorTick(ctx, tip.point, tip.hashAt, forced, tip)
+	if err != nil {
+		var moved *rgbMovedReceipt
+		if errors.As(err, &moved) {
+			ctx = context.WithValue(ctx, rgb11CandidateFactsKey{}, moved.facts)
+			if _, err := scope.refreshClientSpliceAnchor(ctx, tip.point, tip.hashAt, moved.proof, moved.archive); err != nil {
+				return err
+			}
+			return errRGB11StaleLocal
+		}
+		return err
+	}
+	if resume && advanced && ctx.Err() == nil && scope.requireRGB11CurrentL1Branch() == nil {
+		p.resumeRGBSends(ctx, scope)
+	}
+	return nil
 }

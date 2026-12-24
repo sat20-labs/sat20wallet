@@ -170,6 +170,10 @@ func (p *Manager) PreviewClosedChannelRecovery(channelID string) (string, error)
 		return result()
 	}
 	material, err := p.prepareClosedWithdrawal(&Channel{ChannelInDB: *stored, manager: p, localWallet: w.Clone()}, parent, recoveryContext)
+	if options.WithdrawPending && err == errCloseSettlementPending {
+		options.WithdrawReason = ""
+		return result()
+	}
 	if err != nil {
 		if plan.adapter != nil || len(plan.history) != 0 {
 			options.WithdrawReason = err.Error()
