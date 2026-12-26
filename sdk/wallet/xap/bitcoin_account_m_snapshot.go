@@ -8,7 +8,6 @@ import (
 	"errors"
 	"math/big"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
@@ -34,10 +33,10 @@ func (a *BTCMAccount) Balance(deployID string) *big.Int {
 }
 
 func (c *IndexClient) restoreBTCM(ctx context.Context, w *HostWallet, sys *m.SnapshotSystem, s indexapi.AccountStatus, k *PersonalKeys) (*BTCMAccount, error) {
-	if !s.Ready || sys == nil || sys.Profile() != s.Rules.MProfile || s.Genesis != chaincfg.RegressionNetParams.GenesisHash.String() {
+	if !s.Ready || sys == nil || sys.Profile() != s.Rules.MProfile || s.Genesis != envelope.PlanBTCParams().GenesisHash.String() {
 		return nil, indexapi.ErrInstance
 	}
-	script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+	script, err := btcWalletScript(w, envelope.PlanBTCParams())
 	if err != nil {
 		return nil, err
 	}

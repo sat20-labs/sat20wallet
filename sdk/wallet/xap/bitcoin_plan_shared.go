@@ -9,7 +9,7 @@ import (
 	"reflect"
 
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/accountbtc"
 	"github.com/sat20-labs/xaplib/envelope"
@@ -42,7 +42,7 @@ type BTCSharedDraft struct {
 
 func (r BTCSharedRequest) build(s indexapi.AccountStatus) (btcAccountDraft, error) {
 	var z btcAccountDraft
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	b := r.Budget
 	if len(r.Funding) < 2 || len(r.Outputs) == 0 || len(r.Recipients) != len(r.Outputs) ||
 		len(r.Outputs) > envelope.MaxTxOutputs || b.FeeSat <= 0 || b.FeeSat > b.MaxFeeSat ||
@@ -87,7 +87,7 @@ func (c *IndexClient) AssembleBTCShared(ctx context.Context, r BTCSharedRequest)
 	if err != nil {
 		return nil, err
 	}
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	if s.Genesis != net.GenesisHash.String() || checkBTCAccountNetwork(net, s.Rules.Bitcoin) != nil {
 		return nil, indexapi.ErrInstance
 	}
@@ -160,7 +160,7 @@ func (c *IndexClient) SignBTCShared(ctx context.Context, w *HostWallet, d *BTCSh
 	if expected.tx.TxHash() != d.draft.tx.TxHash() || !reflect.DeepEqual(expected.fund.outs, d.draft.fund.outs) {
 		return indexapi.ErrRequest
 	}
-	script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+	script, err := btcWalletScript(w, envelope.PlanBTCParams())
 	if err != nil {
 		return err
 	}

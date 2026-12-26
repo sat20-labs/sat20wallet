@@ -11,7 +11,7 @@ import (
 	"reflect"
 
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/account"
@@ -113,7 +113,7 @@ func (q BTCCPayment) setTarget(row *account.CTransfer) (*wire.TxOut, error) {
 			address = q.ToC.Address
 			row.ToC, row.Recipient, row.Invoice = !row.MOutput, q.ToC.View, bytes.Clone(q.ToC.Signature)
 		}
-		dest, err := btcAccountRecipient(address, &chaincfg.RegressionNetParams)
+		dest, err := btcAccountRecipient(address, envelope.PlanBTCParams())
 		if err != nil {
 			return nil, err
 		}
@@ -425,7 +425,7 @@ func (c *IndexClient) buildBTCC(ctx context.Context, w *HostWallet, p *txcore.CP
 	if err != nil {
 		return nil, err
 	}
-	if err = c.checkBTCFunding(ctx, s.status.Head, batches, fund.points, uint64(chaincfg.RegressionNetParams.CoinbaseMaturity)); err != nil {
+	if err = c.checkBTCFunding(ctx, s.status.Head, batches, fund.points, uint64(envelope.PlanBTCParams().CoinbaseMaturity)); err != nil {
 		return nil, err
 	}
 

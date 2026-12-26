@@ -43,7 +43,7 @@ type NativeTPage struct {
 }
 
 func nativeAddress(address string, limit int) (btcutil.Address, error) {
-	params := &chaincfg.RegressionNetParams
+	params := chaincfg.XAPParams()
 	addr, err := btcutil.DecodeAddress(address, params)
 	if err != nil || !addr.IsForNet(params) || limit < 1 || limit > indexapi.MaxItems {
 		return nil, indexapi.ErrRequest
@@ -73,14 +73,20 @@ func (c *IndexClient) nativeFundPage(ctx context.Context, v nativeTView, f index
 		return nil, indexapi.ErrChanged
 	}
 	n := min(f.Limit, b.Total-f.Offset)
-	if f.History && (len(b.Coins) != 0 || len(b.Transactions) != n) ||
+	if f.Markets != "" {
+		if len(b.Markets) != n || len(b.Coins)+len(b.Transactions) != 0 {
+			return nil, indexapi.ErrChanged
+		}
+		return b, nil
+	}
+	if len(b.Markets) != 0 || f.History && (len(b.Coins) != 0 || len(b.Transactions) != n) ||
 		!f.History && (len(b.Transactions) != 0 || len(b.Coins) != n) {
 		return nil, indexapi.ErrChanged
 	}
 	return b, nil
 }
 
-// NativeTOutputs discovers confirmed T outputs for a regtest P2TR address.
+// NativeTOutputs discovers confirmed T outputs for a native P2TR address.
 // Each result carries the full basket. No deployment list, transaction ID
 // or saved wallet history is required to start a scan.
 func (c *IndexClient) NativeTOutputs(ctx context.Context, address string, after *NativeTCursor, limit int) (NativeTPage, error) {

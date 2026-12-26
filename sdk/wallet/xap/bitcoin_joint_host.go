@@ -5,10 +5,11 @@ package xap
 import (
 	"bytes"
 	"context"
+	"github.com/sat20-labs/xaplib/envelope"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/accountbtc"
@@ -25,7 +26,7 @@ type BTCJointFunding struct {
 // The final group supplies the host fee and recipient dust.
 func fundJointBTC(s indexapi.AccountStatus, tx *wire.MsgTx, ins accountbtc.Instruction, funding []BTCJointFunding, b BitcoinFeeBudget, due int64) (btcAccountDraft, error) {
 	var z btcAccountDraft
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	var fund btcFeeSet
 	seen := make(map[wire.OutPoint]bool)
 	for n, f := range funding {

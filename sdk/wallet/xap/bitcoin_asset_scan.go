@@ -16,7 +16,7 @@ import (
 	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
-const walletBTCChain = uint32(envelope.Bitcoin)<<8 | uint32(envelope.Regtest)
+const walletBTCChain = envelope.PlanBTC
 
 // btcAssetScan uses the pinned accepted history for both public deployments
 // and the outputs that refer to them. Hidden tickers never become queries.

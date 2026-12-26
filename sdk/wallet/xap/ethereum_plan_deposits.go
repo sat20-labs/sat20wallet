@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"slices"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/accounteth"
 	"github.com/sat20-labs/xaplib/chainindex"
 	"github.com/sat20-labs/xaplib/envelope"
@@ -71,28 +70,28 @@ func (c *IndexClient) btcMArrivals(ctx context.Context, v nativeTView) ([]indexa
 }
 
 func (c *IndexClient) BTCFromETH(ctx context.Context, address string, after *ETHDepositCursor, limit int) (ETHDepositPage, error) {
-	dest, err := btcAccountRecipient(address, &chaincfg.RegressionNetParams)
+	dest, err := btcAccountRecipient(address, envelope.PlanBTCParams())
 	if err != nil {
 		return ETHDepositPage{}, err
 	}
-	return c.ethDeposits(ctx, uint32(envelope.Regtest), dest.PkScript, txcore.TierTransparent, after, limit)
+	return c.ethDeposits(ctx, envelope.PlanBTC, dest.PkScript, txcore.TierTransparent, after, limit)
 }
 
 // BTCCFromETH uses the P2TR account itself. There is no BTC asset input.
 func (c *IndexClient) BTCCFromETH(ctx context.Context, address string, after *ETHDepositCursor, limit int) (ETHDepositPage, error) {
-	dest, err := btcAccountRecipient(address, &chaincfg.RegressionNetParams)
+	dest, err := btcAccountRecipient(address, envelope.PlanBTCParams())
 	if err != nil {
 		return ETHDepositPage{}, err
 	}
-	return c.ethDeposits(ctx, uint32(envelope.Regtest), dest.PkScript, xwire.TierAmountHidden, after, limit)
+	return c.ethDeposits(ctx, envelope.PlanBTC, dest.PkScript, xwire.TierAmountHidden, after, limit)
 }
 
 func (c *IndexClient) BTCMFromETH(ctx context.Context, address string, after *ETHDepositCursor, limit int) (ETHDepositPage, error) {
-	dest, err := btcAccountRecipient(address, &chaincfg.RegressionNetParams)
+	dest, err := btcAccountRecipient(address, envelope.PlanBTCParams())
 	if err != nil {
 		return ETHDepositPage{}, err
 	}
-	return c.ethDeposits(ctx, uint32(envelope.Regtest), dest.PkScript, txcore.TierAssetHidden, after, limit)
+	return c.ethDeposits(ctx, envelope.PlanBTC, dest.PkScript, txcore.TierAssetHidden, after, limit)
 }
 
 func (c *IndexClient) NativeFromETH(ctx context.Context, address string, after *ETHDepositCursor, limit int) (ETHDepositPage, error) {
@@ -100,7 +99,7 @@ func (c *IndexClient) NativeFromETH(ctx context.Context, address string, after *
 	if err != nil {
 		return ETHDepositPage{}, err
 	}
-	return c.ethDeposits(ctx, uint32(envelope.SatoshiNet)<<8|uint32(envelope.Regtest), script, txcore.TierTransparent, after, limit)
+	return c.ethDeposits(ctx, envelope.PlanNative, script, txcore.TierTransparent, after, limit)
 }
 
 func (c *IndexClient) ethDeposits(ctx context.Context, chain uint32, lock []byte, tier txcore.DisclosureTier, after *ETHDepositCursor, limit int) (ETHDepositPage, error) {

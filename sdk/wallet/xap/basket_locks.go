@@ -91,7 +91,7 @@ func (h *basketHold) discard() bool {
 // An explicit local release does not revoke a host signature.
 func (c *IndexClient) ReleaseBasket(ctx context.Context, chain uint32, host string) error {
 	host = strings.TrimPrefix(host, "0x")
-	if c == nil || ctx == nil || !chainindex.ValidHash(host) || chain != uint32(envelope.Regtest) && chain != accounteth.Chain && chain != account.PlanNativeChain {
+	if c == nil || ctx == nil || !chainindex.ValidHash(host) || chain != envelope.PlanBTC && chain != accounteth.Chain && chain != account.PlanNativeChain {
 		return indexapi.ErrRequest
 	}
 	b := c.holds

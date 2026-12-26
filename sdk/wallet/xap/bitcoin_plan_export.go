@@ -9,7 +9,6 @@ import (
 	"math/big"
 	"sort"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -50,7 +49,7 @@ func (c *IndexClient) PreviewBTCExport(ctx context.Context, address string, tx *
 	if tx == nil || len(inputs) == 0 || len(tx.TxIn) != len(inputs) {
 		return z, indexapi.ErrRequest
 	}
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	sender, err := btcAccountRecipient(address, net)
 	if err != nil {
 		return z, err
@@ -143,7 +142,7 @@ func (c *IndexClient) exportFunding(ctx context.Context, s indexapi.AccountStatu
 
 func (c *IndexClient) reviewExport(ctx context.Context, tx *wire.MsgTx, payer []byte, inputs []BitcoinFeeInput) (BTCExportPreview, error) {
 	var z BTCExportPreview
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	s, q, err := c.planRead(ctx)
 	if err != nil {
 		return z, err

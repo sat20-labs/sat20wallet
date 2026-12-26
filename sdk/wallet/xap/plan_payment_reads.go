@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/accounteth"
 	"github.com/sat20-labs/xaplib/chainview"
+	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
 )
 
@@ -143,6 +144,11 @@ func (c *IndexClient) accountStatus(ctx context.Context) (indexapi.AccountStatus
 		return p.status, ctx.Err()
 	}
 	s, err := c.client.AccountStatus(ctx)
+	if err == nil && envelope.PlanNetwork == envelope.Testnet && (s.Chain != envelope.PlanBTC ||
+		s.Genesis != envelope.PlanBTCParams().GenesisHash.String() || s.Rules.ETHGenesis != envelope.SepoliaGenesis ||
+		checkBTCAccountNetwork(envelope.PlanBTCParams(), s.Rules.Bitcoin) != nil) {
+		return indexapi.AccountStatus{}, indexapi.ErrInstance
+	}
 	if p != nil && err == nil {
 		if p.status.Instance != "" && !reflect.DeepEqual(s, p.status) {
 			return indexapi.AccountStatus{}, indexapi.ErrChanged

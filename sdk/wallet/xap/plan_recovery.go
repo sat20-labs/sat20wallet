@@ -51,7 +51,7 @@ type PlanBalance struct {
 }
 
 func (c *IndexClient) RecoverPlanView(ctx context.Context, w *HostWallet, keys *txcore.PlanKeys, chain uint32, mode txcore.DisclosureTier, ticker string) (*PlanBalance, error) {
-	if c == nil || w == nil || nilWallet(w.backend) || keys == nil || chain != uint32(envelope.Regtest) && chain != accounteth.Chain && chain != account.PlanNativeChain {
+	if c == nil || w == nil || nilWallet(w.backend) || keys == nil || chain != envelope.PlanBTC && chain != accounteth.Chain && chain != account.PlanNativeChain {
 		return nil, indexapi.ErrRequest
 	}
 	native := chain == account.PlanNativeChain

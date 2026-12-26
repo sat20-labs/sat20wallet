@@ -4,7 +4,7 @@
       <div class="flex items-center gap-2">
         <Icon icon="cryptocurrency:eth" class="size-6 text-indigo-300" />
         <span class="text-sm font-medium">Ethereum</span>
-        <span class="rounded bg-indigo-400/10 px-2 py-1 text-xs text-indigo-200">{{ t('devWallet.local') }}</span>
+        <span class="rounded bg-indigo-400/10 px-2 py-1 text-xs text-indigo-200">{{ isXapTestnet ? 'Sepolia' : t('devWallet.local') }}</span>
       </div>
       <Button variant="ghost" size="icon" :disabled="busy" :aria-label="t('devWallet.refresh')" @click="load">
         <Icon icon="lucide:refresh-cw" class="size-4" :class="{ 'animate-spin': busy }" />
@@ -21,7 +21,7 @@
     </div>
     <div v-if="panel === 'receive'" class="space-y-2 text-center">
       <QrcodeVue :value="address" :size="158" :margin="2" class="mx-auto" />
-      <p class="text-xs text-muted-foreground">{{ t('devWallet.network') }}</p>
+      <p class="text-xs text-muted-foreground">{{ isXapTestnet ? xapEthLabel : t('devWallet.network') }}</p>
     </div>
     <form v-if="panel === 'send' && !review && !receipt" class="space-y-3" @submit.prevent="preview">
       <label class="block text-sm">{{ t('devWallet.to') }}
@@ -37,7 +37,7 @@
       <p class="break-all font-mono">{{ review.payment.to }}</p>
       <p class="text-xl font-medium">{{ review.payment.amount }} ETH</p>
       <p>{{ t('devWallet.cap') }} · {{ review.payment.maxFee }} ETH</p>
-      <p class="text-xs text-muted-foreground">{{ t('devWallet.network') }}</p>
+      <p class="text-xs text-muted-foreground">{{ isXapTestnet ? xapEthLabel : t('devWallet.network') }}</p>
       <div class="grid grid-cols-2 gap-2">
         <Button variant="outline" :disabled="busy" @click="review = undefined">{{ t('devWallet.edit') }}</Button>
         <Button :disabled="busy" @click="confirm">{{ t('devWallet.confirm') }}</Button>
@@ -59,6 +59,7 @@
 </template>
 
 <script setup lang="ts">
+import { isXapTestnet, xapEthLabel } from '@/utils/networkMode'
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import QrcodeVue from 'qrcode.vue'

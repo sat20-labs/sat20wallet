@@ -21,7 +21,7 @@
             <Button type="submit" :disabled="busy || (named && !ticker.trim())">{{ t('devWallet.recover') }}</Button>
             <Button type="button" variant="outline" :disabled="busy" @click="load(true)">{{ t('devWallet.receive') }}</Button>
           </div>
-          <Button v-if="chain === 2 && mode === 'M'" type="button" variant="outline" class="w-full" :disabled="busy" @click="load(true, true)">
+          <Button v-if="chain === xapBTC && mode === 'M'" type="button" variant="outline" class="w-full" :disabled="busy" @click="load(true, true)">
             {{ t('devWallet.receiveCross') }}
           </Button>
         </form>
@@ -61,6 +61,7 @@
 </template>
 
 <script setup lang="ts">
+import { xapBTC, xapSN, isXapBuild } from '@/utils/networkMode'
 import { computed, inject, ref, onBeforeUnmount, onMounted, onDeactivated } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Button } from '@/components/ui/button'
@@ -76,10 +77,10 @@ const merge = ref(false)
 const { t } = useI18n()
 const configured = !!__XAP_DEV_VERIFY__.proofs
 // Balance recovery never waits for the prover or requests a proving key.
-const warmProofs = import.meta.env.MODE === 'regtest' ? inject<(() => void) | null>('xapWarmProofs', null) : null
+const warmProofs = isXapBuild ? inject<(() => void) | null>('xapWarmProofs', null) : null
 const modes: XAPMode[] = ['C', 'M', 'F']
 const mode = ref<XAPMode>('C')
-const named = computed(() => mode.value === 'C' && props.chain !== 258)
+const named = computed(() => mode.value === 'C' && props.chain !== xapSN)
 const ticker = ref('')
 const result = ref<PrivateView>()
 const open = ref(false)

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Local account and basket acceptance. No arguments selects the full business flows.
 # Optional arguments are exact test names without the TestAccount prefix.
+# Use PlanTestnet alone to exercise the offline testnet wallet profile.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 suite=(
@@ -8,9 +9,12 @@ suite=(
   "Cross PlanChain PlanExport PlanRoundTrip PlanTargetReplay PlanHistoricalCut PlanFeeDraft PlanRecovery PlanETHFork PlanProcesses"
   "PlanNativeBlock PlanNativeFunds PlanNativeHistory PlanNativePayment PlanNativeExit PlanMixedFee"
   "BasketBTC BasketETH BasketMint BasketNative BasketFull BasketDebit Universal UniversalDefault"
-  "PlanNativeBasket PlanNativeSplit PlanNativeM PlanNativeJoin PlanNativeMFees PlanNativeC PlanNativeF PlanNativeOrder CrossC"
+  "PlanNativeBasket PlanNativeSplit PlanNativeM PlanNativeJoin PlanNativeMFees PlanNativeC PlanNativeF PlanNativeOrder PlanMarket CrossC"
 )
 selected=" $* "
+if [[ "$selected" == " PlanTestnet " ]]; then
+  suite=("PlanTestnet")
+fi
 for name in "$@"; do
   if [[ ! "$name" =~ ^[A-Za-z0-9]+$ || " ${suite[*]} " != *" $name "* ]]; then
     echo "Unknown account E2E case: $name" >&2
@@ -22,10 +26,17 @@ tmp=$(mktemp -d /tmp/xap-plan-chain.XXXXXXXX)
 trap 'rm -f "$tmp/compact-et.sdk.mod" "$tmp/compact-et.sdk.sum" "$tmp/xap.test" "$tmp/xap-indexer" "$tmp/plan-service" && rmdir "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 echo "Account E2E $tmp"
-tags=badger,xapnative,xap_plan_chain,xap_account_regtest,xap_rules_20261216
+tags=xapnative,xap_plan_chain,xap_account_regtest,xap_rules_20261216
 mod="$tmp/compact-et.sdk.mod"
 python3 scripts/xap-compact-et-modfile.py . "$mod"
-packages=(./wallet/xap)
+target=./wallet/xap
+if [[ "$selected" == " PlanTestnet " ]]; then
+  # Only the wallet and its normal verifier. The regtest fixtures import
+  # the standalone indexer and older EVM, which use separate Geth versions.
+  tags+=,xap_testnet
+  target=wallet/xap/account_plan_testnet_test.go
+fi
+packages=("$target")
 service=""
 if [[ $# = 0 || "$selected" = *" PlanProcesses "* ]]; then
   service=github.com/sat20-labs/xap-indexer/cmd/plan
@@ -37,16 +48,23 @@ if [[ $# = 0 || "$selected" = *" BTCRegtest"* ]]; then
   packages+=("$indexer")
 fi
 go list -modfile="$mod" -mod=mod -tags="$tags" -deps -test "${packages[@]}" >/dev/null
-go test -p 2 -modfile="$mod" -mod=readonly -tags="$tags" -c -o "$tmp/xap.test" ./wallet/xap
+if [[ -n "$indexer" || -n "$service" ]]; then
+  go list -modfile="$mod" -mod=mod -tags="badger,$tags" -deps "${packages[@]:1}" >/dev/null
+fi
+go test -p 2 -modfile="$mod" -mod=readonly -tags="$tags" -c -o "$tmp/xap.test" "$target"
 if [[ -n "$indexer" ]]; then
   echo "Building XAP Indexer with the SDK module graph"
-  go build -p 2 -modfile="$mod" -mod=readonly -tags="$tags" -o "$tmp/xap-indexer" "$indexer"
+  go build -p 2 -modfile="$mod" -mod=readonly -tags="badger,$tags" -o "$tmp/xap-indexer" "$indexer"
 fi
 if [[ -n "$service" ]]; then
-  go build -p 2 -modfile="$mod" -mod=readonly -tags="$tags" -o "$tmp/plan-service" "$service"
+  go build -p 2 -modfile="$mod" -mod=readonly -tags="badger,$tags" -o "$tmp/plan-service" "$service"
 fi
 cd wallet/xap
 cases=$("$tmp/xap.test" -test.list '^TestAccount')
+options=(-test.v -test.timeout=240m)
+if [[ "$selected" != " PlanTestnet " ]]; then
+  options+=(-xap.liveindex="$tmp/xap-indexer" -xap.plan-service="$tmp/plan-service")
+fi
 result=0
 for i in "${!suite[@]}"; do
   names=()
@@ -70,7 +88,7 @@ for i in "${!suite[@]}"; do
   pattern=$(IFS='|'; echo "^TestAccount(${names[*]})$")
   # Run all independent fixtures, preserving the test binary's exit status.
   # A skipped subcase, missing terminal line or zero matches is incomplete.
-  if ! "$tmp/xap.test" -test.v -test.timeout=240m -test.run "$pattern" -xap.liveindex="$tmp/xap-indexer" -xap.plan-service="$tmp/plan-service" 2>&1 |
+  if ! "$tmp/xap.test" "${options[@]}" -test.run "$pattern" 2>&1 |
     awk -v expected="${names[*]}" '
       BEGIN { n = split(expected, names, " "); for (i=1; i<=n; i++) required["TestAccount" names[i]] = 1 }
       { print; fflush() }

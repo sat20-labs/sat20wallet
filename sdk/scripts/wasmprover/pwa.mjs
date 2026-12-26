@@ -16,23 +16,25 @@ for (const name of readdirSync(join(root, 'public'))) {
 }
 const data = join(build, 'xap')
 mkdirSync(join(data, 'plan'), { recursive: true })
-symlinkSync(join(dir, 'plan/proofs'), join(data, 'plan/proofs'))
+if (pin) symlinkSync(join(dir, 'plan/proofs'), join(data, 'plan/proofs'))
 writeFileSync(join(data, 'plan-dev.instance'), instance)
 writeFileSync(join(data, 'eth-dev.genesis'), genesis)
 writeFileSync(join(data, 'plan/plan.json'), JSON.stringify({ Proofs: pin, Instance: instance, Genesis: genesis }))
-execFileSync('npm', ['run', 'build:regtest'], {
+execFileSync('npm', ['run', timing === 'testnet' ? 'build:xap-testnet' : 'build:regtest'], {
   cwd: root, stdio: ['ignore', 2, 2],
   env: { ...process.env, SAT20_PWA_BUILD_DIR: build, SAT20_PWA_BUILD_STATUS_DIR: join(dir, 'status') },
 })
 const require = createRequire(join(root, 'package.json'))
 const { preview } = await import(join(root, 'node_modules/vite/dist/node/index.js'))
-const { run } = await import('./pwa-browser.mjs')
+const { run, testnet } = await import('./pwa-browser.mjs')
 const server = await preview({
   configFile: false, root, logLevel: 'error', build: { outDir: join(build, 'dist') },
   preview: { host: '127.0.0.1', port: 4179, strictPort: true },
 })
 try {
-  if (timing === 'serve') {
+  if (timing === 'testnet') {
+    await testnet(require('playwright').chromium)
+  } else if (timing === 'serve') {
     console.log(JSON.stringify({ Step: 'ready' }))
     process.stdin.resume()
     await new Promise(resolve => process.stdin.once('end', resolve))

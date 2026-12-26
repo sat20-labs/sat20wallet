@@ -9,7 +9,6 @@ import (
 	"math/big"
 	"slices"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/accounteth"
 	"github.com/sat20-labs/xaplib/envelope"
@@ -54,7 +53,7 @@ func (t *basketTeam) prepare(s btcBasketSession, payer *HostWallet, keys *Person
 	}
 	seen := make(map[string]bool)
 	for i, w := range t.wallets {
-		script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+		script, err := btcWalletScript(w, envelope.PlanBTCParams())
 		if err != nil {
 			return err
 		}

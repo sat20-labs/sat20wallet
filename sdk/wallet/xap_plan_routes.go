@@ -15,7 +15,7 @@ import (
 	"github.com/sat20-labs/xaplib/txcore"
 )
 
-const btcDev = uint32(envelope.Regtest)
+const btcDev = envelope.PlanBTC
 
 func devChain(id uint32) bool {
 	return id == btcDev || id == accounteth.Chain || id == account.PlanNativeChain

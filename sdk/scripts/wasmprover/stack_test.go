@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/wire"
+	eth "github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
@@ -398,6 +400,52 @@ peers:
 		stopService()
 		stopService = startService()
 	}, mine
+}
+
+// Exercise native ETH with two unrelated browser HD wallets. Only the
+// host process can access the temporary local Geth funding account.
+func stackPayment(t *testing.T, r *planChainRun, send *json.Encoder, read func(string) webReply) {
+	t.Helper()
+	pair := read("ethPair")
+	if !eth.IsHexAddress(pair.From) || !eth.IsHexAddress(pair.To) || strings.EqualFold(pair.From, pair.To) {
+		t.Fatal("expected two Ethereum wallets")
+	}
+	var dev []string
+	regtestRPC(t, r.g.url, "eth_accounts", []any{}, false, &dev)
+	if len(dev) == 0 {
+		t.Fatal("missing regtest Ethereum funding account")
+	}
+	var id string
+	regtestRPC(t, r.g.url, "eth_sendTransaction", []any{map[string]string{
+		"from": dev[0], "to": pair.From, "value": "0xde0b6b3a7640000", "gas": "0x5208"}}, false, &id)
+	r.g.receipt(t, id)
+	planOK(t, send.Encode(map[string]string{"Action": "ethReady"}))
+	payment := read("ethSend")
+	height := r.g.receipt(t, payment.TxID)
+	var receipt struct {
+		From, To          string
+		GasUsed, Type     hexutil.Uint64
+		EffectiveGasPrice hexutil.Big
+	}
+	regtestRPC(t, r.g.url, "eth_getTransactionReceipt", []any{payment.TxID}, false, &receipt)
+	if !strings.EqualFold(receipt.From, pair.From) || !strings.EqualFold(receipt.To, pair.To) ||
+		receipt.Type != 2 || receipt.GasUsed != 21000 || receipt.EffectiveGasPrice.ToInt().Sign() <= 0 {
+		t.Fatal("unexpected ETH sender, recipient or fee")
+	}
+	fee := new(big.Int).Mul(receipt.EffectiveGasPrice.ToInt(), big.NewInt(21000))
+	value := big.NewInt(125000000000000000)
+	remaining := new(big.Int).Sub(big.NewInt(1000000000000000000), value)
+	remaining.Sub(remaining, fee)
+	for address, want := range map[string]*big.Int{pair.From: remaining, pair.To: value} {
+		var got hexutil.Big
+		regtestRPC(t, r.g.url, "eth_getBalance", []any{address, "latest"}, false, &got)
+		if got.ToInt().Cmp(want) != 0 {
+			t.Fatal("ETH payment balance mismatch")
+		}
+	}
+	t.Logf("PWA ETH included at %d, amount=0.125 ETH gas=21000 fee=%s wei", height, fee)
+	planOK(t, send.Encode(map[string]any{"Action": "ethPaid", "Fee": fee.String(), "Height": height, "Remaining": remaining.String()}))
+	read("ethDone")
 }
 
 func sealStackETH(t *testing.T, r *planChainRun) {

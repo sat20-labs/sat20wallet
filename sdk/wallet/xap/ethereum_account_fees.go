@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"math/big"
 	"strconv"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -68,7 +69,7 @@ func (c *IndexClient) ETHAccountFees(ctx context.Context, i accounteth.Instructi
 func quoteETHBytes(s indexapi.AccountStatus, p indexapi.PlanViewPage, from, to [20]byte, data []byte) (ETHAccountQuote, error) {
 	var z ETHAccountQuote
 	f := *p.HostFees
-	if f.EstimatedGas != "" || f.ChainID != "1337" {
+	if f.EstimatedGas != "" || f.ChainID != big.NewInt(envelope.PlanETHID).String() {
 		return z, indexapi.ErrInstance
 	}
 	// No creation, access list, authorization list, precompile or code.

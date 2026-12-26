@@ -134,9 +134,10 @@ func (s ETHExportStatus) Unregistered() []uint32 {
 }
 
 type ETHExportPage struct {
-	Heads accounteth.Heads
-	Rows  []ETHExportStatus
-	Next  *ETHExportCursor
+	Events []indexapi.ETHEvent
+	Heads  accounteth.Heads
+	Rows   []ETHExportStatus
+	Next   *ETHExportCursor
 }
 
 type ETHExportCursor struct {
@@ -199,6 +200,7 @@ func (c *IndexClient) ETHExportHistory(ctx context.Context, owner [20]byte, afte
 	if p.Heads != v.heads {
 		return z, indexapi.ErrChanged
 	}
+	out.Events = p.Events
 	if p.Next != nil {
 		out.Next = &ETHExportCursor{last: *p.Next, block: p.Events[len(p.Events)-1].BlockHash}
 	}

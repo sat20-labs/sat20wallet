@@ -164,7 +164,7 @@ func (c *IndexClient) ethTransfers(ctx context.Context, s indexapi.AccountStatus
 			}
 		}
 		if r.Source == "" {
-			native := wire.NativeXAPContext{Universe: s.Rules.Bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+			native := wire.NativeXAPContext{Universe: s.Rules.Bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 			v := nativeTView{s, h, heads, native}
 			n, err := c.nativeETHAmount(ctx, v, r, b, owner)
 			if err != nil {

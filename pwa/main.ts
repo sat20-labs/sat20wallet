@@ -20,7 +20,7 @@ import { useApproveStore } from '@/store/approve'
 import { installDappIdentityEventCoordinator } from '@/lib/dapp-identity-events'
 import { assertWalletIdentityReady, installWalletIdentityCrossTabBoundary } from '@/lib/identity-boundary'
 import { finishNetworkReload, selectWalletNetwork } from '@/lib/network-reload'
-import { isRegtestBuild } from '@/utils/networkMode'
+import { isRegtestBuild, isXapBuild } from '@/utils/networkMode'
 import { warmXapProofs } from '@/lib/xapGpu'
 
 const defaultLocale = 'en'
@@ -184,7 +184,7 @@ clearDevelopmentServiceWorkerCache().then(async () => {
   app.use(router)
   app.use(i18n)
   app.use(VueQueryPlugin)
-  if (import.meta.env.MODE === 'regtest') {
+  if (isXapBuild) {
     app.provide('xapWarmProofs', warmXapProofs(() => import('virtual:xap-webgpu')))
   }
 

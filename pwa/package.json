@@ -12,6 +12,8 @@
     "build": "node scripts/build-with-status.cjs",
     "build:root": "node scripts/build-with-status.cjs root",
     "build:skip-check": "node scripts/build-with-status.cjs skip-check",
+    "build:xap-testnet": "node scripts/build-with-status.cjs xap-testnet",
+    "preview:xap-testnet": "vite preview --mode xap-testnet",
     "build:regtest": "node scripts/build-with-status.cjs regtest",
     "preview": "vite preview",
     "preview:regtest": "vite preview --mode regtest",

@@ -2,6 +2,9 @@
   "Budget": { "Bytes": 64000, "Work": 4000000 },
   "CWidth": 3,
   "Semi": [
+    { "Inputs": [{ "Tier": 1, "Entries": 1 }, { "Tier": 1, "Entries": 1 }], "Transparent": [1], "Groups": [[1]] },
+    { "Inputs": [{ "Tier": 2, "Entries": 1 }, { "Tier": 1, "Entries": 1 }], "Transparent": [2, 1], "Groups": [[1]] },
+    { "Inputs": [{ "Tier": 2, "Entries": 1 }, { "Tier": 1, "Entries": 1 }], "Transparent": [2, 1], "Groups": [[1]], "CGroups": [0] },
     { "Inputs": [{ "Tier": 1, "Entries": 1 }], "Groups": [[1]] },
     {
       "Inputs": [

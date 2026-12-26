@@ -11,7 +11,7 @@ import (
 	"reflect"
 
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accountbtc"
@@ -36,7 +36,7 @@ func (inv BTCJointRecipient) destination() (string, *wire.TxOut, error) {
 		}
 		return inv.route, nil, nil
 	}
-	out, err := btcAccountRecipient(inv.Address, &chaincfg.RegressionNetParams)
+	out, err := btcAccountRecipient(inv.Address, envelope.PlanBTCParams())
 	if err != nil {
 		return "", nil, err
 	}
@@ -47,7 +47,7 @@ func (inv BTCJointRecipient) destination() (string, *wire.TxOut, error) {
 // the agreement. Refund each funding group directly to its input script.
 func (r BTCJointRequest) build(s indexapi.AccountStatus, i account.MIntent) (btcAccountDraft, error) {
 	var z btcAccountDraft
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	b := r.Budget
 	if i.Joint == nil || !i.ValidShape() || len(r.Funding) == 0 || len(r.Recipients) != len(i.Joint.Recipients) ||
 		b.FeeSat <= 0 || b.FeeSat > b.MaxFeeSat || b.MaxFeeSat > btcutil.MaxSatoshi || b.MinChangeSat < 0 ||
@@ -101,7 +101,7 @@ func (c *IndexClient) AssembleBTCJoint(ctx context.Context, r BTCJointRequest, o
 	if err != nil {
 		return nil, err
 	}
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	if !s.Ready || s.Genesis != net.GenesisHash.String() || checkBTCAccountNetwork(net, s.Rules.Bitcoin) != nil ||
 		len(offers) == 0 || offers[0] == nil || offers[0].instance != s.Instance {
 		return nil, indexapi.ErrInstance

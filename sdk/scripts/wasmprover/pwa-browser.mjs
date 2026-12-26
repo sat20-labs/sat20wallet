@@ -9,14 +9,19 @@ const panel = page => page.getByText('XAP private assets', { exact: true }).loca
 const issuedBalance = page => page.getByText('webasset', { exact: true }).locator('..').getByText('80', { exact: true })
 const mib = n => Math.round(n / 104857.6) / 10
 
-async function createWallet(browser, coins) {
+async function createWallet(browser, coins, offline = false) {
   const context = await browser.newContext({ locale: 'en-US', serviceWorkers: 'block' })
+  if (offline) await context.routeWebSocket('**/*', socket => socket.close())
   const page = await context.newPage()
   page.setDefaultTimeout(45000)
-  const requests = { bytes: [], originals: 0, keys: 0, discardErrors: 0, calls: [], atSend: [] }
+  const requests = { bytes: [], ethSends: 0, originals: 0, keys: 0, discardErrors: 0, calls: [], atSend: [] }
   await context.route('**/*', route => {
     const req = route.request()
     const url = req.url()
+    if (offline && !url.startsWith(origin + '/')) {
+      if (url.startsWith(api)) requests.calls.push(url.slice(api.length).split('?')[0])
+      return route.abort()
+    }
     if (url.startsWith(origin + '/') || url.startsWith(api)) {
       if (url === api + 'broadcast' && req.method() === 'POST') {
         // Stop before the independent receipt and balance refresh.
@@ -29,6 +34,7 @@ async function createWallet(browser, coins) {
         const q = req.postDataJSON()
         requests.calls.push(q.funding ? 'funding' : q.inputs ? 'fees' : 'heads')
       } else if (url.startsWith(api)) {
+        if (url === api + 'host/ethereum' && req.method() === 'POST' && req.postDataJSON().signed) requests.ethSends++
         if (url === api + 'account/plan-view' && req.method() === 'POST' && req.postDataJSON().btc_id) {
           requests.originals++
         }
@@ -87,15 +93,15 @@ async function createWallet(browser, coins) {
   return { page, memory, reload, requests }
 }
 
-async function invoice(page, mode, instance) {
-  const code = await page.evaluate(async m => {
-    const [err, data] = await window.sat20.getDevPrivate(2, m, '', true)
+async function invoice(page, mode, instance, chain = 2) {
+  const code = await page.evaluate(async ({ tag, m }) => {
+    const [err, data] = await window.sat20.getDevPrivate(tag, m, '', true)
     if (err || !data?.recipient) throw Error('PWA receiving code unavailable')
     return data.recipient
-  }, mode)
+  }, { tag: chain, m: mode })
   const r = JSON.parse(code)
   assert.equal(r.instance, instance)
-  assert.equal(r.chain, 2)
+  assert.equal(r.chain, chain)
   assert.equal(r.mode, mode)
   return code
 }
@@ -161,11 +167,221 @@ async function manageAssets(payer, receiver, point, next) {
   console.log(JSON.stringify({ Step: 'managed' }))
 }
 
-async function holdings(page, mode, amount) {
+async function chainPage(page, name) {
+  await page.getByRole('tab', { name, exact: true }).click()
+  await panel(page).waitFor()
+}
+const ethCard = page => page.getByText('Local dev', { exact: true }).locator('xpath=ancestor::section[1]')
+const ethText = raw => {
+  const amount = BigInt(raw)
+  const whole = amount / 10n ** 18n
+  const decimal = (amount % 10n ** 18n).toString().padStart(18, '0').replace(/0+$/, '')
+  return whole + (decimal ? '.' + decimal : '') + ' ETH'
+}
+async function sendETH(payer, receiver, next) {
+  const incoming = async wallet => {
+    await chainPage(wallet.page, 'Ethereum')
+    const card = ethCard(wallet.page)
+    await card.getByText('0 ETH', { exact: true }).waitFor()
+    assert.equal(await button(card, 'Send').isEnabled(), false)
+    await button(card, 'Receive').click()
+    await card.locator('canvas').waitFor()
+    return card.getByText(/^0x[0-9a-f]{40}$/i).innerText()
+  }
+  const From = await incoming(payer)
+  const To = await incoming(receiver)
+  assert.notEqual(From, To)
+  console.log(JSON.stringify({ Step: 'ethPair', From, To }))
+  await next('ethReady')
+  const card = ethCard(payer.page)
+  await button(card, 'Refresh').click()
+  await card.getByText('1 ETH', { exact: true }).waitFor()
+  await button(card, 'Send').click()
+  await card.locator('input[placeholder="0x…"]').fill(To)
+  await card.locator('input[inputmode=decimal]').fill('0.125')
+  await button(card, 'Review transfer').click()
+  const confirm = button(card, 'Confirm send')
+  await check(card, confirm)
+  await card.getByText('0.125 ETH', { exact: true }).waitFor()
+  await card.getByText(To, { exact: true }).waitFor()
+  await card.getByText(/Maximum network fee/).waitFor()
+  assert.equal(payer.requests.ethSends, 0)
+  await confirm.click()
+  const txid = card.getByText(/^0x[0-9a-f]{64}$/i)
+  await check(card, txid)
+  console.log(JSON.stringify({ Step: 'ethSend', TxID: await txid.innerText() }))
+  const { Fee, Height, Remaining } = await next('ethPaid')
+  await button(card, 'Check receipt').click()
+  await check(card, card.getByText('Included', { exact: true }))
+  await card.getByText('#' + Height + ' · Network fee paid ' + ethText(Fee), { exact: true }).waitFor()
+  await card.getByText(ethText(Remaining), { exact: true }).waitFor()
+  assert.equal(payer.requests.ethSends, 1)
+  assert.equal(receiver.requests.ethSends, 0)
+  await button(ethCard(receiver.page), 'Refresh').click()
+  await ethCard(receiver.page).getByText('0.125 ETH', { exact: true }).waitFor()
+  for (const wallet of [payer, receiver]) await chainPage(wallet.page, 'Bitcoin')
+  console.log(JSON.stringify({ Step: 'ethDone' }))
+  return ethText(Remaining)
+}
+async function activity(page, row) {
+  await button(page, 'XAP activity +').click()
+  const close = button(page, 'XAP activity −')
+  const view = close.locator('../..')
+  await check(view, view.getByText(row, { exact: true }).first())
+  await close.click()
+}
+async function markets(page, amm = false) {
+  const toggle = button(page, 'Markets +')
+  await toggle.click()
+  const section = button(page, 'Markets −').locator('xpath=ancestor::section[1]')
+  await check(section, button(section, 'Limit orders'))
+  await button(section, amm ? 'AMM' : 'Limit orders').click()
+  return section
+}
+
+async function crossAfterReload(payer, coins, script, next) {
+  const { page, requests } = payer
+  const { To, Outpoint, Value } = await next('cross')
+  coins.rows = [{ UtxoId: 3, Outpoint, Value, PkScript: script, Assets: [] }]
+  await chainPage(page, 'Bitcoin')
+  const card = page.getByText('XAP · Transparent assets (T)', { exact: true }).locator('../..')
+  const gas = card.getByText('gas', { exact: true }).locator('../..')
+  await button(gas, 'Send').click()
+  const form = card.locator('form')
+  await form.getByLabel('Destination network').selectOption('258')
+  await form.locator('input').first().fill(To)
+  await form.locator('input[inputmode=decimal]').fill('25')
+  await button(form, 'Review transfer').click()
+  const sign = button(card, 'Confirm send')
+  await check(card, sign)
+  await card.getByText('Bitcoin → SatoshiNet · XAP T', { exact: true }).waitFor()
+  await card.getByText('25 gas', { exact: true }).waitFor()
+  assert.equal(requests.bytes.length, 11)
+  await sign.click()
+  const receipt = card.locator('[aria-live="polite"] span').filter({ hasText: /^[a-f0-9]{64}$/ })
+  await check(card, receipt)
+  const id = await receipt.textContent()
+  assert.equal(requests.bytes.length, 12)
+  console.log(JSON.stringify({ Step: 'cross', TxID: id }))
+  const { Anchor } = await next('debited')
+  coins.rows = []
+  await payer.reload()
+  await button(page, 'XAP activity +').click()
+  await check(card, card.getByText(id + ':0', { exact: true }))
+  await button(card, 'Check progress').click()
+  await check(card, button(card, 'Register on SatoshiNet'))
+  await card.getByText('SatoshiNet · ' + Anchor, { exact: true }).waitFor()
+  assert.equal(requests.bytes.length, 12)
+  await button(card, 'Register on SatoshiNet').click()
+  await check(card, card.getByText('Registration submitted, awaiting inclusion', { exact: true }))
+  assert.equal(requests.bytes.length, 13)
+  console.log(JSON.stringify({ Step: 'register' }))
+  await next('credited')
+  await button(card, 'Check receipt').click()
+  await check(card, card.getByText('Credited on target. Maturity rules apply.', { exact: true }))
+  assert.equal(requests.bytes.length, 13)
+  await button(card, 'Close receipt').click()
+  console.log(JSON.stringify({ Step: 'tracked' }))
+}
+
+async function trade(payer, instance, next) {
+  const { page, requests } = payer
+  await next('market')
+  await chainPage(page, 'SatoshiNet')
+  await activity(page, 'Arrival')
+  const finish = async (step, count) => {
+    const receipt = page.locator('[aria-live="polite"] span').filter({ hasText: /^[a-f0-9]{64}$/ })
+    const card = page.getByText('XAP · Transparent assets (T)', { exact: true }).locator('../..')
+    await check(card, receipt)
+    assert.equal(requests.bytes.length, count)
+    console.log(JSON.stringify({ Step: step, TxID: await receipt.textContent() }))
+    const result = await next(step)
+    await button(page, 'Check receipt').click()
+    const message = { convert: 'Local transfer settled', book: 'Market call executed', ask: 'Market order open', cancel: 'Cancellation executed',
+      pool: 'Market call executed', deposit: 'Market call executed', swapBuy: 'Order filled', swapSell: 'Order filled', withdraw: 'Market call executed' }[step]
+    await check(card, page.getByText(message, { exact: true }))
+    await button(page, 'Close receipt').click()
+    await panel(page).waitFor()
+    return result
+  }
+  const code = await invoice(page, 'M', instance, 258)
+  const coin = page.getByText('weborder', { exact: true }).locator('../..')
+  await button(coin, 'Convert and send').click()
+  const form = page.locator('form').filter({ hasText: 'SatoshiNet · T →' })
+  await form.getByLabel('Receive as').selectOption('M')
+  await form.locator('textarea').fill(code)
+  await form.locator('input[inputmode=decimal]').fill('2000')
+  await button(form, 'Review transfer').click()
+  await awaitPrepared(form)
+  await button(form, 'Confirm send').click()
+  await finish('convert', 3)
+  await holdings(page, 'M', 2000, 'weborder')
+  const approve = async (view, step, count) => {
+    const sign = button(view, 'Sign and submit')
+    await check(view, sign)
+    assert.equal(await sign.isEnabled(), false)
+    assert.equal(requests.bytes.length, count - 1)
+    await view.getByText(/I agree to disclose/).waitFor()
+    await view.getByRole('checkbox').check()
+    await check(view, sign)
+    await sign.click()
+    return finish(step, count)
+  }
+  let view = await markets(page)
+  await view.getByLabel('Ticker').fill('weborder')
+  await button(view, 'Review · Create market').click()
+  await approve(view, 'book', 4)
+  view = await markets(page)
+  await button(view, 'Sell').click()
+  await view.getByLabel('Token amount').fill('800')
+  await view.getByLabel('Price per token in sats').fill('100')
+  const submit = button(view, 'Review · Sell')
+  assert.equal(await submit.isEnabled(), false)
+  await button(view, 'M').click()
+  await submit.click()
+  const { Order } = await approve(view, 'ask', 5)
+  await holdings(page, 'M', 1200, 'weborder')
+  view = await markets(page)
+  const order = view.getByText(`#${Order} M`, { exact: true }).locator('../..')
+  await order.getByText(/800 weborder/).waitFor()
+  await button(order, 'Cancel order').click()
+  await view.getByText('800 weborder', { exact: true }).waitFor()
+  await approve(view, 'cancel', 6)
+  await holdings(page, 'M', 2000, 'weborder')
+  const poolOrder = async (label, fields, mode, step, count) => {
+    const market = await markets(page, true)
+    if (step !== 'pool') await button(market, label).click()
+    for (const [key, amount] of Object.entries(fields)) await market.getByLabel(key, { exact: true }).fill(amount)
+    if (mode) await button(market, mode).click()
+    await button(market, 'Review · ' + label).click()
+    return approve(market, step, count)
+  }
+  const liquidity = { 'Token amount': '300', 'Amount in sats': '30000' }
+  await poolOrder('Create market', { Ticker: 'weborder', ...liquidity }, '', 'pool', 7)
+  const { Shares } = await poolOrder('Add liquidity', liquidity, 'M', 'deposit', 8)
+  await holdings(page, 'M', 1700, 'weborder')
+  const buy = await poolOrder('Buy', { 'Amount in sats': '2000', 'Minimum tokens received': '1' }, 'C', 'swapBuy', 9)
+  const received = 300 - Number(buy.Pool)
+  assert.ok(Number.isInteger(received) && received > 1 && received < 300)
+  await holdings(page, 'C', received, 'weborder')
+  const sell = await poolOrder('Sell', { 'Token amount': '1', 'Minimum sats received': '1' }, 'C', 'swapSell', 10)
+  assert.equal(Number(sell.Pool), 301 - received)
+  await holdings(page, 'C', received - 1, 'weborder')
+  const end = await poolOrder('Remove liquidity', { 'LP shares to remove': Shares }, 'M', 'withdraw', 11)
+  const amounts = { C: received - 1, M: 1700 + Number(end.PaidM) }
+  assert.equal(Number(end.Pool), 0)
+  assert.equal(amounts.M + amounts.C + Number(end.Custody), 2000)
+  assert.ok(amounts.M > 1700)
+  await holdings(page, 'M', amounts.M, 'weborder')
+  console.log(JSON.stringify({ Step: 'marketDone' }))
+  return amounts
+}
+
+async function holdings(page, mode, amount, ticker = 'gas') {
   const view = panel(page)
   await button(view, mode).click()
   await button(view, 'Recover balances').click()
-  await check(view, view.getByText('gas', { exact: true }))
+  await check(view, view.getByText(ticker, { exact: true }))
   await view.getByText(String(amount), { exact: true }).waitFor()
 }
 
@@ -346,6 +562,36 @@ async function pay(payer, mode, code, index, priorAlloc, timing, next) {
   return stats.alloc
 }
 
+export async function testnet(chromium) {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--disable-background-networking'] })
+  try {
+    const { page, requests, reload } = await createWallet(browser, {}, true)
+    const visit = async () => {
+      await page.getByRole('tab', { name: 'SatoshiNet', exact: true }).click()
+      await panel(page).waitFor()
+      await page.getByText(/XAP holdings unavailable/).waitFor()
+      await page.getByRole('tab', { name: 'Ethereum', exact: true }).click()
+      await panel(page).waitFor()
+      await page.getByText('Ethereum Sepolia · 11155111', { exact: true }).waitFor()
+      const card = page.getByText('Sepolia', { exact: true }).locator('../..').locator('..')
+      await card.getByText('Ethereum is unavailable. Refresh to try again.', { exact: true }).waitFor()
+      assert.equal(await button(card, 'Send').isEnabled(), false)
+      await button(card, 'Receive').click()
+      await card.getByText('Ethereum Sepolia · 11155111', { exact: true }).waitFor()
+      const address = await card.getByText(/^0x[\da-f]{40}$/i).innerText()
+      assert.equal(await page.getByText(/1337|Local dev/).count(), 0)
+      return address
+    }
+    const first = await visit()
+    await reload()
+    assert.equal(await visit(), first, 'Sepolia address on reopen')
+    assert.ok(requests.calls.length > 0 && !requests.calls.includes('broadcast'))
+    console.error('PASS desktop Chrome', browser.version(), 'Testnet4 / SatoshiNet / Sepolia, offline send disabled, receive and reopen')
+  } finally {
+    await browser.close()
+  }
+}
+
 export async function run(chromium, instance, timing) {
   assert.ok(['immediate', 'review'].includes(timing))
   const input = createInterface({ input: process.stdin })
@@ -385,20 +631,48 @@ export async function run(chromium, instance, timing) {
     for (const [i, mode] of modes.entries()) {
       const code = await invoice(receiver.page, mode, instance)
       priorAlloc = await pay(payer, mode, code, i, priorAlloc, timing, next)
-      await next('settle' + mode)
+      const settled = await next('settle' + mode)
+      if (!funded.Stack && mode === 'M') {
+        coins.rows = coins.rows.filter(row => settled.Plain[row.Outpoint] === row.Value)
+        assert.equal(coins.rows.length, 1)
+      }
       await button(payer.page, 'Check receipt').click()
       await payer.page.getByText('Local transfer settled', { exact: true }).waitFor()
       await button(payer.page, 'Close receipt').click()
       await verify(mode)
       console.log(JSON.stringify({ Step: 'verified', Mode: mode }))
     }
-    if (funded.Stack) await manageAssets(payer, receiver, funded.Point, next)
+    let afterETH, afterPool
+    if (funded.Stack) {
+      await manageAssets(payer, receiver, funded.Point, next)
+      afterETH = await sendETH(payer, receiver, next)
+    } else {
+      afterPool = await trade(payer, instance, next)
+      await crossAfterReload(payer, coins, funded.Script, next)
+    }
     await next('replay')
     await payer.reload()
     await receiver.reload()
     for (const mode of modes) await verify(mode)
-    if (funded.Stack) await issuedBalance(payer.page).waitFor()
-    assert.equal(payer.requests.bytes.length, funded.Stack ? 5 : 2)
+    if (funded.Stack) {
+      await issuedBalance(payer.page).waitFor()
+      await activity(payer.page, 'Burn')
+      await chainPage(payer.page, 'Ethereum')
+      await ethCard(payer.page).getByText(afterETH, { exact: true }).waitFor()
+      await chainPage(receiver.page, 'Ethereum')
+      await ethCard(receiver.page).getByText('0.125 ETH', { exact: true }).waitFor()
+      await activity(payer.page, 'No confirmed records found')
+      await chainPage(payer.page, 'SatoshiNet')
+      await activity(payer.page, 'No confirmed records found')
+      await markets(payer.page)
+    } else {
+      await activity(payer.page, 'Credited on target. Maturity rules apply.')
+      await chainPage(payer.page, 'SatoshiNet')
+      for (const mode of ['C', 'M']) await holdings(payer.page, mode, afterPool[mode], 'weborder')
+      const view = await markets(payer.page)
+      await view.getByText('No open orders', { exact: true }).waitFor()
+    }
+    assert.equal(payer.requests.bytes.length, funded.Stack ? 5 : 13)
     assert.equal(receiver.requests.bytes.length, 0)
     assert.equal(payer.requests.discardErrors + receiver.requests.discardErrors, 0)
     await payer.page.waitForFunction(() => performance.getEntriesByName('xap-gpu-ready').length > 0)

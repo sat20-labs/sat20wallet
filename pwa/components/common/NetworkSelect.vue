@@ -1,6 +1,6 @@
 <template>
   <div>
-    <Button size="sm" variant="outline" :disabled="disabled || switching || isRegtestBuild" @click="isOpen = true" class="min-h-10 gap-1 px-2" :aria-label="$t('networkSelect.selectNetwork')">
+    <Button size="sm" variant="outline" :disabled="disabled || switching || isXapBuild" @click="isOpen = true" class="min-h-10 gap-1 px-2" :aria-label="$t('networkSelect.selectNetwork')">
       <Icon v-if="switching" icon="lucide:loader-2" class="size-4 animate-spin" aria-hidden="true" />
       <span v-if="showNetwork" class="text-xs">{{ $t(`networkSelect.${showNetwork.name}`) }}</span>
       <ChevronDown class="h-4 w-4" />
@@ -47,7 +47,7 @@ import { useWalletStore } from '@/store'
 import { ref, computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useToast } from '@/components/ui/toast-new'
-import { isRegtestBuild } from '@/utils/networkMode'
+import { isRegtestBuild, isXapBuild } from '@/utils/networkMode'
 
 const { t } = useI18n()
 const props = defineProps<{ disabled?: boolean }>()
@@ -88,7 +88,7 @@ const switching = ref(false)
 const { toast } = useToast()
 
 const selectNetwork = async (item: NetworkItem) => {
-  if (props.disabled || switching.value || isRegtestBuild) return
+  if (props.disabled || switching.value || isXapBuild) return
   isOpen.value = false
   if (item.value === network.value) return
   switching.value = true

@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accounteth"
 	"github.com/sat20-labs/xaplib/chainindex"
@@ -67,7 +66,7 @@ func (c *IndexClient) burnReader(ctx context.Context, w *HostWallet, chain uint3
 			}
 			r.address = strings.ToLower(strings.TrimPrefix(addr, "0x"))
 		} else {
-			script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+			script, err := btcWalletScript(w, envelope.PlanBTCParams())
 			if err != nil {
 				return nil, err
 			}
@@ -90,7 +89,7 @@ func (c *IndexClient) burnReader(ctx context.Context, w *HostWallet, chain uint3
 }
 
 func (c *IndexClient) historyBook(ctx context.Context, n nativeTView, chain uint32) (account.StateView, txcore.View, error) {
-	if chain != n.status.Chain && chain != accounteth.Chain || n.status.Rules.BasketKey == "" || checkBTCAccountNetwork(&chaincfg.RegressionNetParams, n.status.Rules.Bitcoin) != nil {
+	if chain != n.status.Chain && chain != accounteth.Chain || n.status.Rules.BasketKey == "" || checkBTCAccountNetwork(envelope.PlanBTCParams(), n.status.Rules.Bitcoin) != nil {
 		return account.StateView{}, txcore.View{}, indexapi.ErrUnsupported
 	}
 	height := n.heads.Bitcoin.Height

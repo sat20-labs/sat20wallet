@@ -10,7 +10,6 @@ import (
 	"math/big"
 	"slices"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/sat20-labs/xaplib/account"
@@ -103,7 +102,7 @@ func (d *ETHBasketDraft) Cancel() bool {
 func (d *ETHBasketDraft) Quote() ETHAccountQuote { return d.quote }
 
 func (c *IndexClient) checkBTCInvoicePoint(ctx context.Context, s ethBasketSession, m BTCBasketDestination) error {
-	recipient, err := btcAccountRecipient(m.Invoice.Address, &chaincfg.RegressionNetParams)
+	recipient, err := btcAccountRecipient(m.Invoice.Address, envelope.PlanBTCParams())
 	if err != nil || accountbtc.CheckInvoice(s.status.Rules.Bitcoin, recipient.PkScript, m.Invoice.View, m.Invoice.Signature) != nil {
 		return indexapi.ErrRequest
 	}
@@ -253,7 +252,7 @@ func (c *IndexClient) buildETHBasket(ctx context.Context, w *HostWallet, set *tx
 		seen := make(map[envelope.OutPoint]bool)
 		for _, target := range q.Exports {
 			if target.ToBTCC != nil || target.ToNativeC != nil {
-				if len(points) == 0 && q.DebitC == nil || target.ToBTCC != nil && (target.ToNativeC != nil || target.Target != uint32(envelope.Regtest)) ||
+				if len(points) == 0 && q.DebitC == nil || target.ToBTCC != nil && (target.ToNativeC != nil || target.Target != envelope.PlanBTC) ||
 					target.ToNativeC != nil && target.Target != account.PlanNativeChain || len(target.PkScript) != 0 || target.ToBTCF != nil || target.ToNativeF != nil || target.ToBTCM != nil || target.ToNativeM != nil {
 					return nil, indexapi.ErrRequest
 				}
@@ -261,7 +260,7 @@ func (c *IndexClient) buildETHBasket(ctx context.Context, w *HostWallet, set *tx
 				continue
 			}
 			if target.ToBTCF != nil || target.ToNativeF != nil {
-				if target.ToBTCF != nil && (target.ToNativeF != nil || target.Target != uint32(envelope.Regtest)) ||
+				if target.ToBTCF != nil && (target.ToNativeF != nil || target.Target != envelope.PlanBTC) ||
 					target.ToNativeF != nil && target.Target != account.PlanNativeChain || len(target.PkScript) != 0 || target.ToBTCM != nil || target.ToNativeM != nil {
 					return nil, indexapi.ErrRequest
 				}
@@ -275,13 +274,13 @@ func (c *IndexClient) buildETHBasket(ctx context.Context, w *HostWallet, set *tx
 				continue
 			}
 			if m := target.ToBTCM; m != nil {
-				if target.Target != uint32(envelope.Regtest) || len(target.PkScript) != 0 || seen[m.Point] {
+				if target.Target != envelope.PlanBTC || len(target.PkScript) != 0 || seen[m.Point] {
 					return nil, indexapi.ErrRequest
 				}
 				seen[m.Point] = true
 				continue
 			}
-			if target.Target != uint32(envelope.Regtest) && target.Target != account.PlanNativeChain || !txscript.IsPayToTaproot(target.PkScript) {
+			if target.Target != envelope.PlanBTC && target.Target != account.PlanNativeChain || !txscript.IsPayToTaproot(target.PkScript) {
 				return nil, indexapi.ErrRequest
 			}
 		}
@@ -538,7 +537,7 @@ func (c *IndexClient) buildETHBasket(ctx context.Context, w *HostWallet, set *tx
 				return nil, err
 			}
 		} else if inv := target.ToBTCC; inv != nil {
-			dest, err := btcAccountRecipient(inv.Address, &chaincfg.RegressionNetParams)
+			dest, err := btcAccountRecipient(inv.Address, envelope.PlanBTCParams())
 			if err != nil {
 				return nil, err
 			}
@@ -709,7 +708,7 @@ func (c *IndexClient) buildETHBasket(ctx context.Context, w *HostWallet, set *tx
 }
 
 func (w *HostWallet) SignETHBasket(ctx context.Context, c *IndexClient, network EthereumNetwork, d *ETHBasketDraft, budget EthereumFeeBudget) (*SignedEthereumCarrier, error) {
-	if ctx == nil || c == nil || d == nil || len(d.data) == 0 || network.ChainID == nil || network.ChainID.Cmp(big.NewInt(1337)) != 0 || network.Genesis != d.quote.Genesis {
+	if ctx == nil || c == nil || d == nil || len(d.data) == 0 || network.ChainID == nil || network.ChainID.Cmp(big.NewInt(envelope.PlanETHID)) != 0 || network.Genesis != d.quote.Genesis {
 		return nil, indexapi.ErrInstance
 	}
 	from, err := w.EthereumAddress()
@@ -735,7 +734,7 @@ func (w *HostWallet) SignETHBasket(ctx context.Context, c *IndexClient, network 
 		}
 		f := p.HostFees
 		bal, ok := new(big.Int).SetString(f.BalanceWei, 10)
-		if !ok || f.ChainID != "1337" || f.From != d.quote.From || f.Nonce != d.quote.Nonce || bal.Cmp(maxFee) < 0 {
+		if !ok || f.ChainID != big.NewInt(envelope.PlanETHID).String() || f.From != d.quote.From || f.Nonce != d.quote.Nonce || bal.Cmp(maxFee) < 0 {
 			return indexapi.ErrChanged
 		}
 		return ctx.Err()

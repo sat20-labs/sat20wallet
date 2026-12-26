@@ -4,15 +4,15 @@ import (
 	"bytes"
 	"fmt"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	"github.com/sat20-labs/satoshinet/btcec"
 	stxscript "github.com/sat20-labs/satoshinet/txscript"
 	swire "github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/envelope"
 )
 
 // SignNativeXAPTransparent uses the existing payment key within the wallet.
-// Only the currently supported regtest native profile is enabled. No new
+// Only the compiled native profile is enabled. No new
 // key derivation, raw digest signing interface or key export is introduced.
 func (p *InternalWallet) SignNativeXAPTransparent(req common.NativeXAPTransparentSignRequest) ([]byte, error) {
 	p.mutex.Lock()
@@ -86,9 +86,9 @@ func (p *InternalWallet) SignNativeFConvert(req common.NativeFConvertSignRequest
 var _ common.NativeFConvertWallet = (*InternalWallet)(nil)
 
 func (p *InternalWallet) nativeXAPSigningKey(req common.NativeXAPTransparentSignRequest) (*btcec.PrivateKey, error) {
-	if p.netParamsL1 == nil || p.netParamsL1.Net != chaincfg.RegressionNetParams.Net ||
-		req.Context.ExecChain != ([2]byte{1, 2}) {
-		return nil, fmt.Errorf("native XAP signing requires regtest")
+	if p.netParamsL1 == nil || p.netParamsL1.Net != envelope.PlanBTCParams().Net ||
+		req.Context.ExecChain != ([2]byte{envelope.SatoshiNet, envelope.PlanNetwork}) {
+		return nil, fmt.Errorf("native XAP signing requires the configured Bitcoin and SatoshiNet networks")
 	}
 	if req.Wallet.Id != p.id || req.Wallet.SubAccountId != p.currentIndex ||
 		(p.masterkey == nil && p.currentIndex != 0) {

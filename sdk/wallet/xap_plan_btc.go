@@ -41,8 +41,15 @@ func (p *Manager) devPlain(from string) (map[string]int64, error) {
 		return nil, indexapi.ErrNotReady
 	}
 	host, _, err := net.SplitHostPort(source.Host())
-	if err != nil || host != "localhost" && !net.ParseIP(host).IsLoopback() {
-		return nil, indexapi.ErrInstance
+	local := err == nil && (host == "localhost" || net.ParseIP(host).IsLoopback())
+	if !local {
+		// Match the wallet's configured Testnet4 plain-sat service. Only a
+		// second, independent BTC preflight can authorize these prevouts.
+		l1, ok := source.(*IndexerClient)
+		if envelope.PlanNetwork != envelope.Testnet || !ok || l1.RESTClient == nil ||
+			l1.Scheme != "https" || l1.Proxy != "btc/testnet" || l1.Host() == "" || !planWalletNet(_chain) {
+			return nil, indexapi.ErrInstance
+		}
 	}
 	if locker == nil || locker.Reload(from) != nil {
 		return nil, indexapi.ErrNotReady
@@ -104,7 +111,7 @@ func (p *Manager) devHost(s *xapSession, from string) (*xap.HostWallet, error) {
 
 func (p *Manager) PreviewDevBTC(ctx context.Context, q XAPTRequest) (DevPaymentView, *DevApproval, error) {
 	var z DevPaymentView
-	if q.Source != uint32(envelope.Regtest) {
+	if q.Source != envelope.PlanBTC {
 		return z, nil, indexapi.ErrRequest
 	}
 	s, err := p.planSession(q.Instance)
@@ -237,6 +244,10 @@ func devSubmitted(address, id string, ack indexapi.BroadcastResponse, err error)
 }
 
 func (p *Manager) TrackDevBTC(ctx context.Context, instance, id string, register bool, files fs.FS, proofs string) (DevPaymentView, error) {
+	return p.trackBTCItem(ctx, instance, id, nil, register, files, proofs)
+}
+
+func (p *Manager) trackBTCItem(ctx context.Context, instance, id string, index *uint32, register bool, files fs.FS, proofs string) (DevPaymentView, error) {
 	var z DevPaymentView
 	s, err := p.planSession(instance)
 	if err != nil {
@@ -276,7 +287,13 @@ func (p *Manager) TrackDevBTC(ctx context.Context, instance, id string, register
 	case !st.HasExport:
 		out.State = "settled"
 	default:
-		progress, e1 := c.TrackSingleBTCExport(ctx, id)
+		var progress xap.BTCExportProgress
+		var e1 error
+		if index != nil {
+			progress, e1 = c.TrackBTCExport(ctx, id, *index)
+		} else {
+			progress, e1 = c.TrackSingleBTCExport(ctx, id)
+		}
 		if e1 != nil {
 			return z, e1
 		}

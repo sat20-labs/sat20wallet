@@ -5,10 +5,10 @@ package xap
 import (
 	"context"
 	"encoding/hex"
+	"github.com/sat20-labs/xaplib/envelope"
 	"math/big"
 	"reflect"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/txcore"
@@ -21,7 +21,7 @@ func (c *IndexClient) btcCSession(ctx context.Context, w *HostWallet, v txcore.C
 	if w == nil || nilWallet(w.backend) {
 		return s, indexapi.ErrRequest
 	}
-	script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+	script, err := btcWalletScript(w, envelope.PlanBTCParams())
 	if err != nil {
 		return s, err
 	}
@@ -35,8 +35,8 @@ func (c *IndexClient) btcCAt(ctx context.Context, script []byte, v txcore.CVerif
 		return s, err
 	}
 	rules := status.Rules
-	if rules.CKey == "" || rules.UseC(v) != nil || status.Genesis != chaincfg.RegressionNetParams.GenesisHash.String() ||
-		checkBTCAccountNetwork(&chaincfg.RegressionNetParams, rules.Bitcoin) != nil {
+	if rules.CKey == "" || rules.UseC(v) != nil || status.Genesis != envelope.PlanBTCParams().GenesisHash.String() ||
+		checkBTCAccountNetwork(envelope.PlanBTCParams(), rules.Bitcoin) != nil {
 		return s, indexapi.ErrInstance
 	}
 	read.Limit = 1
@@ -103,7 +103,7 @@ func (c *IndexClient) ViewBTCC(ctx context.Context, address string, keys *Person
 		return nil, err
 	}
 	defer view.Clear()
-	to, err := btcAccountRecipient(address, &chaincfg.RegressionNetParams)
+	to, err := btcAccountRecipient(address, envelope.PlanBTCParams())
 	if err != nil {
 		return nil, err
 	}

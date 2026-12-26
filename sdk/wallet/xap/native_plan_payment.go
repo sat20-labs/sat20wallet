@@ -8,6 +8,7 @@ import (
 	"math/big"
 
 	"github.com/sat20-labs/satoshinet/chaincfg"
+	"github.com/sat20-labs/satoshinet/contract"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/account"
@@ -24,8 +25,9 @@ import (
 // output never enters the local spendable set. Output facts are
 // for the returned view. Admission rechecks the active parent independently.
 type NativeTStatus struct {
-	joint *txcore.TieredTransfer
-	TxID  string
+	market map[uint32]txcore.SemiOpening
+	joint  *txcore.TieredTransfer
+	TxID   string
 	indexapi.NativeTRecord
 	Heads        accounteth.Heads
 	Inputs       map[wire.OutPoint]txscript.NativeXAPPrevout
@@ -56,7 +58,7 @@ type NativeTStatus struct {
 // prevout. A nonempty remainder goes to the input lock at vout 1.
 func PrepareNativeTExit(ctx wire.NativeXAPContext, id wire.OutPoint, prev *wire.TxOut, route []byte,
 	ticker string, units *big.Int, maxBytes int) (*wire.NativeXAPFrame, error) {
-	if !xwire.NativeExitChangeEnabled || ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.Regtest} ||
+	if !xwire.NativeExitChangeEnabled || ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.PlanNetwork} ||
 		prev == nil || prev.Value != 0 || prev.SAssets != nil || !txscript.IsPayToTaproot(prev.PkScript) {
 		return nil, indexapi.ErrRequest
 	}
@@ -107,9 +109,9 @@ func (r *NativeTStatus) exported(i uint32) bool {
 // Spendable reports availability for a payment in the next block. An
 // inbound registration must already have one confirmed successor.
 func (r *NativeTStatus) Spendable(i uint32) bool {
-	return r != nil && !(i == 0 && (len(r.Burned) > 0 || r.PrivateBurn)) && !r.exported(i) && uint64(i) < uint64(len(r.Spent)) && !r.Spent[i] &&
+	return r != nil && (uint64(i) >= uint64(len(r.Outputs)) || !xwire.TemplateFunding(r.Outputs[i].Output)) && !(i == 0 && (len(r.Burned) > 0 || r.PrivateBurn)) && !r.exported(i) && uint64(i) < uint64(len(r.Spent)) && !r.Spent[i] &&
 		(r.Registration == nil || r.Block.Height < r.Heads.Native.Height) &&
-		(r.Slot != 0 || r.Heads.Native.Height+1-r.Block.Height >= uint64(chaincfg.RegressionNetParams.CoinbaseMaturity))
+		(r.Slot != 0 || r.Heads.Native.Height+1-r.Block.Height >= uint64(chaincfg.XAPParams().CoinbaseMaturity))
 }
 
 type nativeTView struct {
@@ -131,7 +133,7 @@ func (c *IndexClient) nativeTView(ctx context.Context) (nativeTView, error) {
 	if err != nil {
 		return nativeTView{}, err
 	}
-	native := wire.NativeXAPContext{Universe: s.Rules.Bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+	native := wire.NativeXAPContext{Universe: s.Rules.Bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 	return nativeTView{s, h, heads, native}, nil
 }
 
@@ -169,7 +171,7 @@ func (c *IndexClient) nativeDeployment(ctx context.Context, s indexapi.AccountSt
 		return z, indexapi.ErrChanged
 	}
 	return txscript.NativeXAPRegisteredAsset{Precision: page.Asset.Terms.Precision,
-		Deployment: txscript.NativeXAPDeployment{Chain: [2]byte{envelope.Bitcoin, envelope.Regtest}, HostTxID: page.Asset.TxID}}, nil
+		Deployment: txscript.NativeXAPDeployment{Chain: [2]byte{envelope.Bitcoin, envelope.PlanNetwork}, HostTxID: page.Asset.TxID}}, nil
 }
 
 // Read one level only. A payment's inputs are checked against their exact
@@ -273,7 +275,24 @@ func (c *IndexClient) nativeTOriginal(ctx context.Context, v nativeTView, id str
 		}
 	}
 	facts := make(map[wire.AssetName]txscript.NativeXAPRegisteredAsset)
+	call := xwire.MarketCall(tx.TxOut)
+	switch r.MarketState {
+	case "marketOpen", "marketPartial", "marketFilled", "marketReturn", "marketCancel", "marketDone", "marketFailed":
+		if call == 0 {
+			return nil, nil, indexapi.ErrChanged
+		}
+	case "":
+		if call != 0 {
+			return nil, nil, indexapi.ErrChanged
+		}
+	default:
+		return nil, nil, indexapi.ErrChanged
+	}
 	for i, out := range tx.TxOut {
+		if call != 0 && i >= call {
+			result.Outputs = append(result.Outputs, txscript.NativeXAPPrevout{Output: out})
+			continue
+		}
 		if r.Registration == nil && txscript.PlanSat(out) && txscript.PlanLocalPay(tx) ||
 			out.SAssets != nil && (r.Registration != nil || txscript.PlanLocalM(tx) || c.semi.LocalF(tx) || txscript.NativeSemiD3(tx)) {
 			row := txscript.NativeXAPPrevout{Output: out}
@@ -303,7 +322,7 @@ func (c *IndexClient) nativeTOriginal(ctx context.Context, v nativeTView, id str
 			result.Outputs = append(result.Outputs, row)
 			continue
 		}
-		if out.Value != 0 || out.SAssets != nil || len(out.Assets) == 0 {
+		if (out.Value != 0 && !(call > 0 && i == 0)) || out.SAssets != nil || len(out.Assets) == 0 {
 			return nil, nil, indexapi.ErrChanged
 		}
 		row := txscript.NativeXAPPrevout{Output: out, Assets: make(map[wire.AssetName]txscript.NativeXAPRegisteredAsset)}
@@ -344,6 +363,9 @@ func (c *IndexClient) nativeParent(ctx context.Context, v nativeTView, id string
 		len(tx.TxOut) != len(r.Spent) || nativeMember(v, id, r, &tx) != nil {
 		return nil, indexapi.ErrChanged
 	}
+	if contract.MarketResult(&tx) {
+		return c.marketResult(ctx, v, id, r)
+	}
 	parent := &NativeTStatus{NativeTRecord: *r, Heads: v.heads, Outputs: make([]txscript.NativeXAPPrevout, len(tx.TxOut))}
 	for i, out := range tx.TxOut {
 		if txscript.PlanSat(out) {
@@ -354,7 +376,7 @@ func (c *IndexClient) nativeParent(ctx context.Context, v nativeTView, id string
 }
 
 func (v nativeTView) fixedGas() txscript.NativeXAPRegisteredAsset {
-	return txscript.NativeXAPRegisteredAsset{Precision: v.status.Rules.GasPrecision, Deployment: txscript.NativeXAPDeployment{Chain: [2]byte{envelope.Bitcoin, envelope.Regtest}, HostTxID: v.status.Rules.GasTxID}}
+	return txscript.NativeXAPRegisteredAsset{Precision: v.status.Rules.GasPrecision, Deployment: txscript.NativeXAPDeployment{Chain: [2]byte{envelope.Bitcoin, envelope.PlanNetwork}, HostTxID: v.status.Rules.GasTxID}}
 }
 
 // A confirmed payment has consumed its inputs. A proposed payment needs
@@ -392,11 +414,11 @@ func (c *IndexClient) nativePrevouts(ctx context.Context, v nativeTView, inputs 
 			return nil, indexapi.ErrChanged
 		}
 		out := parent.Outputs[id.Index].Output
-		if out == nil || txscript.PlanSat(out) && !allowSats {
+		if out == nil || xwire.TemplateFunding(out) || txscript.IsUnspendable(out.PkScript) || txscript.PlanSat(out) && !allowSats {
 			return nil, indexapi.ErrChanged
 		}
 		if parent.Block.Height >= height || parent.Registration != nil && parent.Block.Height+1 >= height ||
-			parent.Slot == 0 && height-parent.Block.Height < uint64(chaincfg.RegressionNetParams.CoinbaseMaturity) {
+			parent.Slot == 0 && height-parent.Block.Height < uint64(chaincfg.XAPParams().CoinbaseMaturity) {
 			if confirmed {
 				return nil, indexapi.ErrChanged
 			}
@@ -418,6 +440,11 @@ func (c *IndexClient) verifyNativeT(ctx context.Context, v nativeTView, tx *wire
 		if err != nil {
 			return nil, 0, nil, err
 		}
+		if xwire.MarketCall(tx.TxOut) != 0 {
+			if err = checkMarketBase(tx, previous, sats, fee, height, v.fixedGas().Precision); err != nil {
+				return nil, 0, nil, err
+			}
+		}
 		return fee, sats, previous, nil
 	}
 	if err := txscript.CheckNativeXAPTransparentKeyPathSignatures(raw, v.native, wire.TxVersion, tx.TxHash(), tx.WitnessHash(), previous, wire.MaxBlockPayload); err != nil {
@@ -435,6 +462,11 @@ func (c *IndexClient) verifyNativeT(ctx context.Context, v nativeTView, tx *wire
 	exit := txscript.NativeTransparentD3(tx)
 	if err != nil || exit && (sats != 0 || gas.Sign() != 0) || !exit && sats == 0 && gas.Sign() <= 0 {
 		return nil, 0, nil, indexapi.ErrChanged
+	}
+	if xwire.MarketCall(tx.TxOut) != 0 {
+		if err = checkMarketBase(tx, previous, sats, gas, height, fixed.Precision); err != nil {
+			return nil, 0, nil, err
+		}
 	}
 	return gas, sats, previous, nil
 }
@@ -461,6 +493,9 @@ func (c *IndexClient) nativeTTransaction(ctx context.Context, v nativeTView, id 
 }
 
 func (c *IndexClient) confirmedNativeT(ctx context.Context, v nativeTView, id string, record *indexapi.NativeTRecord) (*NativeTStatus, error) {
+	if record != nil && record.Plain {
+		return c.marketResult(ctx, v, id, record)
+	}
 	r, tx, err := c.nativeTOriginal(ctx, v, id, record)
 	if err != nil {
 		return nil, err
@@ -584,11 +619,11 @@ func (c *IndexClient) BroadcastNativeT(ctx context.Context, signed *wire.NativeX
 }
 
 func (c *IndexClient) submitNative(ctx context.Context, v nativeTView, raw []byte, id string) (indexapi.BroadcastResponse, error) {
-	chain, err := envelope.ChainTag(envelope.SatoshiNet, envelope.Regtest)
+	chain, err := envelope.ChainTag(envelope.SatoshiNet, envelope.PlanNetwork)
 	if err != nil {
 		return indexapi.BroadcastResponse{}, err
 	}
-	host := indexapi.HostQuery{Instance: v.status.Instance, Chain: chain, Genesis: chaincfg.RegressionNetParams.GenesisHash.String()}
+	host := indexapi.HostQuery{Instance: v.status.Instance, Chain: chain, Genesis: chaincfg.XAPParams().GenesisHash.String()}
 	return c.broadcastBytes(ctx, host, raw, id)
 }
 

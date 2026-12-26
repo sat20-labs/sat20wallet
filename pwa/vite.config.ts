@@ -231,11 +231,12 @@ export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, __dirname, '')
   const releaseId = `${versionInfo.version || '0.0.0'}-${versionInfo.buildId || ''}`
   const productionBuild = command === 'build' && mode === 'production'
-  const regtestBuild = mode === 'regtest'
+  const xapTestnet = mode === 'xap-testnet'
+  const xapBuild = mode === 'regtest' || xapTestnet
   const localData = buildDir && fs.existsSync(path.join(buildDir, 'xap'))
-    ? path.join(buildDir, 'xap') : path.resolve(__dirname, '../../xap-indexer/data')
+    ? path.join(buildDir, 'xap') : path.resolve(__dirname, '../../xap-indexer/data', xapTestnet ? 'testnet' : '.')
   const localPin = (name: string) => {
-    if (!regtestBuild) return ''
+    if (!xapBuild) return ''
     const file = path.join(localData, name)
     if (!fs.existsSync(file)) return ''
     const value = fs.readFileSync(file, 'utf8').trim()
@@ -243,16 +244,19 @@ export default defineConfig(({ command, mode }) => {
     return value
   }
   const instance = localPin('plan-dev.instance')
+  const genesis = xapTestnet ? '25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9' : localPin('eth-dev.genesis')
   const localVerifiers = () => {
     const files: Record<string, string> = {}
     const dir = path.join(localData, 'plan')
     const config = path.join(dir, 'plan.json')
-    if (!instance || !fs.existsSync(config)) return { proofs: '', files }
+    if (!instance && !fs.existsSync(config)) return { proofs: '', files }
+    if (!xapBuild) return { proofs: '', files }
+    if (!instance || !fs.existsSync(config)) throw new Error('Incomplete XAP instance configuration')
     const pins = JSON.parse(fs.readFileSync(config, 'utf8'))
     const proofs = pins.Proofs
-    if (!proofs) return { proofs: '', files }
-    if (pins.Instance !== instance || pins.Genesis !== localPin('eth-dev.genesis') || !/^[0-9a-f]{64}$/.test(proofs))
+    if (pins.Instance !== instance || pins.Genesis !== genesis || (proofs && !/^[0-9a-f]{64}$/.test(proofs)))
       throw new Error('Inconsistent local XAP instance, genesis or proof catalog')
+    if (!proofs) return { proofs: '', files }
     // Select only public verifier files. Never copy the provisioning directory.
     const read = (name: string, limit: number) => {
       const file = path.join(dir, 'proofs', name)
@@ -272,20 +276,20 @@ export default defineConfig(({ command, mode }) => {
     }
     return { proofs, files }
   }
-  const outputDirectory = buildDir ? path.join(buildDir, 'dist') : regtestBuild ? 'dist-regtest' : 'dist'
+  const outputDirectory = buildDir ? path.join(buildDir, 'dist') : xapBuild ? 'dist-' + mode : 'dist'
 
   return {
     ...(buildDir ? { publicDir: path.join(buildDir, 'public'), cacheDir: path.join(buildDir, 'vite-cache') } : {}),
     base: process.env.VITE_PWA_BASE_PATH || (mode === 'production' ? '/pwa/' : '/'),
     define: {
-      __ETH_DEV_GENESIS__: JSON.stringify(localPin('eth-dev.genesis')),
+      __ETH_DEV_GENESIS__: JSON.stringify(genesis),
       __XAP_DEV_INSTANCE__: JSON.stringify(instance),
       __XAP_DEV_VERIFY__: JSON.stringify(localVerifiers()),
       __SAT20_APP_VERSION__: JSON.stringify(versionInfo.version || '0.0.0'),
       __SAT20_BUILD_ID__: JSON.stringify(versionInfo.buildId || ''),
     },
     plugins: [
-      xapGpu(regtestBuild),
+      xapGpu(xapBuild),
       solcModulePlugin(),
       solcBrowserNodeShims(),
       vue(),
@@ -301,13 +305,13 @@ export default defineConfig(({ command, mode }) => {
       outDir: outputDirectory,
     },
     server: {
-      host: regtestBuild ? '127.0.0.1' : undefined,
-      port: regtestBuild ? 5179 : 5173,
+      host: xapBuild ? '127.0.0.1' : undefined,
+      port: xapBuild ? 5179 : 5173,
       strictPort: true,
     },
     preview: {
-      host: regtestBuild ? '127.0.0.1' : undefined,
-      port: regtestBuild ? 4179 : 4173,
+      host: xapBuild ? '127.0.0.1' : undefined,
+      port: xapBuild ? 4179 : 4173,
       strictPort: true,
     },
     resolve: {

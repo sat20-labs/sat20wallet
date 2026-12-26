@@ -10,7 +10,7 @@ import (
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accountbtc"
@@ -60,7 +60,7 @@ func (c *IndexClient) BTCFunding(ctx context.Context, address string, after *ind
 
 func (c *IndexClient) fundingFor(ctx context.Context, address string, after *indexapi.BTCFundCursor, limit int, ids []string) (BTCFundingPage, error) {
 	var z BTCFundingPage
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	recipient, err := btcAccountRecipient(address, net)
 	if err != nil {
 		return z, err
@@ -118,7 +118,7 @@ func (c *IndexClient) fundingFor(ctx context.Context, address string, after *ind
 func fundingPage(ctx context.Context, s indexapi.AccountStatus, p indexapi.PlanViewPage, script []byte) (BTCFundingPage, error) {
 	var z BTCFundingPage
 	f := p.Request.Funding
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	limit := f.Limit
 	start := 0
 	var prevID string

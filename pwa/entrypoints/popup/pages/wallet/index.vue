@@ -38,7 +38,7 @@
         </div>
 
         <!-- 账户地址 -->
-        <span v-if="isETH" class="text-xs text-muted-foreground">Ethereum · 1337</span>
+        <span v-if="isETH" class="text-xs text-muted-foreground">{{ xapEthLabel }}</span>
         <a v-else :href="accountExplorerUrl" target="_blank" rel="noopener noreferrer" :title="$t('wallet.viewTradeHistory')"
           :class="currentUserName ? 'text-xs' : ''" class="truncate text-muted-foreground hover:underline">
           {{ hideAddress(showAddress) }}
@@ -87,7 +87,7 @@ import L1Card from '@/components/wallet/L1Card.vue'
 import L2Card from '@/components/wallet/L2Card.vue'
 
 import SubWalletSelector from '@/components/wallet/SubWalletSelector.vue'
-import { isRegtestBuild } from '@/utils/networkMode'
+import { xapEnabled, xapEthLabel } from '@/utils/networkMode'
 import CopyButton from '@/components/common/CopyButton.vue'
 import ReceiveQRCode from '@/components/wallet/ReceiveQRCode.vue'
 import { useChannelStore, useWalletStore, useL1Store } from '@/store'
@@ -128,7 +128,7 @@ const { plainList, sat20List, brc20List, runesList } = storeToRefs(l1Store)
 
 const normalizeTab = (value: unknown) => {
   const tab = String(value || 'l1')
-  if (isRegtestBuild && tab === 'eth') return tab
+  if (xapEnabled(network.value) && tab === 'eth') return tab
   return ['l1', 'channel', 'l2'].includes(tab) ? tab : 'l1'
 }
 

@@ -87,8 +87,8 @@ func checkBTCAccountNetwork(network *chaincfg.Params, xctx envelope.Context) err
 	switch xctx.Chain {
 	case uint32(envelope.Mainnet):
 		expected = &chaincfg.MainNetParams
-	case uint32(envelope.Regtest):
-		expected = &chaincfg.RegressionNetParams
+	case envelope.PlanBTC:
+		expected = envelope.PlanBTCParams()
 	default:
 		return indexapi.ErrUnsupported
 	}

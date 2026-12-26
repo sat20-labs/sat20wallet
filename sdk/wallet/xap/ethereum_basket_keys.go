@@ -38,7 +38,7 @@ func (w *HostWallet) ETHMInvoice(x envelope.Context, instance, genesis string) (
 	if err != nil {
 		return z, indexapi.ErrInstance
 	}
-	k, err := btcMKeys(w, envelope.Context{Universe: x.Universe, Chain: uint32(envelope.Regtest)})
+	k, err := btcMKeys(w, envelope.Context{Universe: x.Universe, Chain: envelope.PlanBTC})
 	if err != nil {
 		return z, err
 	}

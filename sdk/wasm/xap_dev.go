@@ -14,11 +14,14 @@ import (
 	"weak"
 
 	"github.com/sat20-labs/sat20wallet/sdk/wallet"
+	"github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
 	"github.com/sat20-labs/xaplib/accounteth"
 	"github.com/sat20-labs/xaplib/envelope"
 )
 
 type devWalletRequest struct {
+	Market      *xap.MarketOrder       `json:"market"`
+	Index       *uint32                `json:"index"`
 	Merge       bool                   `json:"merge"`
 	Destination uint32                 `json:"destination"`
 	Target      string                 `json:"target"`
@@ -72,7 +75,7 @@ func registerXAPDev(obj js.Value) {
 		mu.Unlock()
 		return token, nil
 	}
-	for _, method := range []string{"previewDevAsset", "devDisclosure", "previewDevPrivate", "discardDevPayment", "getDevPrivate", "createDevRecipient", "getDevETHAddress", "getDevETH", "getDevXAPT", "previewDevETH", "confirmDevPayment", "previewDevXAPT", "trackDevXAPT", "registerDevXAPT"} {
+	for _, method := range []string{"getXAPMarkets", "previewXAPMarket", "previewDevAsset", "devDisclosure", "previewDevPrivate", "discardDevPayment", "getDevPrivate", "createDevRecipient", "getDevETHAddress", "getDevETH", "getDevXAPT", "getXAPActivity", "previewDevETH", "confirmDevPayment", "previewDevXAPT", "trackDevXAPT", "registerDevXAPT"} {
 		obj.Set(method, js.FuncOf(func(_ js.Value, args []js.Value) any {
 			var q devWalletRequest
 			var data js.Value
@@ -85,7 +88,7 @@ func registerXAPDev(obj js.Value) {
 			}
 			return xapReadPromise(func(m *wallet.Manager) (any, error) {
 				timeout := 45 * time.Second
-				if method == "previewDevPrivate" || method == "confirmDevPayment" {
+				if method == "previewDevPrivate" || method == "previewXAPMarket" || method == "confirmDevPayment" {
 					timeout = 5 * time.Minute
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -93,6 +96,10 @@ func registerXAPDev(obj js.Value) {
 				switch method {
 				case "getDevPrivate", "createDevRecipient":
 					return q.privateView(ctx, m, method == "createDevRecipient", save)
+				case "getXAPMarkets":
+					return m.XAPMarkets(ctx, q.Instance, q.Ticker)
+				case "getXAPActivity":
+					return m.XAPActivity(ctx, q.Instance, q.Chain, q.Files, q.Proofs)
 				case "getDevXAPT":
 					return m.DevPublicHoldings(ctx, q.Chain, q.Instance, q.Files, q.Proofs)
 				case "getDevETHAddress":
@@ -101,7 +108,10 @@ func registerXAPDev(obj js.Value) {
 				case "getDevETH":
 					return m.ETHBalanceOrReceipt(ctx, q.Genesis, q.TxID)
 				case "trackDevXAPT", "registerDevXAPT":
-					if q.Chain == uint32(envelope.Regtest) {
+					if q.Index != nil {
+						return m.TrackXAPItem(ctx, q.Chain, q.Instance, q.Genesis, q.TxID, *q.Index, method == "registerDevXAPT", q.Files, q.Proofs)
+					}
+					if q.Chain == envelope.PlanBTC {
 						return m.TrackDevBTC(ctx, q.Instance, q.TxID, method == "registerDevXAPT", q.Files, q.Proofs)
 					}
 					if q.Chain != accounteth.Chain {
@@ -113,8 +123,9 @@ func registerXAPDev(obj js.Value) {
 					return m.TrackDevETH(ctx, q.Instance, q.Genesis, q.TxID, method == "registerDevXAPT", q.Files, q.Proofs)
 				case "devDisclosure":
 					return m.DevDisclosure(ctx, q.Instance, q.Files, q.Proofs, q.Chain, q.Point, q.Disclosure, q.Incoming)
-				case "previewDevAsset", "previewDevETH", "previewDevXAPT", "previewDevPrivate":
+				case "previewXAPMarket", "previewDevAsset", "previewDevETH", "previewDevXAPT", "previewDevPrivate":
 					var v wallet.DevPaymentView
+					var market xap.MarketReview
 					var a *wallet.DevApproval
 					var err error
 					var plan *wallet.DevBTCReview
@@ -176,8 +187,16 @@ func registerXAPDev(obj js.Value) {
 						if err == nil && relation != "" && plan == nil {
 							return map[string]string{"relation": relation}, nil
 						}
+					} else if method == "previewXAPMarket" {
+						if q.Market == nil || q.Chain != envelope.PlanNative || q.Snapshot != "" {
+							return nil, errors.New("invalid native market request")
+						}
+						market, a, plan, err = m.QuoteMarket(ctx, q.Instance, *q.Market, q.Files, q.Proofs)
+						if errors.Is(err, xap.ErrMarketFunds) {
+							return map[string]string{"issue": "funds"}, nil
+						}
 					} else if method == "previewDevAsset" {
-						if q.Asset == nil || q.Chain != uint32(envelope.Regtest) {
+						if q.Asset == nil || q.Chain != envelope.PlanBTC {
 							return nil, errors.New("missing Bitcoin asset action")
 						}
 						v, a, err = m.PreviewDevAsset(ctx, q.Instance, *q.Asset)
@@ -185,10 +204,10 @@ func registerXAPDev(obj js.Value) {
 						if q.Payment == nil {
 							return nil, errors.New("missing XAP payment")
 						}
-						if q.Merge && (q.Payment.Source != uint32(envelope.SatoshiNet)<<8|uint32(envelope.Regtest) || q.Payment.Destination != q.Payment.Source) {
+						if q.Merge && (q.Payment.Source != envelope.PlanNative || q.Payment.Destination != q.Payment.Source) {
 							return nil, errors.New("invalid consolidation source")
 						}
-						if q.Payment.Source == uint32(envelope.Regtest) {
+						if q.Payment.Source == envelope.PlanBTC {
 							v, a, err = m.PreviewDevBTC(ctx, *q.Payment)
 						} else if q.Payment.Source == accounteth.Chain {
 							v, a, err = m.PreviewXAPETH(ctx, *q.Payment)
@@ -210,12 +229,12 @@ func registerXAPDev(obj js.Value) {
 					}
 					mu.Lock()
 					defer mu.Unlock()
-					if plan != nil && snapshot != q.Snapshot {
+					if plan != nil && method == "previewDevPrivate" && snapshot != q.Snapshot {
 						return nil, expired
 					}
 					pending.DiscardDevPayment()
 					id, owner, pending, prepare = token, weak.Make(m), a, plan
-					if method == "previewDevPrivate" {
+					if method == "previewDevPrivate" || method == "previewXAPMarket" {
 						time.AfterFunc(2*time.Minute, func() {
 							mu.Lock()
 							defer mu.Unlock()
@@ -224,6 +243,9 @@ func registerXAPDev(obj js.Value) {
 								id, pending, prepare = "", nil, nil
 							}
 						})
+					}
+					if method == "previewXAPMarket" {
+						return map[string]any{"id": id, "review": market, "relation": market.Relation, "reuse": plan != nil && plan.Reuse}, nil
 					}
 					if plan != nil {
 						return map[string]any{"id": id, "payment": v, "relation": relation, "reuse": plan.Reuse}, nil

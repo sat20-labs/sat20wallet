@@ -19,6 +19,10 @@ import (
 
 const devHostEndpoint = "http://127.0.0.1:18088"
 
+func planWalletNet(network string) bool {
+	return network == envelope.PlanName || envelope.PlanNetwork == envelope.Testnet && network == "testnet4"
+}
+
 type DevPaymentView struct {
 	InputCount   int    `json:"inputCount,omitempty"`
 	ChangeAssets int    `json:"changeAssets,omitempty"`
@@ -59,7 +63,7 @@ type DevApproval struct {
 }
 
 func (p *Manager) ethAccount() (*xapSession, common.EthereumWallet, string, error) {
-	u, err := envelope.NetworkUniverse(envelope.Regtest)
+	u, err := envelope.NetworkUniverse(envelope.PlanNetwork)
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -67,7 +71,7 @@ func (p *Manager) ethAccount() (*xapSession, common.EthereumWallet, string, erro
 	if err != nil {
 		return nil, nil, "", err
 	}
-	if scope.Network != "regtest" {
+	if !planWalletNet(scope.Network) {
 		return nil, nil, "", indexapi.ErrInstance
 	}
 	session := &xapSession{scope: scope}
@@ -94,6 +98,9 @@ func (p *Manager) ETHAddress() (string, error) {
 
 func ethHost(ctx context.Context, q indexapi.ETHWalletRequest) (indexapi.ETHWalletResult, error) {
 	var result indexapi.ETHWalletResult
+	if envelope.PlanNetwork == envelope.Testnet && q.Genesis != envelope.SepoliaGenesis {
+		return result, indexapi.ErrInstance
+	}
 	// The host-only client has no XAP ledger. Its network pin is the
 	// configured Geth genesis, validated again by the indexer.
 	client, err := indexapi.NewClient(devHostEndpoint, q.Genesis, nil)
@@ -206,7 +213,7 @@ func (p *Manager) PreviewETH(ctx context.Context, genesis, to, amount string) (D
 	}
 	cap := new(big.Int).Lsh(base, 1)
 	cap.Add(cap, tip)
-	tx := types.NewTx(&types.DynamicFeeTx{ChainID: big.NewInt(1337), Nonce: nonce, GasTipCap: tip, GasFeeCap: cap, Gas: 21000, To: &address, Value: value})
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: big.NewInt(envelope.PlanETHID), Nonce: nonce, GasTipCap: tip, GasFeeCap: cap, Gas: 21000, To: &address, Value: value})
 	if tx.Cost().Cmp(funds) > 0 {
 		return z, nil, errors.New("insufficient ETH including network fee")
 	}

@@ -11,7 +11,6 @@ import (
 	"reflect"
 	"slices"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/account"
@@ -33,7 +32,7 @@ type BTCDeposit struct {
 // registration against the signed original and the committed native block.
 func (c *IndexClient) btcTransfers(ctx context.Context, s indexapi.AccountStatus, h *chainview.History,
 	heads accounteth.Heads, a account.Asset, owner string) ([]BTCDeposit, error) {
-	v := nativeTView{s, h, heads, wire.NativeXAPContext{Universe: s.Rules.Bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}}
+	v := nativeTView{s, h, heads, wire.NativeXAPContext{Universe: s.Rules.Bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}}
 	d := indexapi.BTCDepositQuery{Owner: owner, Chain: s.Chain, DeployID: a.TxID, Limit: indexapi.MaxItems}
 	q := indexapi.PlanViewRequest{HostQuery: s.HostQuery, Head: s.Head, ReplayEpoch: heads.ReplayEpoch, Deposits: &d}
 	var entries []BTCDeposit
@@ -191,7 +190,7 @@ func (c *IndexClient) BTCCFromNative(ctx context.Context, address string, after 
 }
 
 func (c *IndexClient) btcPrivateExits(ctx context.Context, address string, after *BTCExitCursor, limit int, tier txcore.DisclosureTier) (BTCExitPage, error) {
-	out, err := btcAccountRecipient(address, &chaincfg.RegressionNetParams)
+	out, err := btcAccountRecipient(address, envelope.PlanBTCParams())
 	if err != nil {
 		return BTCExitPage{}, err
 	}
@@ -345,7 +344,7 @@ func (c *IndexClient) nativeExit(ctx context.Context, v nativeTView, r indexapi.
 		(r.BTCAt != 0) != (target == v.status.Chain) || (r.ETHAt != 0) != (target == accounteth.Chain) {
 		return nil, indexapi.ErrChanged
 	}
-	d := indexapi.BTCDepositQuery{SourceChain: uint32(envelope.SatoshiNet)<<8 | uint32(envelope.Regtest), Chain: target, Owner: owner}
+	d := indexapi.BTCDepositQuery{SourceChain: envelope.PlanNative, Chain: target, Owner: owner}
 	var lock []byte
 	if owner != "" {
 		var err error
@@ -454,7 +453,7 @@ func (c *IndexClient) nativeExits(ctx context.Context, v nativeTView, target uin
 		cur = *after
 	}
 	q := indexapi.PlanViewRequest{HostQuery: v.status.HostQuery, Head: v.status.Head, ReplayEpoch: v.heads.ReplayEpoch}
-	q.Deposits = &indexapi.BTCDepositQuery{Private: tier == txcore.TierAssetHidden, Confidential: tier == txcore.TierAmountHidden, SourceChain: uint32(envelope.SatoshiNet)<<8 | uint32(envelope.Regtest), Chain: target, Owner: owner, Offset: cur.offset, Limit: limit}
+	q.Deposits = &indexapi.BTCDepositQuery{Private: tier == txcore.TierAssetHidden, Confidential: tier == txcore.TierAmountHidden, SourceChain: envelope.PlanNative, Chain: target, Owner: owner, Offset: cur.offset, Limit: limit}
 	p, err := c.readPlanView(ctx, q, &v.heads)
 	if err != nil {
 		return z, err

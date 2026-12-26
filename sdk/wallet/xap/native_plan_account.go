@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accountbtc"
@@ -58,7 +57,7 @@ func openAccountArrival(book nativeBook, r *NativeTStatus, keys *PersonalKeys, i
 		return z, indexapi.ErrChanged
 	}
 	out := r.Outputs[0].Output
-	assets, err := m.NewSnapshotBook(envelope.Context{Universe: book.Context.Universe, Chain: uint32(envelope.Regtest)}, book.registry)
+	assets, err := m.NewSnapshotBook(envelope.Context{Universe: book.Context.Universe, Chain: envelope.PlanBTC}, book.registry)
 	if err != nil {
 		return z, err
 	}
@@ -80,10 +79,10 @@ func openAccountArrival(book nativeBook, r *NativeTStatus, keys *PersonalKeys, i
 }
 
 func (c *IndexClient) SignNativeMToBTC(ctx context.Context, w *HostWallet, source wire.OutPoint, to BTCMInvoice) (*wire.NativeXAPSemiSpendFull, error) {
-	out, err := btcAccountRecipient(to.Address, &chaincfg.RegressionNetParams)
+	out, err := btcAccountRecipient(to.Address, envelope.PlanBTCParams())
 	if err != nil {
 		return nil, err
 	}
-	x := nativeExit{dest: uint32(envelope.Regtest), condition: out.PkScript, view: to.View, auth: to.Signature}
+	x := nativeExit{dest: envelope.PlanBTC, condition: out.PkScript, view: to.View, auth: to.Signature}
 	return c.signNativeM(ctx, w, NativeMRequest{Source: source}, &x)
 }

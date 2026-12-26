@@ -1,13 +1,13 @@
 import { proofCache } from './storage-adapter'
 import { sha256Hex } from './verifiedBytes'
-import { isRegtestBuild } from '@/utils/networkMode'
+import { isXapBuild } from '@/utils/networkMode'
 
 const endpoint = 'http://127.0.0.1:18088/v1/xap/account/proving-key/'
 const limit = 64 * 1024 * 1024
 
 // Use the release catalog, never a digest supplied with the HTTP response.
 export async function loadXapProof(relation: string, signal: AbortSignal) {
-  if (!isRegtestBuild || !relation) throw new Error('Invalid XAP relation')
+  if (!isXapBuild || !relation) throw new Error('Invalid XAP relation')
   const raw = Uint8Array.from(atob(__XAP_DEV_VERIFY__.files['parameters.json']), c => c.charCodeAt(0))
   if (await sha256Hex(raw.buffer) !== __XAP_DEV_VERIFY__.proofs) throw new Error('Invalid XAP catalog')
   const catalog = JSON.parse(new TextDecoder().decode(raw))

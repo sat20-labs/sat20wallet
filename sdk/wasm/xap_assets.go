@@ -67,9 +67,12 @@ func xapReadPromise(task func(*wallet.Manager) (any, error)) any {
 		result, taskErr := task(manager)
 		var data any
 		if result != nil {
-			var err error
-			data, err = jsonObject(result)
+			// Activity is an array (including [] for a verified empty history).
+			encoded, err := json.Marshal(result)
 			if err != nil {
+				return nil, -1, err.Error()
+			}
+			if err := json.Unmarshal(encoded, &data); err != nil {
 				return nil, -1, err.Error()
 			}
 		}

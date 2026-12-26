@@ -48,7 +48,7 @@ func (n *nativeIncome) open(k *PersonalKeys, prefix int) (m.Recovered, error) {
 	return m.Recovered{AssetIndex: pos, Amount: e.Amount, Blind: new(big.Int).SetBytes(o.Seed[:])}, nil
 }
 func nativeIncomeView(s indexapi.AccountStatus, h *chainview.History, heads accounteth.Heads) nativeTView {
-	return nativeTView{s, h, heads, wire.NativeXAPContext{Universe: s.Rules.Bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}}
+	return nativeTView{s, h, heads, wire.NativeXAPContext{Universe: s.Rules.Bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}}
 }
 
 func (c *IndexClient) incomeFromNative(ctx context.Context, v nativeTView, r *btcPlanReplay, a indexapi.PlanReceipt) (planIncome, error) {

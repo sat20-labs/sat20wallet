@@ -1,4 +1,4 @@
-// Only the regtest app installs this provider. The WASM module keeps the
+// Only the XAP app installs this provider. The WASM module keeps the
 // original CPU prover until hardware is available for an approved payment.
 type ProverModule = typeof import('virtual:xap-webgpu')
 type Prover = Awaited<ReturnType<ProverModule['prepare']>>

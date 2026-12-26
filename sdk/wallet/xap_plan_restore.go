@@ -115,7 +115,7 @@ func devPrivateChain(s indexapi.AccountStatus, chain uint32) bool {
 // DevRecipient returns only the public fields of a local SDK invoice.
 // The code is exchanged by the two wallets, never sent to the indexer.
 func (p *Manager) DevRecipient(ctx context.Context, instance string, files fs.FS, pin [32]byte, chain uint32, mode txcore.DisclosureTier, crossBTC bool) (string, error) {
-	if chain != accounteth.Chain && chain != account.PlanNativeChain && chain != uint32(envelope.Regtest) {
+	if chain != accounteth.Chain && chain != account.PlanNativeChain && chain != envelope.PlanBTC {
 		return "", indexapi.ErrRequest
 	}
 	s, c, k, w, err := p.privateSession(ctx, instance, files, pin, snapshotNone)

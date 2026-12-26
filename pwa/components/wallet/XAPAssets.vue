@@ -27,7 +27,7 @@
         {{ t('devWallet.merge') }}
       </Button>
     </div>
-    <XAPManage v-if="view?.ready && !asset && !receipt && (chain === 2 || configured)"
+    <XAPManage v-if="view?.ready && !asset && !receipt && (chain === xapBTC || configured)"
       :chain="chain" :address="view.address" :holdings="view.assets" :proofs="configured" @submitted="submitted" />
     <XAPPrivateSend v-if="asset && convert" :chain="chain" mode="T" :ticker="asset.ticker" :deploy-id="asset.deploy_id"
       class="text-sm" @cancel="reset" @submitted="submitted" />
@@ -39,7 +39,7 @@
         </select>
       </label>
       <label class="block">{{ t('devWallet.to') }}
-        <Input v-model="to" class="mt-1" :disabled="busy || merge" :placeholder="destination === 514 ? '0x…' : 'bcrt1p…'" />
+        <Input v-model="to" class="mt-1" :disabled="busy || merge" :placeholder="destination === xapETH ? '0x…' : xapAddressHint" />
       </label>
       <label class="block">{{ t('devWallet.amount') }} · {{ asset.ticker }}
         <Input v-model="amount" inputmode="decimal" class="mt-1" :disabled="busy || merge" />
@@ -56,7 +56,7 @@
       <p class="break-all font-mono">{{ review.payment.to }}</p>
       <p v-if="review.payment.satFee">{{ t('devWallet.satFee') }} · {{ review.payment.satFee }} sat</p>
       <p v-if="review.payment.recipientSat">{{ t('devWallet.recipientSat') }} · {{ review.payment.recipientSat }} sat</p>
-      <p v-if="chain === 514">{{ t('devWallet.cap') }} · {{ review.payment.maxFee }} ETH</p>
+      <p v-if="chain === xapETH">{{ t('devWallet.cap') }} · {{ review.payment.maxFee }} ETH</p>
       <p>{{ t('devWallet.protocolFee') }} · {{ review.payment.gasFee }} T GAS</p>
       <p v-if="native && destination !== chain" class="text-xs text-muted-foreground">{{ t('devWallet.exitNote') }}</p>
       <p v-else-if="destination !== chain" class="text-xs text-muted-foreground">{{ t('devWallet.crossNote') }}</p>
@@ -68,7 +68,7 @@
     <div v-if="receipt" class="space-y-2 text-sm" aria-live="polite">
       <p>{{ t('devWallet.' + receipt.state) }}</p>
       <div class="flex items-center gap-2">
-        <span class="break-all font-mono text-xs">{{ receipt.txid }}</span>
+        <span class="break-all font-mono text-xs">{{ receipt.txid }}{{ ordinal == null ? '' : ':' + ordinal }}</span>
         <CopyButton :text="receipt.txid" />
       </div>
       <p v-if="receipt.anchor" class="break-all text-xs">SatoshiNet · {{ receipt.anchor }}</p>
@@ -78,19 +78,25 @@
       </Button>
       <Button variant="ghost" :disabled="busy" @click="reset">{{ t('devWallet.close') }}</Button>
     </div>
-    <PaymentLookup v-else-if="canSend && !asset" :native="chain !== 514" :busy="busy" @lookup="id => track(false, id)" />
+    <PaymentLookup v-else-if="canSend && !asset" :native="chain !== xapETH" :busy="busy" @lookup="id => track(false, id)" />
+    <XAPMarket v-if="native && configured && view?.ready && !asset && !receipt" :busy="busy" @submitted="submitted" />
+    <XAPActivity v-if="view?.ready && !asset && !receipt" :chain="chain" :busy="busy"
+      @track="(id, n) => track(false, id, n)" />
     <p v-if="issue" role="alert" class="text-sm text-amber-300">{{ issue }}</p>
   </section>
   <XAPPrivate v-if="!asset && !receipt" :chain="chain" @submitted="submitted" />
 </template>
 
 <script setup lang="ts">
+import { xapBTC, xapSN, xapETH, xapAddressHint, xapNames } from '@/utils/networkMode'
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@iconify/vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import CopyButton from '@/components/common/CopyButton.vue'
+import XAPMarket from './XAPMarket.vue'
+import XAPActivity from './XAPActivity.vue'
 import XAPPrivateSend from './XAPPrivateSend.vue'
 import XAPManage from './XAPManage.vue'
 import XAPPrivate from './XAPPrivate.vue'
@@ -103,10 +109,10 @@ const view = ref<XAPTAccount>()
 const busy = ref(false)
 const configured = !!__XAP_DEV_VERIFY__.proofs
 const convert = ref(false)
-const native = props.chain === 258
-const canSend = native || props.chain === 2 || (props.chain === 514 && !!__ETH_DEV_GENESIS__)
-const targets = [props.chain, ...[2, 258, 514].filter(n => n !== props.chain && (n !== 514 || !!__ETH_DEV_GENESIS__))]
-const networks: Record<number, string> = { 2: 'Bitcoin', 258: 'SatoshiNet', 514: 'Ethereum' }
+const native = props.chain === xapSN
+const canSend = native || props.chain === xapBTC || (props.chain === xapETH && !!__ETH_DEV_GENESIS__)
+const targets = [props.chain, ...[xapBTC, xapSN, xapETH].filter(n => n !== props.chain && (n !== xapETH || !!__ETH_DEV_GENESIS__))]
+const networks = xapNames
 const destination = ref(targets[0])
 const to = ref('')
 const amount = ref('')
@@ -114,6 +120,7 @@ const issue = ref('')
 const asset = ref<XAPTAccount['assets'][number]>()
 const review = ref<{ id: string; payment: DevPaymentView }>()
 const receipt = ref<DevPaymentView>()
+const ordinal = ref<number>()
 const merge = ref(false)
 function startMerge(row: XAPTAccount['assets'][number]) {
   if (!view.value?.address) return
@@ -124,6 +131,8 @@ function startMerge(row: XAPTAccount['assets'][number]) {
   amount.value = row.spendable
 }
 function reset() {
+  ordinal.value = undefined
+  if (review.value) void sdk.discardDevPayment(review.value.id)
   merge.value = false
   convert.value = false
   receipt.value = review.value = asset.value = undefined
@@ -138,7 +147,7 @@ async function preview() {
     const { ticker, deploy_id } = asset.value
     const [err, result] = await sdk.previewDevXAPT(props.chain, ticker, deploy_id, destination.value, to.value.trim(), amount.value.trim(), merge.value)
     if (err || !result || result.payment.address !== view.value?.address) {
-      issue.value = t(merge.value ? 'devWallet.mergeUnavailable' : props.chain === 2 ? 'devWallet.btcInvalid' : native ? destination.value === 258 ? 'devWallet.nativeInvalid' : 'devWallet.exitInvalid' : 'devWallet.xapInvalid')
+      issue.value = t(merge.value ? 'devWallet.mergeUnavailable' : props.chain === xapBTC ? 'devWallet.btcInvalid' : native ? destination.value === xapSN ? 'devWallet.nativeInvalid' : 'devWallet.exitInvalid' : 'devWallet.xapInvalid')
       return
     }
     review.value = result
@@ -162,13 +171,14 @@ async function submitted(payment: DevPaymentView) {
   issue.value = ''
   await track(false)
 }
-async function track(register: boolean, id = receipt.value?.txid) {
+async function track(register: boolean, id = receipt.value?.txid, index = ordinal.value) {
   if (busy.value || !id) return
   busy.value = true
   issue.value = ''
   try {
-    const [err, result] = await sdk.trackDevXAPT(props.chain, id, register)
+    const [err, result] = await sdk.trackDevXAPT(props.chain, id, register, index)
     if (err || !result || result.txid !== id) { issue.value = t('devWallet.lookupFailed'); return }
+    ordinal.value = index
     receipt.value = result
   } finally { busy.value = false }
   await load()

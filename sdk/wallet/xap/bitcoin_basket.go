@@ -8,7 +8,7 @@ import (
 	"slices"
 
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
@@ -51,7 +51,7 @@ func (c *IndexClient) SignBitcoinBasket(ctx context.Context, q indexapi.Query, n
 	if !slices.Contains(status.Identity.Relations, profile) {
 		return nil, ErrPersonalProfile
 	}
-	script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+	script, err := btcWalletScript(w, envelope.PlanBTCParams())
 	if err != nil {
 		return nil, err
 	}

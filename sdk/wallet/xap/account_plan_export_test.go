@@ -537,6 +537,25 @@ func TestAccountPlanExport(t *testing.T) {
 			t.Fatalf("local or missing recipient %d became a cross-chain output: %v", ordinal, err)
 		}
 	}
+	// Re-importing the payment address discovers exactly the three
+	// foreign ordinals after replacement, including the two SatoshiNet items.
+	activity, err := c.ReadActivity(ctx, from, r.x.Chain)
+	planOK(t, err)
+	var indices []uint32
+	for _, row := range activity {
+		if row.TxID != quote.HostTxID {
+			continue
+		}
+		if row.Height != 131 || row.Action != "transfer" || row.Index == nil ||
+			row.Anchor != "" || row.State != "unregistered" ||
+			(*row.Index == 1 && row.Destination != eth || *row.Index != 1 && row.Destination != sn) {
+			t.Fatalf("incorrect recovered BTC task %+v", row)
+		}
+		indices = append(indices, *row.Index)
+	}
+	if !reflect.DeepEqual(indices, confirmed.Unregistered()) {
+		t.Fatal("missing or duplicate BTC cross-chain tasks")
+	}
 	local, err := confirmed.Anchor(2)
 	planOK(t, err)
 	tokenAnchor, err := confirmed.Anchor(3)
@@ -990,6 +1009,7 @@ func TestAccountPlanExport(t *testing.T) {
 	if xwire.NativeExitChangeEnabled {
 		checkBasketExit(t, r, peer, terms.Ticker, d.HostTxID())
 	}
+	checkPlanProjection(t, r.native)
 }
 
 func rejectETHFundCursor(t *testing.T, c *xap.IndexClient, owner eth.Address, cursor *xap.ETHTHoldingsCursor) {

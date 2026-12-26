@@ -21,7 +21,7 @@ func (w *HostWallet) SignETHAccount(ctx context.Context, reader *IndexClient,
 	network EthereumNetwork, xctx envelope.Context, to [20]byte, i accounteth.Instruction,
 	budget EthereumFeeBudget) (*SignedEthereumCarrier, error) {
 	if ctx == nil || reader == nil || !ethCarrierGenesis(network.Genesis) || network.ChainID == nil ||
-		network.ChainID.Cmp(big.NewInt(1337)) != 0 || xctx.Chain != accounteth.Chain || to == ([20]byte{}) {
+		network.ChainID.Cmp(big.NewInt(envelope.PlanETHID)) != 0 || xctx.Chain != accounteth.Chain || to == ([20]byte{}) {
 		return nil, indexapi.ErrRequest
 	}
 	address, err := w.EthereumAddress()

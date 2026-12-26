@@ -4,11 +4,11 @@ package xap
 
 import (
 	"context"
+	"github.com/sat20-labs/xaplib/envelope"
 	"math/big"
 	"reflect"
 	"slices"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/asset"
 	"github.com/sat20-labs/xaplib/indexapi"
@@ -113,7 +113,7 @@ func (c *IndexClient) VerifyBTCMDisclosure(ctx context.Context, d *BTCMDisclosur
 	if !s.Ready {
 		return indexapi.ErrNotReady
 	}
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	if d.Instance != s.Instance || s.Rules.MProfile == "" || s.Genesis != net.GenesisHash.String() ||
 		s.Chain != s.Rules.Bitcoin.Chain || checkBTCAccountNetwork(net, s.Rules.Bitcoin) != nil {
 		return indexapi.ErrInstance

@@ -12,7 +12,7 @@ import (
 	"slices"
 
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/account"
@@ -242,7 +242,7 @@ func (s btcBasketSession) destination(i int, r BTCBasketRecipient) (*wire.TxOut,
 	if r.ToM != nil {
 		addr = r.ToM.Address
 	}
-	host, err := btcAccountRecipient(addr, &chaincfg.RegressionNetParams)
+	host, err := btcAccountRecipient(addr, envelope.PlanBTCParams())
 	if err != nil {
 		return nil, z, nil, err
 	}
@@ -473,7 +473,7 @@ func (c *IndexClient) buildBTCBasket(ctx context.Context, w *HostWallet, set *tx
 	if err != nil {
 		return nil, err
 	}
-	maturity := uint64(chaincfg.RegressionNetParams.CoinbaseMaturity)
+	maturity := uint64(envelope.PlanBTCParams().CoinbaseMaturity)
 	if q.payment == nil {
 		if err = c.checkPlainCoins(ctx, s.status, plain); err != nil {
 			return nil, err
@@ -554,7 +554,7 @@ func (c *IndexClient) buildBTCBasket(ctx context.Context, w *HostWallet, set *tx
 			continue
 		}
 		if inv := r.ToC; inv != nil {
-			dest, err := btcAccountRecipient(inv.Address, &chaincfg.RegressionNetParams)
+			dest, err := btcAccountRecipient(inv.Address, envelope.PlanBTCParams())
 			if err != nil {
 				return nil, err
 			}

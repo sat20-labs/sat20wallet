@@ -132,7 +132,7 @@ func (q DevPrivatePay) basket(ctx context.Context, c *xap.IndexClient, w *xap.Ho
 		}
 	} else if q.Mode == "F" {
 		wallet, err = c.RestoreAccountF(ctx, w, q.Chain, indexapi.MaxItems)
-	} else if q.Chain == uint32(envelope.Regtest) {
+	} else if q.Chain == envelope.PlanBTC {
 		wallet, err = c.RestoreBTCBaskets(ctx, w, indexapi.MaxItems)
 	} else {
 		wallet, err = c.RestoreETHBaskets(ctx, w, indexapi.MaxItems)
@@ -286,7 +286,7 @@ func (p *Manager) PreviewDevPrivate(ctx context.Context, q DevPrivatePay, files 
 	if err != nil {
 		return z, nil, "", err
 	}
-	if q.Chain == uint32(envelope.Regtest) {
+	if q.Chain == envelope.PlanBTC {
 		return p.privateBTC(ctx, s, c, k, q, h, item, funds, target, gas, st.Rules.GasPrecision)
 	} else if q.Chain == account.PlanNativeChain {
 		return p.privateNative(ctx, s, c, k, q, h, item, funds, target, fees, st.Rules.GasPrecision)
@@ -331,7 +331,7 @@ func (p *Manager) PreviewDevPrivate(ctx context.Context, q DevPrivatePay, files 
 		if err != nil {
 			return z, err
 		}
-		net := xap.EthereumNetwork{ChainID: big.NewInt(1337), Genesis: q.Genesis}
+		net := xap.EthereumNetwork{ChainID: big.NewInt(envelope.PlanETHID), Genesis: q.Genesis}
 		signed, err := host.SignETHBasket(ctx, c, net, draft, budget)
 		if err != nil {
 			return z, err

@@ -260,7 +260,7 @@ func readETHOriginal(id string, raw []byte) (*types.Transaction, common.Address,
 		return nil, common.Address{}, err
 	}
 	var signed types.Transaction
-	chain := big.NewInt(1337)
+	chain := big.NewInt(envelope.PlanETHID)
 	if signed.UnmarshalBinary(raw) != nil || signed.Type() != types.DynamicFeeTxType || signed.ChainId().Cmp(chain) != 0 {
 		return nil, common.Address{}, indexapi.ErrChanged
 	}

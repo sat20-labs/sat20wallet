@@ -5,9 +5,9 @@ package xap
 import (
 	"context"
 	"encoding/hex"
+	"github.com/sat20-labs/xaplib/envelope"
 	"reflect"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/chainview"
 	"github.com/sat20-labs/xaplib/indexapi"
 	m "github.com/sat20-labs/xaplib/research/maccountproto_20261211"
@@ -194,7 +194,7 @@ type btcPlanRead struct {
 
 func (c *IndexClient) restorePlanHistory(ctx context.Context, w *HostWallet, sys *m.SnapshotSystem,
 	s indexapi.AccountStatus, k *PersonalKeys, confirmed int, target btcPlanTarget) (*BTCMAccount, error) {
-	script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+	script, err := btcWalletScript(w, envelope.PlanBTCParams())
 	if err != nil {
 		return nil, err
 	}

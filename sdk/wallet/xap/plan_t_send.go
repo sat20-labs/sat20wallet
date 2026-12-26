@@ -11,7 +11,7 @@ import (
 	"slices"
 
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accountbtc"
@@ -67,7 +67,7 @@ func (c *IndexClient) PlanBTCT(ctx context.Context, w *HostWallet, heads account
 	if err != nil {
 		return nil, err
 	}
-	if w == nil || nilWallet(w.backend) || item.Amount == nil || item.Amount.Sign() <= 0 || item.Amount.BitLen() > 128 || s.Chain != uint32(envelope.Regtest) {
+	if w == nil || nilWallet(w.backend) || item.Amount == nil || item.Amount.Sign() <= 0 || item.Amount.BitLen() > 128 || s.Chain != envelope.PlanBTC {
 		return nil, indexapi.ErrRequest
 	}
 	q.Limit = 1
@@ -96,7 +96,7 @@ func (c *IndexClient) PlanBTCAction(ctx context.Context, w *HostWallet, heads ac
 	if err != nil {
 		return nil, err
 	}
-	if w == nil || s.Chain != uint32(envelope.Regtest) {
+	if w == nil || s.Chain != envelope.PlanBTC {
 		return nil, indexapi.ErrRequest
 	}
 	q.Limit = 1
@@ -166,7 +166,7 @@ func (d *BTCTPlan) Batch() (*big.Int, uint8) {
 func (c *IndexClient) fundBTCPlan(ctx context.Context, w *HostWallet, d *BTCTPlan, plain map[string]int64, dest uint32, script []byte) (*BTCTPlan, error) {
 	s, heads := d.status, d.heads
 	gas := d.request.Instruction.GasFee
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	own, err := btcWalletScript(w, net)
 	if err != nil {
 		return nil, err
@@ -261,7 +261,7 @@ func (c *IndexClient) SignBTCTPlan(ctx context.Context, w *HostWallet, d *BTCTPl
 		return nil, err
 	}
 	if !d.remote {
-		signed, e := c.SignBTCAccount(ctx, w, &chaincfg.RegressionNetParams, s.Rules.Bitcoin, d.request)
+		signed, e := c.SignBTCAccount(ctx, w, envelope.PlanBTCParams(), s.Rules.Bitcoin, d.request)
 		if e != nil {
 			return nil, e
 		}

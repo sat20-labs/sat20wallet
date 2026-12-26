@@ -10,7 +10,6 @@ import (
 	"math/big"
 	"slices"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accountbtc"
 	"github.com/sat20-labs/xaplib/accounteth"
@@ -89,7 +88,7 @@ func (c *IndexClient) checkETHJoint(ctx context.Context, a *ETHMAccount, r ETHMR
 	var later []string
 	for n, row := range r.Receipts {
 		if b := row.Bitcoin; b != nil {
-			out, err := btcAccountRecipient(b.Address, &chaincfg.RegressionNetParams)
+			out, err := btcAccountRecipient(b.Address, envelope.PlanBTCParams())
 			if err != nil {
 				return err
 			}
@@ -177,7 +176,7 @@ func (a *ETHMAccount) proveETHJoint(ctx context.Context, sys *m.SnapshotSystem, 
 		}
 		owner, view := hex.EncodeToString(row.Recipient.Address[:]), row.Recipient.View
 		if b := row.Bitcoin; b != nil {
-			out, err := btcAccountRecipient(b.Address, &chaincfg.RegressionNetParams)
+			out, err := btcAccountRecipient(b.Address, envelope.PlanBTCParams())
 			if err != nil {
 				return z, nil, err
 			}

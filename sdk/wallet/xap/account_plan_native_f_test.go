@@ -1066,4 +1066,5 @@ func TestAccountPlanNativeF(t *testing.T) {
 			t.Fatal("F destruction changed public burn totals, issuance or miner fees")
 		}
 	}
+	checkPlanProjection(t, r.native)
 }

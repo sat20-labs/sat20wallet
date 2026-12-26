@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"math/big"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accountbtc"
 	"github.com/sat20-labs/xaplib/encryption"
@@ -103,7 +102,7 @@ func (c *IndexClient) prepareBTCM(ctx context.Context, w *HostWallet, sys *m.Sna
 		return z, err
 	}
 	defer k.Clear()
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	script, err := btcWalletScript(w, net)
 	if err != nil {
 		return z, err

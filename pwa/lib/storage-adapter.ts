@@ -1,11 +1,11 @@
-import { isRegtestBuild } from '@/utils/networkMode'
+import { isRegtestBuild, isXapTestnet } from '@/utils/networkMode'
 
 export const WALLET_PREFS_KEY = 'preferences'
 const DB_VERSION = 1
 const STORE_NAME = 'wallet-state'
 const PREFS_DB = 'sat20-wallet-pwa-prefs-v1'
 const ASSET_CACHE_DB = 'sat20-wallet-pwa-asset-cache-v1'
-const PROOF_CACHE_DB = 'sat20-wallet-pwa-xap-public-regtest-v1'
+const PROOF_CACHE_DB = isXapTestnet ? 'sat20-wallet-pwa-xap-public-testnet-v1' : 'sat20-wallet-pwa-xap-public-regtest-v1'
 const authKeys = new Set(['local:wallet_biometric_credentials', 'local:dapp_grants_v2'])
 const dbPromises = new Map<string, Promise<IDBDatabase>>()
 

@@ -21,8 +21,13 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/wire"
+	common "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
 	sn "github.com/sat20-labs/satoshinet/blockchain"
+	"github.com/sat20-labs/satoshinet/contract"
+	"github.com/sat20-labs/satoshinet/contract/template"
+	"github.com/sat20-labs/satoshinet/mining"
+	snwire "github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xap-indexer/api"
 	"github.com/sat20-labs/xap-indexer/indexer"
 	"github.com/sat20-labs/xap-indexer/state"
@@ -79,7 +84,14 @@ func webStart(t *testing.T, r *planChainRun, dir string) indexapi.AccountStatus 
 	svc, err := indexer.NewPlanAccounts(ctx, owner, r.g.source, webArchive{n.node, *webPin}, n.base, n.chains, n.tip, n.poolOwner)
 	planOK(t, err)
 	n.live = svc
-	handler, err := api.WithWebKeys(api.LocalWalletAPI(api.NewPlanPoolHandler(svc, n.pool)), dir, *webPin)
+	local := api.NewPlanPoolHandler(svc, n.pool)
+	counted := http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.Method == http.MethodPost && q.URL.Path == "/v1/xap/broadcast" {
+			n.submits.Add(1)
+		}
+		local.ServeHTTP(w, q)
+	})
+	handler, err := api.WithWebKeys(api.LocalWalletAPI(counted), dir, *webPin)
 	planOK(t, err)
 	s = &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 30 * time.Second}
 	listener, err := net.Listen("tcp", "127.0.0.1:18088")
@@ -102,6 +114,7 @@ func webStart(t *testing.T, r *planChainRun, dir string) indexapi.AccountStatus 
 
 type webReply struct {
 	Step, Mode, TxID string
+	From, To         string
 	M                xap.BTCMInvoice
 	F                xap.PersonalRecipient
 	Bytes            int
@@ -124,7 +137,15 @@ func TestWebMF(t *testing.T) {
 	issue, err := txcore.LoadPlanKeys(fs, pin, true, semi.Relation(), full.AccountRelation())
 	planOK(t, err)
 	t.Log("Temporary chain launch", *webVariant)
-	r := planBasketsWithin(t, 2*time.Minute, nil, 1, newPlanPOS(t), "", verify.Set, verify.Set, verify.C)
+	pos := newPlanPOS(t)
+	market := *webVariant == "pwa" && !*webStack
+	if market {
+		old := common.CHAIN
+		common.CHAIN = common.ChainRegtest
+		t.Cleanup(func() { common.CHAIN = old })
+		pos.market = &planMarketNode{}
+	}
+	r := planBasketsWithin(t, 2*time.Minute, nil, 1, pos, "", verify.Set, verify.Set, verify.C)
 	var status indexapi.AccountStatus
 	var restart, mineNative func()
 	if *webStack {
@@ -192,6 +213,9 @@ func TestWebMF(t *testing.T) {
 		return evt
 	}
 	left := int64(1000)
+	if market {
+		left += wantCrossFee
+	}
 	if *webStack {
 		left += 11000
 	}
@@ -313,10 +337,29 @@ func TestWebMF(t *testing.T) {
 		}
 		extra := tx.TxOut[len(tx.TxOut)-1].SerializeSize()
 		t.Logf("BTC %d %s signed=%d XAP=%d proof=%d fee=%d T=%d inclusion=%v", h, mode, len(data), extra, len(env.Proofs), fee, left, time.Since(begin))
-		planOK(t, writer.Encode(map[string]any{"Action": "settle" + mode}))
+		settled := map[string]any{"Action": "settle" + mode}
+		if *webVariant == "pwa" && !*webStack && mode == "M" {
+			if len(plain) != 2 {
+				t.Fatalf("expected two initial plain outputs, got %d", len(plain))
+			}
+			for _, in := range tx.TxIn {
+				delete(plain, in.PreviousOutPoint.String())
+			}
+			if len(plain) != 1 {
+				t.Fatalf("M payment left %d plain outputs, want one", len(plain))
+			}
+			settled["Plain"] = plain
+		}
+		planOK(t, writer.Encode(settled))
 		if read("verified").Mode != mode {
 			t.Fatal("HD verification")
 		}
+	}
+	if market {
+		h = webMarket(t, r, user.M, h, writer, read)
+		read("marketDone")
+		h = webCross(t, r, addr, h, writer, read)
+		left -= 25 + 15 + wantCrossFee
 	}
 	var after indexapi.AccountStatus
 	if *webStack {
@@ -342,6 +385,7 @@ func TestWebMF(t *testing.T) {
 			planOK(t, writer.Encode(map[string]any{"Action": op.name}))
 		}
 		read("managed")
+		stackPayment(t, r, writer, read)
 		sealStackETH(t, r)
 		mineNative()
 		before, e := r.c.PlanProgress(ctx)
@@ -385,4 +429,210 @@ func TestWebMF(t *testing.T) {
 	closed = true
 	planOK(t, err)
 	t.Logf("M and F restored after replay to BTC %d", h)
+}
+
+// Browser signs with the same temporary HD wallet used by the BTC flow.
+// Regtest PoS and the contract services run in the host, while the stack
+// profile checks the independent node through its ordinary RPCs.
+func webMarket(t *testing.T, r *planChainRun, payer xap.BTCMInvoice, h int, writer *json.Encoder, read func(string) webReply) int {
+	t.Helper()
+	const ticker = "weborder"
+	ctx, n := t.Context(), r.native
+	addr := payer.Address
+	lock := acctScript(t, addr, &chaincfg.RegressionNetParams)
+	h++
+	planSatFundingAt(t, r, lock, h)
+	planMintAfter(t, r, acctTerms(ticker, 2000), h)
+	h += 13
+	n.confirm(t, r.replay(t))
+	src := payPlanItem(t, r, int64(h), false, addr, []txcore.TieredPublicAsset{
+		{Ticker: "gas", Amount: acctGas(18000), Precision: acctGasPrec},
+		{Ticker: ticker, Amount: big.NewInt(2000)},
+	})
+	h += 7
+	claimPlanItem(t, r, src, addr)
+	n.confirm(t, r.replay(t))
+	r.replay(t)
+	planOK(t, writer.Encode(map[string]any{"Action": "market", "Source": src.HostTxID}))
+	before := n.submits.Load()
+	for _, step := range []string{"convert", "book", "ask", "cancel", "pool", "deposit", "swapBuy", "swapSell", "withdraw"} {
+		m := read(step)
+		rows := n.pool.TxDescs()
+		before++
+		if n.submits.Load() != before || len(rows) != 1 || rows[0].Tx.Hash().String() != m.TxID {
+			t.Fatalf("PWA %s not in pool", step)
+		}
+		ledger := r.replay(t)
+		g, err := mining.NewPlanTestGenerator(n.node, n.pool, n.pos.sign, n.pos.market.builder())
+		planOK(t, err)
+		tmpl, err := g.NewBlockTemplate(n.pos.reward)
+		planOK(t, err)
+		b := tmpl.Block
+		if len(b.Transactions) < 2 || b.Transactions[1].TxHash().String() != m.TxID || (step == "convert") != (len(b.Transactions) == 2) {
+			t.Fatalf("unexpected PWA template %s %d", step, len(b.Transactions))
+		}
+		for _, out := range b.Transactions[2:] {
+			if !contract.ResultTag(out) {
+				t.Fatal("unexpected non-contract result")
+			}
+		}
+		n.accept(t, ledger, b)
+		n.pool.RemoveTransaction(rows[0].Tx, false)
+		r.replay(t)
+		record, err := r.c.NativeTTransaction(ctx, m.TxID)
+		planOK(t, err)
+		if record.Block != n.tip() {
+			t.Fatal("wrong transaction height")
+		}
+		list, _, err := r.c.Markets(ctx, r.f.host, ticker)
+		planOK(t, err)
+		reply := map[string]string{"Action": step}
+		if step == "convert" {
+			gas, err := r.c.NativeTOutputs(ctx, addr, nil, 8)
+			planOK(t, err)
+			if gas.Next != nil || len(gas.Coins) != 1 || len(gas.Coins[0].Previous.Output.Assets) != 1 {
+				t.Fatal("missing independent T gas change")
+			}
+			change := gas.Coins[0].Previous.Output.Assets[0]
+			if change.Name.Ticker != "gas" || change.Amount.Value.Cmp(acctGas(17950)) != 0 {
+				t.Fatal("incorrect conversion or network fee")
+			}
+		}
+		if step == "ask" {
+			if len(list) != 2 || list[1].Order == "" || list[1].Amount != "800" || list[1].Mode != "" || list[1].Mine {
+				t.Fatal("wrong third-party view of the PWA sell order")
+			}
+			reply["Order"] = list[1].Order
+		} else if step == "convert" && len(list) != 0 || (step == "cancel" || step == "book") && len(list) != 1 {
+			t.Fatalf("wrong order state after %s", step)
+		}
+		if step == "pool" || step == "deposit" || step == "swapBuy" || step == "swapSell" || step == "withdraw" {
+			if len(list) != 2 || list[0].Template == list[1].Template {
+				t.Fatalf("expected one AMM and one limit book after %s", step)
+			}
+			for _, row := range list {
+				if row.Template != template.TemplateAMM {
+					continue
+				}
+				if row.Owned != "" || row.Mode != "" || row.Creator || row.Ticker != ticker {
+					t.Fatal("market reader confused two wallets")
+				}
+				if step == "deposit" && (!row.Ready || row.Reserve != "300" || row.Sats != "30000" || row.Shares == "") {
+					t.Fatalf("incorrect AMM liquidity %+v", row)
+				}
+				if step == "swapSell" && (row.Reserve != "283" || row.Sats != "31888") {
+					t.Fatalf("incorrect AMM reserves before withdrawal %+v", row)
+				}
+				if step == "withdraw" {
+					lp, err := snwire.MarketLock(lock, append([]byte{'M'}, payer.View[:]...))
+					planOK(t, err)
+					reply["PaidM"], reply["Custody"] = webWithdrawal(t, n, row, lp)
+				}
+				reply["Pool"] = row.Reserve
+				reply["Shares"] = row.Shares
+			}
+		}
+		t.Logf("desktop PWA %s S%d, %d market rows", step, n.tip().Height, len(list))
+		planOK(t, writer.Encode(reply))
+	}
+	return h
+}
+
+// The LP and deployer shares round separately, leaving one unit in custody.
+func webWithdrawal(t *testing.T, n *planNativeHost, row indexapi.MarketRow, lp []byte) (string, string) {
+	t.Helper()
+	pool, err := contract.DecodeContractAddress(row.Contract)
+	planOK(t, err)
+	ct, err := contract.ContractPkScript(pool)
+	planOK(t, err)
+	tip := n.tip()
+	block, err := n.node.BlockByHeight(int32(tip.Height))
+	planOK(t, err)
+	txs := block.MsgBlock().Transactions
+	if tip.Height != 42 || *block.Hash() != tip.Hash || len(txs) < 3 {
+		t.Fatal("unexpected withdrawal block")
+	}
+	var paid, held big.Int
+	for _, tx := range txs[2:] {
+		for _, out := range tx.TxOut {
+			for _, a := range out.Assets {
+				if a.Name.String() != "xap:f:"+row.Ticker {
+					continue
+				}
+				if a.Amount.Precision != 0 || a.Amount.Sign() <= 0 {
+					t.Fatal("invalid withdrawal amount")
+				}
+				switch {
+				case bytes.Equal(out.PkScript, lp):
+					paid.Add(&paid, a.Amount.Value)
+				case bytes.Equal(out.PkScript, ct):
+					held.Add(&held, a.Amount.Value)
+				default:
+					t.Fatal("unexpected withdrawal recipient")
+				}
+			}
+		}
+	}
+	if paid.Cmp(big.NewInt(282)) != 0 || held.Cmp(big.NewInt(1)) != 0 {
+		t.Fatalf("withdrawal M=%s CT=%s, want 282 and 1", &paid, &held)
+	}
+	return paid.String(), held.String()
+}
+
+// Reopen the browser while only the source debit exists. Recover the
+// original ordinal from confirmed activity and register once from there.
+func webCross(t *testing.T, r *planChainRun, addr string, h int, writer *json.Encoder, read func(string) webReply) int {
+	t.Helper()
+	ctx, n, c := t.Context(), r.native, r.c
+	script := acctScript(t, addr, &chaincfg.RegressionNetParams)
+	h++
+	coin := acctFundRecipient(t, r.f, addr, script, h, c)
+	var tx wire.MsgTx
+	planOK(t, tx.Deserialize(bytes.NewReader(coin.prev)))
+	op := wire.OutPoint{Hash: tx.TxHash(), Index: coin.vout}
+	planOK(t, writer.Encode(map[string]any{"Action": "cross", "To": r.f.addr, "Outpoint": op.String(), "Value": tx.TxOut[op.Index].Value}))
+	send := read("cross")
+	acctBlocks(t, r.f, 7)
+	h += 7
+	acctReady(t, r.f, c, int64(h))
+	src, err := c.BTCExport(ctx, send.TxID)
+	planOK(t, err)
+	if !src.Event.Result.Accepted() || src.Event.Block.Height != int64(h-6) || src.Event.Result.Fee.Cmp(acctGas(15+wantCrossFee)) != 0 || len(src.Body.Outputs) != 1 {
+		t.Fatal("incorrect browser cross debit")
+	}
+	dst := src.Body.Outputs[0]
+	if dst.SpendChain != envelope.PlanNative || !bytes.Equal(dst.PublicCondition, r.f.script) || len(dst.PublicAssets) != 1 || dst.PublicAssets[0].Ticker != "gas" || dst.PublicAssets[0].Amount.Cmp(acctGas(25)) != 0 {
+		t.Fatal("wrong SatoshiNet destination")
+	}
+	n.confirm(t, r.replay(t))
+	r.replay(t)
+	progress, err := c.TrackBTCExport(ctx, send.TxID, 0)
+	planOK(t, err)
+	if !progress.Mature || progress.Registration != nil || progress.Delivered() {
+		t.Fatal("source debit must await registration")
+	}
+	expected, err := progress.Anchor(0)
+	planOK(t, err)
+	count := n.submits.Load()
+	planOK(t, writer.Encode(map[string]any{"Action": "debited", "Anchor": expected.TxHash().String()}))
+	read("register")
+	rows := n.pool.TxDescs()
+	if n.submits.Load() != count+1 || len(rows) != 1 || *rows[0].Tx.Hash() != expected.TxHash() {
+		t.Fatal("expected a single original registration")
+	}
+	n.accept(t, r.replay(t), n.templates(t, n.pool)(expected))
+	n.pool.RemoveTransaction(rows[0].Tx, false)
+	r.replay(t)
+	credit, err := c.TrackBTCExport(ctx, send.TxID, 0)
+	planOK(t, err)
+	if !credit.Delivered() || credit.Native == nil || credit.Registration == nil || credit.Registration.TxID != expected.TxHash().String() || credit.Index != 0 {
+		t.Fatal("missing target credit")
+	}
+	planOK(t, writer.Encode(map[string]any{"Action": "credited"}))
+	read("tracked")
+	if n.submits.Load() != count+1 {
+		t.Fatal("receipt recovery sent the registration twice")
+	}
+	t.Logf("PWA restored BTC %d:0 after reload and delivered 25 T GAS to S%d", h-6, n.tip().Height)
+	return h
 }

@@ -8,7 +8,7 @@ if (buildDir && !path.isAbsolute(buildDir)) {
   throw new Error('SAT20_PWA_BUILD_DIR must be an absolute private directory')
 }
 const profile = process.argv[2] || 'production'
-if (!['production', 'root', 'skip-check', 'regtest'].includes(profile)) {
+if (!['production', 'root', 'skip-check', 'regtest', 'xap-testnet'].includes(profile)) {
   throw new Error(`Unsupported PWA build profile: ${profile}`)
 }
 
@@ -93,17 +93,19 @@ const main = async () => {
     const wasmDir = path.join(buildDir || root, 'public', 'wasm').replace(/\$/g, () => '$$')
     // The WASM loader must not accept a trust anchor supplied by a download
     // or a JavaScript payment request. Use the same local pin as Vite.
+    const xapTestnet = profile === 'xap-testnet'
+    const xapBuild = profile === 'regtest' || xapTestnet
     const localData = buildDir && fs.existsSync(path.join(buildDir, 'xap'))
-      ? path.join(buildDir, 'xap') : path.resolve(root, '../../xap-indexer/data')
+      ? path.join(buildDir, 'xap') : path.resolve(root, '../../xap-indexer/data', xapTestnet ? 'testnet' : '.')
     const pins = path.join(localData, 'plan/plan.json')
-    const proofs = profile === 'regtest' && fs.existsSync(pins)
+    const proofs = xapBuild && fs.existsSync(pins)
       ? JSON.parse(fs.readFileSync(pins, 'utf8')).Proofs ?? '' : ''
     if (typeof proofs !== 'string' || (proofs && !/^[a-f0-9]{64}$/.test(proofs))) {
       throw new Error('Invalid local XAP proof catalog pin')
     }
     await run('build wallet WASM', [
-      '-C', path.resolve(root, '../sdk/wasm'), profile === 'regtest' ? 'pwa-xap-wasm' : 'pwa-wallet-wasm', 'PWA_WASM_DIR=' + wasmDir,
-      ...(profile === 'regtest' ? ['XAP_PROOFS=' + proofs, 'XAP_PROOF_DIR=' + path.join(localData, 'plan/proofs').replace(/\$/g, () => '$$')] : []),
+      '-C', path.resolve(root, '../sdk/wasm'), xapTestnet ? 'pwa-xap-testnet' : xapBuild ? 'pwa-xap-wasm' : 'pwa-wallet-wasm', 'PWA_WASM_DIR=' + wasmDir,
+      ...(xapBuild ? ['XAP_PROOFS=' + proofs, 'XAP_PROOF_DIR=' + path.join(localData, 'plan/proofs').replace(/\$/g, () => '$$')] : []),
     ], process.env, 'make')
     await run('write version metadata', [path.join(root, 'scripts', 'write-version.cjs')])
     await run('write WASM integrity metadata', [path.join(root, 'scripts', 'write-integrity-manifest.cjs')])
@@ -113,7 +115,7 @@ const main = async () => {
     const buildEnv = profile === 'root'
       ? { ...process.env, VITE_PWA_BASE_PATH: '/' }
       : process.env
-    const modeArgs = profile === 'regtest' ? ['--mode', 'regtest'] : []
+    const modeArgs = xapBuild ? ['--mode', profile] : []
     await run('vite production build', [path.join(root, 'node_modules', 'vite', 'bin', 'vite.js'), 'build', ...modeArgs], buildEnv)
     writeStatus('PASSED', 0)
   } catch (error) {

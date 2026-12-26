@@ -15,10 +15,12 @@ wallet-wasm:
 	if command -v wasm-opt >/dev/null; then wasm-opt -Oz "$$WASM_DIR/sat20wallet.wasm" -o "$$WASM_DIR/sat20wallet.wasm" --enable-bulk-memory; fi
 	cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" "$$WASM_DIR/wasm_exec.js"
 
-.PHONY: pwa-xap-wasm
+.PHONY: pwa-xap-wasm pwa-xap-testnet
+pwa-xap-testnet: xap_network := ,xap_testnet
+pwa-xap-testnet: pwa-xap-wasm
 pwa-xap-wasm: xap_profile := yes
 pwa-xap-wasm: wallet_pin := -X github.com/sat20-labs/xaplib/txcore.webCatalog=$(XAP_PROOFS)
-pwa-xap-wasm: wallet_tags := pwa_wallet,xapnative,xap_plan_chain,xap_account_regtest,xap_rules_20261216
+pwa-xap-wasm: wallet_tags = pwa_wallet,xapnative,xap_plan_chain,xap_account_regtest,xap_rules_20261216$(xap_network)
 pwa-xap-wasm: pwa-wallet-wasm
 xap_profile := no
 wallet_tags := pwa_wallet

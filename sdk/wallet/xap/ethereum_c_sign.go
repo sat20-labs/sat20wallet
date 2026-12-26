@@ -11,7 +11,6 @@ import (
 	"math/big"
 	"reflect"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accounteth"
@@ -52,7 +51,7 @@ func (ETHCRequest) String() string   { return "<XAP C payment>" }
 func (ETHCRequest) GoString() string { return "<XAP C payment>" }
 
 func (q ETHCPayment) fullTarget() (*PersonalRecipient, uint32, error) {
-	return cFullTarget(q.ToF, q.ToBTCF, q.ToNativeF, uint32(envelope.Regtest), !q.FromC || q.remote() || q.ToM != nil || q.ToC != nil || q.ToT != ([20]byte{}))
+	return cFullTarget(q.ToF, q.ToBTCF, q.ToNativeF, envelope.PlanBTC, !q.FromC || q.remote() || q.ToM != nil || q.ToC != nil || q.ToT != ([20]byte{}))
 }
 
 func (q ETHCPayment) remote() bool {
@@ -74,7 +73,7 @@ func (q ETHCPayment) setTarget(ctx context.Context, c *IndexClient, s ethBasketS
 		if err := c.checkBTCInvoicePoint(ctx, s, *m); err != nil {
 			return from, err
 		}
-		row.MOutput, row.Destination, row.Recipient = true, uint32(envelope.Regtest), m.Invoice.View
+		row.MOutput, row.Destination, row.Recipient = true, envelope.PlanBTC, m.Invoice.View
 		row.To = hex.EncodeToString(envelope.AppendOutPoint(nil, m.Point))
 		return from, nil
 	}
@@ -88,7 +87,7 @@ func (q ETHCPayment) setTarget(ctx context.Context, c *IndexClient, s ethBasketS
 	if foreign && (q.ToC != nil || q.ToT != ([20]byte{}) ||
 		q.ToNativeC != nil && q.ToBTCC != nil ||
 		(q.ToBTCC != nil || q.ToNativeC != nil) && (q.Target != 0 || len(q.PkScript) != 0) ||
-		q.ToBTCC == nil && q.ToNativeC == nil && (q.Target != uint32(envelope.Regtest) && q.Target != account.PlanNativeChain || !txscript.IsPayToTaproot(q.PkScript))) {
+		q.ToBTCC == nil && q.ToNativeC == nil && (q.Target != envelope.PlanBTC && q.Target != account.PlanNativeChain || !txscript.IsPayToTaproot(q.PkScript))) {
 		return from, indexapi.ErrRequest
 	}
 
@@ -106,12 +105,12 @@ func (q ETHCPayment) setTarget(ctx context.Context, c *IndexClient, s ethBasketS
 			return from, err
 		}
 	} else if q.ToBTCC != nil {
-		dest, err := btcAccountRecipient(q.ToBTCC.Address, &chaincfg.RegressionNetParams)
+		dest, err := btcAccountRecipient(q.ToBTCC.Address, envelope.PlanBTCParams())
 		if err != nil {
 			return from, err
 		}
 		to = from
-		row.To, row.Destination = hex.EncodeToString(dest.PkScript), uint32(envelope.Regtest)
+		row.To, row.Destination = hex.EncodeToString(dest.PkScript), envelope.PlanBTC
 		row.ToC, row.Recipient, row.Invoice = true, q.ToBTCC.View, bytes.Clone(q.ToBTCC.Signature)
 	} else if foreign {
 		to = from

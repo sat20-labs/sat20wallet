@@ -35,6 +35,7 @@ type NativeMPayment struct {
 // view and payment keys as M. A single C source keeps C change.
 // Only change may fund an explicitly allocated private payment.
 type NativeMRequest struct {
+	market *marketAuth
 	// Destroy is an explicit local C/M debit, never a payment.
 	Destroy []txcore.SemiEntry `json:"-"`
 	Source  wire.OutPoint
@@ -180,8 +181,12 @@ func (c *IndexClient) buildNativeM(ctx context.Context, w *HostWallet, q NativeM
 	ops := append([]wire.OutPoint{q.Source}, q.MoreInputs...)
 	if src.Output.SAssets != nil || len(ops) > 1 || exit != nil {
 		// Reserve whole inputs, including assets due back as change.
-		points := make([]envelope.OutPoint, 0, len(ops))
-		for _, op := range ops {
+		reserved := ops
+		if q.market != nil && q.Gas != nil {
+			reserved = append(append(append([]wire.OutPoint(nil), ops...), *q.Gas), q.SatInputs...)
+		}
+		points := make([]envelope.OutPoint, 0, len(reserved))
+		for _, op := range reserved {
 			points = append(points, envelope.OutPoint{Hash: envelope.TxID(op.Hash), Index: op.Index})
 		}
 		hold, err := c.holds.claim(account.PlanNativeChain, points)
@@ -293,6 +298,16 @@ func (c *IndexClient) buildNativeM(ctx context.Context, w *HostWallet, q NativeM
 	if err != nil {
 		return nil, err
 	}
+	if m := q.market; m != nil {
+		if v.heads != m.heads || !private || burn || exit != nil || q.Gas == nil || q.SatFee != m.funding.Value || len(q.Additional) != 0 || q.ToT != w.Address() {
+			return nil, indexapi.ErrChanged
+		}
+		if sats == nil {
+			sats = &nativeSatFee{}
+		}
+		sats.paid -= m.funding.Value
+		sats.market = &m.marketFunding
+	}
 	p := c.semi
 	view := book.View
 	if !private {
@@ -377,6 +392,17 @@ func (c *IndexClient) buildNativeM(ctx context.Context, w *HostWallet, q NativeM
 	if e != nil {
 		return nil, e
 	}
+	if m := q.market; m != nil {
+		script, e := xwire.MarketCondition(append([]*wire.TxOut{m.funding}, m.payload...))
+		if e != nil {
+			return nil, e
+		}
+		recipients[0].PkScript = script
+		recipients[0].Opening.Assets = nil
+		for _, a := range m.funding.Assets {
+			recipients[0].Opening.Assets = append(recipients[0].Opening.Assets, txcore.SemiEntry{Name: a.Name, Amount: a.Amount.Value})
+		}
+	}
 	fixed := 0
 	if explicit {
 		fixed = len(targets)
@@ -384,6 +410,11 @@ func (c *IndexClient) buildNativeM(ctx context.Context, w *HostWallet, q NativeM
 	base, proof, err := assembleSemiPayment(modes.supported(), view, p.Slots(), p.Verifiers().PaymentVerifier, sources, gas, owner, recipients, keys.SenderRecovery, sats, fixed, burn)
 	if err != nil {
 		return nil, err
+	}
+	if q.market != nil {
+		if err = q.market.check(base, v, previous); err != nil {
+			return nil, err
+		}
 	}
 	return sign(base, proof)
 }

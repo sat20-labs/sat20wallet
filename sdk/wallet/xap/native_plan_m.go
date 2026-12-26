@@ -321,7 +321,7 @@ func (c *IndexClient) nativeAssetBook(v nativeTView, assets []account.Asset) (na
 	for _, a := range assets {
 		name := wire.AssetName{Protocol: "xap", Type: "f", Ticker: a.Terms.Ticker}
 		facts[name] = txscript.NativeXAPRegisteredAsset{Precision: a.Terms.Precision, Deployment: txscript.NativeXAPDeployment{
-			Chain: [2]byte{envelope.Bitcoin, envelope.Regtest}, HostTxID: a.TxID}}
+			Chain: [2]byte{envelope.Bitcoin, envelope.PlanNetwork}, HostTxID: a.TxID}}
 	}
 	if facts[wire.AssetName{Protocol: "xap", Type: "f", Ticker: "gas"}] != c.semi.Gas() {
 		return z, indexapi.ErrChanged
@@ -381,6 +381,9 @@ func (r *NativeTStatus) isCExitReturn(n uint32) bool {
 // signature and proof. Use the local registry for all recovered names.
 func openNativeM(book nativeBook, r *NativeTStatus, num uint32, keys *PersonalKeys) (txcore.SemiOpening, error) {
 	var z txcore.SemiOpening
+	if r.market != nil {
+		return r.marketOpening(num, keys)
+	}
 	if r.isFPaymentReturn(num) {
 		book.Height = r.Block.Height
 		return txcore.OpenFReturn(book.View, r.Outputs[0].Output, r.Outputs[1].Output, keys.ViewSecret, indexapi.MaxSignedTransactionBytes)

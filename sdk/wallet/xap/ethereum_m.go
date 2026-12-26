@@ -10,7 +10,6 @@ import (
 	"errors"
 	"math/big"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accountbtc"
@@ -141,7 +140,7 @@ func (c *IndexClient) prepareETHM(ctx context.Context, w *HostWallet, sys *m.Sna
 			return nil, err
 		}
 	} else if btc != nil {
-		out, err := btcAccountRecipient(btc.Address, &chaincfg.RegressionNetParams)
+		out, err := btcAccountRecipient(btc.Address, envelope.PlanBTCParams())
 		if err != nil {
 			return nil, err
 		}
@@ -468,7 +467,7 @@ func (d *ETHMDraft) recheck(ctx context.Context, w *HostWallet, c *IndexClient, 
 
 func (w *HostWallet) SignETHM(ctx context.Context, c *IndexClient, network EthereumNetwork, sys *m.SnapshotSystem, d *ETHMDraft, budget EthereumFeeBudget) (*SignedEthereumCarrier, error) {
 	if ctx == nil || c == nil || d == nil || len(d.data) == 0 || network.ChainID == nil ||
-		network.ChainID.Cmp(big.NewInt(1337)) != 0 || network.Genesis != d.quote.Genesis {
+		network.ChainID.Cmp(big.NewInt(envelope.PlanETHID)) != 0 || network.Genesis != d.quote.Genesis {
 		return nil, indexapi.ErrInstance
 	}
 	from, err := w.EthereumAddress()
@@ -507,7 +506,7 @@ func (w *HostWallet) SignETHM(ctx context.Context, c *IndexClient, network Ether
 		}
 		f := p.HostFees
 		bal, ok := new(big.Int).SetString(f.BalanceWei, 10)
-		if !ok || f.ChainID != "1337" || f.From != d.quote.From || f.Nonce != d.quote.Nonce || bal.Cmp(maxFee) < 0 {
+		if !ok || f.ChainID != big.NewInt(envelope.PlanETHID).String() || f.From != d.quote.From || f.Nonce != d.quote.Nonce || bal.Cmp(maxFee) < 0 {
 			return indexapi.ErrChanged
 		}
 		if pinned == nil {

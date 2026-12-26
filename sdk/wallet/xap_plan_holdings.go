@@ -38,8 +38,8 @@ type XAPTAccount struct {
 // an ETH signing key on Bitcoin, or a prior scan of encrypted baskets.
 func (p *Manager) XAPTHoldings(ctx context.Context, chain uint32, instance string) (XAPTAccount, error) {
 	var zero XAPTAccount
-	const native = uint32(envelope.SatoshiNet)<<8 | uint32(envelope.Regtest)
-	if ctx == nil || chain != uint32(envelope.Regtest) && chain != accounteth.Chain && chain != native {
+	const native = envelope.PlanNative
+	if ctx == nil || chain != envelope.PlanBTC && chain != accounteth.Chain && chain != native {
 		return zero, indexapi.ErrRequest
 	}
 	session, err := p.planSession(instance)
@@ -99,7 +99,7 @@ func (p *Manager) loadTHoldings(ctx context.Context, chain uint32, session *xapS
 		switch chain {
 		case accounteth.Chain:
 			err = out.readETH(ctx, c)
-		case uint32(envelope.SatoshiNet)<<8 | uint32(envelope.Regtest):
+		case envelope.PlanNative:
 			err = out.readNative(ctx, c)
 		default:
 			err = out.readBTC(ctx, c)

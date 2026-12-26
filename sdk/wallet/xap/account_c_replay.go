@@ -125,7 +125,7 @@ func (c *IndexClient) loadCCredits(ctx context.Context, r *cReplay, view nativeT
 		return err
 	}
 	view.native.Universe = s.Rules.Bitcoin.Universe
-	view.native.ExecChain = [2]byte{envelope.SatoshiNet, envelope.Regtest}
+	view.native.ExecChain = [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}
 	for _, receipt := range rows {
 		if receipt.SourceChain == 0 {
 			status, err := c.nativeExit(ctx, view, receipt, chain, owner)

@@ -112,6 +112,32 @@ func TestAccountPlanRoundTrip(t *testing.T) {
 	}
 	checkSource(r.c)
 	var ids [2]string
+	checkTasks := func(run *planChainRun, txid string, registered int) {
+		t.Helper()
+		before := run.native.submits.Load()
+		rows, err := run.c.ReadActivity(ctx, r.f.host, accounteth.Chain)
+		planOK(t, err)
+		next := 0
+		for _, a := range rows {
+			if a.TxID != "0x"+txid {
+				continue
+			}
+			if next >= len(ids) || a.Index == nil || *a.Index != uint32(next) || a.Destination != instr.Exports[next].SpendChain {
+				t.Fatalf("wrong recovered ETH item %+v", a)
+			}
+			if next < registered {
+				if a.Anchor != ids[next] || a.State != "delivered" {
+					t.Fatalf("lost ETH confirmation %+v", a)
+				}
+			} else if a.Anchor != "" || a.State != "unregistered" {
+				t.Fatalf("unexpected ETH registration %+v", a)
+			}
+			next++
+		}
+		if next != 2 || run.native.submits.Load() != before {
+			t.Fatal("ETH history must find both items without submitting")
+		}
+	}
 	var op wire.OutPoint
 	for i := range ids {
 		var received xap.ETHDepositPage
@@ -138,6 +164,7 @@ func TestAccountPlanRoundTrip(t *testing.T) {
 			!slices.Equal(sent.Rows[0].Unregistered(), []uint32{0, 1}[i:]) {
 			t.Fatal("sender recovery disagrees with target or changed an unregistered ordinal")
 		}
+		checkTasks(r, host, i)
 		tx, err := src.Anchor(uint32(i))
 		planOK(t, err)
 		ids[i] = tx.TxHash().String()
@@ -380,6 +407,8 @@ func TestAccountPlanRoundTrip(t *testing.T) {
 			len(first.Rows[0].Receipts) != 2 || len(first.Rows[0].Unregistered()) != 0 {
 			t.Fatal("sender replay lost an ETH settlement")
 		}
+		checkTasks(run, host, 2)
+		checkTasks(run, after, 0)
 		middle, err := run.c.ETHExportHistory(ctx, sender, first.Next, 1)
 		planOK(t, err)
 		if middle.Heads != first.Heads || middle.Next == nil || len(middle.Rows) != 0 {
@@ -410,6 +439,7 @@ func TestAccountPlanRoundTrip(t *testing.T) {
 			t.Fatal("resuming after deployment evidence changed a balance or charged the wrong fees")
 		}
 	}
+	checkPlanProjection(t, r.native)
 }
 
 // Replace both E and the block containing the spend, keeping the same

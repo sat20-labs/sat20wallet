@@ -5,11 +5,12 @@ package xap
 import (
 	"context"
 	"encoding/hex"
+	"github.com/sat20-labs/xaplib/envelope"
 	"io/fs"
 	"slices"
 
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/txcore"
@@ -28,8 +29,8 @@ type BTCReviewPlan struct {
 // Before proving, the live snapshot must still match them and the local pin.
 func (c *IndexClient) PrepareBTCReview(ctx context.Context, b *PlanBalance, pin [32]byte, files fs.FS, relation string) (*BTCReviewPlan, error) {
 	if c == nil || b == nil || len(b.registry) == 0 || b.Status.Instance != c.instance || !b.Status.Ready ||
-		b.Status.Rules.BasketKey == "" || b.Status.Genesis != chaincfg.RegressionNetParams.GenesisHash.String() ||
-		checkBTCAccountNetwork(&chaincfg.RegressionNetParams, b.Status.Rules.Bitcoin) != nil {
+		b.Status.Rules.BasketKey == "" || b.Status.Genesis != envelope.PlanBTCParams().GenesisHash.String() ||
+		checkBTCAccountNetwork(envelope.PlanBTCParams(), b.Status.Rules.Bitcoin) != nil {
 		return nil, indexapi.ErrInstance
 	}
 	client, keys, err := c.bindAccountPlan(ctx, b.Status, func() (*txcore.PlanKeys, error) {
@@ -53,7 +54,7 @@ func (r *BTCReviewPlan) Send(ctx context.Context, w *HostWallet, q BTCBasketRequ
 		q.Mint || len(q.Debit)+len(q.Destroy)+len(q.Funding) != 0 || q.DebitC != nil || (len(q.Points) == 0) == (len(q.FPoints) == 0) {
 		return "", z, indexapi.ErrRequest
 	}
-	script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+	script, err := btcWalletScript(w, envelope.PlanBTCParams())
 	if err != nil {
 		return "", z, err
 	}

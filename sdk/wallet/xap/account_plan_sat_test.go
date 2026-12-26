@@ -35,6 +35,11 @@ import (
 // L1 adapter serves one confirmed Core UTXO and its original transaction.
 func planSatFunding(t *testing.T, r *planChainRun) wire.OutPoint {
 	t.Helper()
+	return planSatFundingAt(t, r, r.f.script, 116)
+}
+
+func planSatFundingAt(t *testing.T, r *planChainRun, dest []byte, height int) wire.OutPoint {
+	t.Helper()
 	ctx, n, f := t.Context(), r.native, r.f
 	dir := t.TempDir()
 	helper := filepath.Join(dir, "tx-helper")
@@ -58,7 +63,7 @@ func planSatFunding(t *testing.T, r *planChainRun) wire.OutPoint {
 	if info["genesis"] != chaincfg.RegressionNetParams.GenesisHash.String() || info["bootstrap_pubkey"] != l1.GetBootstrapPubKey() || len(script) == 0 {
 		t.Fatal("wrong local funding identity")
 	}
-	locked := acctFundRecipient(t, f, info["locked_address"], script, 116, r.c)
+	locked := acctFundRecipient(t, f, info["locked_address"], script, height, r.c)
 	var parent btcwire.MsgTx
 	planOK(t, parent.Deserialize(bytes.NewReader(locked.prev)))
 	host := parent.TxHash().String()
@@ -122,9 +127,9 @@ func planSatFunding(t *testing.T, r *planChainRun) wire.OutPoint {
 	_, err = anchortx.CheckAnchorTxValid(anchor, true, false)
 	planOK(t, err)
 	n.confirm(t, r.replay(t), anchor)
-	pay := makeTx("pay.bin", "-mode", "spend", "-input", filepath.Join(dir, "anchor.bin"), "-destination-script", hex.EncodeToString(f.script))
+	pay := makeTx("pay.bin", "-mode", "spend", "-input", filepath.Join(dir, "anchor.bin"), "-destination-script", hex.EncodeToString(dest))
 	if len(pay.TxIn) != 1 || pay.TxIn[0].PreviousOutPoint.Hash != anchor.TxHash() || len(pay.TxOut) != 2 || pay.TxOut[1].Value != 999000 ||
-		!bytes.Equal(pay.TxOut[1].PkScript, f.script) || !txscript.PlanSat(pay.TxOut[1]) {
+		!bytes.Equal(pay.TxOut[1].PkScript, dest) || !txscript.PlanSat(pay.TxOut[1]) {
 		t.Fatal("unexpected warm-up payment")
 	}
 	p := r.replay(t)

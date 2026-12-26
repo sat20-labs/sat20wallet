@@ -25,6 +25,7 @@ import (
 // One scheduled Bootstrap in this disposable network. The follower gets
 // only its public identity and advances its own sorter from accepted blocks.
 type planPOS struct {
+	market *planMarketNode
 	key    *btcec.PrivateKey
 	pub    string
 	seq    *sncommon.MiningSequenceMgr
@@ -121,6 +122,9 @@ func (n *planNativeHost) advanceSorter(t *testing.T, h int32) {
 	}
 	planOK(t, p.seq.MoveMiningAddr(int(h), addr))
 	p.height, p.hash = int(h), *stored.Hash()
+	if p.market != nil {
+		p.market.record(t, n.node, block, int64(h))
+	}
 }
 
 func (n *planNativeHost) refuseApproval(t *testing.T, proposal *wire.MsgBlock, want func(error) bool) {
@@ -215,7 +219,7 @@ func (n *planNativeHost) templates(t *testing.T, pool *mempool.TxPool) func(...*
 
 func (n *planNativeHost) templateFee(t *testing.T, pool *mempool.TxPool, sats int64) func(...*wire.MsgTx) *wire.MsgBlock {
 	t.Helper()
-	g, err := mining.NewPlanTestGenerator(n.node, pool, n.pos.sign)
+	g, err := mining.NewPlanTestGenerator(n.node, pool, n.pos.sign, n.pos.market.builder())
 	planOK(t, err)
 	return func(want ...*wire.MsgTx) *wire.MsgBlock {
 		t.Helper()

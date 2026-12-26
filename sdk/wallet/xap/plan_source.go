@@ -25,7 +25,7 @@ func (c *IndexClient) PlanProgress(ctx context.Context) (indexapi.PlanProgress, 
 	if err := c.call(ctx, indexapi.PlanProgressPath, nil, &out); err != nil {
 		return z, err
 	}
-	if out.Instance != c.instance || out.HostQuery.Validate() != nil || out.Chain != uint32(envelope.Regtest) {
+	if out.Instance != c.instance || out.HostQuery.Validate() != nil || out.Chain != envelope.PlanBTC {
 		return z, indexapi.ErrInstance
 	}
 	if out.Ready != (out.Reason == "") {

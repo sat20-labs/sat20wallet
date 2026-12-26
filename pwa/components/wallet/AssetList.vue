@@ -3,7 +3,7 @@
 
     <Tabs defaultValue="l1" v-model="selectedChain" @update:model-value="handleTabChange" class="w-full">
       <TabsList
-        :class="isRegtestBuild ? 'grid-cols-4' : 'grid-cols-3'"
+        :class="showEthereum ? 'grid-cols-4' : 'grid-cols-3'"
         class="mb-4 grid w-full bg-zinc-700/90"
       >
         <TabsTrigger value="l1" class="px-0 text-xs">
@@ -29,7 +29,7 @@
             <span>SatoshiNet</span>
           </span>
         </TabsTrigger>
-        <TabsTrigger v-if="isRegtestBuild" value="eth" class="px-0 text-xs">
+        <TabsTrigger v-if="showEthereum" value="eth" class="px-0 text-xs">
           <span class="flex flex-col items-center gap-0.5">
             <Icon icon="cryptocurrency:eth" class="size-4" aria-hidden="true" />
             Ethereum
@@ -55,12 +55,12 @@
           @lock="handleLock" @send="handleSend" @withdraw="handleWithdraw"
           @refresh="refreshL2Assets" />
       </TabsContent>
-      <TabsContent v-if="isRegtestBuild" value="eth">
+      <TabsContent v-if="showEthereum" value="eth">
         <EthereumCard v-if="selectedChain === 'eth'" :key="assetScope()" />
       </TabsContent>
     </Tabs>
     <XAPAssets v-if="showXAP && selectedChain !== 'channel'" :key="assetScope()"
-      :chain="selectedChain === 'eth' ? 514 : selectedChain === 'l2' ? 258 : 2" />
+      :chain="selectedChain === 'eth' ? xapETH : selectedChain === 'l2' ? xapSN : xapBTC" />
 
     <!-- Asset Operation Dialog -->
     <AssetOperationDialog v-if="selectedChain !== 'eth'" v-model:open="showDialog" :title="translatedOperationTitle"
@@ -113,7 +113,7 @@
 <script setup lang="ts">
 import EthereumCard from './EthereumCard.vue'
 import XAPAssets from './XAPAssets.vue'
-import { isRegtestBuild } from '@/utils/networkMode'
+import { xapEnabled, xapETH, xapSN, xapBTC } from '@/utils/networkMode'
 import { ref, computed, watch } from 'vue'
 import { Icon } from '@iconify/vue'
 import { Label } from '@/components/ui/label'
@@ -190,7 +190,8 @@ const refreshL2Assets = () => {
 }
 
 // 状态管理
-const showXAP = isRegtestBuild && !!__XAP_DEV_INSTANCE__
+const showEthereum = computed(() => xapEnabled(walletStore.network))
+const showXAP = computed(() => showEthereum.value && !!__XAP_DEV_INSTANCE__)
 type ChainType = 'l1' | 'channel' | 'l2' | 'eth'
 
 const selectedChain = ref<ChainType>('l1')

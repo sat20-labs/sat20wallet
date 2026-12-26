@@ -17,7 +17,7 @@ import (
 // txid with ETHTransaction after submission, including an unknown reply.
 func (c *IndexClient) BroadcastETHAccount(ctx context.Context, network EthereumNetwork, signed *SignedEthereumCarrier) (indexapi.BroadcastResponse, error) {
 	var z indexapi.BroadcastResponse
-	if network.ChainID == nil || network.ChainID.Cmp(big.NewInt(1337)) != 0 || !ethCarrierGenesis(network.Genesis) {
+	if network.ChainID == nil || network.ChainID.Cmp(big.NewInt(envelope.PlanETHID)) != 0 || !ethCarrierGenesis(network.Genesis) {
 		return z, indexapi.ErrInstance
 	}
 	raw, id, err := submissionBytes(accounteth.Chain, signed)

@@ -10,7 +10,6 @@ import (
 	"math/big"
 	"reflect"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accounteth"
@@ -84,7 +83,7 @@ func (c *IndexClient) basketSession(ctx context.Context, w *HostWallet) (btcBask
 	if w == nil || nilWallet(w.backend) {
 		return z, indexapi.ErrRequest
 	}
-	script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+	script, err := btcWalletScript(w, envelope.PlanBTCParams())
 	if err != nil {
 		return z, err
 	}
@@ -97,8 +96,8 @@ func (c *IndexClient) btcBasketAt(ctx context.Context, script []byte) (btcBasket
 	if err != nil {
 		return z, err
 	}
-	if s.Rules.BasketKey == "" || s.Genesis != chaincfg.RegressionNetParams.GenesisHash.String() ||
-		checkBTCAccountNetwork(&chaincfg.RegressionNetParams, s.Rules.Bitcoin) != nil {
+	if s.Rules.BasketKey == "" || s.Genesis != envelope.PlanBTCParams().GenesisHash.String() ||
+		checkBTCAccountNetwork(envelope.PlanBTCParams(), s.Rules.Bitcoin) != nil {
 		return z, indexapi.ErrUnsupported
 	}
 	q.Limit = 1
@@ -297,7 +296,7 @@ func (c *IndexClient) checkBTCTarget(ctx context.Context, s indexapi.AccountStat
 func checkRoutedCM(v txcore.View, p txcore.SemiPrevious, src *txcore.NativeCSource) error {
 	st := src.Statement
 	dep, ok := v.NativeDeployments[src.Ticker]
-	if !ok || dep.HostChain != uint32(envelope.Regtest) || dep.HostTxID != hex.EncodeToString(st.Deployment[:]) ||
+	if !ok || dep.HostChain != envelope.PlanBTC || dep.HostTxID != hex.EncodeToString(st.Deployment[:]) ||
 		v.NativeAssets[src.Ticker].Precision != st.Precision || src.Ordinal != p.Num || st.Context != p.Context ||
 		st.Semi == nil || st.Semi.Destination != v.Context.Chain || st.Semi.Ticker != src.Ticker || src.Receipt.Semi == nil ||
 		src.Receipt.Semi.Commitment != p.Output.Commitment {
@@ -394,7 +393,7 @@ func (c *IndexClient) ViewBTCBaskets(ctx context.Context, address string, keys *
 		return z, err
 	}
 	defer view.Clear()
-	to, err := btcAccountRecipient(address, &chaincfg.RegressionNetParams)
+	to, err := btcAccountRecipient(address, envelope.PlanBTCParams())
 	if err != nil {
 		return z, err
 	}

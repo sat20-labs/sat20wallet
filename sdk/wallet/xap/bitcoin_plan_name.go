@@ -5,7 +5,6 @@ package xap
 import (
 	"context"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accountbtc"
 	"github.com/sat20-labs/xaplib/asset"
@@ -37,7 +36,7 @@ func (w *HostWallet) signBTCName(ctx envelope.Context, issuer string, t asset.Pu
 	if w == nil || nilWallet(w.backend) || len(w.publicKey) != 33 {
 		return nil, indexapi.ErrRequest
 	}
-	dest, err := btcAccountRecipient(issuer, &chaincfg.RegressionNetParams)
+	dest, err := btcAccountRecipient(issuer, envelope.PlanBTCParams())
 	if err != nil {
 		return nil, err
 	}

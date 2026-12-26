@@ -5,10 +5,10 @@ package xap
 import (
 	"context"
 	"encoding/hex"
+	"github.com/sat20-labs/xaplib/envelope"
 	"math/big"
 	"slices"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/indexapi"
 	m "github.com/sat20-labs/xaplib/research/maccountproto_20261211"
@@ -98,7 +98,7 @@ func (c *IndexClient) OfferBTCJoint(ctx context.Context, w *HostWallet, s *m.Sna
 	if !status.Ready || status.Instance != a.instance || status.Rules.MProfile != s.Profile() {
 		return nil, indexapi.ErrInstance
 	}
-	script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+	script, err := btcWalletScript(w, envelope.PlanBTCParams())
 	if err != nil || hex.EncodeToString(script) != a.owner {
 		return nil, indexapi.ErrRequest
 	}
@@ -193,7 +193,7 @@ func (r BTCJointRequest) assemble(offers []*BTCJointOffer, outputs [][]BTCJointA
 				return z, indexapi.ErrInstance
 			}
 			row := p.row
-			out, err := btcAccountRecipient(f.Address, &chaincfg.RegressionNetParams)
+			out, err := btcAccountRecipient(f.Address, envelope.PlanBTCParams())
 			if err != nil || row.Count != f.Count || hex.EncodeToString(out.PkScript) != row.Owner {
 				return z, indexapi.ErrRequest
 			}

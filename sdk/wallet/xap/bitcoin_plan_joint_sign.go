@@ -5,9 +5,9 @@ package xap
 import (
 	"context"
 	"encoding/hex"
+	"github.com/sat20-labs/xaplib/envelope"
 	"reflect"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/accountbtc"
 	"github.com/sat20-labs/xaplib/indexapi"
 	m "github.com/sat20-labs/xaplib/research/maccountproto_20261211"
@@ -101,7 +101,7 @@ func (c *IndexClient) SignBTCJoint(ctx context.Context, w *HostWallet, d *BTCJoi
 	if expected.tx.TxHash() != d.draft.tx.TxHash() || !reflect.DeepEqual(expected.fund.outs, d.draft.fund.outs) {
 		return indexapi.ErrRequest
 	}
-	script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+	script, err := btcWalletScript(w, envelope.PlanBTCParams())
 	if err != nil {
 		return err
 	}

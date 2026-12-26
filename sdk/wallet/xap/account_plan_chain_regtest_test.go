@@ -337,6 +337,9 @@ func (n *planNativeHost) openPlanNode(t *testing.T, db database.DB) {
 			pos.bind(t, &params)
 		}
 		cfg.AssetIndexReadiness = pos
+		if pos.market != nil {
+			pos.market.configure(t, &cfg)
+		}
 	}
 	cfg.XAPPlan = &sn.PlanSource{ConfigID: n.configID, Chains: n.chains, Current: n.ready, PoolOwner: n.poolOwner,
 		FeeCut: func(ctx context.Context, head indexapi.Frontier, q indexapi.ExternalCut) (indexapi.CutFacts, error) {
@@ -524,6 +527,9 @@ func (n *planNativeHost) candidateFee(t *testing.T, p *state.ETHLedger, fee int6
 	leaves := make([]*btcutil.Tx, len(txs))
 	for j, member := range txs {
 		leaves[j] = btcutil.NewTx(member)
+	}
+	if n.pos != nil && n.pos.market != nil && n.node.ChainParams().POSV2Active(height) {
+		n.pos.market.commit(t, n, leaves, height)
 	}
 	if n.node.ChainParams().POSV2Active(height) || slices.ContainsFunc(more, (*wire.MsgTx).HasWitness) {
 		mining.AddWitnessCommitment(leaves[0], leaves)

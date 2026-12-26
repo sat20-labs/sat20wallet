@@ -5,7 +5,7 @@ import (
 	"context"
 
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/txscript"
 	snwire "github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/envelope"
@@ -19,10 +19,10 @@ import (
 func (c *IndexClient) BTCAddress(ctx context.Context, q indexapi.Query, chain uint32,
 	address string, limit int, after *indexapi.BTCAddressCursor) (indexapi.BTCAddressResponse, error) {
 	var out indexapi.BTCAddressResponse
-	if chain != uint32(envelope.Bitcoin)<<8|uint32(envelope.Regtest) {
+	if chain != envelope.PlanBTC {
 		return out, indexapi.ErrUnsupported
 	}
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	addr, err := btcutil.DecodeAddress(address, net)
 	if err != nil || !addr.IsForNet(net) {
 		return out, indexapi.ErrRequest

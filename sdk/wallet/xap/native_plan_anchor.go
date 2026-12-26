@@ -7,7 +7,6 @@ import (
 	"context"
 	"slices"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	sncommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -73,7 +72,7 @@ func (c *IndexClient) checkAnchor(ctx context.Context, v nativeTView, tx *wire.M
 			if err != nil {
 				return err
 			}
-			_, addresses, _, err := txscript.ExtractPkScriptAddrs(script, &chaincfg.RegressionNetParams)
+			_, addresses, _, err := txscript.ExtractPkScriptAddrs(script, envelope.PlanBTCParams())
 			if err != nil || len(addresses) != 1 {
 				return indexapi.ErrChanged
 			}
@@ -128,7 +127,7 @@ func (c *IndexClient) checkAnchor(ctx context.Context, v nativeTView, tx *wire.M
 // TrackBTCAnchor uses R only. A lost submission reply never triggers
 // another submission. Check the pool bytes or the actual inclusion path.
 func (c *IndexClient) TrackBTCAnchor(ctx context.Context, id string) (AnchorProgress, error) {
-	return c.trackAnchor(ctx, id, uint32(envelope.Regtest))
+	return c.trackAnchor(ctx, id, envelope.PlanBTC)
 }
 
 func (c *IndexClient) TrackETHAnchor(ctx context.Context, id string) (AnchorProgress, error) {
@@ -192,7 +191,7 @@ func (c *IndexClient) trackAnchor(ctx context.Context, id string, chain uint32) 
 // BroadcastBTCAnchor sends the caller's exact registration once. Admission
 // can precede maturity. Only a native block confirms the registration.
 func (c *IndexClient) BroadcastBTCAnchor(ctx context.Context, tx *wire.MsgTx) (indexapi.BroadcastResponse, error) {
-	return c.broadcastAnchor(ctx, tx, uint32(envelope.Regtest))
+	return c.broadcastAnchor(ctx, tx, envelope.PlanBTC)
 }
 
 func (c *IndexClient) BroadcastETHAnchor(ctx context.Context, tx *wire.MsgTx) (indexapi.BroadcastResponse, error) {

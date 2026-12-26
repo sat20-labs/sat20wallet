@@ -6,8 +6,6 @@ import (
 	"context"
 	"math/big"
 
-	"github.com/btcsuite/btcd/chaincfg"
-
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -38,11 +36,11 @@ func (c *IndexClient) SignNativeBasketToBTC(ctx context.Context, w *HostWallet, 
 	if !c.semi.UsesBaskets() {
 		return nil, indexapi.ErrUnsupported
 	}
-	recipient, err := btcAccountRecipient(to.Invoice.Address, &chaincfg.RegressionNetParams)
+	recipient, err := btcAccountRecipient(to.Invoice.Address, envelope.PlanBTCParams())
 	if err != nil {
 		return nil, err
 	}
-	x := nativeExit{pay: pay, dest: uint32(envelope.Regtest), condition: recipient.PkScript, view: to.Invoice.View, auth: to.Invoice.Signature, btc: &to}
+	x := nativeExit{pay: pay, dest: envelope.PlanBTC, condition: recipient.PkScript, view: to.Invoice.View, auth: to.Invoice.Signature, btc: &to}
 	return c.signNativeM(ctx, w, NativeMRequest{Source: source}, &x)
 }
 
@@ -54,11 +52,11 @@ func (c *IndexClient) SignNativeToBTCC(ctx context.Context, w *HostWallet, p *tx
 	if p == nil {
 		return nil, indexapi.ErrRequest
 	}
-	recipient, err := btcAccountRecipient(to.Address, &chaincfg.RegressionNetParams)
+	recipient, err := btcAccountRecipient(to.Address, envelope.PlanBTCParams())
 	if err != nil {
 		return nil, err
 	}
-	x := nativeExit{credit: p, pay: pay, dest: uint32(envelope.Regtest), condition: recipient.PkScript, view: to.View, auth: to.Signature}
+	x := nativeExit{credit: p, pay: pay, dest: envelope.PlanBTC, condition: recipient.PkScript, view: to.View, auth: to.Signature}
 	return c.signNativeM(ctx, w, NativeMRequest{Source: source}, &x)
 }
 
@@ -81,11 +79,11 @@ func (c *IndexClient) SignNativeCreditExit(ctx context.Context, w *HostWallet, p
 	}
 	x := nativeExit{credit: p, jointC: p == nil, pay: []txcore.SemiEntry{pay}}
 	if btc != nil {
-		recipient, e := btcAccountRecipient(btc.Address, &chaincfg.RegressionNetParams)
+		recipient, e := btcAccountRecipient(btc.Address, envelope.PlanBTCParams())
 		if e != nil {
 			return nil, e
 		}
-		x.dest, x.condition, x.view, x.auth = uint32(envelope.Regtest), recipient.PkScript, btc.View, btc.Signature
+		x.dest, x.condition, x.view, x.auth = envelope.PlanBTC, recipient.PkScript, btc.View, btc.Signature
 	} else {
 		lock, e := txcore.EncodeEthereumEOACondition(accounteth.Chain, eth.Address)
 		if e != nil {
@@ -121,11 +119,11 @@ func (c *IndexClient) SignNativeExit(ctx context.Context, w *HostWallet, sources
 		x.toT = true
 		x.dest, x.condition, err = xwire.ParseXAPDescendD3(route)
 	case len(route) == 0 && btc != nil && eth == nil:
-		recipient, e := btcAccountRecipient(btc.Invoice.Address, &chaincfg.RegressionNetParams)
+		recipient, e := btcAccountRecipient(btc.Invoice.Address, envelope.PlanBTCParams())
 		if e != nil {
 			return nil, e
 		}
-		x.dest, x.condition, x.view, x.auth, x.btc = uint32(envelope.Regtest), recipient.PkScript, btc.Invoice.View, btc.Invoice.Signature, btc
+		x.dest, x.condition, x.view, x.auth, x.btc = envelope.PlanBTC, recipient.PkScript, btc.Invoice.View, btc.Invoice.Signature, btc
 	case len(route) == 0 && btc == nil && eth != nil:
 		x.dest, x.view, x.auth = accounteth.Chain, eth.View, eth.Signature
 		x.condition, err = txcore.EncodeEthereumEOACondition(x.dest, eth.Address)

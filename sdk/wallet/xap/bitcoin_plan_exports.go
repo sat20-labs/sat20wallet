@@ -33,9 +33,10 @@ func unregisteredExports(body txcore.TieredTransfer, receipts []indexapi.PlanRec
 }
 
 type BTCExportPage struct {
-	Heads accounteth.Heads
-	Rows  []BTCExportStatus
-	Next  *BTCExportCursor
+	Events []indexapi.AccountEvent
+	Heads  accounteth.Heads
+	Rows   []BTCExportStatus
+	Next   *BTCExportCursor
 }
 
 type BTCExportCursor struct {
@@ -80,7 +81,7 @@ func (c *IndexClient) BTCExportHistory(ctx context.Context, address string, afte
 	if len(page.Events) == 0 && (page.Next != "" || after != nil) {
 		return z, indexapi.ErrChanged
 	}
-	out := BTCExportPage{Heads: heads}
+	out := BTCExportPage{Heads: heads, Events: page.Events}
 	for _, e := range page.Events {
 		if e.Block.Height < cur.block.Height || e.Block.Height == cur.block.Height &&
 			(e.Block != cur.block || e.Position <= cur.position) {

@@ -18,7 +18,7 @@ import (
 
 func validRuneRow(q indexapi.AccountQuery, ticker string, a *account.Asset) bool {
 	id, ok := asset.RuneID(ticker)
-	return ok && q.Chain == uint32(envelope.Regtest) && id.Block <= uint64(q.Head.Height) &&
+	return ok && q.Chain == envelope.PlanBTC && id.Block <= uint64(q.Head.Height) &&
 		(a == nil || a.Terms.Ticker == ticker && a.ValidRune(q.Chain))
 }
 

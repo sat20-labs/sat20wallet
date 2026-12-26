@@ -19,7 +19,7 @@ import (
 // commitment does not carry chain IDs. Pin the configured order separately
 // from the heights supplied by the service.
 func checkNativeBase(s indexapi.AccountStatus, p indexapi.PlanViewPage) error {
-	genesis := chaincfg.RegressionNetParams.GenesisHash
+	genesis := chaincfg.XAPParams().GenesisHash
 	if genesis == nil || p.Base.Height != 0 || p.Base.Hash != *genesis || len(s.Rules.Enabled) != 2 ||
 		!s.Rules.Enabled[s.Chain] || !s.Rules.Enabled[accounteth.Chain] ||
 		!slices.Equal(p.Chains, []chainview.Activation{{Chain: s.Chain, Start: s.Rules.NativeStart}, {Chain: accounteth.Chain, Start: s.Rules.NativeStart}}) {

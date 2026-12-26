@@ -1,6 +1,6 @@
 <template>
   <div class="border-t pt-2 text-sm">
-    <Button v-if="!mode" variant="ghost" size="sm" @click="select(chain === 2 ? 'mint' : 'reveal')">
+    <Button v-if="!mode" variant="ghost" size="sm" @click="select(chain === xapBTC ? 'mint' : 'reveal')">
       {{ t('xapManage.manage') }}
     </Button>
     <form v-else class="space-y-3" @submit.prevent="run">
@@ -81,6 +81,7 @@
 </template>
 
 <script setup lang="ts">
+import { xapBTC } from '@/utils/networkMode'
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Button } from '@/components/ui/button'
@@ -92,7 +93,7 @@ type Mode = AssetAction['action'] | 'reveal' | 'verify'
 const props = defineProps<{ chain: number; address: string; holdings: XAPTAccount['assets']; proofs: boolean }>()
 const emit = defineEmits<{ submitted: [DevPaymentView] }>()
 const { t } = useI18n()
-const actions = computed(() => [...(props.chain === 2 ? ['mint', 'deploy', 'burn'] : []), ...(props.proofs ? ['reveal', 'verify'] : [])])
+const actions = computed(() => [...(props.chain === xapBTC ? ['mint', 'deploy', 'burn'] : []), ...(props.proofs ? ['reveal', 'verify'] : [])])
 const mode = ref<Mode>()
 const locked = ref(false)
 const issue = ref('')

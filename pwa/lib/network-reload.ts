@@ -4,7 +4,7 @@ import { beginWalletIdentityTransition, getWalletIdentityState } from './identit
 import { isWalletSessionUnlocked, setWalletRuntimeUnlocked, setWalletSessionUnlocked } from './walletSession'
 import { walletStorage } from './walletStorage'
 import walletManager from '@/utils/sat20'
-import { isRegtestBuild } from '@/utils/networkMode'
+import { isXapBuild } from '@/utils/networkMode'
 
 let selectionPending = false
 let reloadTask: Promise<void> | undefined
@@ -34,7 +34,7 @@ export const finishNetworkReload = (): Promise<void> => {
 }
 
 export const selectWalletNetwork = async (network: Network): Promise<boolean> => {
-  if (isRegtestBuild || (network !== Network.MAINNET && network !== Network.TESTNET)) {
+  if (isXapBuild || (network !== Network.MAINNET && network !== Network.TESTNET)) {
     throw new Error('Unsupported network for this wallet build')
   }
   const previousNetwork = walletStorage.getValue('network')

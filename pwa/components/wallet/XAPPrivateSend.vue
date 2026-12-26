@@ -2,8 +2,8 @@
   <form class="space-y-3" @submit.prevent="prepare">
     <p class="font-medium">{{ networks[chain] }} · {{ mode }} → {{ networks[destination] }} · {{ target }} · {{ ticker }}</p>
     <p v-if="target === 'T' || mode === 'T'" class="text-xs text-amber-300">{{ t('devWallet.publicSide') }}</p>
-    <p v-if="chain !== destination" class="text-xs text-muted-foreground">{{ t(chain === 258 ? 'devWallet.exitNote' : 'devWallet.crossNote') }}</p>
-    <p v-if="chain !== 2 && destination === 2 && target === 'M'" class="text-xs text-amber-300">{{ t('devWallet.needPoint') }}</p>
+    <p v-if="chain !== destination" class="text-xs text-muted-foreground">{{ t(chain === xapSN ? 'devWallet.exitNote' : 'devWallet.crossNote') }}</p>
+    <p v-if="chain !== xapBTC && destination === xapBTC && target === 'M'" class="text-xs text-amber-300">{{ t('devWallet.needPoint') }}</p>
     <p v-if="merge" class="text-sm">{{ t('devWallet.mergeNote') }}</p>
     <template v-if="!review">
       <template v-if="!merge">
@@ -21,7 +21,7 @@
         </div>
         <p v-if="target !== 'T'" class="text-xs text-muted-foreground">{{ t('devWallet.mode' + target) }}</p>
         <label class="block">{{ t(target === 'T' ? 'devWallet.to' : 'devWallet.code') }}
-          <Input v-if="target === 'T'" v-model="to" :disabled="busy" :placeholder="destination === 514 ? '0x…' : 'bcrt1p…'" />
+          <Input v-if="target === 'T'" v-model="to" :disabled="busy" :placeholder="destination === xapETH ? '0x…' : xapAddressHint" />
           <textarea v-else v-model.trim="to" rows="3" maxlength="2048" autocomplete="off" spellcheck="false"
             class="mt-1 w-full rounded-md border bg-background p-2 font-mono text-xs" :disabled="busy" />
         </label>
@@ -29,8 +29,8 @@
           <Input v-model="amount" inputmode="decimal" :disabled="busy" />
         </label>
       </template>
-      <p v-if="chain === 258 && destination === chain" class="text-xs text-muted-foreground">{{ t('devWallet.privateSats') }}</p>
-      <label v-if="chain === 2" class="block">{{ t('devWallet.btcBudget') }}
+      <p v-if="chain === xapSN && destination === chain" class="text-xs text-muted-foreground">{{ t('devWallet.privateSats') }}</p>
+      <label v-if="chain === xapBTC" class="block">{{ t('devWallet.btcBudget') }}
         <Input v-model="sat" inputmode="numeric" :disabled="busy" />
       </label>
     </template>
@@ -43,7 +43,7 @@
       <p>{{ t('devWallet.protocolFee') }} · {{ review.payment.gasFee }} T GAS</p>
       <p v-if="review.payment.satFee">{{ t('devWallet.satFee') }} · {{ review.payment.satFee }} sat</p>
       <p v-if="review.payment.recipientSat">{{ t('devWallet.recipientSat') }} · {{ review.payment.recipientSat }} sat</p>
-      <p v-if="chain === 514">{{ t('devWallet.cap') }} · {{ review.payment.maxFee }} ETH</p>
+      <p v-if="chain === xapETH">{{ t('devWallet.cap') }} · {{ review.payment.maxFee }} ETH</p>
     </div>
     <p v-if="staging && !busy" role="status">{{ t('devWallet.preparing') }}</p>
     <p v-else-if="busy" role="status">{{ t(loadingKey ? 'devWallet.loadingKey' : 'devWallet.working') }}</p>
@@ -52,12 +52,13 @@
     <div class="grid grid-cols-2 gap-2">
       <Button type="button" variant="outline" :disabled="busy" @click="emit('cancel')">{{ t('common.cancel') }}</Button>
       <Button v-if="review" type="button" :disabled="busy" @click="confirm">{{ t(merge ? 'devWallet.confirmMerge' : 'devWallet.confirm') }}</Button>
-      <Button v-else type="submit" :disabled="busy || (!merge && (!to || !amount)) || (chain === 2 && !/^[1-9][0-9]{0,15}$/.test(sat))">{{ t('devWallet.preview') }}</Button>
+      <Button v-else type="submit" :disabled="busy || (!merge && (!to || !amount)) || (chain === xapBTC && !/^[1-9][0-9]{0,15}$/.test(sat))">{{ t('devWallet.preview') }}</Button>
     </div>
   </form>
 </template>
 
 <script setup lang="ts">
+import { xapBTC, xapSN, xapETH, xapAddressHint, xapNames, isXapBuild } from '@/utils/networkMode'
 import { inject, nextTick, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Button } from '@/components/ui/button'
@@ -66,12 +67,12 @@ import { loadXapProof } from '@/lib/xapProofs'
 import { withXapGpu, type WarmProofs } from '@/lib/xapGpu'
 import sdk, { type XAPMode, type DevPaymentView } from '@/utils/sat20'
 
-const props = defineProps<{ chain: number; mode: XAPMode | 'T'; ticker: string; deployID?: string; merge?: boolean; snapshot?: string }>()
+const props = defineProps<{ chain: number; mode: XAPMode | 'T'; ticker: string; deployId?: string; merge?: boolean; snapshot?: string }>()
 const emit = defineEmits<{ cancel: []; submitted: [payment: DevPaymentView] }>()
 const { t } = useI18n()
 const to = ref('')
-const networks: Record<number, string> = { 2: 'Bitcoin', 258: 'SatoshiNet', 514: 'Ethereum' }
-const chains = [props.chain, ...[2, 258, 514].filter(id => id !== props.chain)]
+const networks = xapNames
+const chains = [props.chain, ...[xapBTC, xapSN, xapETH].filter(id => id !== props.chain)]
 const destination = ref(props.chain)
 const target = ref<XAPMode | 'T'>(props.mode === 'T' ? 'C' : props.mode)
 const modes = props.mode === 'T' ? ['C', 'M', 'F'] : [props.mode, 'T']
@@ -88,12 +89,12 @@ const staging = ref(false)
 const uncached = ref(false)
 const lifetime = new AbortController()
 const review = ref<{ id: string; payment: DevPaymentView }>()
-const warm = import.meta.env.MODE === 'regtest' ? inject<WarmProofs | null>('xapWarmProofs', null) : null
+const warm = isXapBuild ? inject<WarmProofs | null>('xapWarmProofs', null) : null
 let hardware: Awaited<ReturnType<WarmProofs>> = null
 let preparation: Promise<boolean> | undefined
 let closed = false
 function preview(proof = '', bytes?: Uint8Array) {
-  return sdk.previewDevPrivate(props.chain, props.mode, destination.value, target.value, props.deployID ?? '',
+  return sdk.previewDevPrivate(props.chain, props.mode, destination.value, target.value, props.deployId ?? '',
     props.ticker, amount.value.trim(), to.value.trim(), Number(sat.value), !!props.merge, proof, bytes, props.snapshot)
 }
 async function prepare() {

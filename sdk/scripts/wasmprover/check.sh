@@ -1,8 +1,9 @@
 #!/bin/bash
-# From the SDK, run bash scripts/wasmprover/check.sh [stack [serve]|pwa [review]|gpu [samples]]. Local regtest only.
+# From the SDK, run bash scripts/wasmprover/check.sh [testnet|stack [serve]|pwa [review]|gpu [samples]]. Local regtest, or an offline testnet profile.
 set -euo pipefail
 mode=${1:-cpu}
 case "$mode" in
+    testnet) [[ $# == 1 ]] || exit 2 ;;
     cpu) variants=(go gc mcl) ;;
     stack)
         [[ $# == 1 || ( $# == 2 && ( "$2" == serve || "$2" == review ) ) ]] || { echo 'usage: check.sh stack [serve|review]' >&2; exit 2; }
@@ -16,7 +17,7 @@ case "$mode" in
         variants=("$mode-check")
         for ((i=0; i<samples; i++)); do variants+=("$mode"); done
         ;;
-    *) echo 'usage: check.sh [cpu|g1|gpu|pwa|stack] [GPU samples]' >&2; exit 2 ;;
+    *) echo 'usage: check.sh [testnet|cpu|g1|gpu|pwa|stack] [GPU samples]' >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")/../.."
 sdk=$(pwd -P)
@@ -26,9 +27,15 @@ indexer=$(go list -mod=readonly -m -f '{{.Dir}}' github.com/sat20-labs/xap-index
 tmp=$(mktemp -d /private/tmp/xap-wasm-bench.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-echo "Temporary regtest workspace $tmp"
+echo "Temporary XAP workspace $tmp"
+if [[ "$mode" == testnet ]]; then
+    # An offline profile check with no execution RPC, real wallet or activation height.
+    cd wallet/xap
+    node "$bench/pwa.mjs" "$tmp" "$(printf '%064d' 1)" 25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9 '' testnet
+    exit
+fi
 tags=xapnative,xap_plan_chain,xap_account_regtest,xap_rules_20261216
-host=badger,xap_wasm_bench,$tags
+host=xap_wasm_bench,$tags
 mod="$tmp/compact-et.sdk.mod"
 python3 scripts/xap-compact-et-modfile.py . "$mod"
 node - "$tmp" "$sdk" <<'JS'
@@ -45,8 +52,8 @@ go list -modfile="$mod" -mod=mod -tags="$host" -overlay="$tmp/host.json" -deps -
 go test -p 2 -modfile="$mod" -mod=readonly -tags="$host" -overlay="$tmp/host.json" -c -o "$tmp/xap.test" ./wallet/xap
 "$tmp/xap.test" -test.list '^TestWebMF$' | grep -qx TestWebMF
 
-# The node and plugin must use exactly the same graph. Badger is confined
-# to the two indexers and the test driver.
+# The node, plugin and test driver use their ordinary database backend.
+# Only the two independent indexers select the badger build tag.
 if [[ "$mode" == stack ]]; then
     mkdir -m 700 "$tmp/node" "$tmp/l1"
     native="rpctest,wallet_plugin,$tags"

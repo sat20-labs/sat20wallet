@@ -5,8 +5,8 @@ package xap
 import (
 	"context"
 	"encoding/hex"
+	"github.com/sat20-labs/xaplib/envelope"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/accounteth"
 	"github.com/sat20-labs/xaplib/indexapi"
 )
@@ -28,7 +28,7 @@ type BTCTHoldingsCursor struct {
 }
 
 func (c *IndexClient) planBTCAddress(ctx context.Context, address string) (string, indexapi.AccountStatus, indexapi.PlanViewRequest, error) {
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	dest, err := btcAccountRecipient(address, net)
 	if err != nil {
 		return "", indexapi.AccountStatus{}, indexapi.PlanViewRequest{}, err

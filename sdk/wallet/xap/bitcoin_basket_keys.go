@@ -3,7 +3,6 @@
 package xap
 
 import (
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/sat20wallet/sdk/common"
 	"github.com/sat20-labs/xaplib/accountbtc"
 	"github.com/sat20-labs/xaplib/envelope"
@@ -19,7 +18,7 @@ type BTCMInvoice struct {
 }
 
 func btcMKeys(w *HostWallet, xctx envelope.Context) (*PersonalKeys, error) {
-	if w == nil || checkBTCAccountNetwork(&chaincfg.RegressionNetParams, xctx) != nil {
+	if w == nil || checkBTCAccountNetwork(envelope.PlanBTCParams(), xctx) != nil {
 		return nil, indexapi.ErrRequest
 	}
 	source, ok := w.backend.(common.XAPKeySource)
@@ -39,7 +38,7 @@ func (w *HostWallet) BTCMInvoice(xctx envelope.Context) (BTCMInvoice, error) {
 	if err != nil {
 		return z, err
 	}
-	script, err := btcWalletScript(w, &chaincfg.RegressionNetParams)
+	script, err := btcWalletScript(w, envelope.PlanBTCParams())
 	if err != nil {
 		return z, err
 	}

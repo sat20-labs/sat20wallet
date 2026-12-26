@@ -1,6 +1,6 @@
 import { Network, Balance, Chain, WalletAccount, WalletData, Language } from '@/types'
 import { Storage, WALLET_PREFS_KEY } from './storage-adapter'
-import { defaultWalletEnv, defaultWalletNetwork, isRegtestBuild } from '@/utils/networkMode'
+import { defaultWalletEnv, defaultWalletNetwork, isXapBuild } from '@/utils/networkMode'
 
 export type AccountRecoveryState = Pick<RootAccountRecoveryResult, 'status' | 'code'> & {
   env?: 'dev' | 'test' | 'prd'
@@ -102,7 +102,7 @@ class WalletStorage {
     const oldState = this.state
     const next = preferences(snapshot.state)
     delete next.network
-    const network = startup && !isRegtestBuild ? snapshot.state.network : oldState.network
+    const network = startup && !isXapBuild ? snapshot.state.network : oldState.network
     this.state = { ...oldState, ...next, network }
     for (const key of Object.keys(defaultState) as StateKey[]) {
       if (JSON.stringify(oldState[key]) !== JSON.stringify(this.state[key])) {
@@ -163,7 +163,7 @@ class WalletStorage {
     network: Network.MAINNET | Network.TESTNET,
     checkCurrent: () => void,
   ): Promise<void> {
-    if (isRegtestBuild || (network !== Network.MAINNET && network !== Network.TESTNET)) {
+    if (isXapBuild || (network !== Network.MAINNET && network !== Network.TESTNET)) {
       throw new Error('Unsupported network for this wallet build')
     }
     if (!this.initialized) throw new Error('Wallet preferences are unavailable')

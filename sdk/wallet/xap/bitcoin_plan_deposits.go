@@ -41,7 +41,7 @@ func (c *IndexClient) NativeTDeposits(ctx context.Context, address string, after
 	if err != nil {
 		return BTCDepositPage{}, err
 	}
-	chain, err := envelope.ChainTag(envelope.SatoshiNet, envelope.Regtest)
+	chain, err := envelope.ChainTag(envelope.SatoshiNet, envelope.PlanNetwork)
 	if err != nil {
 		return BTCDepositPage{}, err
 	}

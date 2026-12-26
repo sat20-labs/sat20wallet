@@ -304,10 +304,10 @@ func (p *Manager) TrackDevNative(ctx context.Context, instance string, chain uin
 			}
 			return out, p.checkXAPScope(s)
 		}
-		if private {
+		if private || r.MarketState != "" {
 			// TrackNativeT has verified both fee deltas against the original
 			// prevouts. This wallet only funds local fees from public inputs.
-			if r.PrivateBurn || len(r.Burned) > 0 || r.SatFee < 0 || paid != (r.SatFee > 0) || r.GasFee == nil || r.GasFee.Sign() < 0 ||
+			if r.PrivateBurn || len(r.Burned) > 0 || r.SatFee < 0 || r.MarketState == "" && paid != (r.SatFee > 0) || r.GasFee == nil || r.GasFee.Sign() < 0 ||
 				r.SatFee == 0 && r.GasFee.Sign() == 0 || r.GasFee.Sign() > 0 && !hasAssets {
 				return z, indexapi.ErrChanged
 			}
@@ -324,6 +324,10 @@ func (p *Manager) TrackDevNative(ctx context.Context, instance string, chain uin
 			}
 			out.SatFee = r.SatFee
 			out.State = "settled"
+			if r.MarketState != "" {
+				// The contract deposit is an output. It is not a network fee.
+				out.State = r.MarketState
+			}
 			return out, p.checkXAPScope(s)
 		}
 		if !hasAssets {
@@ -333,7 +337,7 @@ func (p *Manager) TrackDevNative(ctx context.Context, instance string, chain uin
 		if err != nil {
 			return z, err
 		}
-		native := wire.NativeXAPContext{Universe: u, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+		native := wire.NativeXAPContext{Universe: u, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 		tx, _, err := wire.ParseNativeXAPTransparentFull(r.Original, native, wire.TxVersion, indexapi.MaxSignedTransactionBytes)
 		if err != nil {
 			return z, err
@@ -371,7 +375,7 @@ func (p *Manager) TrackDevETH(ctx context.Context, instance, genesis, id string,
 	if e != nil {
 		return DevPaymentView{}, e
 	}
-	return p.trackXAPETH(ctx, s, c, genesis, id, register)
+	return p.trackXAPETH(ctx, s, c, genesis, id, register, nil)
 }
 
 // Transparent receipts and sat change can have a C, M or F parent.

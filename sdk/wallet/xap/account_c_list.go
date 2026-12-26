@@ -197,7 +197,7 @@ func proveCList(ctx context.Context, t account.Transaction, state account.StateV
 			}
 		}
 		if row.FromC && src.opening.Amount.Cmp(q) < 0 {
-			if t.Context.Chain == uint32(envelope.Regtest) {
+			if t.Context.Chain == envelope.PlanBTC {
 				return ErrBTCAccountPreflight
 			}
 			return indexapi.ErrRequest

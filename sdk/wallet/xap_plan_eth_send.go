@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+
 	"github.com/btcsuite/btcd/txscript"
 	eth "github.com/ethereum/go-ethereum/common"
 	xap "github.com/sat20-labs/sat20wallet/sdk/wallet/xap"
@@ -46,7 +46,7 @@ type xapETHReview struct {
 }
 
 func (p *Manager) planSession(instance string) (*xapSession, error) {
-	u, err := envelope.NetworkUniverse(envelope.Regtest)
+	u, err := envelope.NetworkUniverse(envelope.PlanNetwork)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +54,7 @@ func (p *Manager) planSession(instance string) (*xapSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.scope.Network != "regtest" {
+	if !planWalletNet(s.scope.Network) {
 		return nil, indexapi.ErrInstance
 	}
 	return s, nil
@@ -129,7 +129,7 @@ func (p *Manager) previewETH(ctx context.Context, s *xapSession, c *xap.IndexCli
 			return z, nil, err
 		}
 		op.Assets = items
-	case uint32(envelope.Regtest), uint32(envelope.SatoshiNet)<<8 | uint32(envelope.Regtest):
+	case envelope.PlanBTC, envelope.PlanNative:
 		script, e := planPayScript(q.To)
 		if e != nil {
 			return z, nil, e
@@ -175,8 +175,8 @@ func (p *Manager) previewETH(ctx context.Context, s *xapSession, c *xap.IndexCli
 }
 
 func planPayScript(address string) ([]byte, error) {
-	addr, err := btcutil.DecodeAddress(address, &chaincfg.RegressionNetParams)
-	if err != nil || !addr.IsForNet(&chaincfg.RegressionNetParams) {
+	addr, err := btcutil.DecodeAddress(address, envelope.PlanBTCParams())
+	if err != nil || !addr.IsForNet(envelope.PlanBTCParams()) {
 		return nil, indexapi.ErrRequest
 	}
 	if _, ok := addr.(*btcutil.AddressTaproot); !ok {
@@ -212,7 +212,7 @@ func (p *Manager) sendXAPETH(ctx context.Context, a *DevApproval) (DevPaymentVie
 	if err := p.checkXAPScope(s); err != nil {
 		return z, err
 	}
-	network := xap.EthereumNetwork{ChainID: big.NewInt(1337), Genesis: a.genesis}
+	network := xap.EthereumNetwork{ChainID: big.NewInt(envelope.PlanETHID), Genesis: a.genesis}
 	signed, err := host.SignETHAccount(ctx, d.client, network, d.view.Context, d.target, d.instruction, d.budget)
 	if err != nil {
 		return z, err
@@ -239,10 +239,10 @@ func (p *Manager) TrackXAPETH(ctx context.Context, instance, genesis, id string,
 	if err != nil {
 		return z, err
 	}
-	return p.trackXAPETH(ctx, s, s.client, genesis, id, register)
+	return p.trackXAPETH(ctx, s, s.client, genesis, id, register, nil)
 }
 
-func (p *Manager) trackXAPETH(ctx context.Context, s *xapSession, c *xap.IndexClient, genesis, id string, register bool) (DevPaymentView, error) {
+func (p *Manager) trackXAPETH(ctx context.Context, s *xapSession, c *xap.IndexClient, genesis, id string, register bool, index *uint32) (DevPaymentView, error) {
 	var z DevPaymentView
 	_, _, from, err := p.ethAccount()
 	if err != nil {
@@ -274,7 +274,12 @@ func (p *Manager) trackXAPETH(ctx context.Context, s *xapSession, c *xap.IndexCl
 		out.State = "settled"
 		return out, p.checkXAPScope(s)
 	}
-	progress, err := c.TrackSingleETHExport(ctx, id)
+	var progress xap.ETHExportProgress
+	if index != nil {
+		progress, err = c.TrackETHExport(ctx, id, *index)
+	} else {
+		progress, err = c.TrackSingleETHExport(ctx, id)
+	}
 	if err != nil {
 		return z, err
 	}

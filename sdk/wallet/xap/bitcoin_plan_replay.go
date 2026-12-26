@@ -13,7 +13,6 @@ import (
 	"reflect"
 	"slices"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/asset"
 	"github.com/sat20-labs/xaplib/encryption"
@@ -117,7 +116,7 @@ func newBTCPlanReplay(s indexapi.AccountStatus, owner string, keys *PersonalKeys
 	if !s.Ready || s.Head.Height < 0 || len(assets) == 0 {
 		return nil, indexapi.ErrNotReady
 	}
-	net := &chaincfg.RegressionNetParams
+	net := envelope.PlanBTCParams()
 	if sys == nil || conversion == nil || keys == nil || owner == "" || keys.Universe != s.Rules.Bitcoin.Universe ||
 		s.Genesis != net.GenesisHash.String() || s.Chain != s.Rules.Bitcoin.Chain ||
 		checkBTCAccountNetwork(net, s.Rules.Bitcoin) != nil || s.Rules.MProfile != conversion.Profile() {

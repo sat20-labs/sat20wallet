@@ -160,7 +160,14 @@ func nativeAfterFee(entries []txcore.SemiEntry, fee *big.Int) ([]txcore.SemiEntr
 
 // Only the account profile currently supplies sats. The asset projection
 // retains its original coordinates. Funding and change follow those rows.
+type marketFunding struct {
+	funding           *wire.TxOut
+	payload           []*wire.TxOut
+	base, result, fee *big.Int
+}
+
 type nativeSatFee struct {
+	market *marketFunding
 	points []wire.OutPoint
 	change *wire.TxOut
 	paid   int64
@@ -197,6 +204,12 @@ func (s *nativeSatFee) quote(v txcore.View, ids []envelope.OutPoint, in nativeSe
 		if err != nil {
 			return nil, err
 		}
+		if s != nil && s.market != nil {
+			if paid.Sign() != 0 || gas == nil {
+				return nil, indexapi.ErrRequest
+			}
+			return fee.Add(fee, s.market.base), nil
+		}
 		if fee.Cmp(paid) <= 0 {
 			return new(big.Int), nil
 		}
@@ -207,6 +220,9 @@ func (s *nativeSatFee) quote(v txcore.View, ids []envelope.OutPoint, in nativeSe
 		return fee, nil, err
 	}
 	funds := gas.Output.PublicAssets[0].Amount
+	if s != nil && s.market != nil {
+		funds = new(big.Int).Sub(funds, s.market.result)
+	}
 	if funds.Cmp(fee) == 0 {
 		return fee, nil, nil
 	}
@@ -539,6 +555,14 @@ func assembleSemiPayment(singleMode bool, v txcore.View, slots map[byte]uint32, 
 		outputs = append(outputs, gasOutput)
 	}
 	inputs, outputs, prev = sats.attach(inputs, outputs, prev)
+	if sats != nil && sats.market != nil {
+		m := sats.market
+		if burn || exit || len(outputs) == 0 || !outputs[0].Assets.Equal(m.funding.Assets) || quote.Cmp(m.fee) != 0 {
+			return nil, nil, indexapi.ErrChanged
+		}
+		outputs[0] = m.funding
+		outputs = append(outputs, m.payload...)
+	}
 	var data []byte
 	if burn {
 		if exit || len(sources) != 1 || fixed != 1 {

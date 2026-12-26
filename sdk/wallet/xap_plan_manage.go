@@ -42,7 +42,7 @@ func (p *Manager) PreviewDevAsset(ctx context.Context, instance string, q DevAss
 		return z, nil, err
 	}
 	c := s.client.ForTPayment()
-	const btc = uint32(envelope.Regtest)
+	const btc = envelope.PlanBTC
 	h, err := p.readTHoldings(ctx, btc, s, c)
 	if err != nil {
 		return z, nil, err
@@ -150,7 +150,7 @@ func (p *Manager) DevDisclosure(ctx context.Context, instance string, files fs.F
 	var native xap.NativeMDisclosure
 	var ext xap.BasketMDisclosure
 	local := chain == account.PlanNativeChain
-	if !local && chain != uint32(envelope.Regtest) && chain != accounteth.Chain {
+	if !local && chain != envelope.PlanBTC && chain != accounteth.Chain {
 		return nil, indexapi.ErrRequest
 	}
 	if point != "" {
