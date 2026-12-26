@@ -214,11 +214,11 @@ func (x *ethSNStock) runBTCTargets(seed ethSNSeed, proofs etSemiProofs, convert 
 
 func (c *compactLive) fundTargetFees(address string) (btcwire.OutPoint, btcwire.OutPoint) {
 	c.t.Helper()
-	// The L1 regtest profile classifies the entire subsidy through height
-	// 1000 as vintage. Use a later subsidy and take coins from its interior.
+	// Match the original funding height in satoshinet-regtest.py. The
+	// regtest Vintage cutoff is now 1. Still avoid the reward's rare edges.
 	const rewardHeight = 1001
 	if c.tip(0) < rewardHeight+100 {
-		c.t.Fatal("funding fixture needs the first mature non-vintage reward")
+		c.t.Fatal("funding fixture needs the mature reward from block 1001")
 	}
 	var rewardBlock string
 	regtestRPC(c.t, c.btc, "getblockhash", []any{rewardHeight}, false, &rewardBlock)

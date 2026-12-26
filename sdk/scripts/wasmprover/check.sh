@@ -1,9 +1,12 @@
 #!/bin/bash
-# From the SDK, run bash scripts/wasmprover/check.sh [pwa [review]|gpu [samples]]. Local regtest only.
+# From the SDK, run bash scripts/wasmprover/check.sh [stack [serve]|pwa [review]|gpu [samples]]. Local regtest only.
 set -euo pipefail
 mode=${1:-cpu}
 case "$mode" in
     cpu) variants=(go gc mcl) ;;
+    stack)
+        [[ $# == 1 || ( $# == 2 && ( "$2" == serve || "$2" == review ) ) ]] || { echo 'usage: check.sh stack [serve|review]' >&2; exit 2; }
+        ;;
     pwa)
         [[ ${2:-review} == review && $# -le 2 ]] || { echo 'usage: check.sh pwa [review]' >&2; exit 2; }
         ;;
@@ -13,7 +16,7 @@ case "$mode" in
         variants=("$mode-check")
         for ((i=0; i<samples; i++)); do variants+=("$mode"); done
         ;;
-    *) echo 'usage: check.sh [cpu|g1|gpu|pwa] [GPU samples]' >&2; exit 2 ;;
+    *) echo 'usage: check.sh [cpu|g1|gpu|pwa|stack] [GPU samples]' >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")/../.."
 sdk=$(pwd -P)
@@ -34,21 +37,38 @@ const file=sdk+'/wallet/xap/mf_browser_acceptance_test.go'
 const path=sdk+'/scripts/wasmprover/host_test.go'
 const fs=require('node:fs')
 if (fs.existsSync(file)) throw Error("test overlay would hide an existing file")
-fs.writeFileSync(out+'/host.json',JSON.stringify({Replace:{[file]:path}}))
+const stack=sdk+'/wallet/xap/mf_stack_acceptance_test.go'
+if (fs.existsSync(stack)) throw Error("test overlay would hide an existing file")
+fs.writeFileSync(out+'/host.json',JSON.stringify({Replace:{[file]:path,[stack]:sdk+'/scripts/wasmprover/stack_test.go'}}))
 JS
 go list -modfile="$mod" -mod=mod -tags="$host" -overlay="$tmp/host.json" -deps -test ./wallet/xap >/dev/null
 go test -p 2 -modfile="$mod" -mod=readonly -tags="$host" -overlay="$tmp/host.json" -c -o "$tmp/xap.test" ./wallet/xap
 "$tmp/xap.test" -test.list '^TestWebMF$' | grep -qx TestWebMF
+
+# The node and plugin must use exactly the same graph. Badger is confined
+# to the two indexers and the test driver.
+if [[ "$mode" == stack ]]; then
+    mkdir -m 700 "$tmp/node" "$tmp/l1"
+    native="rpctest,wallet_plugin,$tags"
+    go build -p 2 -modfile="$mod" -mod=readonly -tags="badger,$tags" -o "$tmp/service" github.com/sat20-labs/xap-indexer/cmd/plan
+    go build -p 2 -modfile="$mod" -mod=readonly -tags="$native" -o "$tmp/node/satoshinet" github.com/sat20-labs/satoshinet
+    go build -p 2 -modfile="$mod" -mod=readonly -tags="$native" -buildmode=plugin -o "$tmp/node/wallet.so" ./plugin
+    (cd "$sdk/../../indexer" && go build -p 2 -mod=readonly -tags badger -o "$tmp/l1/indexer" .)
+fi
 
 # All runs use the same web artifacts. No pre-existing wallet data or keys.
 (cd "$indexer" && go build -mod=readonly -tags="$tags" -o "$tmp/prepare" ./cmd/plan-params)
 "$tmp/prepare" -prepare -layouts "$bench/layouts.json" -dir "$tmp/plan"
 pin=$(shasum -a 256 "$tmp/plan/proofs/parameters.json" | cut -d' ' -f1)
 [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
-if [[ "$mode" == pwa ]]; then
+if [[ "$mode" == pwa || "$mode" == stack ]]; then
     cd wallet/xap
-    "$tmp/xap.test" -test.run '^TestWebMF$' -test.v -test.timeout=25m \
-        -web.variant=pwa -web.dir="$tmp" -web.pin="$pin" -web.pwa="${2:-immediate}"
+    deadline=25m
+    # Includes the full PWA build and independent node lifecycle.
+    if [[ "$mode" == stack ]]; then deadline=45m; fi
+    if [[ ${2:-} == serve ]]; then deadline=0; fi
+    "$tmp/xap.test" -test.run '^TestWebMF$' -test.v -test.timeout="$deadline" \
+        -web.variant=pwa -web.stack="$([[ "$mode" == stack ]] && echo true || echo false)" -web.dir="$tmp" -web.pin="$pin" -web.pwa="${2:-immediate}"
     exit
 fi
 ln -s "$sdk/wasm/xap_proof_files.go" "$tmp/xap_proof_files.go"

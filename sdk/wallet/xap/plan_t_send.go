@@ -34,7 +34,7 @@ type BTCTPlan struct {
 
 func (d *BTCTPlan) ID() string { return d.draft.tx.TxHash().String() }
 func (d *BTCTPlan) RecipientSat() int64 {
-	if d.remote {
+	if len(d.request.Recipients) == 0 {
 		return 0
 	}
 	return d.draft.tx.TxOut[0].Value
@@ -86,6 +86,86 @@ func (c *IndexClient) PlanBTCT(ctx context.Context, w *HostWallet, heads account
 	} else if dest != account.PlanNativeChain && dest != accounteth.Chain {
 		return nil, indexapi.ErrRequest
 	}
+	return c.fundBTCPlan(ctx, w, d, plain, dest, script)
+}
+
+// PlanBTCAction only creates a reviewed, unsigned public operation. Supply,
+// issuer eligibility, fee inputs and the original are rechecked on signing.
+func (c *IndexClient) PlanBTCAction(ctx context.Context, w *HostWallet, heads accounteth.Heads, plain map[string]int64, instruction accountbtc.Instruction) (*BTCTPlan, error) {
+	s, q, err := c.planRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if w == nil || s.Chain != uint32(envelope.Regtest) {
+		return nil, indexapi.ErrRequest
+	}
+	q.Limit = 1
+	if _, err = c.readPlanView(ctx, q, &heads); err != nil {
+		return nil, err
+	}
+	d := &BTCTPlan{status: s, heads: heads}
+	height := heads.Bitcoin.Height + 1
+	precision := s.Rules.GasPrecision
+	switch instruction.Operation {
+	case envelope.Deploy:
+		if instruction.Terms == nil || s.Rules.CheckIssuance(*instruction.Terms, height) != nil {
+			return nil, indexapi.ErrRequest
+		}
+		if _, _, e := c.AccountSupply(ctx, instruction.Terms.Ticker); !errors.Is(e, indexapi.ErrNotFound) {
+			if e != nil {
+				return nil, e
+			}
+			return nil, ErrBTCAccountPreflight
+		}
+		rates, e := amount.FeeRatesAt(s.Chain, height)
+		if e != nil {
+			return nil, e
+		}
+		fee := rates.NewFee()
+		fee.AddSurcharge(rates.Deploy)
+		instruction.GasFee, err = fee.Quote(precision, 0, new(big.Int))
+	case envelope.Mint:
+		quote, e := c.BTCMintBatch(ctx, w.Address(), instruction.Ticker)
+		if e != nil {
+			return nil, e
+		}
+		if quote.Heads != heads {
+			return nil, indexapi.ErrChanged
+		}
+		if quote.Asset.Terms.MintOutputTier() != txcore.TierTransparent || instruction.Ticker == "gas" {
+			return nil, indexapi.ErrUnsupported
+		}
+		instruction.GasFee = quote.Minimum
+		instruction.Outputs = []accountbtc.Output{{Assets: []txcore.TieredPublicAsset{{Ticker: instruction.Ticker, Precision: quote.Asset.Terms.Precision, Amount: quote.Amount}}}}
+		d.request.Recipients = []string{w.Address()}
+	case envelope.Burn:
+		if len(instruction.Outputs) != 1 || len(instruction.Outputs[0].Assets) != 1 {
+			return nil, indexapi.ErrRequest
+		}
+		instruction.GasFee, err = tQuote(s.Chain, height, precision, 1, 0, false)
+	default:
+		return nil, indexapi.ErrRequest
+	}
+	if err != nil {
+		return nil, err
+	}
+	d.request.Instruction = instruction
+	d.request.MaxCarrierBytes = s.MaxActionBytes
+	return c.fundBTCPlan(ctx, w, d, plain, s.Chain, nil)
+}
+
+func (d *BTCTPlan) Batch() (*big.Int, uint8) {
+	a := d.request.Instruction
+	if a.Operation != envelope.Mint {
+		return nil, 0
+	}
+	item := a.Outputs[0].Assets[0]
+	return new(big.Int).Set(item.Amount), item.Precision
+}
+
+func (c *IndexClient) fundBTCPlan(ctx context.Context, w *HostWallet, d *BTCTPlan, plain map[string]int64, dest uint32, script []byte) (*BTCTPlan, error) {
+	s, heads := d.status, d.heads
+	gas := d.request.Instruction.GasFee
 	net := &chaincfg.RegressionNetParams
 	own, err := btcWalletScript(w, net)
 	if err != nil {
@@ -110,9 +190,7 @@ func (c *IndexClient) PlanBTCT(ctx context.Context, w *HostWallet, heads account
 		d.request.Funding = append(d.request.Funding, coin.Input)
 		total += coin.ValueSat
 		due := btcAccountDust
-		if !d.remote {
-			due += btcAccountDust
-		}
+		due += int64(len(d.request.Recipients)) * btcAccountDust
 		if total <= due {
 			continue
 		}
@@ -134,7 +212,7 @@ func (c *IndexClient) PlanBTCT(ctx context.Context, w *HostWallet, heads account
 			base.AddTxOut(wire.NewTxOut(total-fee, own))
 			body := txcore.TieredTransfer{Context: s.Rules.Bitcoin, Fee: gas, ExtraFee: new(big.Int),
 				Inputs:  []envelope.TxIn{{PreviousOutPoint: fund.points[0], Sequence: ^uint32(0)}},
-				Outputs: []txcore.TieredTransferOutput{{Tier: txcore.TierTransparent, SpendChain: dest, PublicCondition: script, PublicAssets: items}}}
+				Outputs: []txcore.TieredTransferOutput{{Tier: txcore.TierTransparent, SpendChain: dest, PublicCondition: script, PublicAssets: d.request.Instruction.Outputs[0].Assets}}}
 			built, e := BuildBTCAccountExport(base, s.Rules.Bitcoin, body, []uint64{0}, map[uint32]bool{s.Chain: true, account.PlanNativeChain: true, accounteth.Chain: true}, w, d.request.Funding, fee, s.MaxActionBytes)
 			return btcAccountDraft{tx: built, fund: fund, fee: fee, change: total - fee}, e
 		}
@@ -214,46 +292,78 @@ func (c *IndexClient) SignBTCTPlan(ctx context.Context, w *HostWallet, d *BTCTPl
 }
 
 func (c *IndexClient) planCoins(ctx context.Context, w *HostWallet, heads accounteth.Heads, plain map[string]int64, selected map[wire.OutPoint]int64) ([]BTCFundingCoin, error) {
-	return collectFeeCoins(heads, plain, selected, func(after *indexapi.BTCFundCursor) (BTCFundingPage, error) {
-		return c.BTCFunding(ctx, w.Address(), after, indexapi.MaxItems)
+	return collectFeeCoins(heads, plain, selected, func(after *indexapi.BTCFundCursor, ids []string) (BTCFundingPage, error) {
+		return c.fundingFor(ctx, w.Address(), after, indexapi.MaxItems, ids)
 	})
 }
 
-func collectFeeCoins(heads accounteth.Heads, plain map[string]int64, selected map[wire.OutPoint]int64, read func(*indexapi.BTCFundCursor) (BTCFundingPage, error)) ([]BTCFundingCoin, error) {
+func collectFeeCoins(heads accounteth.Heads, plain map[string]int64, selected map[wire.OutPoint]int64, read func(*indexapi.BTCFundCursor, []string) (BTCFundingPage, error)) ([]BTCFundingCoin, error) {
 	var coins []BTCFundingCoin
-	var after *indexapi.BTCFundCursor
-	for {
-		page, e := read(after)
-		if e != nil {
-			return nil, e
+	// L1 already identified the wallet's ordinary sats. Add any physical
+	// M inputs independently, then verify the exact set in bounded pages.
+	ids := make([]wire.OutPoint, 0, len(plain)+len(selected))
+	for text := range plain {
+		id, err := envelope.ParseOutPoint(text)
+		if err != nil {
+			return nil, indexapi.ErrRequest
 		}
-		if page.Heads != heads {
-			return nil, indexapi.ErrChanged
+		if _, ok := selected[id]; !ok {
+			ids = append(ids, id)
 		}
-		for _, u := range page.Coins {
-			if !u.HostReady {
-				continue
-			}
-			tx, e := indexapi.ReadBTCOriginal(u.TxID, u.Input.PreviousTransaction)
+	}
+	for id := range selected {
+		ids = append(ids, id)
+	}
+	slices.SortFunc(ids, func(a, b wire.OutPoint) int {
+		if a.Hash == b.Hash {
+			return cmp.Compare(a.Index, b.Index)
+		}
+		return cmp.Compare(a.Hash.String(), b.Hash.String())
+	})
+	var sequence uint64
+	for offset := 0; offset < len(ids); offset += indexapi.MaxItems {
+		batch := ids[offset:min(len(ids), offset+indexapi.MaxItems)]
+		names := make([]string, len(batch))
+		for i, id := range batch {
+			names[i] = id.String()
+		}
+		var after *indexapi.BTCFundCursor
+		for {
+			page, e := read(after, names)
 			if e != nil {
 				return nil, e
 			}
-			op := wire.OutPoint{Hash: tx.TxHash(), Index: u.Input.OutputIndex}
-			if value, ok := selected[op]; ok {
-				if value != 0 {
-					return nil, indexapi.ErrChanged
+			if offset == 0 && after == nil {
+				sequence = page.sequence
+			}
+			if page.Heads != heads || sequence != page.sequence {
+				return nil, indexapi.ErrChanged
+			}
+			for _, u := range page.Coins {
+				if !u.HostReady {
+					continue
 				}
-				selected[op] = u.ValueSat
-				continue
+				tx, e := indexapi.ReadBTCOriginal(u.TxID, u.Input.PreviousTransaction)
+				if e != nil {
+					return nil, e
+				}
+				op := wire.OutPoint{Hash: tx.TxHash(), Index: u.Input.OutputIndex}
+				if value, ok := selected[op]; ok {
+					if value != 0 {
+						return nil, indexapi.ErrChanged
+					}
+					selected[op] = u.ValueSat
+					continue
+				}
+				if u.reserved || plain[op.String()] != u.ValueSat {
+					continue
+				}
+				coins = append(coins, u)
 			}
-			if u.reserved || plain[op.String()] != u.ValueSat {
-				continue
+			after = page.Next
+			if after == nil {
+				break
 			}
-			coins = append(coins, u)
-		}
-		after = page.Next
-		if after == nil {
-			break
 		}
 	}
 	slices.SortStableFunc(coins, func(a, b BTCFundingCoin) int { return cmp.Compare(b.ValueSat, a.ValueSat) })

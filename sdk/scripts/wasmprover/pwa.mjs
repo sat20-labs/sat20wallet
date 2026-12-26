@@ -32,7 +32,13 @@ const server = await preview({
   preview: { host: '127.0.0.1', port: 4179, strictPort: true },
 })
 try {
-  await run(require('playwright').chromium, instance, timing)
+  if (timing === 'serve') {
+    console.log(JSON.stringify({ Step: 'ready' }))
+    process.stdin.resume()
+    await new Promise(resolve => process.stdin.once('end', resolve))
+  } else {
+    await run(require('playwright').chromium, instance, timing)
+  }
 } finally {
   server.httpServer.closeAllConnections()
   await server.close()

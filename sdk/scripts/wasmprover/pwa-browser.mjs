@@ -6,6 +6,7 @@ const origin = 'http://127.0.0.1:4179'
 const api = 'http://127.0.0.1:18088/v1/xap/'
 const button = (element, name) => element.getByRole('button', { name, exact: true })
 const panel = page => page.getByText('XAP private assets', { exact: true }).locator('../..')
+const issuedBalance = page => page.getByText('webasset', { exact: true }).locator('..').getByText('80', { exact: true })
 const mib = n => Math.round(n / 104857.6) / 10
 
 async function createWallet(browser, coins) {
@@ -35,11 +36,12 @@ async function createWallet(browser, coins) {
       }
       return route.continue()
     }
-    // Only the L1 plain-sat classification is fixture data. The SDK still
-    // resolves the signed funding transactions against the real regtest.
+    // The full stack always uses the actual L1 classification. Only the
+    // isolated browser benchmark supplies its own known plain outputs.
     if (coins.address && decodeURIComponent(url) ===
         'http://127.0.0.1:30143/btc/regtest/v3/address/asset/' + coins.address + '/::') {
       requests.calls.push('plain')
+      if (coins.live) return route.continue()
       return route.fulfill({ headers: { 'Access-Control-Allow-Origin': origin },
         json: { code: 0, start: 0, total: coins.rows.length, data: coins.rows } })
     }
@@ -103,6 +105,60 @@ async function check(view, target) {
   await target.or(alert).first().waitFor()
   if (await alert.isVisible()) throw Error(await alert.textContent())
   await target.waitFor()
+}
+
+// Use only the wallet forms and a second, independently created wallet.
+// Keep the single opening in this process. Never modify the OS clipboard.
+async function manageAssets(payer, receiver, point, next) {
+  async function choose(page, action) {
+    await button(page, 'Manage assets').click()
+    const select = page.getByLabel('Manage assets', { exact: true })
+    await select.selectOption(action)
+    return select.locator('xpath=ancestor::form[1]')
+  }
+  const show = await choose(payer.page, 'reveal')
+  await show.getByPlaceholder('txid:vout').fill(point)
+  await button(show, 'Disclose M receipt').click()
+  await check(show, show.getByText('40 gas', { exact: true }))
+  const opening = await show.locator('textarea[readonly]').inputValue()
+  assert.ok(opening.length > 0)
+  await button(show, 'Done').click()
+  const verify = await choose(receiver.page, 'verify')
+  await verify.locator('textarea').fill(opening)
+  await button(verify, 'Verify disclosure').click()
+  await check(verify, verify.getByText('40 gas', { exact: true }))
+  await verify.getByText(point, { exact: true }).waitFor()
+  await button(verify, 'Done').click()
+  assert.equal(payer.requests.bytes.length, 2)
+  for (const [i, op] of ['deploy', 'mint', 'burn'].entries()) {
+    const form = await choose(payer.page, op)
+    if (op === 'burn') {
+      await form.locator('fieldset select').selectOption('webasset')
+      await form.locator('input[inputmode=decimal]').fill('20')
+    } else {
+      await form.getByLabel('Ticker').fill('webasset')
+      if (op === 'deploy') {
+        await form.getByLabel('Supply limit').fill('100')
+        await form.getByLabel('Batch size').fill('100')
+      }
+    }
+    await button(form, 'Review').click()
+    const confirm = button(form, 'Confirm ' + op[0].toUpperCase() + op.slice(1))
+    await check(form, confirm)
+    await form.getByText((op === 'burn' ? '20' : '100') + ' webasset', { exact: true }).waitFor()
+    assert.equal(payer.requests.bytes.length, i + 2)
+    await confirm.click()
+    const receipt = payer.page.locator('[aria-live="polite"] span').filter({ hasText: /^[a-f0-9]{64}$/ })
+    await check(form, receipt)
+    assert.equal(payer.requests.bytes.length, i + 3)
+    console.log(JSON.stringify({ Step: op, TxID: await receipt.textContent() }))
+    await next(op)
+    await button(payer.page, 'Check receipt').click()
+    await payer.page.getByText('Local transfer settled', { exact: true }).waitFor()
+    await button(payer.page, 'Close receipt').click()
+  }
+  await issuedBalance(payer.page).waitFor()
+  console.log(JSON.stringify({ Step: 'managed' }))
 }
 
 async function holdings(page, mode, amount) {
@@ -230,7 +286,12 @@ async function pay(payer, mode, code, index, priorAlloc, timing, next) {
   const start = performance.now()
   await confirm.click()
   const receipt = page.locator('[aria-live="polite"] span').filter({ hasText: /^[a-f0-9]{64}$/ })
-  await check(view, receipt)
+  try {
+    await check(view, receipt)
+  } catch (err) {
+    console.error('Confirmation sequence', requests.calls.slice(firstCall), requests.bytes.length)
+    throw err
+  }
   const receiptMs = Math.round(performance.now() - start)
   const totalMs = Math.round(performance.now() - preview)
   const txid = await receipt.textContent()
@@ -310,6 +371,7 @@ export async function run(chromium, instance, timing) {
       M: { Address: m.address, View: id(m.view), Signature: Buffer.from(m.signature, 'hex').toString('base64') },
       F: { Owner: id(f.owner), ViewPublicKey: id(f.view) } }))
     const funded = await next('funded')
+    coins.live = funded.Stack
     coins.address = m.address
     coins.rows = Object.entries(funded.Plain).map(([Outpoint, Value], i) => ({
       UtxoId: i + 1, Outpoint, Value, PkScript: funded.Script, Assets: [],
@@ -330,11 +392,13 @@ export async function run(chromium, instance, timing) {
       await verify(mode)
       console.log(JSON.stringify({ Step: 'verified', Mode: mode }))
     }
+    if (funded.Stack) await manageAssets(payer, receiver, funded.Point, next)
     await next('replay')
     await payer.reload()
     await receiver.reload()
     for (const mode of modes) await verify(mode)
-    assert.equal(payer.requests.bytes.length, 2)
+    if (funded.Stack) await issuedBalance(payer.page).waitFor()
+    assert.equal(payer.requests.bytes.length, funded.Stack ? 5 : 2)
     assert.equal(receiver.requests.bytes.length, 0)
     assert.equal(payer.requests.discardErrors + receiver.requests.discardErrors, 0)
     await payer.page.waitForFunction(() => performance.getEntriesByName('xap-gpu-ready').length > 0)

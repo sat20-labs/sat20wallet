@@ -19,26 +19,30 @@ import (
 )
 
 type devWalletRequest struct {
-	Merge       bool                `json:"merge"`
-	Destination uint32              `json:"destination"`
-	Target      string              `json:"target"`
-	DeployID    string              `json:"deployID"`
-	CrossBTC    bool                `json:"crossBTC"`
-	SatFee      int64               `json:"satFee"`
-	Relation    string              `json:"relation"`
-	Mode        string              `json:"mode"`
-	Ticker      string              `json:"ticker"`
-	Proofs      string              `json:"proofs"`
-	Files       verifierFiles       `json:"files"`
-	Payment     *wallet.XAPTRequest `json:"payment"`
-	Instance    string              `json:"instance"`
-	Genesis     string              `json:"genesis"`
-	Chain       uint32              `json:"chain"`
-	TxID        string              `json:"txid"`
-	To          string              `json:"to"`
-	Amount      string              `json:"amount"`
-	ID          string              `json:"id"`
-	Snapshot    string              `json:"snapshot"`
+	Merge       bool                   `json:"merge"`
+	Destination uint32                 `json:"destination"`
+	Target      string                 `json:"target"`
+	DeployID    string                 `json:"deployID"`
+	CrossBTC    bool                   `json:"crossBTC"`
+	SatFee      int64                  `json:"satFee"`
+	Relation    string                 `json:"relation"`
+	Mode        string                 `json:"mode"`
+	Ticker      string                 `json:"ticker"`
+	Proofs      string                 `json:"proofs"`
+	Files       verifierFiles          `json:"files"`
+	Asset       *wallet.DevAssetAction `json:"asset"`
+	Point       string                 `json:"point"`
+	Disclosure  string                 `json:"disclosure"`
+	Incoming    bool                   `json:"incoming"`
+	Payment     *wallet.XAPTRequest    `json:"payment"`
+	Instance    string                 `json:"instance"`
+	Genesis     string                 `json:"genesis"`
+	Chain       uint32                 `json:"chain"`
+	TxID        string                 `json:"txid"`
+	To          string                 `json:"to"`
+	Amount      string                 `json:"amount"`
+	ID          string                 `json:"id"`
+	Snapshot    string                 `json:"snapshot"`
 }
 
 func devToken() (string, error) {
@@ -68,7 +72,7 @@ func registerXAPDev(obj js.Value) {
 		mu.Unlock()
 		return token, nil
 	}
-	for _, method := range []string{"previewDevPrivate", "discardDevPayment", "getDevPrivate", "createDevRecipient", "getDevETHAddress", "getDevETH", "getDevXAPT", "previewDevETH", "confirmDevPayment", "previewDevXAPT", "trackDevXAPT", "registerDevXAPT"} {
+	for _, method := range []string{"previewDevAsset", "devDisclosure", "previewDevPrivate", "discardDevPayment", "getDevPrivate", "createDevRecipient", "getDevETHAddress", "getDevETH", "getDevXAPT", "previewDevETH", "confirmDevPayment", "previewDevXAPT", "trackDevXAPT", "registerDevXAPT"} {
 		obj.Set(method, js.FuncOf(func(_ js.Value, args []js.Value) any {
 			var q devWalletRequest
 			var data js.Value
@@ -107,7 +111,9 @@ func registerXAPDev(obj js.Value) {
 						return m.TrackDevNative(ctx, q.Instance, q.Chain, q.TxID, q.Files, q.Proofs)
 					}
 					return m.TrackDevETH(ctx, q.Instance, q.Genesis, q.TxID, method == "registerDevXAPT", q.Files, q.Proofs)
-				case "previewDevETH", "previewDevXAPT", "previewDevPrivate":
+				case "devDisclosure":
+					return m.DevDisclosure(ctx, q.Instance, q.Files, q.Proofs, q.Chain, q.Point, q.Disclosure, q.Incoming)
+				case "previewDevAsset", "previewDevETH", "previewDevXAPT", "previewDevPrivate":
 					var v wallet.DevPaymentView
 					var a *wallet.DevApproval
 					var err error
@@ -170,6 +176,11 @@ func registerXAPDev(obj js.Value) {
 						if err == nil && relation != "" && plan == nil {
 							return map[string]string{"relation": relation}, nil
 						}
+					} else if method == "previewDevAsset" {
+						if q.Asset == nil || q.Chain != uint32(envelope.Regtest) {
+							return nil, errors.New("missing Bitcoin asset action")
+						}
+						v, a, err = m.PreviewDevAsset(ctx, q.Instance, *q.Asset)
 					} else if method == "previewDevXAPT" {
 						if q.Payment == nil {
 							return nil, errors.New("missing XAP payment")

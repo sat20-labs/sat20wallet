@@ -66,8 +66,12 @@ func servePlanArchive(t *testing.T) {
 
 func startPlanChild(t *testing.T, cmd *exec.Cmd, ready func() bool) func() {
 	t.Helper()
-	cmd.Stderr = os.Stderr
-	cmd.Stdout = os.Stdout
+	if cmd.Stderr == nil {
+		cmd.Stderr = os.Stderr
+	}
+	if cmd.Stdout == nil {
+		cmd.Stdout = os.Stdout
+	}
 	planOK(t, cmd.Start())
 	done := make(chan struct{})
 	var result error
@@ -186,13 +190,39 @@ func TestAccountPlanProcesses(t *testing.T) {
 		}
 		return s
 	}
+	// Pin the same real history for initial sync, a one-block advance
+	// and a restart. Count all observed Geth requests, including readiness.
+	point := r.sealThrough(t, 129)
+	measure := func(stage string) func() {
+		now, before := time.Now(), r.g.reads.Load()
+		return func() {
+			progress, err := c.PlanProgress(ctx)
+			planOK(t, err)
+			if !progress.Ready || progress.Observed == nil || progress.Observed.Ethereum.Height != int64(point.Height) || progress.Observed.Ethereum.Hash != indexapi.Hex(point.Hash) {
+				t.Fatalf("%s: published unexpected Ethereum head", stage)
+			}
+			t.Logf("%s ETH=%d elapsed=%v Geth requests=%d", stage, point.Height, time.Since(now), r.g.reads.Load()-before)
+		}
+	}
+	finish := measure("initial")
 	stop := start()
 	base := check(115)
+	finish()
+	point = r.sealThrough(t, 130)
+	finish = measure("append")
+	check(115)
+	finish()
+	stop()
+	finish = measure("reopen")
+	stop = start()
+	check(115)
+	finish()
 	to, _, _ := offlineAccountReader(t)
 	owner := acctScript(t, to, &btc.RegressionNetParams)
 	transfer := accountbtc.Instruction{Operation: envelope.Transfer, GasFee: acctGas(15), Outputs: []accountbtc.Output{{Assets: []txcore.TieredPublicAsset{{Ticker: "gas", Precision: acctGasPrec, Amount: acctGas(7)}}}}}
 	signed, err := c.SignBTCAccount(ctx, f.host, &btc.RegressionNetParams, r.x, acctReq(r.spend, transfer, []string{to}))
 	planOK(t, err)
+	finish = measure("BTC payment")
 	first := sendAcct(t, f, c, signed, 116)
 	checkAcctFee(t, first, acctGas(15), true)
 	checkPaid := func(s indexapi.AccountStatus) {
@@ -203,6 +233,7 @@ func TestAccountPlanProcesses(t *testing.T) {
 		}
 	}
 	checkPaid(check(116))
+	finish()
 	stop()
 	r.g.offline.Store(true)
 	stop = start()

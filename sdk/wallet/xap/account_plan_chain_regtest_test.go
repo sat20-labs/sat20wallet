@@ -680,7 +680,7 @@ func planBasketsWithin(t *testing.T, budget time.Duration, v account.MVerifier, 
 
 // A zero-value withdrawal seals one dev block without txpool notifications
 // that can otherwise produce extra blocks across an exact maturity cut.
-func (r *planChainRun) ethThrough(t *testing.T, target uint64) {
+func (r *planChainRun) sealThrough(t *testing.T, target uint64) chainview.Point {
 	t.Helper()
 	type block struct {
 		Number           hexutil.Uint64
@@ -728,14 +728,19 @@ func (r *planChainRun) ethThrough(t *testing.T, target uint64) {
 		}
 		head = next
 	}
+	return chainview.Point{Height: target, Hash: head.Hash}
+}
+
+func (r *planChainRun) ethThrough(t *testing.T, target uint64) {
+	t.Helper()
+	want := r.sealThrough(t, target)
 	liveReady(t, r.f, r.c)
 	view, err := r.native.ready()
 	planOK(t, err)
 	_, err = view.Ready(r.native.chains, r.native.tip())
 	planOK(t, err)
-	want := chainview.Point{Height: target, Hash: head.Hash}
 	if len(view.Hosts) != 2 || view.Hosts[1].Chain != accounteth.Chain || view.Hosts[1].Applied != want {
-		t.Fatalf("expected indexed ETH %d %s, got %+v", target, head.Hash, view.Hosts)
+		t.Fatalf("expected indexed ETH %d %s, got %+v", target, want.Hash, view.Hosts)
 	}
 }
 

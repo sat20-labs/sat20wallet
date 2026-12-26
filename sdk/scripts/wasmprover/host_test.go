@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -124,7 +125,13 @@ func TestWebMF(t *testing.T) {
 	planOK(t, err)
 	t.Log("Temporary chain launch", *webVariant)
 	r := planBasketsWithin(t, 2*time.Minute, nil, 1, newPlanPOS(t), "", verify.Set, verify.Set, verify.C)
-	status := webStart(t, r, dir)
+	var status indexapi.AccountStatus
+	var restart, mineNative func()
+	if *webStack {
+		status, restart, mineNative = startStack(t, r)
+	} else {
+		status = webStart(t, r, dir)
+	}
 	ctx := t.Context()
 	progress, err := r.c.PlanProgress(ctx)
 	planOK(t, err)
@@ -161,6 +168,15 @@ func TestWebMF(t *testing.T) {
 		}
 		return m
 	}
+	if *webStack && *webPWA == "serve" {
+		read("ready")
+		serveStack(t, r, mineNative)
+		planOK(t, in.Close())
+		err = cmd.Wait()
+		closed = true
+		planOK(t, err)
+		return
+	}
 	user := read("fund")
 	if *webVariant == "pwa" {
 		user.F.Universe = r.x.Universe
@@ -175,7 +191,11 @@ func TestWebMF(t *testing.T) {
 		r.spend = acctChange(t, f, signed)
 		return evt
 	}
-	funding, err := r.c.SignBTCAccount(ctx, f.host, network, r.x, acctReq(r.spend, oneTransfer("gas", acctGas(1000).Int64(), acctGasPrec), []string{addr}))
+	left := int64(1000)
+	if *webStack {
+		left += 11000
+	}
+	funding, err := r.c.SignBTCAccount(ctx, f.host, network, r.x, acctReq(r.spend, oneTransfer("gas", acctGas(left).Int64(), acctGasPrec), []string{addr}))
 	planOK(t, err)
 	send(funding, 116, 15)
 	h := 116
@@ -203,13 +223,17 @@ func TestWebMF(t *testing.T) {
 		}
 	}
 	plain := map[string]int64{}
-	for i := 0; i < 2; i++ {
-		h++
-		fund := acctFundRecipient(t, f, addr, lock, h, r.c)
-		var tx wire.MsgTx
-		planOK(t, tx.Deserialize(bytes.NewReader(fund.prev)))
-		op := wire.OutPoint{Hash: tx.TxHash(), Index: fund.vout}
-		plain[op.String()] = tx.TxOut[op.Index].Value
+	if *webStack {
+		h, plain = fundStackSats(t, r, addr, lock)
+	} else {
+		for i := 0; i < 2; i++ {
+			h++
+			fund := acctFundRecipient(t, f, addr, lock, h, r.c)
+			var tx wire.MsgTx
+			planOK(t, tx.Deserialize(bytes.NewReader(fund.prev)))
+			op := wire.OutPoint{Hash: tx.TxHash(), Index: fund.vout}
+			plain[op.String()] = tx.TxOut[op.Index].Value
+		}
 	}
 	checkT := func(st indexapi.AccountStatus, whole int64) {
 		t.Helper()
@@ -218,10 +242,9 @@ func TestWebMF(t *testing.T) {
 			t.Fatal("wrong T balance")
 		}
 	}
-	checkT(acctReady(t, f, r.c, int64(h)), 1000)
-	t.Log("BTC 122 funded M and F")
-	planOK(t, writer.Encode(map[string]any{"Action": "funded", "Plain": plain, "Script": lock}))
-	left := int64(1000)
+	checkT(acctReady(t, f, r.c, int64(h)), left)
+	t.Logf("BTC %d funded M and F", h)
+	planOK(t, writer.Encode(map[string]any{"Action": "funded", "Plain": plain, "Script": lock, "Stack": *webStack, "Point": refs["M"][0].String()}))
 	events := make(map[string]indexapi.AccountEvent)
 	for _, mode := range []string{"M", "F"} {
 		if *webVariant == "pwa" && *webPWA == "review" && mode == "F" {
@@ -230,6 +253,9 @@ func TestWebMF(t *testing.T) {
 			acctBlocks(t, f, 1)
 			h++
 			checkT(acctReady(t, f, r.c, int64(h)), left)
+			if *webStack {
+				waitL1(t, h)
+			}
 			planOK(t, writer.Encode(map[string]any{"Action": "advanced"}))
 		}
 		receipt := read("sent")
@@ -245,6 +271,9 @@ func TestWebMF(t *testing.T) {
 		acctBlocks(t, f, 1)
 		h++
 		st := acctReady(t, f, r.c, int64(h))
+		if *webStack {
+			waitL1(t, h)
+		}
 		ev := acctTx(t, r.c, st, receipt.TxID)
 		events[mode] = ev
 		fee := int64(150)
@@ -289,13 +318,60 @@ func TestWebMF(t *testing.T) {
 			t.Fatal("HD verification")
 		}
 	}
-	r.stop()
-	r.dir = t.TempDir()
-	after := webStart(t, r, dir)
+	var after indexapi.AccountStatus
+	if *webStack {
+		for _, op := range []struct {
+			name   string
+			fee    int64
+			blocks int
+		}{{"deploy", 10000, 6}, {"mint", 105, 7}, {"burn", 10, 1}} {
+			msg := read(op.name)
+			var pool []string
+			f.node.call(t, ctx, "", "getrawmempool", nil, &pool)
+			if len(pool) != 1 || pool[0] != msg.TxID {
+				t.Fatalf("%s requires exactly one signed transaction", op.name)
+			}
+			acctBlocks(t, f, op.blocks)
+			h += op.blocks
+			st := acctReady(t, f, r.c, int64(h))
+			waitL1(t, h)
+			checkAcctFee(t, acctTx(t, r.c, st, msg.TxID), acctGas(op.fee), true)
+			left -= op.fee
+			checkT(st, left)
+			t.Logf("PWA %s settled, fee=%d T GAS, BTC head=%d", op.name, op.fee, h)
+			planOK(t, writer.Encode(map[string]any{"Action": op.name}))
+		}
+		read("managed")
+		sealStackETH(t, r)
+		mineNative()
+		before, e := r.c.PlanProgress(ctx)
+		planOK(t, e)
+		restart()
+		after = acctReady(t, f, r.c, int64(h))
+		resumed, e := r.c.PlanProgress(ctx)
+		planOK(t, e)
+		if !before.Ready || !resumed.Ready || before.Observed == nil || resumed.Observed == nil ||
+			before.Observed.Native.Height < 1 || before.Observed.Native != resumed.Observed.Native ||
+			before.Observed.Bitcoin != resumed.Observed.Bitcoin || before.Observed.Ethereum != resumed.Observed.Ethereum {
+			t.Fatal("reopening XAP changed a confirmed chain head")
+		}
+		t.Logf("restored BTC=%d ETH=%d SatoshiNet=%d", resumed.Observed.Bitcoin.Height, resumed.Observed.Ethereum.Height, resumed.Observed.Native.Height)
+		supply, _, e := r.c.AccountSupply(ctx, "webasset")
+		planOK(t, e)
+		bal := acctBalance(t, r.c, after, lock, "webasset")
+		if supply.Asset.Issued.Cmp(big.NewInt(100)) != 0 || supply.Bitcoin.Burned.Cmp(big.NewInt(20)) != 0 ||
+			bal.Spendable.Cmp(big.NewInt(80)) != 0 || bal.Immature.Sign() != 0 {
+			t.Fatal("wrong issuance, burn or spendable balance after restarting cmd/plan")
+		}
+	} else {
+		r.stop()
+		r.dir = t.TempDir()
+		after = webStart(t, r, dir)
+	}
 	if after.Head.Height != int64(h) || after.Instance != status.Instance {
 		t.Fatal("bad replay head")
 	}
-	checkT(after, 550)
+	checkT(after, left)
 	for mode, ev := range events {
 		fresh := acctTx(t, r.c, after, ev.TxID)
 		if !fresh.Result.Accepted() || fresh.Block != ev.Block || !slices.Equal(fresh.Result.Consumed, ev.Result.Consumed) || len(fresh.Result.Created) != 2 || fresh.Result.Fee.Cmp(ev.Result.Fee) != 0 {

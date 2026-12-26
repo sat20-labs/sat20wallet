@@ -44,16 +44,21 @@ type BTCFundingCoin struct {
 }
 
 type BTCFundingPage struct {
-	Heads accounteth.Heads
-	Total int
-	Coins []BTCFundingCoin
-	Next  *indexapi.BTCFundCursor
+	sequence uint64
+	Heads    accounteth.Heads
+	Total    int
+	Coins    []BTCFundingCoin
+	Next     *indexapi.BTCFundCursor
 }
 
 // BTCFunding lists confirmed P2TR outputs, including immature and pending
 // spends. HostReady checks the current Bitcoin signing prerequisites only.
 // The caller decides which outputs are free of other assets and may be spent.
 func (c *IndexClient) BTCFunding(ctx context.Context, address string, after *indexapi.BTCFundCursor, limit int) (BTCFundingPage, error) {
+	return c.fundingFor(ctx, address, after, limit, nil)
+}
+
+func (c *IndexClient) fundingFor(ctx context.Context, address string, after *indexapi.BTCFundCursor, limit int, ids []string) (BTCFundingPage, error) {
 	var z BTCFundingPage
 	net := &chaincfg.RegressionNetParams
 	recipient, err := btcAccountRecipient(address, net)
@@ -67,7 +72,7 @@ func (c *IndexClient) BTCFunding(ctx context.Context, address string, after *ind
 	if s.Genesis != net.GenesisHash.String() {
 		return z, indexapi.ErrInstance
 	}
-	f := &indexapi.BTCFundQuery{Script: hex.EncodeToString(recipient.PkScript), Limit: limit}
+	f := &indexapi.BTCFundQuery{Script: hex.EncodeToString(recipient.PkScript), Limit: limit, Candidates: ids}
 	q.Funding = f
 	f.After = after
 	if c.usingBalance() {
@@ -128,8 +133,17 @@ func fundingPage(ctx context.Context, s indexapi.AccountStatus, p indexapi.PlanV
 	if r.Total < start || len(r.Coins) > limit || len(r.Coins) > r.Total-start || len(r.Coins) == 0 && r.Total != 0 {
 		return z, indexapi.ErrChanged
 	}
-	out := BTCFundingPage{Heads: p.Heads, Total: r.Total}
-	for _, u := range r.Coins {
+	if len(f.Candidates) != 0 && len(f.Candidates) != r.Total {
+		return z, indexapi.ErrChanged
+	}
+	out := BTCFundingPage{Heads: p.Heads, Total: r.Total, sequence: r.Sequence}
+	for i, u := range r.Coins {
+		if len(f.Candidates) > 0 {
+			id, err := envelope.ParseOutPoint(f.Candidates[start+i])
+			if err != nil || u.TxID != id.Hash.String() || u.Vout != id.Index {
+				return z, indexapi.ErrChanged
+			}
+		}
 		if u.Height == 0 || u.Height > p.Heads.Bitcoin.Height || u.ValueSat <= 0 || u.ValueSat > btcutil.MaxSatoshi ||
 			u.TxID < prevID || u.TxID == prevID && u.Vout <= prevVout ||
 			u.SpentBy != "" && (!chainindex.ValidHash(u.SpentBy) || u.SpentBy == u.TxID) {

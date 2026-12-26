@@ -88,9 +88,9 @@ func (p *btcPayment) fund(ctx context.Context, q BTCBasketRequest, plain map[str
 		selected[id] = 0
 	}
 	points := slices.Concat(q.Points, q.FPoints)
-	read := func(after *indexapi.BTCFundCursor) (BTCFundingPage, error) {
+	read := func(after *indexapi.BTCFundCursor, ids []string) (BTCFundingPage, error) {
 		var z BTCFundingPage
-		f := &indexapi.BTCFundQuery{Script: hex.EncodeToString(p.script), Limit: indexapi.MaxItems, After: after}
+		f := &indexapi.BTCFundQuery{Script: hex.EncodeToString(p.script), Limit: indexapi.MaxItems, After: after, Candidates: ids}
 		request := indexapi.BTCPaymentQuery{Funding: f}
 		if after == nil {
 			request.Points = points[:min(len(points), indexapi.MaxItems)]

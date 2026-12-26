@@ -27,6 +27,8 @@
         {{ t('devWallet.merge') }}
       </Button>
     </div>
+    <XAPManage v-if="view?.ready && !asset && !receipt && (chain === 2 || configured)"
+      :chain="chain" :address="view.address" :holdings="view.assets" :proofs="configured" @submitted="submitted" />
     <XAPPrivateSend v-if="asset && convert" :chain="chain" mode="T" :ticker="asset.ticker" :deploy-id="asset.deploy_id"
       class="text-sm" @cancel="reset" @submitted="submitted" />
     <form v-else-if="asset && !review" class="space-y-3 text-sm" @submit.prevent="preview">
@@ -90,6 +92,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import CopyButton from '@/components/common/CopyButton.vue'
 import XAPPrivateSend from './XAPPrivateSend.vue'
+import XAPManage from './XAPManage.vue'
 import XAPPrivate from './XAPPrivate.vue'
 import PaymentLookup from './PaymentLookup.vue'
 import sdk, { type DevPaymentView, type XAPTAccount } from '@/utils/sat20'

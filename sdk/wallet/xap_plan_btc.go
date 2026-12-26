@@ -177,15 +177,20 @@ func (p *Manager) PreviewDevBTC(ctx context.Context, q XAPTRequest) (DevPaymentV
 	if q.Source == q.Destination {
 		view.RecipientSat = d.RecipientSat()
 	}
+	return view, p.approveBTC(s, c, h.Address, plain, d, q.Source == q.Destination), nil
+}
+
+func (p *Manager) approveBTC(s *xapSession, c *xap.IndexClient, address string, plain map[string]int64, d *xap.BTCTPlan, local bool) *DevApproval {
+	var z DevPaymentView
 	expires := time.Now().Add(2 * time.Minute)
-	approval := &DevApproval{scope: s, from: h.Address, expires: expires}
+	approval := &DevApproval{scope: s, from: address, expires: expires}
 	approval.submit = func(ctx context.Context, m *Manager) (DevPaymentView, error) {
-		host, e := m.devHost(s, h.Address)
+		host, e := m.devHost(s, address)
 		if e != nil {
 			return z, e
 		}
 		check := func() error {
-			free, e := m.devPlain(h.Address)
+			free, e := m.devPlain(address)
 			if e != nil {
 				return e
 			}
@@ -210,14 +215,14 @@ func (p *Manager) PreviewDevBTC(ctx context.Context, q XAPTRequest) (DevPaymentV
 			return z, e
 		}
 		var ack indexapi.BroadcastResponse
-		if q.Source == q.Destination {
+		if local {
 			ack, e = c.BroadcastBTCAccount(ctx, signed)
 		} else {
 			ack, e = s.client.BroadcastBTCExport(ctx, d.ID(), signed.Bytes())
 		}
-		return devSubmitted(h.Address, d.ID(), ack, e)
+		return devSubmitted(address, d.ID(), ack, e)
 	}
-	return view, approval, nil
+	return approval
 }
 
 func devSubmitted(address, id string, ack indexapi.BroadcastResponse, err error) (DevPaymentView, error) {
@@ -264,7 +269,7 @@ func (p *Manager) TrackDevBTC(ctx context.Context, instance, id string, register
 		if out.State == "mined" {
 			out.State = "failed"
 		}
-	case e.FeePayer != hex.EncodeToString(lock) || !e.Operation.IsTransfer():
+	case e.FeePayer != hex.EncodeToString(lock) || !e.Operation.IsTransfer() && (register || st.HasExport || e.Operation != envelope.Deploy && e.Operation != envelope.Mint && e.Operation != envelope.Burn):
 		return z, indexapi.ErrChanged
 	case !e.Result.Accepted():
 		out.State = "failed"

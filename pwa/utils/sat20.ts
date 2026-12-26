@@ -49,6 +49,15 @@ export interface XAPTAccount {
   reason?: string
   assets: Array<{ ticker: string; deploy_id: string; spendable: string; immature: string; incoming?: string }>
 }
+export type AssetAction = {
+  action: 'deploy' | 'mint' | 'burn'
+  ticker: string
+  amount: string
+  precision: number
+  supply: string
+  selfMint: boolean
+}
+export type MOpening = { point: string; proof: string; amount: string; ticker: string }
 export type XAPMode = 'C' | 'M' | 'F'
 export interface PrivateView {
   chain: number
@@ -75,6 +84,13 @@ class WalletManager {
   previewDevXAPT(source: number, ticker: string, deployID: string, destination: number, to: string, amount: string, merge = false): DevResult<{ id: string; payment: DevPaymentView }> {
     const payment = { instance: __XAP_DEV_INSTANCE__, genesis: __ETH_DEV_GENESIS__, source, ticker, deployID, destination, to, amount }
     return this._handleRequest('previewDevXAPT', JSON.stringify({ payment, merge, ...(source === 258 ? __XAP_DEV_VERIFY__ : {}) }))
+  }
+  previewDevAsset(asset: AssetAction): DevResult<{ id: string; payment: DevPaymentView }> {
+    return this._handleRequest('previewDevAsset', JSON.stringify({ instance: __XAP_DEV_INSTANCE__, chain: 2, asset }))
+  }
+  devDisclosure(chain: number, point: string, incoming: boolean, disclosure: string): DevResult<MOpening> {
+    return this._handleRequest('devDisclosure', JSON.stringify({ instance: __XAP_DEV_INSTANCE__, chain,
+      point, incoming, disclosure, ...__XAP_DEV_VERIFY__ }))
   }
   trackDevXAPT(chain: number, txid: string, register = false): DevResult<DevPaymentView> {
     return this._handleRequest(register ? 'registerDevXAPT' : 'trackDevXAPT',
